@@ -27,8 +27,12 @@ fn run_stdio_mcp_bridge() {
             Err(_) => continue,
         };
 
+        let body_text = trimmed.to_string();
         let res = rt.block_on(async {
-            let mut req = client.post(&endpoint).json(&body);
+            let mut req = client
+                .post(&endpoint)
+                .header("Content-Type", "application/json")
+                .body(body_text);
             if let Some(ref sid) = session_id {
                 req = req.header("mcp-session-id", sid);
             }
