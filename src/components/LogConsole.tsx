@@ -1,0 +1,793 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Copy,
+  Download,
+  Filter,
+  Hash,
+  Minus,
+  Plus,
+  Regex,
+  Search,
+  Send,
+  Trash2,
+  WrapText,
+  X,
+  Check,
+  Terminal,
+} from 'lucide-react';
+import type { LogEntry, LogLevel, ServiceConfig } from '../../shared/types';
+import { AnsiLine } from '../lib/ansi';
+
+const SERVICE_TAG_COLORS = [
+  '#56a8f5',
+  '#6aab73',
+  '#e5c07b',
+  '#c77dbb',
+  '#2aacb8',
+  '#f78c6c',
+  '#a5b4fc',
+];
+
+function formatLogTime(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const ms = String(d.getMilliseconds()).padStart(3, '0');
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+interface LogConsoleProps {
+  entries: LogEntry[];
+  mode: 'single' | 'group';
+  serviceNameMap: Map<string, ServiceConfig>;
+  activeServiceIds: string[];
+  canSendStdin?: boolean;
+  onSendStdin?: (text: string) => void;
+  onClear?: () => void;
+  onJumpToService?: (serviceId: string) => void;
+  exportFileName: string;
+}
+
+export const LogConsole: React.FC<LogConsoleProps> = ({
+  entries,
+  mode,
+  serviceNameMap,
+  activeServiceIds,
+  canSendStdin = false,
+  onSendStdin,
+  onClear,
+  onJumpToService,
+  exportFileName,
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [useRegex, setUseRegex] = useState(false);
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [filterOnlyMatches, setFilterOnlyMatches] = useState(false);
+  const [levelFilter, setLevelFilter] = useState<'ALL' | 'ERROR' | 'WARN' | 'INFO' | 'DEBUG'>('ALL');
+  const [hiddenServiceIds, setHiddenServiceIds] = useState<Set<string>>(new Set());
+
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [softWrap, setSoftWrap] = useState(true);
+  const [showTimestamp, setShowTimestamp] = useState(true);
+  const [showLineNumbers, setShowLineNumbers] = useState(false);
+  const [fontSize, setFontSize] = useState(12.5);
+  const [wrapVisibleLimit, setWrapVisibleLimit] = useState(1500);
+
+  const [activeMatchCursor, setActiveMatchCursor] = useState(0);
+  const [copiedAll, setCopiedAll] = useState(false);
+  const [copiedRowId, setCopiedRowId] = useState<number | null>(null);
+  const [stdinValue, setStdinValue] = useState('');
+
+  // Virtual scroll state (used when softWrap === false)
+  const containerRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(500);
+  const [unseenCount, setUnseenCount] = useState(0);
+  const prevEntriesLenRef = useRef(entries.length);
+
+  // Assign deterministic colors for services in group mode
+  const serviceColorMap = useMemo(() => {
+    const map = new Map<string, string>();
+    activeServiceIds.forEach((id, idx) => {
+      map.set(id, SERVICE_TAG_COLORS[idx % SERVICE_TAG_COLORS.length]);
+    });
+    return map;
+  }, [activeServiceIds]);
+
+  // Reset hidden services when switching group
+  useEffect(() => {
+    setHiddenServiceIds(new Set());
+    setWrapVisibleLimit(1500);
+  }, [exportFileName]);
+
+  // Ctrl+F focuses search bar
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Measure viewport height
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      setViewportHeight(el.clientHeight || 500);
+    });
+    ro.observe(el);
+    setViewportHeight(el.clientHeight || 500);
+    return () => ro.disconnect();
+  }, []);
+
+  // Build search RegExp safely
+  const { searchRe, regexError } = useMemo(() => {
+    const q = searchQuery.trim();
+    if (!q) return { searchRe: null, regexError: false };
+    try {
+      const pattern = useRegex ? q : escapeRegExp(q);
+      const flags = caseSensitive ? 'g' : 'gi';
+      return { searchRe: new RegExp(pattern, flags), regexError: false };
+    } catch {
+      return { searchRe: null, regexError: true };
+    }
+  }, [searchQuery, useRegex, caseSensitive]);
+
+  // Level counts (within currently visible services)
+  const levelCounts = useMemo(() => {
+    let error = 0;
+    let warn = 0;
+    let info = 0;
+    let debug = 0;
+    for (const e of entries) {
+      if (mode === 'group' && hiddenServiceIds.has(e.serviceId)) continue;
+      if (e.level === 'ERROR') error++;
+      else if (e.level === 'WARN') warn++;
+      else if (e.level === 'INFO') info++;
+      else if (e.level === 'DEBUG') debug++;
+    }
+    return { error, warn, info, debug };
+  }, [entries, mode, hiddenServiceIds]);
+
+  // Filtered entries
+  const filteredEntries = useMemo(() => {
+    return entries.filter((e) => {
+      if (mode === 'group' && hiddenServiceIds.has(e.serviceId)) return false;
+      if (levelFilter !== 'ALL' && e.level !== levelFilter) return false;
+      if (filterOnlyMatches && searchRe) {
+        searchRe.lastIndex = 0;
+        if (!searchRe.test(e.plain)) return false;
+      }
+      return true;
+    });
+  }, [entries, mode, hiddenServiceIds, levelFilter, filterOnlyMatches, searchRe]);
+
+  // Compute indices of rows matching searchRe
+  const matchedRowIndices = useMemo(() => {
+    if (!searchRe) return [];
+    const list: number[] = [];
+    for (let i = 0; i < filteredEntries.length; i++) {
+      searchRe.lastIndex = 0;
+      if (searchRe.test(filteredEntries[i].plain)) {
+        list.push(i);
+      }
+    }
+    return list;
+  }, [filteredEntries, searchRe]);
+
+  useEffect(() => {
+    if (matchedRowIndices.length === 0) {
+      setActiveMatchCursor(0);
+    } else if (activeMatchCursor >= matchedRowIndices.length) {
+      setActiveMatchCursor(0);
+    }
+  }, [matchedRowIndices.length, activeMatchCursor]);
+
+  const activeMatchRowIndex =
+    matchedRowIndices.length > 0 ? matchedRowIndices[activeMatchCursor] : -1;
+
+  // Track unseen logs when autoScroll is paused
+  useEffect(() => {
+    const delta = entries.length - prevEntriesLenRef.current;
+    prevEntriesLenRef.current = entries.length;
+    if (delta > 0 && !autoScroll) {
+      setUnseenCount((c) => c + delta);
+    } else if (autoScroll) {
+      setUnseenCount(0);
+    }
+  }, [entries.length, autoScroll]);
+
+  const scrollToBottom = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    setAutoScroll(true);
+    setUnseenCount(0);
+  }, []);
+
+  // Auto-scroll effect when new logs arrive
+  useEffect(() => {
+    if (!autoScroll) return;
+    const el = containerRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [filteredEntries.length, autoScroll, softWrap]);
+
+  const handleScroll = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    setScrollTop(el.scrollTop);
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom <= 28) {
+      if (!autoScroll) {
+        setAutoScroll(true);
+        setUnseenCount(0);
+      }
+    } else {
+      if (autoScroll) {
+        setAutoScroll(false);
+      }
+    }
+  }, [autoScroll]);
+
+  const rowHeight = Math.round(fontSize * 1.62);
+
+  const jumpToMatch = useCallback(
+    (nextCursor: number) => {
+      if (matchedRowIndices.length === 0) return;
+      const wrapped =
+        ((nextCursor % matchedRowIndices.length) + matchedRowIndices.length) %
+        matchedRowIndices.length;
+      setActiveMatchCursor(wrapped);
+      setAutoScroll(false);
+      const targetIdx = matchedRowIndices[wrapped];
+
+      const el = containerRef.current;
+      if (!el) return;
+      if (!softWrap) {
+        el.scrollTop = Math.max(0, targetIdx * rowHeight - viewportHeight / 2);
+      } else {
+        // Ensure target row is inside visible slice
+        const hiddenHead = Math.max(0, filteredEntries.length - wrapVisibleLimit);
+        if (targetIdx < hiddenHead) {
+          setWrapVisibleLimit(filteredEntries.length - targetIdx + 100);
+        }
+        requestAnimationFrame(() => {
+          const rowEl = el.querySelector(`[data-row-idx="${targetIdx}"]`);
+          rowEl?.scrollIntoView({ block: 'center' });
+        });
+      }
+    },
+    [matchedRowIndices, softWrap, rowHeight, viewportHeight, filteredEntries.length, wrapVisibleLimit]
+  );
+
+  const handleCopyAll = async () => {
+    const text = filteredEntries
+      .map((e) => {
+        const ts = showTimestamp ? `[${formatLogTime(e.ts)}] ` : '';
+        const svc =
+          mode === 'group' ? `[${serviceNameMap.get(e.serviceId)?.name || e.serviceId}] ` : '';
+        return `${ts}${svc}${e.plain}`;
+      })
+      .join('\n');
+    await navigator.clipboard.writeText(text);
+    setCopiedAll(true);
+    setTimeout(() => setCopiedAll(false), 1600);
+  };
+
+  const handleExport = () => {
+    const text = filteredEntries
+      .map((e) => {
+        const ts = `[${formatLogTime(e.ts)}] `;
+        const svc =
+          mode === 'group' ? `[${serviceNameMap.get(e.serviceId)?.name || e.serviceId}] ` : '';
+        return `${ts}${svc}${e.plain}`;
+      })
+      .join('\n');
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${exportFileName.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '_')}-${new Date()
+      .toISOString()
+      .slice(0, 19)
+      .replace(/:/g, '-')}.log`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleSendStdinSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!stdinValue.trim() || !onSendStdin) return;
+    onSendStdin(stdinValue);
+    setStdinValue('');
+  };
+
+  const toggleServiceChip = (id: string) => {
+    setHiddenServiceIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const renderLogRow = (entry: LogEntry, rowIdx: number, fixedStyle?: React.CSSProperties) => {
+    const isActiveMatch = rowIdx === activeMatchRowIndex;
+    const svcConfig = serviceNameMap.get(entry.serviceId);
+    const svcColor = serviceColorMap.get(entry.serviceId) || '#56a8f5';
+
+    let rowTint = 'border-l-2 border-l-transparent hover:bg-[#2a2c31]';
+    if (isActiveMatch) {
+      rowTint = 'border-l-2 border-l-[#e5a00d] bg-[#3b341c]';
+    } else if (entry.level === 'ERROR') {
+      rowTint = 'border-l-2 border-l-[#f75464] bg-[#f75464]/[0.07] hover:bg-[#f75464]/[0.13]';
+    } else if (entry.level === 'WARN') {
+      rowTint = 'border-l-2 border-l-[#e5c07b] bg-[#e5c07b]/[0.05] hover:bg-[#e5c07b]/[0.10]';
+    } else if (entry.level === 'SYSTEM') {
+      rowTint = 'border-l-2 border-l-[#3574f0] bg-[#3574f0]/[0.06]';
+    }
+
+    return (
+      <div
+        key={entry.id}
+        data-row-idx={rowIdx}
+        style={{
+          ...fixedStyle,
+          fontSize: `${fontSize}px`,
+          lineHeight: `${Math.round(fontSize * 1.62)}px`,
+        }}
+        className={`group/row flex items-start gap-2 px-2.5 font-mono-log select-text ${rowTint} ${
+          softWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'
+        }`}
+      >
+        {showLineNumbers && (
+          <span className="shrink-0 w-10 text-right text-[#5e626b] select-none text-[11px]">
+            {rowIdx + 1}
+          </span>
+        )}
+        {showTimestamp && (
+          <span className="shrink-0 text-[#6c7079] select-none text-[11px]">
+            {formatLogTime(entry.ts)}
+          </span>
+        )}
+        {mode === 'group' && (
+          <button
+            type="button"
+            onClick={() => onJumpToService?.(entry.serviceId)}
+            title="点击切换到该服务的独立日志"
+            style={{ color: svcColor, borderColor: `${svcColor}44`, backgroundColor: `${svcColor}15` }}
+            className="shrink-0 max-w-[140px] truncate px-1.5 rounded border text-[11px] leading-[1.45] my-[1px] hover:brightness-125 cursor-pointer select-none"
+          >
+            {svcConfig?.name || entry.serviceId}
+          </button>
+        )}
+        <span className="flex-1 min-w-0 text-[#dfe1e5]">
+          <AnsiLine raw={entry.raw} highlightRe={searchRe} isActiveMatchRow={isActiveMatch} />
+        </span>
+        <button
+          type="button"
+          onClick={() => {
+            void navigator.clipboard.writeText(entry.plain);
+            setCopiedRowId(entry.id);
+            setTimeout(() => setCopiedRowId(null), 1000);
+          }}
+          title="复制本行"
+          className="opacity-0 group-hover/row:opacity-100 shrink-0 p-0.5 text-[#8a8e98] hover:text-white transition-opacity cursor-pointer"
+        >
+          {copiedRowId === entry.id ? <Check className="w-3.5 h-3.5 text-[#6aab73]" /> : <Copy className="w-3.5 h-3.5" />}
+        </button>
+      </div>
+    );
+  };
+
+  // Virtual windowing calculation (when softWrap === false)
+  const overscan = 25;
+  const totalHeight = filteredEntries.length * rowHeight;
+  const startIdx = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan);
+  const endIdx = Math.min(
+    filteredEntries.length,
+    Math.ceil((scrollTop + viewportHeight) / rowHeight) + overscan
+  );
+
+  // Soft-wrap sliced window
+  const wrapHiddenCount = Math.max(0, filteredEntries.length - wrapVisibleLimit);
+  const wrapSliceStart = wrapHiddenCount;
+
+  return (
+    <div className="flex flex-col h-full min-h-0 bg-[#1b1c1f]">
+      {/* Primary Log Toolbar */}
+      <div className="shrink-0 flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 bg-[#2b2d30] border-b border-[#393b40]">
+        {/* Search Box */}
+        <div
+          className={`flex items-center gap-1 px-2 h-7 rounded bg-[#1e1f22] border ${
+            regexError ? 'border-[#f75464]' : 'border-[#43454a] focus-within:border-[#3574f0]'
+          } min-w-[210px] max-w-[320px] flex-1`}
+        >
+          <Search className="w-3.5 h-3.5 text-[#7a7e85] shrink-0" />
+          <input
+            ref={searchInputRef}
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                jumpToMatch(e.shiftKey ? activeMatchCursor - 1 : activeMatchCursor + 1);
+              } else if (e.key === 'Escape') {
+                setSearchQuery('');
+              }
+            }}
+            placeholder="搜索日志 (Ctrl+F)..."
+            className="bg-transparent text-xs text-[#dfe1e5] placeholder-[#6f737a] outline-none flex-1 min-w-0"
+          />
+          {searchQuery && (
+            <>
+              <span className="text-[11px] text-[#8a8e98] tabular-nums shrink-0">
+                {matchedRowIndices.length > 0
+                  ? `${activeMatchCursor + 1}/${matchedRowIndices.length}`
+                  : '0/0'}
+              </span>
+              <button
+                type="button"
+                onClick={() => jumpToMatch(activeMatchCursor - 1)}
+                title="上一个匹配 (Shift+Enter)"
+                className="p-0.5 rounded hover:bg-[#393b40] text-[#9da0a8] hover:text-white cursor-pointer"
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => jumpToMatch(activeMatchCursor + 1)}
+                title="下一个匹配 (Enter)"
+                className="p-0.5 rounded hover:bg-[#393b40] text-[#9da0a8] hover:text-white cursor-pointer"
+              >
+                <ChevronDown className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="p-0.5 rounded hover:bg-[#393b40] text-[#9da0a8] hover:text-white cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </>
+          )}
+        </div>
+
+        {/* Search option toggles */}
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setCaseSensitive((v) => !v)}
+            title="区分大小写"
+            className={`px-1.5 h-7 rounded text-[11px] font-mono cursor-pointer border ${
+              caseSensitive
+                ? 'bg-[#2e436e] border-[#3574f0] text-white'
+                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+            }`}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            onClick={() => setUseRegex((v) => !v)}
+            title="正则表达式"
+            className={`px-1.5 h-7 rounded cursor-pointer border flex items-center ${
+              useRegex
+                ? 'bg-[#2e436e] border-[#3574f0] text-white'
+                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+            }`}
+          >
+            <Regex className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilterOnlyMatches((v) => !v)}
+            title="仅显示匹配搜索关键字的行"
+            className={`px-1.5 h-7 rounded text-xs cursor-pointer border flex items-center gap-1 ${
+              filterOnlyMatches
+                ? 'bg-[#2e436e] border-[#3574f0] text-white'
+                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+            }`}
+          >
+            <Filter className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">仅看匹配</span>
+          </button>
+        </div>
+
+        <div className="h-4 w-px bg-[#43454a] mx-0.5" />
+
+        {/* Level Filter Pills */}
+        <div className="flex items-center gap-1">
+          {(['ALL', 'ERROR', 'WARN', 'INFO', 'DEBUG'] as const).map((lv) => {
+            const active = levelFilter === lv;
+            const count =
+              lv === 'ERROR'
+                ? levelCounts.error
+                : lv === 'WARN'
+                  ? levelCounts.warn
+                  : lv === 'INFO'
+                    ? levelCounts.info
+                    : lv === 'DEBUG'
+                      ? levelCounts.debug
+                      : entries.length;
+            const colorCls =
+              lv === 'ERROR'
+                ? active
+                  ? 'bg-[#f75464]/25 border-[#f75464] text-[#ff8b96]'
+                  : 'text-[#f75464] hover:bg-[#f75464]/15 border-transparent'
+                : lv === 'WARN'
+                  ? active
+                    ? 'bg-[#e5c07b]/25 border-[#e5c07b] text-[#f2d08a]'
+                    : 'text-[#e5c07b] hover:bg-[#e5c07b]/15 border-transparent'
+                  : active
+                    ? 'bg-[#2e436e] border-[#3574f0] text-white'
+                    : 'text-[#9da0a8] hover:bg-[#393b40] hover:text-white border-transparent';
+
+            return (
+              <button
+                key={lv}
+                type="button"
+                onClick={() => setLevelFilter(lv)}
+                className={`px-2 h-6 rounded text-[11px] font-medium border flex items-center gap-1 cursor-pointer transition-colors ${colorCls}`}
+              >
+                <span>{lv === 'ALL' ? '全部' : lv}</span>
+                {count > 0 && (
+                  <span className="text-[10px] opacity-80 tabular-nums">{count}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex-1" />
+
+        {/* Display & Action Buttons */}
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => (autoScroll ? setAutoScroll(false) : scrollToBottom())}
+            title="自动滚动到最新日志"
+            className={`px-1.5 h-7 rounded text-xs cursor-pointer flex items-center gap-1 border ${
+              autoScroll
+                ? 'bg-[#2a3f2d] border-[#57965c] text-[#7ec787]'
+                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+            }`}
+          >
+            <ArrowDown className="w-3.5 h-3.5" />
+            <span className="hidden 2xl:inline">滚屏</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSoftWrap((v) => !v)}
+            title="自动换行 (Soft-Wrap)"
+            className={`p-1.5 h-7 rounded cursor-pointer border ${
+              softWrap
+                ? 'bg-[#2e436e] border-[#3574f0] text-white'
+                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+            }`}
+          >
+            <WrapText className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowTimestamp((v) => !v)}
+            title="显示时间戳"
+            className={`p-1.5 h-7 rounded cursor-pointer border ${
+              showTimestamp
+                ? 'bg-[#2e436e] border-[#3574f0] text-white'
+                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+            }`}
+          >
+            <Clock className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowLineNumbers((v) => !v)}
+            title="显示行号"
+            className={`p-1.5 h-7 rounded cursor-pointer border ${
+              showLineNumbers
+                ? 'bg-[#2e436e] border-[#3574f0] text-white'
+                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+            }`}
+          >
+            <Hash className="w-3.5 h-3.5" />
+          </button>
+
+          <div className="flex items-center border border-[#393b40] rounded mx-0.5">
+            <button
+              type="button"
+              onClick={() => setFontSize((s) => Math.max(10.5, s - 1))}
+              title="缩小字体"
+              className="p-1 text-[#9da0a8] hover:text-white hover:bg-[#393b40] cursor-pointer"
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setFontSize((s) => Math.min(17, s + 1))}
+              title="放大字体"
+              className="p-1 text-[#9da0a8] hover:text-white hover:bg-[#393b40] cursor-pointer"
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleCopyAll}
+            title="复制当前日志"
+            className="p-1.5 h-7 rounded text-[#9da0a8] hover:bg-[#393b40] hover:text-white cursor-pointer"
+          >
+            {copiedAll ? <Check className="w-3.5 h-3.5 text-[#6aab73]" /> : <Copy className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={handleExport}
+            title="导出为 .log 文件"
+            className="p-1.5 h-7 rounded text-[#9da0a8] hover:bg-[#393b40] hover:text-white cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+          </button>
+          {onClear && (
+            <button
+              type="button"
+              onClick={onClear}
+              title="清空控制台日志"
+              className="p-1.5 h-7 rounded text-[#9da0a8] hover:bg-[#f75464]/20 hover:text-[#f75464] cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Group Mode Service Filter Strip */}
+      {mode === 'group' && activeServiceIds.length > 0 && (
+        <div className="shrink-0 flex flex-wrap items-center gap-1.5 px-3 py-1.5 bg-[#232428] border-b border-[#34363b]">
+          <span className="text-[11px] text-[#8a8e98] mr-1">聚合日志筛选:</span>
+          {activeServiceIds.map((id) => {
+            const svc = serviceNameMap.get(id);
+            const color = serviceColorMap.get(id) || '#56a8f5';
+            const hidden = hiddenServiceIds.has(id);
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => toggleServiceChip(id)}
+                className={`flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] border cursor-pointer transition-opacity ${
+                  hidden ? 'opacity-40 bg-transparent border-[#43454a]' : 'bg-[#2b2d30] border-[#4e5157]'
+                }`}
+              >
+                <span className="w-2 h-2 rounded-full" style={{ backgroundColor: color }} />
+                <span className="text-[#dfe1e5]">{svc?.name || id}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Main Log Output Viewport */}
+      <div className="relative flex-1 min-h-0">
+        <div
+          ref={containerRef}
+          onScroll={handleScroll}
+          className="h-full w-full overflow-auto py-1.5"
+        >
+          {filteredEntries.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-[#6f737a] gap-2 select-none px-4">
+              <Terminal className="w-9 h-9 opacity-30" />
+              <div className="text-sm text-[#8a8e98]">
+                {entries.length === 0
+                  ? '暂无控制台日志 — 点击上方 ▶ 启动服务后将实时显示彩色日志'
+                  : '当前筛选条件下没有匹配的日志行'}
+              </div>
+              {entries.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLevelFilter('ALL');
+                    setSearchQuery('');
+                    setFilterOnlyMatches(false);
+                    setHiddenServiceIds(new Set());
+                  }}
+                  className="mt-1 px-3 py-1 rounded bg-[#2b2d30] hover:bg-[#393b40] text-xs text-[#dfe1e5] border border-[#43454a] cursor-pointer"
+                >
+                  重置筛选条件
+                </button>
+              )}
+            </div>
+          ) : !softWrap ? (
+            /* Fixed-height virtualized rendering for 10,000+ lines at 60fps */
+            <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
+              {filteredEntries.slice(startIdx, endIdx).map((entry, offset) => {
+                const idx = startIdx + offset;
+                return renderLogRow(entry, idx, {
+                  position: 'absolute',
+                  top: `${idx * rowHeight}px`,
+                  left: 0,
+                  right: 0,
+                  height: `${rowHeight}px`,
+                });
+              })}
+            </div>
+          ) : (
+            /* Soft-wrap rendering with expandable head */
+            <div>
+              {wrapHiddenCount > 0 && (
+                <div className="flex justify-center py-2">
+                  <button
+                    type="button"
+                    onClick={() => setWrapVisibleLimit((v) => v + 2000)}
+                    className="px-3 py-1 rounded bg-[#2b2d30] hover:bg-[#393b40] border border-[#43454a] text-xs text-[#9da0a8] hover:text-white cursor-pointer"
+                  >
+                    加载更早日志（还有 {wrapHiddenCount} 行）
+                  </button>
+                </div>
+              )}
+              {filteredEntries.slice(wrapSliceStart).map((entry, i) =>
+                renderLogRow(entry, wrapSliceStart + i)
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Floating Jump-to-Bottom Button */}
+        {!autoScroll && filteredEntries.length > 0 && (
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            className="absolute bottom-4 right-5 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#3574f0] hover:bg-[#4682f5] text-white text-xs font-medium shadow-lg shadow-black/50 cursor-pointer transition-transform active:scale-95"
+          >
+            <ArrowDown className="w-3.5 h-3.5" />
+            <span>回到底部</span>
+            {unseenCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-[11px] tabular-nums">
+                +{unseenCount}
+              </span>
+            )}
+          </button>
+        )}
+      </div>
+
+      {/* Optional Interactive Stdin Input Bar */}
+      {canSendStdin && onSendStdin && (
+        <form
+          onSubmit={handleSendStdinSubmit}
+          className="shrink-0 flex items-center gap-2 px-3 py-1.5 bg-[#232428] border-t border-[#34363b]"
+        >
+          <span className="text-[#56a8f5] font-mono text-xs select-none">&gt;_</span>
+          <input
+            value={stdinValue}
+            onChange={(e) => setStdinValue(e.target.value)}
+            placeholder="向运行中的进程发送标准输入 (stdin)，按 Enter 发送..."
+            className="flex-1 bg-transparent text-xs font-mono-log text-[#dfe1e5] placeholder-[#6f737a] outline-none"
+          />
+          <button
+            type="submit"
+            disabled={!stdinValue.trim()}
+            className="px-2.5 py-1 rounded bg-[#3574f0] disabled:opacity-40 hover:bg-[#4682f5] text-white text-xs flex items-center gap-1 cursor-pointer"
+          >
+            <Send className="w-3 h-3" />
+            发送
+          </button>
+        </form>
+      )}
+    </div>
+  );
+};

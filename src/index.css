@@ -1,0 +1,76 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #1e1f22;
+  --bg-panel: #2b2d30;
+  --bg-elevated: #313338;
+  --bg-hover: #393b40;
+  --bg-selected: #2e436e;
+  --border-subtle: #393b40;
+  --border-strong: #4e5157;
+  --text-primary: #dfe1e5;
+  --text-secondary: #9da0a8;
+  --text-muted: #6f737a;
+  --accent-blue: #3574f0;
+  --accent-green: #57965c;
+  --accent-yellow: #e5c07b;
+  --accent-red: #f75464;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 13px;
+}
+
+.font-mono-log {
+  font-family: "JetBrains Mono", "Cascadia Mono", "Cascadia Code", "Fira Code", Consolas, "Microsoft YaHei Mono", monospace;
+  font-variant-ligatures: none;
+}
+
+/* IDEA-style subtle dark scrollbars */
+::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #43454a;
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #5a5d65;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+.animate-pulse-dot {
+  animation: pulse-dot 1.2s ease-in-out infinite;
+}

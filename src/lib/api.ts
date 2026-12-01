@@ -1,0 +1,186 @@
+import type {
+  AppConfig,
+  EnvGroup,
+  LogEntry,
+  PortInfo,
+  ResolvedEnvPreview,
+  ScannedServiceCandidate,
+  ServiceConfig,
+  ServiceGroup,
+  ServiceRuntime,
+} from '../../shared/types';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `请求失败 (${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  bootstrap: () =>
+    request<{ config: AppConfig; runtimes: Record<string, ServiceRuntime> }>('/api/bootstrap'),
+
+  installDemo: () =>
+    request<{ config: AppConfig; runtimes: Record<string, ServiceRuntime> }>('/api/demo/install', {
+      method: 'POST',
+    }),
+
+  // Services
+  createService: (payload: Partial<ServiceConfig>) =>
+    request<ServiceConfig>('/api/services', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  batchImportServices: (services: Partial<ServiceConfig>[]) =>
+    request<{ created: ServiceConfig[]; config: AppConfig }>('/api/services/batch-import', {
+      method: 'POST',
+      body: JSON.stringify({ services }),
+    }),
+
+  updateService: (id: string, patch: Partial<ServiceConfig>) =>
+    request<ServiceConfig>(`/api/services/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteService: (id: string) =>
+    request<{ ok: boolean }>(`/api/services/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  previewEnv: (id: string, body?: { presetId?: string; presetName?: string }) =>
+    request<ResolvedEnvPreview>(`/api/services/${encodeURIComponent(id)}/preview-env`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+
+  startService: (
+    id: string,
+    body?: { presetId?: string; presetName?: string; clearPreviousLogs?: boolean }
+  ) =>
+    request<ServiceRuntime>(`/api/services/${encodeURIComponent(id)}/start`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+
+  stopService: (id: string) =>
+    request<ServiceRuntime>(`/api/services/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+    }),
+
+  restartService: (id: string, body?: { presetId?: string; presetName?: string }) =>
+    request<ServiceRuntime>(`/api/services/${encodeURIComponent(id)}/restart`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+
+  sendStdin: (id: string, input: string) =>
+    request<{ ok: boolean }>(`/api/services/${encodeURIComponent(id)}/stdin`, {
+      method: 'POST',
+      body: JSON.stringify({ input }),
+    }),
+
+  batchAction: (action: 'start' | 'stop' | 'restart', serviceIds: string[], presetName?: string) =>
+    request<{ ok: boolean }>('/api/services/batch-action', {
+      method: 'POST',
+      body: JSON.stringify({ action, serviceIds, presetName }),
+    }),
+
+  // Logs
+  getLogs: (id: string, limit?: number) =>
+    request<{ entries: LogEntry[] }>(
+      `/api/services/${encodeURIComponent(id)}/logs${limit ? `?limit=${limit}` : ''}`
+    ),
+
+  clearLogs: (id: string) =>
+    request<{ ok: boolean }>(`/api/services/${encodeURIComponent(id)}/logs/clear`, {
+      method: 'POST',
+    }),
+
+  getMultiLogs: (serviceIds: string[]) =>
+    request<{ entries: LogEntry[] }>('/api/logs/multi', {
+      method: 'POST',
+      body: JSON.stringify({ serviceIds }),
+    }),
+
+  // Env Groups
+  createEnvGroup: (payload: Partial<EnvGroup>) =>
+    request<EnvGroup>('/api/env-groups', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateEnvGroup: (id: string, patch: Partial<EnvGroup>) =>
+    request<EnvGroup>(`/api/env-groups/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteEnvGroup: (id: string) =>
+    request<{ ok: boolean }>(`/api/env-groups/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  // Service Groups
+  createGroup: (payload: Partial<ServiceGroup>) =>
+    request<ServiceGroup>('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateGroup: (id: string, patch: Partial<ServiceGroup>) =>
+    request<ServiceGroup>(`/api/groups/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteGroup: (id: string) =>
+    request<{ ok: boolean }>(`/api/groups/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  startGroup: (id: string, presetName?: string) =>
+    request<{ ok: boolean }>(`/api/groups/${encodeURIComponent(id)}/start`, {
+      method: 'POST',
+      body: JSON.stringify({ presetName }),
+    }),
+
+  stopGroup: (id: string) =>
+    request<{ ok: boolean }>(`/api/groups/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+    }),
+
+  restartGroup: (id: string, presetName?: string) =>
+    request<{ ok: boolean }>(`/api/groups/${encodeURIComponent(id)}/restart`, {
+      method: 'POST',
+      body: JSON.stringify({ presetName }),
+    }),
+
+  // Scanner & System
+  scanDirectory: (path: string) =>
+    request<{ candidates: ScannedServiceCandidate[] }>('/api/scan', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+
+  pickFolder: () =>
+    request<{ path: string | null }>('/api/system/pick-folder', {
+      method: 'POST',
+    }),
+
+  // Ports
+  listPorts: () => request<{ ports: PortInfo[] }>('/api/ports'),
+
+  killPortPid: (pid: number) =>
+    request<{ ok: boolean }>('/api/ports/kill', {
+      method: 'POST',
+      body: JSON.stringify({ pid }),
+    }),
+};
