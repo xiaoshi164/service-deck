@@ -8,6 +8,7 @@ import {
   HardDrive,
   Hexagon,
   Layers,
+  Loader2,
   Network,
   Play,
   Plus,
@@ -126,19 +127,99 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
     (p) => p.id === activeService.activePresetId
   );
 
-  const isTargetRunning = (() => {
+  const activeRuntime = activeService ? runtimes[activeService.id] : undefined;
+
+  // Detailed start/running state so Start button disables & grays out cleanly when already running/starting
+  const targetState = useMemo(() => {
     if (activeService) {
-      const st = runtimes[activeService.id]?.status;
-      return st === 'running' || st === 'starting';
+      const st = activeRuntime?.status || 'stopped';
+      const isStarting = st === 'starting';
+      const isStopping = st === 'stopping';
+      const isRunning = st === 'running';
+      const isActive = isRunning || isStarting;
+      const runningPresetId = activeRuntime?.activePresetId;
+      const runningPresetName = activeRuntime?.activePresetName;
+      const envChangedWhileRunning =
+        isActive &&
+        !!activeService.activePresetId &&
+        !!runningPresetId &&
+        activeService.activePresetId !== runningPresetId;
+
+      return {
+        canStart: !isActive && !isStopping,
+        canStop: isActive,
+        canRestart: true,
+        isStarting,
+        isStopping,
+        isRunning,
+        envChangedWhileRunning,
+        runningPresetId,
+        runningPresetName,
+        startLabel: isStarting
+          ? '启动中...'
+          : isStopping
+            ? '停止中...'
+            : isRunning
+              ? runningPresetName
+                ? `已启动 (${runningPresetName})`
+                : '已启动'
+              : '启动',
+        restartLabel:
+          envChangedWhileRunning && activePreset
+            ? `切到 ${activePreset.name} 重启`
+            : '重启',
+      };
     }
+
     if (activeGroup) {
-      return activeGroup.items.some((it) => {
-        const st = runtimes[it.serviceId]?.status;
-        return st === 'running' || st === 'starting';
-      });
+      const total = activeGroup.items.length;
+      const statuses = activeGroup.items.map(
+        (it) => runtimes[it.serviceId]?.status || 'stopped'
+      );
+      const startingCount = statuses.filter((s) => s === 'starting').length;
+      const runningCountGrp = statuses.filter((s) => s === 'running').length;
+      const stoppingCount = statuses.filter((s) => s === 'stopping').length;
+      const allRunning = total > 0 && runningCountGrp === total;
+      const anyActive = runningCountGrp > 0 || startingCount > 0;
+
+      return {
+        canStart: total > 0 && !allRunning && startingCount === 0 && stoppingCount === 0,
+        canStop: anyActive,
+        canRestart: total > 0,
+        isStarting: startingCount > 0,
+        isStopping: stoppingCount > 0,
+        isRunning: allRunning,
+        envChangedWhileRunning: false,
+        runningPresetId: undefined,
+        runningPresetName: undefined,
+        startLabel:
+          startingCount > 0
+            ? '启动中...'
+            : stoppingCount > 0
+              ? '停止中...'
+              : allRunning
+                ? '已全部启动'
+                : runningCountGrp > 0
+                  ? `启动剩余 (${total - runningCountGrp})`
+                  : '启动',
+        restartLabel: '重启',
+      };
     }
-    return false;
-  })();
+
+    return {
+      canStart: false,
+      canStop: false,
+      canRestart: false,
+      isStarting: false,
+      isStopping: false,
+      isRunning: false,
+      envChangedWhileRunning: false,
+      runningPresetId: undefined,
+      runningPresetName: undefined,
+      startLabel: '启动',
+      restartLabel: '重启',
+    };
+  }, [activeService, activeRuntime, activePreset, activeGroup, runtimes]);
 
   const availableGroupPresetNames = useMemo(() => {
     const names = new Set<string>(config.globalPresetNames || ['dev', 'test', 'prod']);
@@ -169,22 +250,18 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
             src="/logo.png"
             alt="ServiceDeck"
             className="w-full h-full object-cover"
-            onError={(e) => {
-              (e.currentTarget as HTMLImageElement).style.display = 'none';
-            }}
           />
         </div>
-        <div className="leading-tight">
-          <div className="text-[13.5px] font-semibold text-[#f1f3f8] tracking-tight flex items-center gap-1.5">
-            <span>ServiceDeck</span>
-            {runningCount > 0 && (
-              <span className="px-1.5 py-[1px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/35 text-[#4ade80] text-[10px] font-medium inline-flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#4ade80] animate-pulse-dot" />
-                {runningCount} 运行中
-              </span>
-            )}
-          </div>
-          <div className="text-[10.5px] text-[#7c8393]">IDEA 风格服务与日志控制台</div>
+        <div className="flex items-center gap-2">
+          <span className="text-[14px] font-semibold text-[#f1f3f8] tracking-tight">
+            ServiceDeck
+          </span>
+          {runningCount > 0 && (
+            <span className="px-2 py-[2px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/35 text-[#4ade80] text-[10.5px] font-medium inline-flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#4ade80] animate-pulse-dot" />
+              {runningCount} 运行中
+            </span>
+          )}
         </div>
       </div>
 
@@ -350,6 +427,9 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                   ) : (
                     activeService.presets.map((p) => {
                       const sel = p.id === activeService.activePresetId;
+                      const isPresetLive =
+                        (targetState.isRunning || targetState.isStarting) &&
+                        targetState.runningPresetId === p.id;
                       return (
                         <button
                           key={p.id}
@@ -367,7 +447,14 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                             style={{ backgroundColor: p.color || '#4ade80' }}
                           />
                           <div className="flex-1 min-w-0">
-                            <div className="font-medium truncate">{p.name}</div>
+                            <div className="font-medium truncate flex items-center gap-1.5">
+                              <span>{p.name}</span>
+                              {isPresetLive && (
+                                <span className="px-1.5 py-[0.5px] rounded-full bg-[#4ade80]/18 text-[#4ade80] text-[9.5px] font-semibold">
+                                  运行中
+                                </span>
+                              )}
+                            </div>
                             {(p.springProfile || (p.envFiles && p.envFiles.length > 0)) && (
                               <div className="text-[10px] text-[#7c8393] font-mono truncate">
                                 {p.springProfile
@@ -432,30 +519,54 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
         {/* Tactile Run / Restart / Stop */}
         <button
           type="button"
-          disabled={!target}
+          disabled={!target || !targetState.canStart}
           onClick={onRunTarget}
-          title="启动选中项"
-          className="h-7 px-3 rounded-lg bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] disabled:opacity-35 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer shadow-sm shadow-black/30 transition-all active:scale-[0.98]"
+          title={
+            targetState.isRunning
+              ? '当前服务已启动，如需重新启动或切换环境请点击「重启」'
+              : targetState.isStarting
+                ? '服务正在启动中...'
+                : '启动选中项'
+          }
+          className={`h-7 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-all ${
+            !target || !targetState.canStart
+              ? 'bg-[#252832] text-[#7c8393] border border-white/[0.06] cursor-not-allowed'
+              : 'bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] text-white cursor-pointer shadow-sm shadow-black/30 active:scale-[0.98]'
+          }`}
         >
-          <Play className="w-3 h-3 fill-current" />
-          <span>启动</span>
+          {targetState.isStarting ? (
+            <Loader2 className="w-3 h-3 animate-spin text-[#56a8f5]" />
+          ) : targetState.isRunning ? (
+            <Check className="w-3.5 h-3.5 text-[#4ade80]" />
+          ) : (
+            <Play className="w-3 h-3 fill-current" />
+          )}
+          <span>{targetState.startLabel}</span>
         </button>
         <button
           type="button"
-          disabled={!target}
+          disabled={!target || !targetState.canRestart}
           onClick={onRestartTarget}
-          title="重启并应用当前环境"
-          className="h-7 px-2.5 rounded-lg bg-[#252832] hover:bg-[#303442] disabled:opacity-35 text-[#e6e8ee] text-xs flex items-center gap-1 border border-white/[0.08] cursor-pointer transition-colors"
+          title="重启并应用当前选择的环境"
+          className={`h-7 px-2.5 rounded-lg text-xs flex items-center gap-1 border transition-colors ${
+            targetState.envChangedWhileRunning
+              ? 'bg-[#3574f0] hover:bg-[#4682f5] border-[#56a8f5]/50 text-white font-medium cursor-pointer'
+              : 'bg-[#252832] hover:bg-[#303442] disabled:opacity-35 text-[#e6e8ee] border-white/[0.08] cursor-pointer'
+          }`}
         >
-          <RotateCw className="w-3.5 h-3.5 text-[#56a8f5]" />
-          <span className="hidden lg:inline">重启</span>
+          <RotateCw
+            className={`w-3.5 h-3.5 ${
+              targetState.envChangedWhileRunning ? 'text-white' : 'text-[#56a8f5]'
+            }`}
+          />
+          <span className="hidden lg:inline">{targetState.restartLabel}</span>
         </button>
         <button
           type="button"
-          disabled={!target || !isTargetRunning}
+          disabled={!target || !targetState.canStop}
           onClick={onStopTarget}
           title="停止选中项"
-          className="h-7 px-2.5 rounded-lg bg-[#472128] hover:bg-[#5e2a34] disabled:opacity-30 text-[#ff8b96] text-xs flex items-center gap-1 border border-[#f75464]/20 cursor-pointer transition-colors"
+          className="h-7 px-2.5 rounded-lg bg-[#472128] hover:bg-[#5e2a34] disabled:opacity-30 disabled:cursor-not-allowed text-[#ff8b96] text-xs flex items-center gap-1 border border-[#f75464]/20 cursor-pointer transition-colors"
         >
           <Square className="w-2.5 h-2.5 fill-current" />
           <span className="hidden lg:inline">停止</span>

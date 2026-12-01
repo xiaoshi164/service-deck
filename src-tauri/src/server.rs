@@ -993,10 +993,64 @@ async fn add_runtime_dir(
     Json(json!({ "added": found, "installed": installed })).into_response()
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DeleteRuntimeQuery {
+    delete_files: Option<bool>,
+}
+
+fn is_path_inside_dir(child: &std::path::Path, parent: &std::path::Path) -> bool {
+    let Ok(c) = fs::canonicalize(child) else {
+        return false;
+    };
+    let Ok(p) = fs::canonicalize(parent) else {
+        return false;
+    };
+    c.starts_with(&p) && c != p
+}
+
 async fn delete_runtime(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-) -> impl IntoResponse {
+    Query(q): Query<DeleteRuntimeQuery>,
+) -> Response {
+    let delete_files = q.delete_files.unwrap_or(false);
+    let cfg_snapshot = state.config.read().await.clone();
+    let all_runtimes = discover_all_runtimes(&cfg_snapshot).await;
+    let target_rt = all_runtimes.iter().find(|r| r.id == id).cloned();
+
+    if delete_files {
+        if let Some(ref rt) = target_rt {
+            let storage_dir = cfg_snapshot
+                .runtime_storage_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(default_runtime_storage_dir);
+            let rt_home = PathBuf::from(&rt.home_dir);
+
+            if is_path_inside_dir(&rt_home, &storage_dir) {
+                // If extracted inside `<storage>/<slot>/<inner>`, delete the `<slot>` folder cleanly
+                let dir_to_remove = rt_home
+                    .parent()
+                    .filter(|p| is_path_inside_dir(p, &storage_dir))
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or(rt_home);
+
+                if let Err(e) = fs::remove_dir_all(&dir_to_remove) {
+                    return err_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("删除目录失败（请先停止正在使用该环境的服务）: {}", e),
+                    );
+                }
+            } else {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    "出于安全保护，仅支持从磁盘删除下载到「环境下载存放目录」内的托管环境",
+                );
+            }
+        }
+    }
+
     {
         let mut cfg = state.config.write().await;
         cfg.custom_runtimes.retain(|r| r.id != id);
@@ -1015,7 +1069,7 @@ async fn delete_runtime(
     state.persist_and_broadcast().await;
     let cfg = state.config.read().await.clone();
     let installed = discover_all_runtimes(&cfg).await;
-    Json(json!({ "installed": installed }))
+    Json(json!({ "installed": installed })).into_response()
 }
 
 #[derive(Deserialize)]

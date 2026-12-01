@@ -32,9 +32,9 @@ pub fn run() {
             let url_str = format!("http://127.0.0.1:{}", port);
             let url: tauri::Url = url_str.parse().expect("Invalid local server URL");
 
-            // Create native dark WebView2 window
-            let _win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("ServiceDeck — IDEA 风格服务启动器")
+            // Create native dark WebView2 window with unified icon
+            let mut win_builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                .title("ServiceDeck")
                 .inner_size(1420.0, 880.0)
                 .min_inner_size(960.0, 620.0)
                 .background_color(Color(24, 26, 31, 255))
@@ -53,8 +53,11 @@ pub fn run() {
                         let _ = open::that(new_url.as_str());
                     }
                     NewWindowResponse::Deny
-                })
-                .build()?;
+                });
+            if let Some(icon) = app.default_window_icon() {
+                win_builder = win_builder.icon(icon.clone())?;
+            }
+            let _win = win_builder.build()?;
 
             // System Tray Icon (click to toggle window, menu to show/hide/quit)
             let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
@@ -65,7 +68,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("ServiceDeck — IDEA 风格服务启动器")
+                .tooltip("ServiceDeck")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {

@@ -29,6 +29,7 @@ interface EnvConfigPanelProps {
   envGroups: EnvGroup[];
   installedRuntimes: RuntimeInstall[];
   isRunning: boolean;
+  runningPresetId?: string;
   onUpdateService: (id: string, patch: Partial<ServiceConfig>) => Promise<void>;
   onStartWithPreset: (serviceId: string, presetId?: string) => void;
   onRestartWithPreset: (serviceId: string, presetId?: string) => void;
@@ -44,6 +45,7 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
   envGroups,
   installedRuntimes,
   isRunning,
+  runningPresetId,
   onUpdateService,
   onStartWithPreset,
   onRestartWithPreset,
@@ -323,18 +325,39 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
                 {saving ? '保存中...' : '保存配置'}
               </button>
             )}
-            <button
-              type="button"
-              onClick={async () => {
-                if (dirty) await handleSave();
-                if (isRunning) onRestartWithPreset(service.id, selectedPresetId || undefined);
-                else onStartWithPreset(service.id, selectedPresetId || undefined);
-              }}
-              className="px-3 h-7 rounded bg-[#365e3b] hover:bg-[#417347] text-[#c9f2ce] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
-            >
-              {isRunning ? <RotateCw className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
-              {isRunning ? '应用此环境并重启' : '使用此环境启动'}
-            </button>
+            {isRunning && selectedPresetId === runningPresetId && !dirty ? (
+              <>
+                <button
+                  type="button"
+                  disabled
+                  className="px-3 h-7 rounded-lg bg-[#252832] border border-white/[0.06] text-[#7c8393] text-xs font-medium flex items-center gap-1.5 cursor-not-allowed"
+                >
+                  <Check className="w-3.5 h-3.5 text-[#4ade80]" />
+                  当前环境已启动
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRestartWithPreset(service.id, selectedPresetId || undefined)}
+                  className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCw className="w-3.5 h-3.5 text-[#56a8f5]" />
+                  重启
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={async () => {
+                  if (dirty) await handleSave();
+                  if (isRunning) onRestartWithPreset(service.id, selectedPresetId || undefined);
+                  else onStartWithPreset(service.id, selectedPresetId || undefined);
+                }}
+                className="px-3 h-7 rounded-lg bg-[#2f7d4b] hover:bg-[#379258] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+              >
+                {isRunning ? <RotateCw className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+                {isRunning ? '应用此环境并重启' : '使用此环境启动'}
+              </button>
+            )}
           </div>
         </div>
 

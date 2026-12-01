@@ -56,7 +56,7 @@ function createWindow(port) {
     minWidth: 960,
     minHeight: 620,
     backgroundColor: '#1e1f22',
-    title: 'ServiceDeck — IDEA 风格服务启动器',
+    title: 'ServiceDeck',
     icon: path.join(__dirname, '..', 'build', 'icon.ico'),
     autoHideMenuBar: true,
     show: false,

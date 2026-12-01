@@ -420,13 +420,39 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                             <button
                               type="button"
                               onClick={async () => {
-                                await api.deleteRuntime(rt.id);
-                                await onRefresh();
+                                const isManaged = rt.source === 'managed';
+                                const confirmed = window.confirm(
+                                  isManaged
+                                    ? `确定彻底删除已下载环境「${rt.name}」吗？\n将同时从磁盘删除：\n${rt.homeDir}`
+                                    : `确定从列表中移除「${rt.name}」的记录吗？（不会删除你本机原有文件）`
+                                );
+                                if (!confirmed) return;
+                                setMessage(null);
+                                try {
+                                  await api.deleteRuntime(rt.id, isManaged);
+                                  await onRefresh();
+                                  setMessage({
+                                    type: 'ok',
+                                    text: isManaged
+                                      ? `已彻底删除 ${rt.name} 及其下载目录`
+                                      : `已移除 ${rt.name} 的记录`,
+                                  });
+                                } catch (err: unknown) {
+                                  setMessage({
+                                    type: 'err',
+                                    text: err instanceof Error ? err.message : String(err),
+                                  });
+                                }
                               }}
-                              title="从列表中移除记录（不删除磁盘文件）"
-                              className="p-1.5 rounded-lg hover:bg-[#5e2a34] text-[#8d94a3] hover:text-[#ff8b96] cursor-pointer"
+                              title={
+                                rt.source === 'managed'
+                                  ? '彻底删除已下载的环境文件'
+                                  : '从列表中移除记录（不删除本机原文件）'
+                              }
+                              className="px-2 h-7 rounded-lg bg-[#472128]/70 hover:bg-[#5e2a34] text-[#ff8b96] text-[11px] inline-flex items-center gap-1 cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
+                              <span>{rt.source === 'managed' ? '删除文件' : '移除'}</span>
                             </button>
                           )}
                         </div>

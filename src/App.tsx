@@ -758,6 +758,7 @@ export function App() {
                     envGroups={config.envGroups}
                     installedRuntimes={installedRuntimes}
                     isRunning={activeServiceRunning}
+                    runningPresetId={activeRuntime?.activePresetId}
                     onUpdateService={async (id, patch) => {
                       await api.updateService(id, patch);
                       showToast('环境配置已保存');
@@ -799,34 +800,59 @@ export function App() {
                 </div>
 
                 <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void api.startGroup(activeGroup.id, selectedGroupPresetName || undefined)
-                    }
-                    className="h-7 px-3 rounded-lg bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
-                  >
-                    <Play className="w-3 h-3 fill-current" />
-                    一键启动组
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void api.restartGroup(activeGroup.id, selectedGroupPresetName || undefined)
-                    }
-                    className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1 cursor-pointer"
-                  >
-                    <RotateCw className="w-3.5 h-3.5 text-[#56a8f5]" />
-                    全部重启
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void api.stopGroup(activeGroup.id)}
-                    className="h-7 px-2.5 rounded-lg bg-[#472128] hover:bg-[#5e2a34] border border-[#f75464]/20 text-[#ff8b96] text-xs flex items-center gap-1 cursor-pointer"
-                  >
-                    <Square className="w-2.5 h-2.5 fill-current" />
-                    全部停止
-                  </button>
+                  {(() => {
+                    const total = activeGroup.items.length;
+                    const sts = activeGroup.items.map(
+                      (it) => runtimes[it.serviceId]?.status || 'stopped'
+                    );
+                    const allRun = total > 0 && sts.every((s) => s === 'running');
+                    const anyStarting = sts.some((s) => s === 'starting');
+                    const anyActive = sts.some((s) => s === 'running' || s === 'starting');
+                    return (
+                      <>
+                        <button
+                          type="button"
+                          disabled={total === 0 || allRun || anyStarting}
+                          onClick={() =>
+                            void api.startGroup(
+                              activeGroup.id,
+                              selectedGroupPresetName || undefined
+                            )
+                          }
+                          className={`h-7 px-3 rounded-lg text-xs font-medium flex items-center gap-1 ${
+                            total === 0 || allRun || anyStarting
+                              ? 'bg-[#252832] border border-white/[0.06] text-[#7c8393] cursor-not-allowed'
+                              : 'bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] text-white cursor-pointer'
+                          }`}
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                          {anyStarting ? '启动中...' : allRun ? '已全部启动' : '一键启动组'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void api.restartGroup(
+                              activeGroup.id,
+                              selectedGroupPresetName || undefined
+                            )
+                          }
+                          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCw className="w-3.5 h-3.5 text-[#56a8f5]" />
+                          全部重启
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!anyActive}
+                          onClick={() => void api.stopGroup(activeGroup.id)}
+                          className="h-7 px-2.5 rounded-lg bg-[#472128] hover:bg-[#5e2a34] disabled:opacity-30 disabled:cursor-not-allowed border border-[#f75464]/20 text-[#ff8b96] text-xs flex items-center gap-1 cursor-pointer"
+                        >
+                          <Square className="w-2.5 h-2.5 fill-current" />
+                          全部停止
+                        </button>
+                      </>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={() => setGroupModal({ open: true, editing: activeGroup })}
@@ -867,7 +893,7 @@ export function App() {
                 欢迎使用 ServiceDeck
               </h2>
               <p className="text-xs text-[#9aa0ae] max-w-lg mb-7 leading-relaxed">
-                IDEA 风格本地服务统一启动与日志控制台：选好启动项和环境（dev / test / prod / .env / Spring Profile）即可一键运行，实时查看彩色、可搜索、可按级别过滤、可聚合的多服务日志。
+                本地服务统一启动与实时日志管理：选好启动项和环境（dev / test / prod / .env / Spring Profile）即可一键运行，实时查看彩色、可搜索、可按级别过滤、可聚合的多服务日志。
               </p>
               <div className="flex flex-wrap justify-center gap-3 mb-8">
                 <button

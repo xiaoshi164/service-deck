@@ -549,6 +549,40 @@ app.post('/api/runtimes/add-dir', async (req, res) => {
 
 app.delete('/api/runtimes/:id', async (req, res) => {
   const id = req.params.id;
+  const deleteFiles = req.query.deleteFiles === 'true';
+
+  if (deleteFiles) {
+    const all = await discoverAllRuntimes(config, false);
+    const target = all.find((r) => r.id === id);
+    if (target) {
+      const storageDir = path.resolve(config.runtimeStorageDir || DEFAULT_RUNTIME_STORAGE_DIR);
+      const rtHome = path.resolve(target.homeDir);
+      const rel = path.relative(storageDir, rtHome);
+      const isInside = Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+
+      if (!isInside) {
+        res.status(400).json({
+          error: '出于安全保护，仅支持从磁盘删除下载到「环境下载存放目录」内的托管环境',
+        });
+        return;
+      }
+
+      const parent = path.dirname(rtHome);
+      const parentRel = path.relative(storageDir, parent);
+      const parentInside = Boolean(parentRel && !parentRel.startsWith('..') && !path.isAbsolute(parentRel));
+      const dirToRemove = parentInside ? parent : rtHome;
+
+      try {
+        fs.rmSync(dirToRemove, { recursive: true, force: true });
+      } catch (err: unknown) {
+        res.status(500).json({
+          error: `删除目录失败（请先停止正在使用该环境的服务）: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        return;
+      }
+    }
+  }
+
   config.customRuntimes = (config.customRuntimes || []).filter((r) => r.id !== id);
   for (const s of config.services) {
     if (s.javaRuntimeId === id) s.javaRuntimeId = undefined;

@@ -215,10 +215,13 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  deleteRuntime: (id: string) =>
-    request<{ installed: RuntimeInstall[] }>(`/api/runtimes/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+  deleteRuntime: (id: string, deleteFiles = false) =>
+    request<{ installed: RuntimeInstall[] }>(
+      `/api/runtimes/${encodeURIComponent(id)}${deleteFiles ? '?deleteFiles=true' : ''}`,
+      {
+        method: 'DELETE',
+      }
+    ),
 
   downloadRuntime: (payload: { catalogId: string; targetDir?: string; bindServiceId?: string }) =>
     request<{ ok: boolean; targetDir: string }>('/api/runtimes/download', {
