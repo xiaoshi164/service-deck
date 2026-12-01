@@ -127,7 +127,13 @@ pub fn resolve_service_execution(
     let mut merged: HashMap<String, ResolvedEnvEntry> = HashMap::new();
     let mut loaded_files: Vec<LoadedEnvFileInfo> = Vec::new();
 
-    let mut set_var = |key: &str, value: String, source: String| {
+    fn insert_var(
+        order: &mut Vec<String>,
+        merged: &mut HashMap<String, ResolvedEnvEntry>,
+        key: &str,
+        value: String,
+        source: String,
+    ) {
         let trimmed = key.trim();
         if trimmed.is_empty() {
             return;
@@ -143,7 +149,7 @@ pub fn resolve_service_execution(
                 source,
             },
         );
-    };
+    }
 
     // 1. Service base global env groups
     for gid in &service.env_group_ids {
@@ -152,7 +158,13 @@ pub fn resolve_service_execution(
                 if v.enabled == Some(false) {
                     continue;
                 }
-                set_var(&v.key, v.value.clone(), format!("全局组: {}", group.name));
+                insert_var(
+                    &mut order,
+                    &mut merged,
+                    &v.key,
+                    v.value.clone(),
+                    format!("全局组: {}", group.name),
+                );
             }
         }
     }
@@ -162,7 +174,13 @@ pub fn resolve_service_execution(
         if v.enabled == Some(false) {
             continue;
         }
-        set_var(&v.key, v.value.clone(), "服务基础配置".into());
+        insert_var(
+            &mut order,
+            &mut merged,
+            &v.key,
+            v.value.clone(),
+            "服务基础配置".into(),
+        );
     }
 
     // 3. Preset env groups
@@ -174,7 +192,9 @@ pub fn resolve_service_execution(
                         if v.enabled == Some(false) {
                             continue;
                         }
-                        set_var(
+                        insert_var(
+                            &mut order,
+                            &mut merged,
                             &v.key,
                             v.value.clone(),
                             format!("环境[{}] · 全局组: {}", p.name, group.name),
@@ -193,7 +213,7 @@ pub fn resolve_service_execution(
                 let (info, vars) = read_env_file_safe(&service.cwd, ef_t);
                 loaded_files.push(info);
                 for (k, val) in vars {
-                    set_var(&k, val, format!("文件: {}", ef_t));
+                    insert_var(&mut order, &mut merged, &k, val, format!("文件: {}", ef_t));
                 }
             }
         }
@@ -203,7 +223,13 @@ pub fn resolve_service_execution(
                 if v.enabled == Some(false) {
                     continue;
                 }
-                set_var(&v.key, v.value.clone(), format!("环境覆盖: {}", p.name));
+                insert_var(
+                    &mut order,
+                    &mut merged,
+                    &v.key,
+                    v.value.clone(),
+                    format!("环境覆盖: {}", p.name),
+                );
             }
         }
     }
@@ -218,29 +244,55 @@ pub fn resolve_service_execution(
 
     if let Some(port) = effective_port {
         if service.r#type == ServiceType::Node && !merged.contains_key("PORT") {
-            set_var("PORT", port.to_string(), "端口配置".into());
+            insert_var(&mut order, &mut merged, "PORT", port.to_string(), "端口配置".into());
         }
     }
 
     if service.r#type == ServiceType::Spring {
-        set_var("SPRING_OUTPUT_ANSI_ENABLED", "ALWAYS".into(), "内置日志彩色支持".into());
+        insert_var(
+            &mut order,
+            &mut merged,
+            "SPRING_OUTPUT_ANSI_ENABLED",
+            "ALWAYS".into(),
+            "内置日志彩色支持".into(),
+        );
         if let Some(ref sp) = spring_profile {
-            set_var(
+            insert_var(
+                &mut order,
+                &mut merged,
                 "SPRING_PROFILES_ACTIVE",
                 sp.clone(),
                 format!("Spring Profile ({})", sp),
             );
         }
         if let Some(port) = effective_port {
-            set_var("SERVER_PORT", port.to_string(), "端口配置".into());
+            insert_var(
+                &mut order,
+                &mut merged,
+                "SERVER_PORT",
+                port.to_string(),
+                "端口配置".into(),
+            );
         }
     } else if !merged.contains_key("FORCE_COLOR") {
-        set_var("FORCE_COLOR", "1".into(), "内置日志彩色支持".into());
+        insert_var(
+            &mut order,
+            &mut merged,
+            "FORCE_COLOR",
+            "1".into(),
+            "内置日志彩色支持".into(),
+        );
     }
 
     if let Some(ref p) = preset {
         if !merged.contains_key("APP_ENV") {
-            set_var("APP_ENV", p.name.clone(), format!("预设环境: {}", p.name));
+            insert_var(
+                &mut order,
+                &mut merged,
+                "APP_ENV",
+                p.name.clone(),
+                format!("预设环境: {}", p.name),
+            );
         }
     }
 
@@ -352,7 +404,9 @@ pub fn resolve_service_execution(
             service.java_runtime_id.as_deref(),
             req_major,
         ) {
-            set_var(
+            insert_var(
+                &mut order,
+                &mut merged,
                 "JAVA_HOME",
                 java_rt.home_dir.clone(),
                 format!("运行环境: {}", java_rt.name),
@@ -371,7 +425,9 @@ pub fn resolve_service_execution(
                 service.maven_runtime_id.as_deref(),
                 None,
             ) {
-                set_var(
+                insert_var(
+                    &mut order,
+                    &mut merged,
                     "MAVEN_HOME",
                     mvn_rt.home_dir.clone(),
                     format!("运行环境: {}", mvn_rt.name),
