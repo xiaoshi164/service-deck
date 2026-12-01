@@ -1,7 +1,10 @@
 use crate::env_resolver::resolve_service_execution;
+use crate::mcp::{
+    get_mcp_status, mcp_delete_handler, mcp_get_handler, mcp_post_handler, update_mcp_config,
+};
 use crate::models::{
-    now_ms, AppConfig, EnvGroup, RuntimeDownloadTask, RuntimeKind, ServiceConfig, ServiceGroup,
-    ServiceType, WsServerMessage,
+    now_ms, AppConfig, EnvGroup, McpCallRecord, RuntimeDownloadTask, RuntimeKind, ServiceConfig,
+    ServiceGroup, ServiceType, WsServerMessage,
 };
 use crate::port_manager::{kill_process_tree, list_listening_ports};
 use crate::process_manager::ProcessManager;
@@ -23,9 +26,10 @@ use futures_util::{SinkExt, StreamExt};
 use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 use tower_http::cors::CorsLayer;
@@ -39,6 +43,9 @@ pub struct AppState {
     pub pm: Arc<ProcessManager>,
     pub ws_tx: broadcast::Sender<String>,
     pub download_tasks: RwLock<HashMap<String, RuntimeDownloadTask>>,
+    pub mcp_calls: RwLock<VecDeque<McpCallRecord>>,
+    pub next_mcp_call_id: AtomicU64,
+    pub server_port: AtomicU16,
 }
 
 impl AppState {
@@ -50,6 +57,9 @@ impl AppState {
             pm,
             ws_tx,
             download_tasks: RwLock::new(HashMap::new()),
+            mcp_calls: RwLock::new(VecDeque::new()),
+            next_mcp_call_id: AtomicU64::new(1),
+            server_port: AtomicU16::new(19527),
         })
     }
 
@@ -73,6 +83,14 @@ fn err_json(status: StatusCode, msg: impl Into<String>) -> Response {
 pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Result<u16, String> {
     let app = Router::new()
         .route("/ws", get(ws_handler))
+        .route(
+            "/mcp",
+            post(mcp_post_handler)
+                .get(mcp_get_handler)
+                .delete(mcp_delete_handler),
+        )
+        .route("/api/mcp/status", get(get_mcp_status))
+        .route("/api/mcp/config", put(update_mcp_config))
         .route("/api/health", get(health))
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/demo/install", post(install_demo))
@@ -121,7 +139,7 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         // Static frontend fallback
         .fallback(serve_static)
         .layer(CorsLayer::permissive())
-        .with_state(state);
+        .with_state(Arc::clone(&state));
 
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", preferred_port)).await {
         Ok(l) => l,
@@ -130,6 +148,7 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
             .map_err(|e| e.to_string())?,
     };
     let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    state.server_port.store(actual_port, Ordering::Relaxed);
 
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;

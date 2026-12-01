@@ -47,6 +47,7 @@ import { EnvGroupsModal } from './components/EnvGroupsModal';
 import { PortManagerDrawer } from './components/PortManagerDrawer';
 import { CommandPalette } from './components/CommandPalette';
 import { RuntimeManagerModal } from './components/RuntimeManagerModal';
+import { McpModal } from './components/McpModal';
 
 function formatUptime(startedAt?: number, nowMs = Date.now()): string {
   if (!startedAt) return '';
@@ -98,6 +99,7 @@ export function App() {
     bindService?: ServiceConfig | null;
   }>({ open: false });
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [mcpModalOpen, setMcpModalOpen] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -489,6 +491,7 @@ export function App() {
           })
         }
         onOpenPortManager={() => setPortDrawer({ open: true })}
+        onOpenMcp={() => setMcpModalOpen(true)}
         onOpenNewService={() => setServiceModal({ open: true, editing: null })}
         onOpenNewGroup={() => setGroupModal({ open: true, editing: null })}
         onOpenPalette={() => setPaletteOpen(true)}
@@ -1092,6 +1095,13 @@ export function App() {
             await api.updateService(sid, patch);
             showToast(`已将 ${rt.name} 绑定到当前服务`);
           }}
+        />
+      )}
+
+      {mcpModalOpen && (
+        <McpModal
+          onClose={() => setMcpModalOpen(false)}
+          onConfigChanged={(mcp) => setConfig((prev) => ({ ...prev, mcp }))}
         />
       )}
 

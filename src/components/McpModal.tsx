@@ -1,0 +1,434 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Activity,
+  Check,
+  Copy,
+  Eye,
+  Plug,
+  RefreshCw,
+  Shield,
+  ShieldCheck,
+  Terminal,
+  X,
+} from 'lucide-react';
+import type { McpCallRecord, McpConfig } from '../../shared/types';
+import { api } from '../lib/api';
+
+interface McpModalProps {
+  onClose: () => void;
+  onConfigChanged?: (cfg: McpConfig) => void;
+}
+
+const TOOL_GROUPS = [
+  {
+    title: '只读查询工具（只读模式可用）',
+    badge: 'READ',
+    color: 'text-[#4ade80] bg-[#4ade80]/12 border-[#4ade80]/30',
+    tools: [
+      { name: 'list_services', desc: '获取全部服务状态、环境、PID、端口、错误数' },
+      { name: 'list_groups', desc: '获取全部编排组及成员运行状态' },
+      { name: 'get_service_status', desc: '获取单个服务详情、生效命令预览与最近日志' },
+      { name: 'get_logs', desc: '按服务/编排组、日志级别 (ERROR/WARN)、关键字检索实时日志' },
+      { name: 'list_ports', desc: '查看本机监听端口及服务冲突情况' },
+      { name: 'list_runtimes', desc: '查看已发现和下载的 JDK / Node / Maven 运行环境' },
+    ],
+  },
+  {
+    title: '控制与写操作工具（需开启「完整控制模式」）',
+    badge: 'WRITE',
+    color: 'text-[#56a8f5] bg-[#3574f0]/15 border-[#3574f0]/35',
+    tools: [
+      { name: 'start_service', desc: '按指定环境 (dev/test/prod) 启动服务并等待就绪' },
+      { name: 'restart_service', desc: '重启服务（支持切换环境后生效）' },
+      { name: 'stop_service', desc: '停止服务并清理全部子进程树' },
+      { name: 'start_group / stop_group', desc: '一键启停整个编排组' },
+      { name: 'clear_logs', desc: '清空指定服务的控制台日志' },
+      { name: 'kill_port', desc: '一键释放指定端口或 PID 的占用进程树' },
+    ],
+  },
+];
+
+function fmtTime(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+}
+
+export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) => {
+  const [mcpConfig, setMcpConfig] = useState<McpConfig>({ enabled: true, mode: 'full' });
+  const [endpoint, setEndpoint] = useState('http://127.0.0.1:19527/mcp');
+  const [recentCalls, setRecentCalls] = useState<McpCallRecord[]>([]);
+  const [snippetTab, setSnippetTab] = useState<'http' | 'claude' | 'codex' | 'stdio'>('http');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const loadStatus = async () => {
+    try {
+      const res = await api.getMcpStatus();
+      setMcpConfig(res.config);
+      setEndpoint(res.endpoint);
+      setRecentCalls(res.recentCalls);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void loadStatus();
+    const timer = setInterval(() => void loadStatus(), 3000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const saveConfig = async (next: McpConfig) => {
+    setMcpConfig(next);
+    const res = await api.updateMcpConfig(next);
+    setMcpConfig(res.config);
+    onConfigChanged?.(res.config);
+  };
+
+  const copyText = async (key: string, text: string) => {
+    await navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1500);
+  };
+
+  const handleTestPing = async () => {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const initRes = await fetch('/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'servicedeck-self-test', version: '1.0' },
+          },
+        }),
+      });
+      const initData = await initRes.json();
+      if (!initRes.ok || initData.error) {
+        setTestResult({ ok: false, text: initData?.error?.message || `HTTP ${initRes.status}` });
+        return;
+      }
+      const listRes = await fetch('/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      });
+      const listData = await listRes.json();
+      const count = listData?.result?.tools?.length ?? 0;
+      setTestResult({
+        ok: true,
+        text: `MCP 协议握手成功 (${initData.result?.serverInfo?.name} v${initData.result?.serverInfo?.version})，已注册 ${count} 个工具！`,
+      });
+    } catch (err: unknown) {
+      setTestResult({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const snippets: Record<'http' | 'claude' | 'codex' | 'stdio', { label: string; code: string }> = {
+    http: {
+      label: 'Cursor / Antigravity / 通用 HTTP',
+      code: JSON.stringify(
+        {
+          mcpServers: {
+            servicedeck: {
+              url: endpoint,
+            },
+          },
+        },
+        null,
+        2
+      ),
+    },
+    claude: {
+      label: 'Claude Code CLI',
+      code: `claude mcp add --transport http servicedeck ${endpoint}`,
+    },
+    codex: {
+      label: 'Codex CLI (config.toml)',
+      code: `[mcp_servers.servicedeck]\nurl = "${endpoint}"`,
+    },
+    stdio: {
+      label: 'Stdio 桥接模式 (旧客户端兼容)',
+      code: JSON.stringify(
+        {
+          mcpServers: {
+            servicedeck: {
+              command: 'D:\\\\path\\\\to\\\\ServiceDeck-Tauri-Portable.exe',
+              args: ['--mcp'],
+            },
+          },
+        },
+        null,
+        2
+      ),
+    },
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
+      <div className="w-full max-w-3xl max-h-[88vh] popover-surface rounded-xl overflow-hidden flex flex-col">
+        {/* Header */}
+        <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#21242c]">
+          <div className="flex items-center gap-2.5">
+            <Plug className="w-4 h-4 text-[#38bdf8]" />
+            <div>
+              <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                <span>MCP Server（供 AI 编程助手直连控服务与读日志）</span>
+                <span
+                  className={`px-2 py-[1px] rounded-full text-[10px] font-semibold border ${
+                    mcpConfig.enabled
+                      ? 'bg-[#4ade80]/15 border-[#4ade80]/35 text-[#4ade80]'
+                      : 'bg-white/[0.06] border-white/[0.1] text-[#8d94a3]'
+                  }`}
+                >
+                  {mcpConfig.enabled ? '已开启' : '已关闭'}
+                </span>
+              </h2>
+              <p className="text-[11px] text-[#8d94a3]">
+                仅监听本机回环地址 127.0.0.1 · 兼容 Streamable HTTP 与 --mcp Stdio 桥接
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded-md hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-4 min-h-0">
+          {/* Enable + Permission Mode Controls */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] flex items-center justify-between">
+              <div>
+                <div className="text-xs font-semibold text-white">MCP 服务开关</div>
+                <div className="text-[11px] text-[#7c8393] mt-0.5">
+                  {mcpConfig.enabled ? '允许本机 AI 工具接入' : '已拒绝外部 MCP 请求'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void saveConfig({ ...mcpConfig, enabled: !mcpConfig.enabled })}
+                className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer ${
+                  mcpConfig.enabled ? 'bg-[#2f7d4b]' : 'bg-[#363a45]'
+                }`}
+              >
+                <div
+                  className={`w-5 h-5 rounded-full bg-white transition-transform ${
+                    mcpConfig.enabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void saveConfig({ ...mcpConfig, mode: 'readonly' })}
+              className={`p-3 rounded-xl border text-left cursor-pointer transition-colors ${
+                mcpConfig.mode === 'readonly'
+                  ? 'bg-[#3574f0]/18 border-[#3574f0]/60'
+                  : 'bg-[#181a1f] border-white/[0.08] hover:border-white/[0.18]'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                <Eye className="w-3.5 h-3.5 text-[#4ade80]" />
+                只读模式 (Read-Only)
+              </div>
+              <div className="text-[11px] text-[#8d94a3] mt-0.5">
+                AI 只能查服务状态、读日志和端口，不能启停服务
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void saveConfig({ ...mcpConfig, mode: 'full' })}
+              className={`p-3 rounded-xl border text-left cursor-pointer transition-colors ${
+                mcpConfig.mode === 'full'
+                  ? 'bg-[#3574f0]/18 border-[#3574f0]/60'
+                  : 'bg-[#181a1f] border-white/[0.08] hover:border-white/[0.18]'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                <ShieldCheck className="w-3.5 h-3.5 text-[#56a8f5]" />
+                完整控制模式 (Full)
+              </div>
+              <div className="text-[11px] text-[#8d94a3] mt-0.5">
+                允许 AI 改完代码后自动重启服务、读日志并清端口
+              </div>
+            </button>
+          </div>
+
+          {/* Endpoint + Test */}
+          <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-white">MCP 接入地址 (Streamable HTTP)</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void copyText('endpoint', endpoint)}
+                  className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-white flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedKey === 'endpoint' ? (
+                    <Check className="w-3.5 h-3.5 text-[#4ade80]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  复制地址
+                </button>
+                <button
+                  type="button"
+                  disabled={testing}
+                  onClick={() => void handleTestPing()}
+                  className="px-2.5 h-7 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-45 text-xs text-white flex items-center gap-1 cursor-pointer"
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  {testing ? '检测中...' : '自检握手'}
+                </button>
+              </div>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-[#141518] border border-white/[0.07] font-mono text-xs text-[#70b8ff]">
+              {endpoint}
+            </div>
+            {testResult && (
+              <div
+                className={`px-2.5 py-1.5 rounded-lg text-xs border ${
+                  testResult.ok
+                    ? 'bg-[#4ade80]/12 border-[#4ade80]/35 text-[#4ade80]'
+                    : 'bg-[#f75464]/15 border-[#f75464]/40 text-[#ff8b96]'
+                }`}
+              >
+                {testResult.text}
+              </div>
+            )}
+          </div>
+
+          {/* Client Config Snippets */}
+          <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1 flex-wrap">
+                {(['http', 'claude', 'codex', 'stdio'] as const).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setSnippetTab(k)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] cursor-pointer transition-colors ${
+                      snippetTab === k
+                        ? 'bg-[#3574f0]/28 text-white font-medium'
+                        : 'text-[#8d94a3] hover:bg-white/[0.05] hover:text-white'
+                    }`}
+                  >
+                    {snippets[k].label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => void copyText('snippet', snippets[snippetTab].code)}
+                className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#e6e8ee] flex items-center gap-1 cursor-pointer"
+              >
+                {copiedKey === 'snippet' ? (
+                  <Check className="w-3.5 h-3.5 text-[#4ade80]" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                复制配置
+              </button>
+            </div>
+            <pre className="p-3 rounded-lg bg-[#141518] border border-white/[0.07] font-mono text-[11.5px] text-[#d5d8e0] overflow-x-auto m-0">
+              {snippets[snippetTab].code}
+            </pre>
+          </div>
+
+          {/* Available MCP Tools */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {TOOL_GROUPS.map((grp) => (
+              <div
+                key={grp.title}
+                className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2"
+              >
+                <div className="flex items-center gap-2">
+                  <span className={`px-1.5 py-[1px] rounded text-[9.5px] font-bold border ${grp.color}`}>
+                    {grp.badge}
+                  </span>
+                  <span className="text-xs font-semibold text-white">{grp.title}</span>
+                </div>
+                <div className="space-y-1.5">
+                  {grp.tools.map((t) => (
+                    <div key={t.name} className="text-[11.5px] leading-snug">
+                      <span className="font-mono text-[#70b8ff]">{t.name}</span>
+                      <span className="text-[#8d94a3]"> — {t.desc}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Live Recent AI Tool Call Audit Log */}
+          <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                <Terminal className="w-3.5 h-3.5 text-[#f0c674]" />
+                最近 AI 工具调用记录 ({recentCalls.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => void loadStatus()}
+                className="text-[11px] text-[#56a8f5] hover:underline flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" /> 刷新
+              </button>
+            </div>
+            {recentCalls.length === 0 ? (
+              <div className="py-4 text-center text-xs text-[#666c7a]">
+                暂无 AI 调用记录 — 连接客户端后，每次工具调用都会实时显示在这里
+              </div>
+            ) : (
+              <div className="max-h-40 overflow-y-auto divide-y divide-white/[0.05] rounded-lg border border-white/[0.07]">
+                {recentCalls.map((c) => (
+                  <div
+                    key={c.id}
+                    className="px-2.5 py-1.5 bg-[#141518] flex items-center gap-2 text-[11px] font-mono"
+                  >
+                    <span className="text-[#666c7a] shrink-0">{fmtTime(c.ts)}</span>
+                    <span className={c.ok ? 'text-[#4ade80]' : 'text-[#ff8b96]'}>
+                      {c.ok ? '✓' : '✖'}
+                    </span>
+                    <span className="text-[#70b8ff] shrink-0">{c.tool}</span>
+                    <span className="text-[#9aa0ae] truncate flex-1">{c.summary || '()'}</span>
+                    <span className="text-[#666c7a] shrink-0">{c.durationMs}ms</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="px-4 py-2.5 border-t border-white/[0.07] bg-[#1e2027] flex items-center justify-between text-[11px] text-[#8d94a3]">
+          <span className="inline-flex items-center gap-1.5">
+            <Shield className="w-3.5 h-3.5 text-[#4ade80]" />
+            提示：只需保持 ServiceDeck 在桌面或系统托盘运行，AI 即可随时读写日志
+          </span>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] text-xs text-white cursor-pointer"
+          >
+            关闭
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

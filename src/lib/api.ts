@@ -2,6 +2,8 @@ import type {
   AppConfig,
   EnvGroup,
   LogEntry,
+  McpCallRecord,
+  McpConfig,
   PortInfo,
   ResolvedEnvPreview,
   RuntimeCatalogItem,
@@ -234,4 +236,20 @@ export const api = {
       `/api/services/${encodeURIComponent(serviceId)}/detect-runtime`,
       { method: 'POST' }
     ),
+
+  // MCP Server
+  getMcpStatus: () =>
+    request<{
+      config: McpConfig;
+      port: number;
+      endpoint: string;
+      toolCount: number;
+      recentCalls: McpCallRecord[];
+    }>('/api/mcp/status'),
+
+  updateMcpConfig: (patch: McpConfig) =>
+    request<{ config: McpConfig }>('/api/mcp/config', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
 };

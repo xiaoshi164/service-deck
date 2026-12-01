@@ -11,6 +11,7 @@ import {
   Loader2,
   Network,
   Play,
+  Plug,
   Plus,
   RotateCw,
   Search,
@@ -47,6 +48,7 @@ interface TopRunBarProps {
   onOpenEnvGroups: () => void;
   onOpenRuntimes: () => void;
   onOpenPortManager: () => void;
+  onOpenMcp: () => void;
   onOpenNewService: () => void;
   onOpenNewGroup: () => void;
   onOpenPalette: () => void;
@@ -85,6 +87,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   onOpenEnvGroups,
   onOpenRuntimes,
   onOpenPortManager,
+  onOpenMcp,
   onOpenNewService,
   onOpenNewGroup,
   onOpenPalette,
@@ -643,6 +646,21 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
               {conflictPortCount}
             </span>
           )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenMcp}
+          title="MCP Server 设置与一键接入配置（供 AI 助手直连查日志与启停服务）"
+          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
+        >
+          <Plug className="w-3.5 h-3.5 text-[#38bdf8]" />
+          <span>MCP</span>
+          <span
+            className={`w-1.5 h-1.5 rounded-full ${
+              config.mcp?.enabled !== false ? 'bg-[#4ade80]' : 'bg-[#555b68]'
+            }`}
+          />
         </button>
 
         <button

@@ -52,6 +52,7 @@ function createEmptyConfig(): AppConfig {
     recentScanPaths: [],
     runtimeStorageDir: path.join(DATA_DIR, 'runtimes'),
     customRuntimes: [],
+    mcp: { enabled: true, mode: 'full' },
   };
 }
 
@@ -74,6 +75,7 @@ export function loadConfig(): AppConfig {
       recentScanPaths: parsed.recentScanPaths ?? [],
       runtimeStorageDir: parsed.runtimeStorageDir || path.join(DATA_DIR, 'runtimes'),
       customRuntimes: parsed.customRuntimes ?? [],
+      mcp: parsed.mcp ?? { enabled: true, mode: 'full' },
     };
   } catch {
     const fallback = createEmptyConfig();

@@ -1,0 +1,810 @@
+use crate::env_resolver::resolve_service_execution;
+use crate::models::{now_ms, McpCallRecord, McpConfig, ServiceConfig, ServiceGroup};
+use crate::port_manager::{kill_process_tree, list_listening_ports};
+use crate::runtime_manager::discover_all_runtimes;
+use crate::server::AppState;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+const WRITE_TOOLS: &[&str] = &[
+    "start_service",
+    "restart_service",
+    "stop_service",
+    "start_group",
+    "stop_group",
+    "clear_logs",
+    "kill_port",
+];
+
+pub fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "list_services",
+            "description": "List all configured services in ServiceDeck with their live status (running/starting/stopped/error), PID, active environment preset, available presets, detected ports/URLs, error/warn counts, and bound runtimes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "list_groups",
+            "description": "List all service orchestration groups, their member services, launch mode (sequential/parallel), and running counts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_service_status",
+            "description": "Get detailed runtime status, resolved startup command, effective environment variables preview, and recent log summary for a specific service.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": { "type": "string", "description": "Service name or serviceId (case-insensitive substring match supported)." }
+                },
+                "required": ["service"]
+            }
+        },
+        {
+            "name": "get_logs",
+            "description": "Read recent real-time console logs from a service or an entire orchestration group. Supports filtering by log level (ERROR/WARN/INFO/DEBUG) and keyword/regex.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": { "type": "string", "description": "Service name or ID. Provide either `service` or `group`." },
+                    "group": { "type": "string", "description": "Orchestration group name or ID to fetch combined logs across all services in the group." },
+                    "level": {
+                        "type": "string",
+                        "enum": ["ALL", "ERROR", "WARN", "INFO", "DEBUG"],
+                        "description": "Filter logs by severity level (default: ALL)."
+                    },
+                    "keyword": { "type": "string", "description": "Optional substring or regex to filter matching log lines." },
+                    "tail": { "type": "integer", "description": "Maximum number of most recent matching lines to return (default: 120, max: 1000)." }
+                }
+            }
+        },
+        {
+            "name": "list_ports",
+            "description": "List active listening TCP ports on this Windows machine along with PID, process name, and any ServiceDeck service port conflicts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "port": { "type": "integer", "description": "Optional specific port number to check." }
+                }
+            }
+        },
+        {
+            "name": "list_runtimes",
+            "description": "List all detected, manually added, and downloaded JDK / Node.js / Maven runtimes available in ServiceDeck.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "start_service",
+            "description": "Start a configured service using its default or a specified environment preset (e.g. dev/test/prod). Optionally wait until the service logs ready or opens its port.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": { "type": "string", "description": "Service name or ID." },
+                    "preset": { "type": "string", "description": "Optional environment preset name (e.g. 'dev', 'test', 'prod') or presetId." },
+                    "clearPreviousLogs": { "type": "boolean", "description": "Clear previous console logs before starting (default: false)." },
+                    "waitForReady": { "type": "boolean", "description": "Wait up to 25 seconds for the service to reach running/ready state (default: true)." }
+                },
+                "required": ["service"]
+            }
+        },
+        {
+            "name": "restart_service",
+            "description": "Stop and restart a service, optionally switching to a different environment preset (e.g. dev -> test). Useful after modifying backend/frontend code.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": { "type": "string", "description": "Service name or ID." },
+                    "preset": { "type": "string", "description": "Optional environment preset name or presetId." },
+                    "waitForReady": { "type": "boolean", "description": "Wait up to 25 seconds for ready state (default: true)." }
+                },
+                "required": ["service"]
+            }
+        },
+        {
+            "name": "stop_service",
+            "description": "Stop a running service and cleanly terminate its entire Windows child process tree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": { "type": "string", "description": "Service name or ID." }
+                },
+                "required": ["service"]
+            }
+        },
+        {
+            "name": "start_group",
+            "description": "Start an entire service orchestration group (sequential or parallel), optionally applying a unified environment preset name across all services in the group.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group": { "type": "string", "description": "Group name or ID." },
+                    "preset": { "type": "string", "description": "Optional unified environment preset name (e.g. 'dev', 'test')." }
+                },
+                "required": ["group"]
+            }
+        },
+        {
+            "name": "stop_group",
+            "description": "Stop all services belonging to a service orchestration group.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group": { "type": "string", "description": "Group name or ID." }
+                },
+                "required": ["group"]
+            }
+        },
+        {
+            "name": "clear_logs",
+            "description": "Clear the buffered console logs for a service.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": { "type": "string", "description": "Service name or ID." }
+                },
+                "required": ["service"]
+            }
+        },
+        {
+            "name": "kill_port",
+            "description": "Terminate the Windows process tree occupying a specific TCP listening port or PID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "port": { "type": "integer", "description": "Listening TCP port to free." },
+                    "pid": { "type": "integer", "description": "Optional explicit PID to terminate." }
+                }
+            }
+        }
+    ])
+}
+
+fn find_service<'a>(services: &'a [ServiceConfig], query: &str) -> Result<&'a ServiceConfig, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("请提供服务名称或 ID".into());
+    }
+    if let Some(s) = services.iter().find(|s| s.id == q) {
+        return Ok(s);
+    }
+    let ql = q.to_lowercase();
+    if let Some(s) = services.iter().find(|s| s.name.to_lowercase() == ql) {
+        return Ok(s);
+    }
+    let partial: Vec<&ServiceConfig> = services
+        .iter()
+        .filter(|s| s.name.to_lowercase().contains(&ql) || s.id.to_lowercase().contains(&ql))
+        .collect();
+    match partial.len() {
+        1 => Ok(partial[0]),
+        0 => Err(format!(
+            "未找到匹配的服务「{}」。可用服务: {}",
+            q,
+            services
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        _ => Err(format!(
+            "服务名「{}」匹配到多个服务，请指定更精确的名称: {}",
+            q,
+            partial
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn find_group<'a>(groups: &'a [ServiceGroup], query: &str) -> Result<&'a ServiceGroup, String> {
+    let q = query.trim();
+    if let Some(g) = groups.iter().find(|g| g.id == q) {
+        return Ok(g);
+    }
+    let ql = q.to_lowercase();
+    if let Some(g) = groups.iter().find(|g| g.name.to_lowercase() == ql) {
+        return Ok(g);
+    }
+    groups
+        .iter()
+        .find(|g| g.name.to_lowercase().contains(&ql))
+        .ok_or_else(|| format!("未找到匹配的编排组「{}」", q))
+}
+
+fn summarize_args(args: &Value) -> String {
+    let Some(obj) = args.as_object() else {
+        return String::new();
+    };
+    obj.iter()
+        .take(4)
+        .map(|(k, v)| {
+            let val = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            format!("{}={}", k, val)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_ts_short(ms: u64) -> String {
+    let secs = ms / 1000;
+    let millis = ms % 1000;
+    let s = secs % 60;
+    let m = (secs / 60) % 60;
+    let h = ((secs / 3600) + 8) % 24;
+    format!("{:02}:{:02}:{:02}.{:03}", h, m, s, millis)
+}
+
+async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<String, String> {
+    let cfg = state.config.read().await.clone();
+    let mcp_cfg = cfg.mcp.clone().unwrap_or_default();
+
+    if mcp_cfg.mode == "readonly" && WRITE_TOOLS.contains(&name) {
+        return Err(
+            "ServiceDeck MCP 当前处于「只读模式」，不允许执行写操作。请在 ServiceDeck 顶部的 MCP 设置中切换为「完整控制模式」。".into(),
+        );
+    }
+
+    match name {
+        "list_services" => {
+            let rts = state.pm.get_all_runtimes(&cfg.services).await;
+            let list: Vec<Value> = cfg
+                .services
+                .iter()
+                .map(|s| {
+                    let rt = rts.get(&s.id);
+                    json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "type": s.r#type,
+                        "cwd": s.cwd,
+                        "command": s.command,
+                        "status": rt.map(|r| &r.status),
+                        "pid": rt.and_then(|r| r.pid),
+                        "activePreset": rt.and_then(|r| r.active_preset_name.clone()).or_else(|| {
+                            s.active_preset_id.as_deref().and_then(|pid| s.presets.iter().find(|p| p.id == pid).map(|p| p.name.clone()))
+                        }),
+                        "availablePresets": s.presets.iter().map(|p| &p.name).collect::<Vec<_>>(),
+                        "port": rt.and_then(|r| r.detected_port).or(s.port),
+                        "urls": rt.map(|r| &r.detected_urls),
+                        "errorCount": rt.map(|r| r.error_count).unwrap_or(0),
+                        "warnCount": rt.map(|r| r.warn_count).unwrap_or(0),
+                        "logCount": rt.map(|r| r.log_count).unwrap_or(0),
+                        "memoryMb": rt.and_then(|r| r.memory_mb),
+                    })
+                })
+                .collect();
+            Ok(serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()))
+        }
+
+        "list_groups" => {
+            let rts = state.pm.get_all_runtimes(&cfg.services).await;
+            let list: Vec<Value> = cfg
+                .groups
+                .iter()
+                .map(|g| {
+                    let members: Vec<Value> = g
+                        .items
+                        .iter()
+                        .map(|it| {
+                            let svc = cfg.services.iter().find(|s| s.id == it.service_id);
+                            let rt = rts.get(&it.service_id);
+                            json!({
+                                "serviceId": it.service_id,
+                                "name": svc.map(|s| s.name.as_str()).unwrap_or(&it.service_id),
+                                "status": rt.map(|r| &r.status),
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "id": g.id,
+                        "name": g.name,
+                        "launchMode": g.launch_mode,
+                        "defaultPresetName": g.default_preset_name,
+                        "members": members,
+                    })
+                })
+                .collect();
+            Ok(serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()))
+        }
+
+        "get_service_status" => {
+            let query = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
+            let svc = find_service(&cfg.services, query)?;
+            let rts = state.pm.get_all_runtimes(&cfg.services).await;
+            let rt = rts.get(&svc.id);
+            let all_runtimes = discover_all_runtimes(&cfg).await;
+            let preview = resolve_service_execution(svc, &cfg, None, None, &all_runtimes).preview;
+            let recent_logs = state.pm.get_logs(&svc.id, Some(15)).await;
+            let tail: Vec<String> = recent_logs
+                .iter()
+                .map(|l| format!("[{}][{}] {}", format_ts_short(l.ts), l.level, l.plain))
+                .collect();
+
+            Ok(serde_json::to_string_pretty(&json!({
+                "service": {
+                    "id": svc.id,
+                    "name": svc.name,
+                    "type": svc.r#type,
+                    "cwd": svc.cwd,
+                    "availablePresets": svc.presets.iter().map(|p| &p.name).collect::<Vec<_>>(),
+                    "requiredRuntime": svc.required_runtime,
+                },
+                "runtime": rt,
+                "effectivePreview": preview,
+                "recentLogs": tail,
+            }))
+            .unwrap_or_default())
+        }
+
+        "get_logs" => {
+            let svc_query = args.get("service").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let grp_query = args.get("group").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let level = args
+                .get("level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ALL")
+                .to_uppercase();
+            let keyword = args
+                .get("keyword")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let tail = args
+                .get("tail")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120)
+                .clamp(1, 1000) as usize;
+
+            let mut entries = if !svc_query.is_empty() {
+                let svc = find_service(&cfg.services, svc_query)?;
+                state.pm.get_logs(&svc.id, None).await
+            } else if !grp_query.is_empty() {
+                let grp = find_group(&cfg.groups, grp_query)?;
+                let mut merged = Vec::new();
+                for it in &grp.items {
+                    merged.extend(state.pm.get_logs(&it.service_id, None).await);
+                }
+                merged.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.id.cmp(&b.id)));
+                merged
+            } else {
+                return Err("请至少指定 `service` 或 `group` 参数".into());
+            };
+
+            let svc_name_map: std::collections::HashMap<&str, &str> = cfg
+                .services
+                .iter()
+                .map(|s| (s.id.as_str(), s.name.as_str()))
+                .collect();
+
+            if level != "ALL" {
+                entries.retain(|e| e.level == level);
+            }
+            if let Some(kw) = keyword {
+                let re_opt = Regex::new(&format!("(?i){}", kw)).ok();
+                let kw_lower = kw.to_lowercase();
+                entries.retain(|e| {
+                    re_opt
+                        .as_ref()
+                        .map(|re| re.is_match(&e.plain))
+                        .unwrap_or_else(|| e.plain.to_lowercase().contains(&kw_lower))
+                });
+            }
+
+            let total_matched = entries.len();
+            if entries.len() > tail {
+                let start = entries.len() - tail;
+                entries = entries.split_off(start);
+            }
+
+            if entries.is_empty() {
+                return Ok(format!(
+                    "未找到匹配的日志（level={}, keyword={:?}）。",
+                    level, keyword
+                ));
+            }
+
+            let is_group = svc_query.is_empty();
+            let mut lines = Vec::with_capacity(entries.len() + 1);
+            lines.push(format!(
+                "--- 显示最近 {} 条（共匹配 {} 条，level={}）---",
+                entries.len(),
+                total_matched,
+                level
+            ));
+            for e in entries {
+                if is_group {
+                    let sname = svc_name_map
+                        .get(e.service_id.as_str())
+                        .copied()
+                        .unwrap_or(&e.service_id);
+                    lines.push(format!(
+                        "[{}][{}][{}] {}",
+                        format_ts_short(e.ts),
+                        sname,
+                        e.level,
+                        e.plain
+                    ));
+                } else {
+                    lines.push(format!(
+                        "[{}][{}] {}",
+                        format_ts_short(e.ts),
+                        e.level,
+                        e.plain
+                    ));
+                }
+            }
+            Ok(lines.join("\n"))
+        }
+
+        "list_ports" => {
+            let mut ports = list_listening_ports(&cfg.services).await?;
+            if let Some(p) = args.get("port").and_then(|v| v.as_u64()) {
+                ports.retain(|x| x.port == p as u16);
+            }
+            Ok(serde_json::to_string_pretty(&ports).unwrap_or_else(|_| "[]".into()))
+        }
+
+        "list_runtimes" => {
+            let installed = discover_all_runtimes(&cfg).await;
+            Ok(serde_json::to_string_pretty(&json!({
+                "storageDir": cfg.runtime_storage_dir,
+                "installed": installed,
+            }))
+            .unwrap_or_default())
+        }
+
+        "start_service" | "restart_service" => {
+            let query = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
+            let svc = find_service(&cfg.services, query)?.clone();
+            let preset_arg = args
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let clear_prev = args
+                .get("clearPreviousLogs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let wait_ready = args
+                .get("waitForReady")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let (preset_id, preset_name) = match preset_arg {
+                Some(p) => {
+                    if let Some(found) = svc
+                        .presets
+                        .iter()
+                        .find(|pr| pr.id == p || pr.name.eq_ignore_ascii_case(p))
+                    {
+                        (Some(found.id.clone()), None)
+                    } else {
+                        (None, Some(p.to_string()))
+                    }
+                }
+                None => (None, None),
+            };
+
+            if let Some(ref pid) = preset_id {
+                let mut wcfg = state.config.write().await;
+                if let Some(s) = wcfg.services.iter_mut().find(|s| s.id == svc.id) {
+                    s.active_preset_id = Some(pid.clone());
+                }
+                drop(wcfg);
+                state.persist_and_broadcast().await;
+            }
+
+            if name == "restart_service" {
+                let _ = state.pm.stop_service(&svc.id).await;
+            }
+
+            let fresh_cfg = state.config.read().await.clone();
+            let _ = state
+                .pm
+                .start_service(svc.clone(), fresh_cfg, preset_id, preset_name, clear_prev)
+                .await?;
+
+            if wait_ready {
+                state.pm.wait_for_ready(&svc.id, 25_000).await;
+            }
+
+            let rts = state.pm.get_all_runtimes(&cfg.services).await;
+            let rt = rts.get(&svc.id);
+            let recent = state.pm.get_logs(&svc.id, Some(25)).await;
+            let tail: Vec<String> = recent
+                .iter()
+                .map(|l| format!("[{}] {}", l.level, l.plain))
+                .collect();
+            Ok(serde_json::to_string_pretty(&json!({
+                "service": svc.name,
+                "runtime": rt,
+                "startupLogs": tail,
+            }))
+            .unwrap_or_default())
+        }
+
+        "stop_service" => {
+            let query = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
+            let svc = find_service(&cfg.services, query)?.clone();
+            let rt = state.pm.stop_service(&svc.id).await;
+            Ok(serde_json::to_string_pretty(&json!({
+                "service": svc.name,
+                "runtime": rt,
+            }))
+            .unwrap_or_default())
+        }
+
+        "start_group" => {
+            let query = args.get("group").and_then(|v| v.as_str()).unwrap_or("");
+            let grp = find_group(&cfg.groups, query)?.clone();
+            let preset = args
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let pm = Arc::clone(&state.pm);
+            let cfg_clone = cfg.clone();
+            tokio::spawn(async move {
+                pm.start_group(grp, cfg_clone, preset).await;
+            });
+            Ok("已触发编排组启动，可通过 list_services 或 get_logs(group=...) 查看进度与聚合日志。".into())
+        }
+
+        "stop_group" => {
+            let query = args.get("group").and_then(|v| v.as_str()).unwrap_or("");
+            let grp = find_group(&cfg.groups, query)?.clone();
+            state.pm.stop_group(&grp).await;
+            Ok(format!("已停止编排组「{}」内的全部服务。", grp.name))
+        }
+
+        "clear_logs" => {
+            let query = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
+            let svc = find_service(&cfg.services, query)?;
+            state.pm.clear_logs(&svc.id).await;
+            Ok(format!("已清空服务「{}」的控制台日志。", svc.name))
+        }
+
+        "kill_port" => {
+            let pid_opt = args.get("pid").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let port_opt = args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16);
+
+            let pids: Vec<u32> = if let Some(pid) = pid_opt {
+                vec![pid]
+            } else if let Some(port) = port_opt {
+                let ports = list_listening_ports(&cfg.services).await?;
+                ports
+                    .into_iter()
+                    .filter(|p| p.port == port)
+                    .map(|p| p.pid)
+                    .collect()
+            } else {
+                return Err("请提供 `port` 或 `pid` 参数".into());
+            };
+
+            if pids.is_empty() {
+                return Ok("未发现占用该端口的监听进程。".into());
+            }
+            for pid in &pids {
+                kill_process_tree(*pid).await?;
+            }
+            Ok(format!("已终止进程树 PID: {:?}", pids))
+        }
+
+        other => Err(format!("未知的 MCP 工具: {}", other)),
+    }
+}
+
+pub async fn mcp_post_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let mcp_cfg = state
+        .config
+        .read()
+        .await
+        .mcp
+        .clone()
+        .unwrap_or_default();
+    if !mcp_cfg.enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": body.get("id").cloned().unwrap_or(Value::Null),
+                "error": {
+                    "code": -32001,
+                    "message": "ServiceDeck MCP 服务当前已关闭，请在 ServiceDeck 顶部点击 MCP 按钮开启。"
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    let method = body
+        .get("method")
+        .and_then(|m| m.as_str())
+        .unwrap_or("");
+    let id_opt = body.get("id").cloned();
+
+    // JSON-RPC notifications (no id) -> 202 Accepted
+    if id_opt.is_none() || method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let id = id_opt.unwrap();
+
+    let session_id = headers
+        .get("mcp-session-id")
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("sd-{}", now_ms()));
+
+    let response_json = match method {
+        "initialize" => {
+            let client_ver = body
+                .pointer("/params/protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("2025-03-26");
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": client_ver,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "servicedeck",
+                        "version": "2.1.0"
+                    },
+                    "instructions": "ServiceDeck manages local microservices, Spring Boot/Node apps, environment presets, ports, runtimes, and real-time logs. Use `list_services` to discover services, `get_logs` to inspect live logs or ERROR stack traces, and `start_service`/`restart_service` to manage services."
+                }
+            })
+        }
+        "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": tool_definitions()
+            }
+        }),
+        "tools/call" => {
+            let tool_name = body
+                .pointer("/params/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args = body
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            let started = now_ms();
+            let res = execute_tool(&state, tool_name, &args).await;
+            let duration_ms = now_ms().saturating_sub(started);
+
+            let record = McpCallRecord {
+                id: state.next_mcp_call_id.fetch_add(1, Ordering::Relaxed),
+                ts: started,
+                tool: tool_name.to_string(),
+                summary: summarize_args(&args),
+                ok: res.is_ok(),
+                duration_ms,
+                error: res.as_ref().err().cloned(),
+            };
+            {
+                let mut calls = state.mcp_calls.write().await;
+                calls.push_front(record);
+                while calls.len() > 30 {
+                    calls.pop_back();
+                }
+            }
+
+            match res {
+                Ok(text) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false
+                    }
+                }),
+                Err(err_text) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": err_text }],
+                        "isError": true
+                    }
+                }),
+            }
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {}", method)
+            }
+        }),
+    };
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (
+                header::HeaderName::from_static("mcp-session-id"),
+                session_id.as_str(),
+            ),
+        ],
+        serde_json::to_string(&response_json).unwrap_or_else(|_| "{}".into()),
+    )
+        .into_response()
+}
+
+pub async fn mcp_get_handler() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "POST, DELETE")],
+        "Use POST /mcp for MCP Streamable HTTP JSON-RPC requests.",
+    )
+        .into_response()
+}
+
+pub async fn mcp_delete_handler() -> Response {
+    StatusCode::OK.into_response()
+}
+
+pub async fn get_mcp_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().await.mcp.clone().unwrap_or_default();
+    let port = state.server_port.load(Ordering::Relaxed);
+    let recent_calls: Vec<McpCallRecord> = state.mcp_calls.read().await.iter().cloned().collect();
+    Json(json!({
+        "config": cfg,
+        "port": port,
+        "endpoint": format!("http://127.0.0.1:{}/mcp", port),
+        "toolCount": 13,
+        "recentCalls": recent_calls,
+    }))
+}
+
+pub async fn update_mcp_config(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<McpConfig>,
+) -> impl IntoResponse {
+    let normalized = McpConfig {
+        enabled: body.enabled,
+        mode: if body.mode == "readonly" {
+            "readonly".into()
+        } else {
+            "full".into()
+        },
+    };
+    state.config.write().await.mcp = Some(normalized.clone());
+    state.persist_and_broadcast().await;
+    Json(json!({ "config": normalized }))
+}

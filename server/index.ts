@@ -21,6 +21,7 @@ import { ProcessManager } from './processManager.js';
 import { resolveServiceExecution } from './envResolver.js';
 import { openNativeFolderDialog, scanWorkspaceDirectory } from './scanner.js';
 import { killProcessTree, listListeningPorts } from './portManager.js';
+import { createMcpController } from './mcp.js';
 import {
   DEFAULT_RUNTIME_STORAGE_DIR,
   RUNTIME_CATALOG,
@@ -70,6 +71,25 @@ function persistAndBroadcastConfig() {
   saveConfig(config);
   broadcast({ type: 'config_updated', config });
 }
+
+let activeListenPort = PORT;
+const mcpController = createMcpController({
+  getConfig: () => config,
+  persistConfig: persistAndBroadcastConfig,
+  pm,
+  getPort: () => activeListenPort,
+});
+
+app.post('/mcp', (req, res) => void mcpController.handlePost(req, res));
+app.get('/mcp', (_req, res) => {
+  res.setHeader('Allow', 'POST, DELETE');
+  res.status(405).send('Use POST /mcp for MCP Streamable HTTP JSON-RPC requests.');
+});
+app.delete('/mcp', (_req, res) => {
+  res.status(200).end();
+});
+app.get('/api/mcp/status', (req, res) => mcpController.getStatus(req, res));
+app.put('/api/mcp/config', (req, res) => mcpController.updateConfig(req, res));
 
 // --- Health & Bootstrap ---
 app.get('/api/health', (_req, res) => {
@@ -694,6 +714,7 @@ export function startServiceDeckServer(listenPort = PORT): Promise<StartedServer
       server.removeListener('error', reject);
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+      activeListenPort = actualPort;
       console.log(`ServiceDeck server listening on http://127.0.0.1:${actualPort}`);
       resolve({
         port: actualPort,

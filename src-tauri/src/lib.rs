@@ -1,4 +1,5 @@
 mod env_resolver;
+mod mcp;
 mod models;
 mod port_manager;
 mod process_manager;

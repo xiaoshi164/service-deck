@@ -231,6 +231,45 @@ fn default_launch_mode() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct McpConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_mcp_mode")]
+    pub mode: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_mcp_mode() -> String {
+    "full".to_string()
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: "full".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCallRecord {
+    pub id: u64,
+    pub ts: u64,
+    pub tool: String,
+    pub summary: String,
+    pub ok: bool,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -248,6 +287,8 @@ pub struct AppConfig {
     pub runtime_storage_dir: Option<String>,
     #[serde(default)]
     pub custom_runtimes: Vec<RuntimeInstall>,
+    #[serde(default)]
+    pub mcp: Option<McpConfig>,
 }
 
 fn default_version() -> u32 {

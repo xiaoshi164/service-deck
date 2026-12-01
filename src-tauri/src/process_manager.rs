@@ -793,7 +793,7 @@ impl ProcessManager {
         }
     }
 
-    async fn wait_for_ready(&self, service_id: &str, timeout_ms: u64) {
+    pub async fn wait_for_ready(&self, service_id: &str, timeout_ms: u64) {
         let notify = {
             let rts = self.runtimes.read().await;
             if let Some(rt) = rts.get(service_id) {

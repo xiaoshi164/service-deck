@@ -116,6 +116,21 @@ export interface ServiceGroup {
   items: ServiceGroupItem[];
 }
 
+export interface McpConfig {
+  enabled: boolean;
+  mode: 'readonly' | 'full';
+}
+
+export interface McpCallRecord {
+  id: number;
+  ts: number;
+  tool: string;
+  summary: string;
+  ok: boolean;
+  durationMs: number;
+  error?: string;
+}
+
 export interface AppConfig {
   version: number;
   services: ServiceConfig[];
@@ -125,6 +140,7 @@ export interface AppConfig {
   recentScanPaths: string[];
   runtimeStorageDir?: string;
   customRuntimes: RuntimeInstall[];
+  mcp?: McpConfig;
 }
 
 export type ServiceRuntimeStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';

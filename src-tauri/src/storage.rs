@@ -60,6 +60,7 @@ pub fn create_empty_config() -> AppConfig {
         recent_scan_paths: Vec::new(),
         runtime_storage_dir: Some(default_runtime_storage_dir().to_string_lossy().to_string()),
         custom_runtimes: Vec::new(),
+        mcp: Some(crate::models::McpConfig::default()),
     }
 }
 
