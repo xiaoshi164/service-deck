@@ -6,8 +6,10 @@ import type {
   LoadedEnvFileInfo,
   ResolvedEnvEntry,
   ResolvedEnvPreview,
+  RuntimeInstall,
   ServiceConfig,
 } from '../shared/types.js';
+import { matchBestRuntime } from './runtimeManager.js';
 
 export function parseDotEnv(content: string): Record<string, string> {
   const result: Record<string, string> = {};
@@ -77,7 +79,8 @@ export function resolveServiceExecution(
   service: ServiceConfig,
   config: AppConfig,
   presetIdOverride?: string,
-  presetNameOverride?: string
+  presetNameOverride?: string,
+  allRuntimes: RuntimeInstall[] = []
 ): {
   preview: ResolvedEnvPreview;
   spawnEnv: NodeJS.ProcessEnv;
@@ -244,11 +247,67 @@ export function resolveServiceExecution(
   }
 
   const finalCommand = parts.join(' ').trim();
+
+  // Resolve bound / auto-matched runtimes (JDK / Node / Maven)
+  const resolvedRuntimes: {
+    java?: RuntimeInstall;
+    node?: RuntimeInstall;
+    maven?: RuntimeInstall;
+  } = {};
+  const pathPrefixes: string[] = [];
+
+  if (service.type === 'spring' || service.javaRuntimeId) {
+    const javaRt = matchBestRuntime(
+      allRuntimes,
+      'java',
+      service.javaRuntimeId,
+      service.requiredRuntime?.kind === 'java' ? service.requiredRuntime.major : undefined
+    );
+    if (javaRt) {
+      resolvedRuntimes.java = javaRt;
+      setVar('JAVA_HOME', javaRt.homeDir, `运行环境: ${javaRt.name}`);
+      pathPrefixes.push(path.join(javaRt.homeDir, 'bin'));
+    }
+
+    const needsMaven =
+      service.springBuildTool === 'maven' ||
+      service.command.toLowerCase().includes('mvn') ||
+      !!service.mavenRuntimeId;
+    if (needsMaven) {
+      const mvnRt = matchBestRuntime(allRuntimes, 'maven', service.mavenRuntimeId);
+      if (mvnRt) {
+        resolvedRuntimes.maven = mvnRt;
+        setVar('MAVEN_HOME', mvnRt.homeDir, `运行环境: ${mvnRt.name}`);
+        pathPrefixes.push(path.join(mvnRt.homeDir, 'bin'));
+      }
+    }
+  }
+
+  if (service.type === 'node' || service.nodeRuntimeId) {
+    const nodeRt = matchBestRuntime(
+      allRuntimes,
+      'node',
+      service.nodeRuntimeId,
+      service.requiredRuntime?.kind === 'node' ? service.requiredRuntime.major : undefined
+    );
+    if (nodeRt) {
+      resolvedRuntimes.node = nodeRt;
+      pathPrefixes.push(nodeRt.homeDir);
+    }
+  }
+
   const envEntries = Array.from(mergedMap.values());
 
   const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
   for (const entry of envEntries) {
     spawnEnv[entry.key] = entry.value;
+  }
+
+  if (pathPrefixes.length > 0) {
+    const currentPath = spawnEnv.PATH || spawnEnv.Path || '';
+    const newPath = [...pathPrefixes, currentPath].filter(Boolean).join(path.delimiter);
+    spawnEnv.PATH = newPath;
+    spawnEnv.Path = newPath;
   }
 
   return {
@@ -258,6 +317,7 @@ export function resolveServiceExecution(
       port: effectivePort,
       springProfile,
       presetName: preset?.name,
+      resolvedRuntimes,
       envEntries,
       loadedFiles,
     },

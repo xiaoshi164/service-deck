@@ -21,6 +21,16 @@ import { ProcessManager } from './processManager.js';
 import { resolveServiceExecution } from './envResolver.js';
 import { openNativeFolderDialog, scanWorkspaceDirectory } from './scanner.js';
 import { killProcessTree, listListeningPorts } from './portManager.js';
+import {
+  DEFAULT_RUNTIME_STORAGE_DIR,
+  RUNTIME_CATALOG,
+  detectProjectRuntimeRequirement,
+  discoverAllRuntimes,
+  downloadAndInstallRuntime,
+  getActiveDownloadTasks,
+  inspectRuntimeDirectory,
+  invalidateRuntimeCache,
+} from './runtimeManager.js';
 
 const PORT = Number(process.env.LAUNCHER_PORT || 19527);
 const app = express();
@@ -106,6 +116,11 @@ app.post('/api/services', (req, res) => {
     presets: body.presets || [],
     activePresetId: body.activePresetId || body.presets?.[0]?.id,
     readyPattern: body.readyPattern?.trim() || undefined,
+    requiredRuntime:
+      body.requiredRuntime || detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom'),
+    javaRuntimeId: body.javaRuntimeId,
+    nodeRuntimeId: body.nodeRuntimeId,
+    mavenRuntimeId: body.mavenRuntimeId,
     createdAt: now,
     updatedAt: now,
   };
@@ -138,6 +153,11 @@ app.post('/api/services/batch-import', (req, res) => {
       presets: body.presets || [],
       activePresetId: body.activePresetId || body.presets?.[0]?.id,
       readyPattern: body.readyPattern?.trim() || undefined,
+      requiredRuntime:
+        body.requiredRuntime || detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom'),
+      javaRuntimeId: body.javaRuntimeId,
+      nodeRuntimeId: body.nodeRuntimeId,
+      mavenRuntimeId: body.mavenRuntimeId,
       createdAt: now,
       updatedAt: now,
     };
@@ -180,15 +200,29 @@ app.delete('/api/services/:id', async (req, res) => {
 });
 
 // --- Env Preview ---
-app.post('/api/services/:id/preview-env', (req, res) => {
+app.post('/api/services/:id/preview-env', async (req, res) => {
   const svc = config.services.find((s) => s.id === req.params.id);
   if (!svc) {
     res.status(404).json({ error: '未找到服务' });
     return;
   }
   const { presetId, presetName } = req.body || {};
-  const { preview } = resolveServiceExecution(svc, config, presetId, presetName);
+  const allRuntimes = await discoverAllRuntimes(config);
+  const { preview } = resolveServiceExecution(svc, config, presetId, presetName, allRuntimes);
   res.json(preview);
+});
+
+app.post('/api/services/:id/detect-runtime', async (req, res) => {
+  const idx = config.services.findIndex((s) => s.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  const svc = config.services[idx];
+  const reqInfo = detectProjectRuntimeRequirement(svc.cwd, svc.type);
+  config.services[idx] = { ...svc, requiredRuntime: reqInfo, updatedAt: Date.now() };
+  persistAndBroadcastConfig();
+  res.json({ service: config.services[idx], requiredRuntime: reqInfo });
 });
 
 // --- Service Runtime Actions ---
@@ -441,6 +475,138 @@ app.post('/api/scan', (req, res) => {
 app.post('/api/system/pick-folder', async (_req, res) => {
   const selected = await openNativeFolderDialog();
   res.json({ path: selected });
+});
+
+// --- Runtime Manager (JDK / Node / Maven) ---
+app.get('/api/runtimes', async (_req, res) => {
+  const installed = await discoverAllRuntimes(config, false);
+  res.json({
+    installed,
+    catalog: RUNTIME_CATALOG,
+    storageDir: config.runtimeStorageDir || DEFAULT_RUNTIME_STORAGE_DIR,
+    activeTasks: getActiveDownloadTasks(),
+  });
+});
+
+app.post('/api/runtimes/rescan', async (_req, res) => {
+  const installed = await discoverAllRuntimes(config, true);
+  res.json({
+    installed,
+    storageDir: config.runtimeStorageDir || DEFAULT_RUNTIME_STORAGE_DIR,
+  });
+});
+
+app.put('/api/runtimes/storage-dir', async (req, res) => {
+  const dir = String(req.body?.path || '').trim();
+  if (!dir) {
+    res.status(400).json({ error: '请指定有效的环境存放目录' });
+    return;
+  }
+  const resolved = path.resolve(dir);
+  fs.mkdirSync(resolved, { recursive: true });
+  config.runtimeStorageDir = resolved;
+  invalidateRuntimeCache();
+  persistAndBroadcastConfig();
+  const installed = await discoverAllRuntimes(config, true);
+  res.json({ storageDir: resolved, installed });
+});
+
+app.post('/api/runtimes/add-dir', async (req, res) => {
+  const dir = String(req.body?.path || '').trim();
+  const preferredKind = req.body?.kind as 'java' | 'node' | 'maven' | undefined;
+  const bindServiceId = req.body?.bindServiceId as string | undefined;
+  if (!dir) {
+    res.status(400).json({ error: '请选择或输入运行环境目录' });
+    return;
+  }
+  const found = await inspectRuntimeDirectory(dir, preferredKind, 'manual');
+  if (!found) {
+    res.status(400).json({
+      error: '该目录下未检测到有效的 java.exe (bin/java.exe)、node.exe 或 mvn.cmd (bin/mvn.cmd)',
+    });
+    return;
+  }
+  config.customRuntimes = [
+    ...(config.customRuntimes || []).filter(
+      (r) => !(r.kind === found.kind && r.homeDir.toLowerCase() === found.homeDir.toLowerCase())
+    ),
+    found,
+  ];
+  if (bindServiceId) {
+    const sIdx = config.services.findIndex((s) => s.id === bindServiceId);
+    if (sIdx !== -1) {
+      if (found.kind === 'java') config.services[sIdx].javaRuntimeId = found.id;
+      else if (found.kind === 'node') config.services[sIdx].nodeRuntimeId = found.id;
+      else if (found.kind === 'maven') config.services[sIdx].mavenRuntimeId = found.id;
+      config.services[sIdx].updatedAt = Date.now();
+    }
+  }
+  invalidateRuntimeCache();
+  persistAndBroadcastConfig();
+  const installed = await discoverAllRuntimes(config, true);
+  res.json({ added: found, installed });
+});
+
+app.delete('/api/runtimes/:id', async (req, res) => {
+  const id = req.params.id;
+  config.customRuntimes = (config.customRuntimes || []).filter((r) => r.id !== id);
+  for (const s of config.services) {
+    if (s.javaRuntimeId === id) s.javaRuntimeId = undefined;
+    if (s.nodeRuntimeId === id) s.nodeRuntimeId = undefined;
+    if (s.mavenRuntimeId === id) s.mavenRuntimeId = undefined;
+  }
+  invalidateRuntimeCache();
+  persistAndBroadcastConfig();
+  const installed = await discoverAllRuntimes(config, true);
+  res.json({ installed });
+});
+
+app.post('/api/runtimes/download', (req, res) => {
+  const catalogId = String(req.body?.catalogId || '').trim();
+  const targetDir = String(
+    req.body?.targetDir || config.runtimeStorageDir || DEFAULT_RUNTIME_STORAGE_DIR
+  ).trim();
+  const bindServiceId = req.body?.bindServiceId as string | undefined;
+
+  if (!catalogId) {
+    res.status(400).json({ error: '请指定要下载的运行环境版本' });
+    return;
+  }
+
+  // Remember user's chosen storage folder
+  if (targetDir && targetDir !== config.runtimeStorageDir) {
+    config.runtimeStorageDir = path.resolve(targetDir);
+    persistAndBroadcastConfig();
+  }
+
+  void downloadAndInstallRuntime({
+    catalogId,
+    targetDir,
+    bindServiceId,
+    onProgress: (task) => {
+      broadcast({ type: 'runtime_download', task });
+    },
+    onInstalled: (runtime, sid) => {
+      config.customRuntimes = [
+        ...(config.customRuntimes || []).filter(
+          (r) => !(r.kind === runtime.kind && r.homeDir.toLowerCase() === runtime.homeDir.toLowerCase())
+        ),
+        runtime,
+      ];
+      if (sid) {
+        const sIdx = config.services.findIndex((s) => s.id === sid);
+        if (sIdx !== -1) {
+          if (runtime.kind === 'java') config.services[sIdx].javaRuntimeId = runtime.id;
+          else if (runtime.kind === 'node') config.services[sIdx].nodeRuntimeId = runtime.id;
+          else if (runtime.kind === 'maven') config.services[sIdx].mavenRuntimeId = runtime.id;
+          config.services[sIdx].updatedAt = Date.now();
+        }
+      }
+      persistAndBroadcastConfig();
+    },
+  });
+
+  res.json({ ok: true, targetDir });
 });
 
 // --- Port Manager ---

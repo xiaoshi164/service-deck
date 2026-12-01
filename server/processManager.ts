@@ -11,6 +11,7 @@ import type {
 } from '../shared/types.js';
 import { resolveServiceExecution } from './envResolver.js';
 import { getProcessMemoryMap, killProcessTree } from './portManager.js';
+import { discoverAllRuntimes } from './runtimeManager.js';
 
 const MAX_LOG_LINES = 10000;
 const ANSI_REGEX = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g;
@@ -303,11 +304,13 @@ export class ProcessManager {
       throw new Error(`工作目录不存在: ${service.cwd}`);
     }
 
+    const allRuntimes = await discoverAllRuntimes(config);
     const { preview, spawnEnv, preset } = resolveServiceExecution(
       service,
       config,
       options?.presetId,
-      options?.presetName
+      options?.presetName,
+      allRuntimes
     );
 
     const rt: ServiceRuntime = {
@@ -355,6 +358,22 @@ export class ProcessManager {
         .map((f) => `${f.path}(${f.exists ? `${f.count}项` : '未找到'})`)
         .join(', ');
       this.pushLog(service.id, `\x1b[2m  加载文件: ${loadedDesc}\x1b[0m`, 'system', service);
+    }
+    if (preview.resolvedRuntimes) {
+      const rtParts = [
+        preview.resolvedRuntimes.java
+          ? `${preview.resolvedRuntimes.java.name} (${preview.resolvedRuntimes.java.homeDir})`
+          : null,
+        preview.resolvedRuntimes.maven
+          ? `${preview.resolvedRuntimes.maven.name} (${preview.resolvedRuntimes.maven.homeDir})`
+          : null,
+        preview.resolvedRuntimes.node
+          ? `${preview.resolvedRuntimes.node.name} (${preview.resolvedRuntimes.node.homeDir})`
+          : null,
+      ].filter(Boolean);
+      if (rtParts.length > 0) {
+        this.pushLog(service.id, `\x1b[36m  运行环境: ${rtParts.join('  |  ')}\x1b[0m`, 'system', service);
+      }
     }
 
     const child = spawn(preview.command, {

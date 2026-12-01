@@ -3,6 +3,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { ScannedServiceCandidate, ServiceConfig } from '../shared/types.js';
+import { detectProjectRuntimeRequirement } from './runtimeManager.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -165,6 +166,7 @@ export function scanWorkspaceDirectory(
             springProfiles: profiles,
             springConfigFiles: configFiles,
             envFiles,
+            requiredRuntime: detectProjectRuntimeRequirement(dir, 'spring'),
             description: `Maven Spring Boot${profiles.length ? ` · Profiles: ${profiles.join(', ')}` : ''}`,
             alreadyExists: existingKeys.has(key),
           });
@@ -196,6 +198,7 @@ export function scanWorkspaceDirectory(
             springProfiles: profiles,
             springConfigFiles: configFiles,
             envFiles,
+            requiredRuntime: detectProjectRuntimeRequirement(dir, 'spring'),
             description: `Gradle Spring Boot${profiles.length ? ` · Profiles: ${profiles.join(', ')}` : ''}`,
             alreadyExists: existingKeys.has(key),
           });
@@ -240,6 +243,7 @@ export function scanWorkspaceDirectory(
             springConfigFiles: [],
             envFiles,
             scripts: scriptNames,
+            requiredRuntime: detectProjectRuntimeRequirement(dir, 'node'),
             description: `Node.js (${pm}) · scripts: ${scriptNames.slice(0, 5).join(', ')}`,
             alreadyExists: existingKeys.has(key),
           });

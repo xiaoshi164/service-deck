@@ -1,4 +1,49 @@
 export type ServiceType = 'spring' | 'node' | 'custom';
+export type RuntimeKind = 'java' | 'node' | 'maven';
+
+export interface RuntimeInstall {
+  id: string;
+  kind: RuntimeKind;
+  name: string;
+  version: string;
+  major: number;
+  homeDir: string;
+  executablePath: string;
+  source: 'system' | 'detected' | 'manual' | 'managed';
+}
+
+export interface RuntimeRequirement {
+  kind: RuntimeKind;
+  major?: number;
+  rawVersion: string;
+  sourceFile: string;
+  needsMaven?: boolean;
+}
+
+export interface RuntimeCatalogItem {
+  id: string;
+  kind: RuntimeKind;
+  label: string;
+  version: string;
+  major: number;
+  description: string;
+  urls: string[];
+}
+
+export interface RuntimeDownloadTask {
+  taskId: string;
+  catalogId: string;
+  kind: RuntimeKind;
+  label: string;
+  targetDir: string;
+  status: 'downloading' | 'extracting' | 'completed' | 'error';
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+  result?: RuntimeInstall;
+  bindServiceId?: string;
+}
 
 export interface EnvVarItem {
   key: string;
@@ -46,6 +91,10 @@ export interface ServiceConfig {
   presets: EnvPreset[];
   activePresetId?: string;
   readyPattern?: string;
+  requiredRuntime?: RuntimeRequirement;
+  javaRuntimeId?: string;
+  nodeRuntimeId?: string;
+  mavenRuntimeId?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -74,6 +123,8 @@ export interface AppConfig {
   groups: ServiceGroup[];
   globalPresetNames: string[];
   recentScanPaths: string[];
+  runtimeStorageDir?: string;
+  customRuntimes: RuntimeInstall[];
 }
 
 export type ServiceRuntimeStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
@@ -127,6 +178,11 @@ export interface ResolvedEnvPreview {
   port?: number;
   springProfile?: string;
   presetName?: string;
+  resolvedRuntimes?: {
+    java?: RuntimeInstall;
+    node?: RuntimeInstall;
+    maven?: RuntimeInstall;
+  };
   envEntries: ResolvedEnvEntry[];
   loadedFiles: LoadedEnvFileInfo[];
 }
@@ -154,6 +210,7 @@ export interface ScannedServiceCandidate {
   springConfigFiles: string[];
   envFiles: string[];
   scripts?: string[];
+  requiredRuntime?: RuntimeRequirement;
   description: string;
   alreadyExists?: boolean;
 }
@@ -163,4 +220,5 @@ export type WsServerMessage =
   | { type: 'status'; runtime: ServiceRuntime }
   | { type: 'logs'; serviceId: string; entries: LogEntry[] }
   | { type: 'logs_cleared'; serviceId: string }
-  | { type: 'config_updated'; config: AppConfig };
+  | { type: 'config_updated'; config: AppConfig }
+  | { type: 'runtime_download'; task: RuntimeDownloadTask };

@@ -126,6 +126,7 @@ export const WorkspaceScannerModal: React.FC<WorkspaceScannerModalProps> = ({
           springBuildTool: c.springBuildTool,
           springConfigFiles: c.springConfigFiles,
           discoveredEnvFiles: c.envFiles,
+          requiredRuntime: c.requiredRuntime,
           presets,
           activePresetId: presets[0]?.id,
           envGroupIds: [],
@@ -307,8 +308,13 @@ export const WorkspaceScannerModal: React.FC<WorkspaceScannerModalProps> = ({
                       <div className="mt-1 pl-6 text-[11px] text-[#8a8e98] font-mono truncate">
                         {c.cwd} · <span className="text-[#7ec787]">{c.command}</span>
                       </div>
-                      {(c.springProfiles.length > 0 || c.envFiles.length > 0) && (
+                      {(c.springProfiles.length > 0 || c.envFiles.length > 0 || c.requiredRuntime) && (
                         <div className="mt-1.5 pl-6 flex flex-wrap gap-1">
+                          {c.requiredRuntime && (
+                            <span className="px-1.5 py-0 rounded bg-[#c77dbb]/20 text-[#e1a6d8] text-[10px] font-mono">
+                              需要 {c.requiredRuntime.kind.toUpperCase()} {c.requiredRuntime.rawVersion} ({c.requiredRuntime.sourceFile})
+                            </span>
+                          )}
                           {c.springProfiles.map((p) => (
                             <span
                               key={p}

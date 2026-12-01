@@ -50,6 +50,8 @@ function createEmptyConfig(): AppConfig {
     groups: [],
     globalPresetNames: ['dev', 'test', 'prod'],
     recentScanPaths: [],
+    runtimeStorageDir: path.join(DATA_DIR, 'runtimes'),
+    customRuntimes: [],
   };
 }
 
@@ -70,6 +72,8 @@ export function loadConfig(): AppConfig {
       groups: parsed.groups ?? [],
       globalPresetNames: parsed.globalPresetNames ?? ['dev', 'test', 'prod'],
       recentScanPaths: parsed.recentScanPaths ?? [],
+      runtimeStorageDir: parsed.runtimeStorageDir || path.join(DATA_DIR, 'runtimes'),
+      customRuntimes: parsed.customRuntimes ?? [],
     };
   } catch {
     const fallback = createEmptyConfig();

@@ -5,6 +5,7 @@ import {
   Coffee,
   Cpu,
   FolderSearch,
+  HardDrive,
   Hexagon,
   Layers,
   Network,
@@ -34,6 +35,7 @@ interface TopRunBarProps {
   target: ActiveTarget;
   selectedGroupPresetName: string;
   conflictPortCount: number;
+  downloadingRuntimeCount: number;
   onSelectTarget: (t: ActiveTarget) => void;
   onSelectServicePreset: (serviceId: string, presetId: string) => void;
   onSelectGroupPresetName: (presetName: string) => void;
@@ -42,6 +44,7 @@ interface TopRunBarProps {
   onStopTarget: () => void;
   onOpenScanner: () => void;
   onOpenEnvGroups: () => void;
+  onOpenRuntimes: () => void;
   onOpenPortManager: () => void;
   onOpenNewService: () => void;
   onOpenNewGroup: () => void;
@@ -70,6 +73,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   target,
   selectedGroupPresetName,
   conflictPortCount,
+  downloadingRuntimeCount,
   onSelectTarget,
   onSelectServicePreset,
   onSelectGroupPresetName,
@@ -78,6 +82,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   onStopTarget,
   onOpenScanner,
   onOpenEnvGroups,
+  onOpenRuntimes,
   onOpenPortManager,
   onOpenNewService,
   onOpenNewGroup,
@@ -489,6 +494,19 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
         >
           <FolderSearch className="w-3.5 h-3.5 text-[#56a8f5]" />
           <span className="hidden xl:inline">扫描目录</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenRuntimes}
+          title="自动识别、选择目录或一键下载 JDK / Node.js / Maven 运行环境"
+          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
+        >
+          <HardDrive className="w-3.5 h-3.5 text-[#4ade80]" />
+          <span className="hidden xl:inline">运行环境</span>
+          {downloadingRuntimeCount > 0 && (
+            <span className="w-2 h-2 rounded-full bg-[#38bdf8] animate-pulse-dot" />
+          )}
         </button>
 
         <button

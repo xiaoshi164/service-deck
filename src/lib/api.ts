@@ -4,6 +4,11 @@ import type {
   LogEntry,
   PortInfo,
   ResolvedEnvPreview,
+  RuntimeCatalogItem,
+  RuntimeDownloadTask,
+  RuntimeInstall,
+  RuntimeKind,
+  RuntimeRequirement,
   ScannedServiceCandidate,
   ServiceConfig,
   ServiceGroup,
@@ -183,4 +188,47 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ pid }),
     }),
+
+  // Runtime Manager (JDK / Node / Maven)
+  listRuntimes: () =>
+    request<{
+      installed: RuntimeInstall[];
+      catalog: RuntimeCatalogItem[];
+      storageDir: string;
+      activeTasks: RuntimeDownloadTask[];
+    }>('/api/runtimes'),
+
+  rescanRuntimes: () =>
+    request<{ installed: RuntimeInstall[]; storageDir: string }>('/api/runtimes/rescan', {
+      method: 'POST',
+    }),
+
+  setRuntimeStorageDir: (path: string) =>
+    request<{ storageDir: string; installed: RuntimeInstall[] }>('/api/runtimes/storage-dir', {
+      method: 'PUT',
+      body: JSON.stringify({ path }),
+    }),
+
+  addRuntimeDir: (payload: { path: string; kind?: RuntimeKind; bindServiceId?: string }) =>
+    request<{ added: RuntimeInstall; installed: RuntimeInstall[] }>('/api/runtimes/add-dir', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteRuntime: (id: string) =>
+    request<{ installed: RuntimeInstall[] }>(`/api/runtimes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  downloadRuntime: (payload: { catalogId: string; targetDir?: string; bindServiceId?: string }) =>
+    request<{ ok: boolean; targetDir: string }>('/api/runtimes/download', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  detectServiceRuntime: (serviceId: string) =>
+    request<{ service: ServiceConfig; requiredRuntime?: RuntimeRequirement }>(
+      `/api/services/${encodeURIComponent(serviceId)}/detect-runtime`,
+      { method: 'POST' }
+    ),
 };

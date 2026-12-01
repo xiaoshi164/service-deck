@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
   Check,
+  Download,
   FileCode2,
+  FolderOpen,
+  HardDrive,
   Layers,
   Play,
   Plus,
@@ -15,6 +18,8 @@ import type {
   EnvPreset,
   EnvVarItem,
   ResolvedEnvPreview,
+  RuntimeInstall,
+  RuntimeKind,
   ServiceConfig,
 } from '../../shared/types';
 import { api } from '../lib/api';
@@ -22,10 +27,14 @@ import { api } from '../lib/api';
 interface EnvConfigPanelProps {
   service: ServiceConfig;
   envGroups: EnvGroup[];
+  installedRuntimes: RuntimeInstall[];
   isRunning: boolean;
   onUpdateService: (id: string, patch: Partial<ServiceConfig>) => Promise<void>;
   onStartWithPreset: (serviceId: string, presetId?: string) => void;
   onRestartWithPreset: (serviceId: string, presetId?: string) => void;
+  onOpenRuntimeManager: (tab: 'installed' | 'download', kind?: RuntimeKind) => void;
+  onPickRuntimeDirForService: (serviceId: string, kind?: RuntimeKind) => Promise<void>;
+  onDetectRuntimeForService: (serviceId: string) => Promise<void>;
 }
 
 const PRESET_COLORS = ['#57965C', '#E5C07B', '#F75464', '#3574F0', '#C77DBB', '#2AACB8'];
@@ -33,10 +42,14 @@ const PRESET_COLORS = ['#57965C', '#E5C07B', '#F75464', '#3574F0', '#C77DBB', '#
 export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
   service,
   envGroups,
+  installedRuntimes,
   isRunning,
   onUpdateService,
   onStartWithPreset,
   onRestartWithPreset,
+  onOpenRuntimeManager,
+  onPickRuntimeDirForService,
+  onDetectRuntimeForService,
 }) => {
   const [presets, setPresets] = useState<EnvPreset[]>(service.presets || []);
   const [selectedPresetId, setSelectedPresetId] = useState<string>(
@@ -158,10 +171,139 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
     }
   };
 
+  const javaRuntimes = installedRuntimes.filter((r) => r.kind === 'java');
+  const nodeRuntimes = installedRuntimes.filter((r) => r.kind === 'node');
+  const mavenRuntimes = installedRuntimes.filter((r) => r.kind === 'maven');
+
   return (
-    <div className="h-full overflow-y-auto p-4 space-y-4 bg-[#1e1f22]">
+    <div className="h-full overflow-y-auto p-4 space-y-4 bg-[#181a1f]">
+      {/* Runtime Binding Card (JDK / Node / Maven) */}
+      <div className="bg-[#21242c] border border-white/[0.08] rounded-xl p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <HardDrive className="w-4 h-4 text-[#4ade80]" />
+            <div>
+              <h3 className="text-xs font-semibold text-white">
+                运行环境绑定（自动识别项目需求 / 手动选目录 / 指定目录一键下载）
+              </h3>
+              <p className="text-[11px] text-[#8d94a3]">
+                {service.requiredRuntime
+                  ? `已自动识别项目需要：${service.requiredRuntime.kind.toUpperCase()} ${service.requiredRuntime.rawVersion}（来源：${service.requiredRuntime.sourceFile}）`
+                  : '尚未识别到显式版本要求，默认自动匹配系统环境'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void onDetectRuntimeForService(service.id)}
+              className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#e6e8ee] flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3 text-[#56a8f5]" />
+              重新识别
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void onPickRuntimeDirForService(
+                  service.id,
+                  service.type === 'spring' ? 'java' : service.type === 'node' ? 'node' : undefined
+                )
+              }
+              className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#e6e8ee] flex items-center gap-1 cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-[#f0c674]" />
+              选择本地目录
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onOpenRuntimeManager(
+                  'download',
+                  service.type === 'spring' ? 'java' : service.type === 'node' ? 'node' : undefined
+                )
+              }
+              className="px-2.5 h-7 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] text-xs text-white flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              一键下载环境
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          {(service.type === 'spring' || service.type === 'custom') && (
+            <div>
+              <label className="block text-[11px] text-[#8d94a3] mb-1">Java / JDK 版本</label>
+              <select
+                value={service.javaRuntimeId || 'auto'}
+                onChange={(e) =>
+                  void onUpdateService(service.id, {
+                    javaRuntimeId: e.target.value === 'auto' ? undefined : e.target.value,
+                  })
+                }
+                className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-xs text-white outline-none focus:border-[#3574f0]"
+              >
+                <option value="auto">自动匹配项目需求</option>
+                <option value="system">使用系统默认 PATH</option>
+                {javaRuntimes.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} · {r.homeDir}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {service.type === 'spring' && (
+            <div>
+              <label className="block text-[11px] text-[#8d94a3] mb-1">Maven 版本（可选）</label>
+              <select
+                value={service.mavenRuntimeId || 'auto'}
+                onChange={(e) =>
+                  void onUpdateService(service.id, {
+                    mavenRuntimeId: e.target.value === 'auto' ? undefined : e.target.value,
+                  })
+                }
+                className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-xs text-white outline-none focus:border-[#3574f0]"
+              >
+                <option value="auto">自动匹配</option>
+                {mavenRuntimes.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} · {r.homeDir}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {(service.type === 'node' || service.type === 'custom') && (
+            <div>
+              <label className="block text-[11px] text-[#8d94a3] mb-1">Node.js 版本</label>
+              <select
+                value={service.nodeRuntimeId || 'auto'}
+                onChange={(e) =>
+                  void onUpdateService(service.id, {
+                    nodeRuntimeId: e.target.value === 'auto' ? undefined : e.target.value,
+                  })
+                }
+                className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-xs text-white outline-none focus:border-[#3574f0]"
+              >
+                <option value="auto">自动匹配项目需求</option>
+                <option value="system">使用系统默认 PATH</option>
+                {nodeRuntimes.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} · {r.homeDir}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* Top Bar: Presets Selector Cards */}
-      <div className="bg-[#26282c] border border-[#393b40] rounded-lg p-3.5 space-y-3">
+      <div className="bg-[#21242c] border border-white/[0.08] rounded-xl p-3.5 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold text-[#eef0f4]">预设环境配置 (Profiles / Environments)</h3>
