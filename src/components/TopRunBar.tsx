@@ -1,11 +1,17 @@
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
+  ChevronDown,
+  Coffee,
+  Cpu,
   FolderSearch,
+  Hexagon,
   Layers,
   Network,
   Play,
   Plus,
   RotateCw,
+  Search,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -39,7 +45,23 @@ interface TopRunBarProps {
   onOpenPortManager: () => void;
   onOpenNewService: () => void;
   onOpenNewGroup: () => void;
+  onOpenPalette: () => void;
   onInstallDemo: () => void;
+}
+
+function SmallStatusDot({ status }: { status?: ServiceRuntime['status'] }) {
+  if (status === 'running') {
+    return <span className="w-2 h-2 rounded-full bg-[#4ade80] status-glow-green shrink-0" />;
+  }
+  if (status === 'starting') {
+    return (
+      <span className="w-2 h-2 rounded-full bg-[#56a8f5] status-glow-blue animate-pulse-dot shrink-0" />
+    );
+  }
+  if (status === 'error') {
+    return <span className="w-2 h-2 rounded-full bg-[#f75464] status-glow-red shrink-0" />;
+  }
+  return <span className="w-2 h-2 rounded-full bg-[#555b68] shrink-0" />;
 }
 
 export const TopRunBar: React.FC<TopRunBarProps> = ({
@@ -59,8 +81,28 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   onOpenPortManager,
   onOpenNewService,
   onOpenNewGroup,
+  onOpenPalette,
   onInstallDemo,
 }) => {
+  const [targetMenuOpen, setTargetMenuOpen] = useState(false);
+  const [envMenuOpen, setEnvMenuOpen] = useState(false);
+  const [targetSearch, setTargetSearch] = useState('');
+  const targetRef = useRef<HTMLDivElement>(null);
+  const envRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (targetRef.current && !targetRef.current.contains(e.target as Node)) {
+        setTargetMenuOpen(false);
+      }
+      if (envRef.current && !envRef.current.contains(e.target as Node)) {
+        setEnvMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
   const runningCount = Object.values(runtimes).filter(
     (r) => r.status === 'running' || r.status === 'starting'
   ).length;
@@ -74,6 +116,10 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
     target?.kind === 'group'
       ? config.groups.find((g) => g.id === target.id)
       : undefined;
+
+  const activePreset = activeService?.presets.find(
+    (p) => p.id === activeService.activePresetId
+  );
 
   const isTargetRunning = (() => {
     if (activeService) {
@@ -89,7 +135,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
     return false;
   })();
 
-  const availableGroupPresetNames = React.useMemo(() => {
+  const availableGroupPresetNames = useMemo(() => {
     const names = new Set<string>(config.globalPresetNames || ['dev', 'test', 'prod']);
     for (const s of config.services) {
       for (const p of s.presets) names.add(p.name);
@@ -97,134 +143,304 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
     return Array.from(names);
   }, [config]);
 
-  const targetValue = target ? `${target.kind}:${target.id}` : '';
+  const filteredGroups = useMemo(() => {
+    const q = targetSearch.trim().toLowerCase();
+    if (!q) return config.groups;
+    return config.groups.filter((g) => g.name.toLowerCase().includes(q));
+  }, [config.groups, targetSearch]);
+
+  const filteredServices = useMemo(() => {
+    const q = targetSearch.trim().toLowerCase();
+    if (!q) return config.services;
+    return config.services.filter((s) => s.name.toLowerCase().includes(q));
+  }, [config.services, targetSearch]);
 
   return (
-    <header className="shrink-0 h-12 px-3 bg-[#2b2d30] border-b border-[#1e1f22] flex items-center justify-between gap-3 select-none">
-      {/* Left: Brand & Running Indicator */}
+    <header className="shrink-0 h-[52px] px-3.5 bg-gradient-to-b from-[#262932] to-[#21232a] border-b border-white/[0.07] flex items-center justify-between gap-3 select-none relative z-30">
+      {/* Left: Brand & Live Running Pill */}
       <div className="flex items-center gap-2.5 shrink-0">
-        <div className="w-7 h-7 rounded-md bg-gradient-to-br from-[#3574f0] to-[#2654b8] flex items-center justify-center shadow-inner">
-          <Play className="w-3.5 h-3.5 text-white fill-white ml-0.5" />
+        <div className="w-8 h-8 rounded-lg overflow-hidden ring-1 ring-white/15 shadow-md shadow-black/40 bg-[#1a1d26] flex items-center justify-center">
+          <img
+            src="/logo.png"
+            alt="ServiceDeck"
+            className="w-full h-full object-cover"
+            onError={(e) => {
+              (e.currentTarget as HTMLImageElement).style.display = 'none';
+            }}
+          />
         </div>
         <div className="leading-tight">
-          <div className="text-[13px] font-semibold text-[#eef0f4] tracking-tight">
-            ServiceDeck
+          <div className="text-[13.5px] font-semibold text-[#f1f3f8] tracking-tight flex items-center gap-1.5">
+            <span>ServiceDeck</span>
+            {runningCount > 0 && (
+              <span className="px-1.5 py-[1px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/35 text-[#4ade80] text-[10px] font-medium inline-flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#4ade80] animate-pulse-dot" />
+                {runningCount} 运行中
+              </span>
+            )}
           </div>
-          <div className="text-[10px] text-[#8a8e98]">IDEA 风格服务启动器</div>
+          <div className="text-[10.5px] text-[#7c8393]">IDEA 风格服务与日志控制台</div>
         </div>
-        {runningCount > 0 && (
-          <span className="ml-1 px-2 py-0.5 rounded-full bg-[#57965c]/20 border border-[#57965c]/50 text-[#7ec787] text-[11px] font-medium flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#6aab73] animate-pulse-dot" />
-            {runningCount} 运行中
-          </span>
-        )}
       </div>
 
-      {/* Center: IDEA Classic Run Configuration Picker + Env Selector + Run/Restart/Stop */}
-      <div className="flex items-center gap-1.5 bg-[#1e1f22] px-2 py-1 rounded-md border border-[#393b40] min-w-0">
-        {/* Service / Group Selector */}
-        <select
-          value={targetValue}
-          onChange={(e) => {
-            const val = e.target.value;
-            if (!val) return;
-            const [kind, id] = val.split(':') as ['service' | 'group', string];
-            onSelectTarget({ kind, id });
-          }}
-          title="选择要启动的服务或编排组"
-          className="bg-[#2b2d30] hover:bg-[#34363c] text-[#dfe1e5] text-xs h-7 px-2 rounded border border-[#43454a] outline-none focus:border-[#3574f0] max-w-[240px] cursor-pointer"
-        >
-          {config.groups.length === 0 && config.services.length === 0 && (
-            <option value="">暂无启动项（请扫描或新建）</option>
-          )}
-          {config.groups.length > 0 && (
-            <optgroup label="── 服务编排组 ──">
-              {config.groups.map((g) => (
-                <option key={g.id} value={`group:${g.id}`}>
-                  📦 {g.name} ({g.items.length})
-                </option>
-              ))}
-            </optgroup>
-          )}
-          {config.services.length > 0 && (
-            <optgroup label="── 单个服务 ──">
-              {config.services.map((s) => {
-                const st = runtimes[s.id]?.status;
-                const dot = st === 'running' ? '🟢 ' : st === 'starting' ? '🔵 ' : st === 'error' ? '🔴 ' : '⚪ ';
-                return (
-                  <option key={s.id} value={`service:${s.id}`}>
-                    {dot}
-                    {s.name}
-                  </option>
-                );
-              })}
-            </optgroup>
-          )}
-        </select>
+      {/* Center: Sleek IDEA Run Bar with Custom Popover Dropdowns */}
+      <div className="flex items-center gap-1.5 bg-[#16181d] px-2 py-1.5 rounded-xl border border-white/[0.08] shadow-inner min-w-0">
+        {/* Custom Target Selector */}
+        <div ref={targetRef} className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              setTargetMenuOpen((v) => !v);
+              setEnvMenuOpen(false);
+              setTargetSearch('');
+            }}
+            className="h-7 px-2.5 rounded-lg bg-[#23262f] hover:bg-[#2c303b] border border-white/[0.08] text-xs text-[#e6e8ee] flex items-center gap-2 min-w-[165px] max-w-[240px] cursor-pointer transition-colors"
+          >
+            {activeGroup ? (
+              <Layers className="w-3.5 h-3.5 text-[#c77dbb] shrink-0" />
+            ) : activeService ? (
+              <>
+                <SmallStatusDot status={runtimes[activeService.id]?.status} />
+                {activeService.type === 'spring' ? (
+                  <Coffee className="w-3.5 h-3.5 text-[#6aab73] shrink-0" />
+                ) : activeService.type === 'node' ? (
+                  <Hexagon className="w-3.5 h-3.5 text-[#f0c674] shrink-0" />
+                ) : (
+                  <Cpu className="w-3.5 h-3.5 text-[#56a8f5] shrink-0" />
+                )}
+              </>
+            ) : null}
+            <span className="truncate flex-1 text-left font-medium">
+              {activeGroup?.name || activeService?.name || '选择启动项...'}
+            </span>
+            <ChevronDown className="w-3.5 h-3.5 text-[#7c8393] shrink-0" />
+          </button>
 
-        {/* Environment Profile Quick Selector */}
-        {activeService && (
-          <div className="flex items-center gap-1">
-            <span className="text-[11px] text-[#8a8e98] pl-1">环境:</span>
-            <select
-              value={activeService.activePresetId || ''}
-              onChange={(e) => onSelectServicePreset(activeService.id, e.target.value)}
-              title="选择启动环境配置"
-              className="bg-[#2b2d30] hover:bg-[#34363c] text-[#7ec787] font-medium text-xs h-7 px-2 rounded border border-[#43454a] outline-none focus:border-[#3574f0] cursor-pointer"
+          {targetMenuOpen && (
+            <div className="absolute left-0 top-9 w-72 popover-surface rounded-xl overflow-hidden py-1.5 z-50">
+              <div className="px-2 pb-1.5 border-b border-white/[0.06]">
+                <div className="flex items-center gap-1.5 px-2 h-7 rounded-md bg-[#16181d] border border-white/[0.08]">
+                  <Search className="w-3.5 h-3.5 text-[#666c7a]" />
+                  <input
+                    autoFocus
+                    value={targetSearch}
+                    onChange={(e) => setTargetSearch(e.target.value)}
+                    placeholder="过滤服务或编排组..."
+                    className="bg-transparent text-xs text-white placeholder-[#666c7a] outline-none flex-1"
+                  />
+                </div>
+              </div>
+              <div className="max-h-72 overflow-y-auto py-1">
+                {filteredGroups.length > 0 && (
+                  <>
+                    <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#666c7a]">
+                      服务编排组
+                    </div>
+                    {filteredGroups.map((g) => {
+                      const sel = target?.kind === 'group' && target.id === g.id;
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => {
+                            onSelectTarget({ kind: 'group', id: g.id });
+                            setTargetMenuOpen(false);
+                          }}
+                          className={`w-full px-3 py-1.5 text-xs flex items-center gap-2 text-left cursor-pointer ${
+                            sel ? 'bg-[#3574f0]/25 text-white' : 'text-[#d5d8e0] hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <Layers className="w-3.5 h-3.5 text-[#c77dbb] shrink-0" />
+                          <span className="truncate flex-1">{g.name}</span>
+                          <span className="text-[10px] text-[#7c8393]">{g.items.length}项</span>
+                          {sel && <Check className="w-3.5 h-3.5 text-[#56a8f5]" />}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+                {filteredServices.length > 0 && (
+                  <>
+                    <div className="px-3 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#666c7a]">
+                      单个服务
+                    </div>
+                    {filteredServices.map((s) => {
+                      const sel = target?.kind === 'service' && target.id === s.id;
+                      const rt = runtimes[s.id];
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => {
+                            onSelectTarget({ kind: 'service', id: s.id });
+                            setTargetMenuOpen(false);
+                          }}
+                          className={`w-full px-3 py-1.5 text-xs flex items-center gap-2 text-left cursor-pointer ${
+                            sel ? 'bg-[#3574f0]/25 text-white' : 'text-[#d5d8e0] hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <SmallStatusDot status={rt?.status} />
+                          <span className="truncate flex-1">{s.name}</span>
+                          {s.port && (
+                            <span className="text-[10px] font-mono text-[#7c8393]">:{s.port}</span>
+                          )}
+                          {sel && <Check className="w-3.5 h-3.5 text-[#56a8f5]" />}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+                {filteredGroups.length === 0 && filteredServices.length === 0 && (
+                  <div className="py-6 text-center text-xs text-[#666c7a]">暂无可选启动项</div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Custom Environment Preset Selector */}
+        {(activeService || activeGroup) && (
+          <div ref={envRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setEnvMenuOpen((v) => !v);
+                setTargetMenuOpen(false);
+              }}
+              title="选择配置环境"
+              className="h-7 px-2.5 rounded-lg bg-[#23262f] hover:bg-[#2c303b] border border-white/[0.08] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
             >
-              {activeService.presets.length === 0 ? (
-                <option value="">默认环境</option>
-              ) : (
-                activeService.presets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                    {p.springProfile ? ` (${p.springProfile})` : ''}
-                    {p.port ? ` :${p.port}` : ''}
-                  </option>
-                ))
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{
+                  backgroundColor: activeService
+                    ? activePreset?.color || '#4ade80'
+                    : '#38bdf8',
+                }}
+              />
+              <span className="text-[#8d94a3] text-[11px]">环境</span>
+              <span className="font-semibold text-[#e6e8ee]">
+                {activeService
+                  ? activePreset?.name || '默认'
+                  : selectedGroupPresetName || '各自默认'}
+              </span>
+              {activeService && activePreset?.port && (
+                <span className="text-[10.5px] font-mono text-[#7c8393]">
+                  :{activePreset.port}
+                </span>
               )}
-            </select>
+              <ChevronDown className="w-3.5 h-3.5 text-[#7c8393]" />
+            </button>
+
+            {envMenuOpen && (
+              <div className="absolute left-0 top-9 w-60 popover-surface rounded-xl overflow-hidden py-1.5 z-50">
+                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#666c7a]">
+                  {activeService ? '选择启动环境预设' : '统一覆盖编排组环境'}
+                </div>
+                {activeService ? (
+                  activeService.presets.length === 0 ? (
+                    <div className="px-3 py-3 text-xs text-[#7c8393]">
+                      暂无预设，可在「环境与配置」添加
+                    </div>
+                  ) : (
+                    activeService.presets.map((p) => {
+                      const sel = p.id === activeService.activePresetId;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            onSelectServicePreset(activeService.id, p.id);
+                            setEnvMenuOpen(false);
+                          }}
+                          className={`w-full px-3 py-1.5 text-xs flex items-center gap-2 text-left cursor-pointer ${
+                            sel ? 'bg-[#3574f0]/25 text-white' : 'text-[#d5d8e0] hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: p.color || '#4ade80' }}
+                          />
+                          <div className="flex-1 min-w-0">
+                            <div className="font-medium truncate">{p.name}</div>
+                            {(p.springProfile || (p.envFiles && p.envFiles.length > 0)) && (
+                              <div className="text-[10px] text-[#7c8393] font-mono truncate">
+                                {p.springProfile
+                                  ? `profile: ${p.springProfile}`
+                                  : p.envFiles?.join(', ')}
+                              </div>
+                            )}
+                          </div>
+                          {p.port && (
+                            <span className="text-[10px] font-mono text-[#7c8393]">:{p.port}</span>
+                          )}
+                          {sel && <Check className="w-3.5 h-3.5 text-[#4ade80]" />}
+                        </button>
+                      );
+                    })
+                  )
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectGroupPresetName('');
+                        setEnvMenuOpen(false);
+                      }}
+                      className={`w-full px-3 py-1.5 text-xs flex items-center justify-between cursor-pointer ${
+                        !selectedGroupPresetName
+                          ? 'bg-[#3574f0]/25 text-white'
+                          : 'text-[#d5d8e0] hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      <span>按各服务当前默认环境</span>
+                      {!selectedGroupPresetName && <Check className="w-3.5 h-3.5 text-[#4ade80]" />}
+                    </button>
+                    {availableGroupPresetNames.map((name) => {
+                      const sel = selectedGroupPresetName === name;
+                      return (
+                        <button
+                          key={name}
+                          type="button"
+                          onClick={() => {
+                            onSelectGroupPresetName(name);
+                            setEnvMenuOpen(false);
+                          }}
+                          className={`w-full px-3 py-1.5 text-xs flex items-center justify-between cursor-pointer ${
+                            sel ? 'bg-[#3574f0]/25 text-white' : 'text-[#d5d8e0] hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <span>统一使用 {name}</span>
+                          {sel && <Check className="w-3.5 h-3.5 text-[#4ade80]" />}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+              </div>
+            )}
           </div>
         )}
 
-        {activeGroup && (
-          <div className="flex items-center gap-1">
-            <span className="text-[11px] text-[#8a8e98] pl-1">编排环境:</span>
-            <select
-              value={selectedGroupPresetName}
-              onChange={(e) => onSelectGroupPresetName(e.target.value)}
-              title="统一切换该编排组内所有服务的目标环境"
-              className="bg-[#2b2d30] hover:bg-[#34363c] text-[#7ec787] font-medium text-xs h-7 px-2 rounded border border-[#43454a] outline-none focus:border-[#3574f0] cursor-pointer"
-            >
-              <option value="">按各自默认环境</option>
-              {availableGroupPresetNames.map((name) => (
-                <option key={name} value={name}>
-                  统一使用 {name}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+        <div className="h-4 w-px bg-white/[0.09] mx-0.5" />
 
-        <div className="h-4 w-px bg-[#393b40] mx-0.5" />
-
-        {/* Run / Restart / Stop Buttons */}
+        {/* Tactile Run / Restart / Stop */}
         <button
           type="button"
           disabled={!target}
           onClick={onRunTarget}
           title="启动选中项"
-          className="h-7 px-2.5 rounded bg-[#365e3b] hover:bg-[#417347] disabled:opacity-40 text-[#c9f2ce] text-xs font-medium flex items-center gap-1 cursor-pointer transition-colors"
+          className="h-7 px-3 rounded-lg bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] disabled:opacity-35 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer shadow-sm shadow-black/30 transition-all active:scale-[0.98]"
         >
-          <Play className="w-3.5 h-3.5 fill-current" />
+          <Play className="w-3 h-3 fill-current" />
           <span>启动</span>
         </button>
         <button
           type="button"
           disabled={!target}
           onClick={onRestartTarget}
-          title="重启选中项（应用最新选择的环境）"
-          className="h-7 px-2 rounded bg-[#2b2d30] hover:bg-[#393b40] disabled:opacity-40 text-[#dfe1e5] text-xs flex items-center gap-1 border border-[#43454a] cursor-pointer"
+          title="重启并应用当前环境"
+          className="h-7 px-2.5 rounded-lg bg-[#252832] hover:bg-[#303442] disabled:opacity-35 text-[#e6e8ee] text-xs flex items-center gap-1 border border-white/[0.08] cursor-pointer transition-colors"
         >
           <RotateCw className="w-3.5 h-3.5 text-[#56a8f5]" />
           <span className="hidden lg:inline">重启</span>
@@ -234,23 +450,34 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           disabled={!target || !isTargetRunning}
           onClick={onStopTarget}
           title="停止选中项"
-          className="h-7 px-2 rounded bg-[#4a2328] hover:bg-[#612c33] disabled:opacity-35 text-[#ff8b96] text-xs flex items-center gap-1 cursor-pointer"
+          className="h-7 px-2.5 rounded-lg bg-[#472128] hover:bg-[#5e2a34] disabled:opacity-30 text-[#ff8b96] text-xs flex items-center gap-1 border border-[#f75464]/20 cursor-pointer transition-colors"
         >
-          <Square className="w-3 h-3 fill-current" />
+          <Square className="w-2.5 h-2.5 fill-current" />
           <span className="hidden lg:inline">停止</span>
         </button>
       </div>
 
-      {/* Right: Utility Tools */}
+      {/* Right: Command Palette & Utility Actions */}
       <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={onOpenPalette}
+          title="快速切换服务与命令 (Ctrl+K)"
+          className="hidden 2xl:flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#16181d] hover:bg-[#1e2128] border border-white/[0.08] text-xs text-[#8d94a3] hover:text-white cursor-pointer transition-colors"
+        >
+          <Search className="w-3.5 h-3.5" />
+          <span>快速切换</span>
+          <span className="kbd-cap">Ctrl+K</span>
+        </button>
+
         {config.services.length === 0 && (
           <button
             type="button"
             onClick={onInstallDemo}
-            className="h-7 px-2.5 rounded bg-[#3574f0] hover:bg-[#4682f5] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+            className="h-7 px-2.5 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer shadow-sm"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            <span>加载演示服务</span>
+            <span>演示示例</span>
           </button>
         )}
 
@@ -258,7 +485,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           type="button"
           onClick={onOpenScanner}
           title="扫描本地目录自动发现 Spring Boot / Node.js 启动项"
-          className="h-7 px-2.5 rounded bg-[#313338] hover:bg-[#393b40] border border-[#43454a] text-[#dfe1e5] text-xs flex items-center gap-1.5 cursor-pointer"
+          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
         >
           <FolderSearch className="w-3.5 h-3.5 text-[#56a8f5]" />
           <span className="hidden xl:inline">扫描目录</span>
@@ -268,34 +495,32 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           type="button"
           onClick={onOpenEnvGroups}
           title="管理全局可复用环境变量组"
-          className="h-7 px-2.5 rounded bg-[#313338] hover:bg-[#393b40] border border-[#43454a] text-[#dfe1e5] text-xs flex items-center gap-1.5 cursor-pointer"
+          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
         >
-          <SlidersHorizontal className="w-3.5 h-3.5 text-[#e5c07b]" />
-          <span className="hidden xl:inline">环境变量组</span>
+          <SlidersHorizontal className="w-3.5 h-3.5 text-[#f0c674]" />
+          <span className="hidden xl:inline">环境变量</span>
         </button>
 
         <button
           type="button"
           onClick={onOpenPortManager}
           title="查看本机端口占用并一键释放"
-          className="relative h-7 px-2.5 rounded bg-[#313338] hover:bg-[#393b40] border border-[#43454a] text-[#dfe1e5] text-xs flex items-center gap-1.5 cursor-pointer"
+          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
         >
-          <Network className="w-3.5 h-3.5 text-[#2aacb8]" />
+          <Network className="w-3.5 h-3.5 text-[#38bdf8]" />
           <span className="hidden xl:inline">端口</span>
           {conflictPortCount > 0 && (
-            <span className="px-1.5 py-0 rounded-full bg-[#e5c07b] text-[#1e1f22] text-[10px] font-bold">
+            <span className="px-1.5 rounded-full bg-[#f0c674] text-[#141518] text-[10px] font-bold">
               {conflictPortCount}
             </span>
           )}
         </button>
 
-        <div className="h-4 w-px bg-[#43454a] mx-0.5" />
-
         <button
           type="button"
           onClick={onOpenNewService}
           title="手动新建服务启动项"
-          className="h-7 px-2 rounded bg-[#3574f0] hover:bg-[#4682f5] text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
+          className="h-7 px-2.5 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] text-white text-xs font-medium flex items-center gap-1 cursor-pointer shadow-sm shadow-[#3574f0]/25"
         >
           <Plus className="w-3.5 h-3.5" />
           <span>服务</span>
@@ -305,10 +530,9 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           type="button"
           onClick={onOpenNewGroup}
           title="新建服务编排组"
-          className="h-7 px-2 rounded bg-[#313338] hover:bg-[#393b40] border border-[#43454a] text-[#dfe1e5] text-xs flex items-center gap-1 cursor-pointer"
+          className="h-7 px-2 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1 cursor-pointer"
         >
           <Layers className="w-3.5 h-3.5 text-[#c77dbb]" />
-          <span className="hidden 2xl:inline">编排组</span>
         </button>
       </div>
     </header>

@@ -42,12 +42,17 @@ interface ServicesSidebarProps {
 
 function StatusDot({ status }: { status?: ServiceRuntime['status'] }) {
   if (status === 'running') {
-    return <span className="w-2 h-2 rounded-full bg-[#6aab73] shrink-0" title="运行中" />;
+    return (
+      <span
+        className="w-2 h-2 rounded-full bg-[#4ade80] status-glow-green shrink-0"
+        title="运行中"
+      />
+    );
   }
   if (status === 'starting') {
     return (
       <span
-        className="w-2 h-2 rounded-full bg-[#56a8f5] animate-pulse-dot shrink-0"
+        className="w-2 h-2 rounded-full bg-[#56a8f5] status-glow-blue animate-pulse-dot shrink-0"
         title="启动中..."
       />
     );
@@ -55,20 +60,25 @@ function StatusDot({ status }: { status?: ServiceRuntime['status'] }) {
   if (status === 'stopping') {
     return (
       <span
-        className="w-2 h-2 rounded-full bg-[#e5c07b] animate-pulse-dot shrink-0"
+        className="w-2 h-2 rounded-full bg-[#f0c674] animate-pulse-dot shrink-0"
         title="停止中..."
       />
     );
   }
   if (status === 'error') {
-    return <span className="w-2 h-2 rounded-full bg-[#f75464] shrink-0" title="异常退出" />;
+    return (
+      <span
+        className="w-2 h-2 rounded-full bg-[#f75464] status-glow-red shrink-0"
+        title="异常退出"
+      />
+    );
   }
-  return <span className="w-2 h-2 rounded-full bg-[#5a5d65] shrink-0" title="已停止" />;
+  return <span className="w-2 h-2 rounded-full bg-[#4e5461] shrink-0" title="已停止" />;
 }
 
 function ServiceTypeIcon({ type }: { type: ServiceConfig['type'] }) {
   if (type === 'spring') return <Coffee className="w-3.5 h-3.5 text-[#6aab73] shrink-0" />;
-  if (type === 'node') return <Hexagon className="w-3.5 h-3.5 text-[#e5c07b] shrink-0" />;
+  if (type === 'node') return <Hexagon className="w-3.5 h-3.5 text-[#f0c674] shrink-0" />;
   return <Cpu className="w-3.5 h-3.5 text-[#56a8f5] shrink-0" />;
 }
 
@@ -139,12 +149,12 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
       <div
         key={`${indented ? 'g-' : ''}${svc.id}`}
         onClick={() => onSelectTarget({ kind: 'service', id: svc.id })}
-        className={`group flex items-center gap-1.5 pr-2 py-1.5 cursor-pointer select-none transition-colors ${
-          indented ? 'pl-7' : 'pl-3'
+        className={`group mx-1.5 my-[1px] rounded-lg flex items-center gap-1.5 pr-2 py-1.5 cursor-pointer select-none transition-colors ${
+          indented ? 'pl-6' : 'pl-2.5'
         } ${
           isSelected
-            ? 'bg-[#2e436e] text-white'
-            : 'text-[#dfe1e5] hover:bg-[#313338]'
+            ? 'bg-[#3574f0]/24 text-white ring-1 ring-[#3574f0]/40'
+            : 'text-[#d5d8e0] hover:bg-white/[0.045]'
         }`}
       >
         {batchMode && !indented && (
@@ -166,7 +176,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
         {rt && rt.errorCount > 0 && (
           <span
             title={`${rt.errorCount} 条 ERROR 日志`}
-            className="px-1 rounded bg-[#f75464]/25 text-[#ff8b96] text-[10px] font-semibold tabular-nums shrink-0"
+            className="px-1.5 py-[0.5px] rounded-full bg-[#f75464]/20 border border-[#f75464]/35 text-[#ff8b96] text-[10px] font-semibold tabular-nums shrink-0"
           >
             E:{rt.errorCount}
           </span>
@@ -174,7 +184,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
         {rt && rt.warnCount > 0 && rt.errorCount === 0 && (
           <span
             title={`${rt.warnCount} 条 WARN 日志`}
-            className="px-1 rounded bg-[#e5c07b]/20 text-[#e5c07b] text-[10px] tabular-nums shrink-0"
+            className="px-1.5 py-[0.5px] rounded-full bg-[#f0c674]/15 border border-[#f0c674]/30 text-[#f0c674] text-[10px] tabular-nums shrink-0"
           >
             W:{rt.warnCount}
           </span>
@@ -182,7 +192,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
 
         {/* Active Preset Pill */}
         {presetLabel && (
-          <span className="group-hover:hidden px-1.5 py-0 rounded bg-[#1e1f22]/70 border border-[#43454a] text-[10px] text-[#9da0a8] shrink-0">
+          <span className="group-hover:hidden px-1.5 py-[0.5px] rounded-md bg-white/[0.05] border border-white/[0.08] text-[10px] text-[#9aa0ae] shrink-0">
             {presetLabel}
           </span>
         )}
@@ -197,7 +207,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
               type="button"
               onClick={() => onStartService(svc.id)}
               title="启动"
-              className="p-1 rounded hover:bg-[#365e3b] text-[#7ec787] cursor-pointer"
+              className="p-1 rounded-md hover:bg-[#2f7d4b] text-[#4ade80] hover:text-white cursor-pointer"
             >
               <Play className="w-3 h-3 fill-current" />
             </button>
@@ -207,7 +217,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 onClick={() => onRestartService(svc.id)}
                 title="重启"
-                className="p-1 rounded hover:bg-[#393b40] text-[#56a8f5] cursor-pointer"
+                className="p-1 rounded-md hover:bg-white/[0.1] text-[#56a8f5] cursor-pointer"
               >
                 <RotateCw className="w-3 h-3" />
               </button>
@@ -215,7 +225,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 onClick={() => onStopService(svc.id)}
                 title="停止"
-                className="p-1 rounded hover:bg-[#4a2328] text-[#ff8b96] cursor-pointer"
+                className="p-1 rounded-md hover:bg-[#5e2a34] text-[#ff8b96] cursor-pointer"
               >
                 <Square className="w-3 h-3 fill-current" />
               </button>
@@ -227,7 +237,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 onClick={() => onEditService(svc)}
                 title="编辑配置"
-                className="p-1 rounded hover:bg-[#393b40] text-[#9da0a8] hover:text-white cursor-pointer"
+                className="p-1 rounded-md hover:bg-white/[0.1] text-[#9aa0ae] hover:text-white cursor-pointer"
               >
                 <Pencil className="w-3 h-3" />
               </button>
@@ -235,7 +245,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 onClick={() => onDeleteService(svc)}
                 title="删除服务"
-                className="p-1 rounded hover:bg-[#4a2328] text-[#9da0a8] hover:text-[#ff8b96] cursor-pointer"
+                className="p-1 rounded-md hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer"
               >
                 <Trash2 className="w-3 h-3" />
               </button>
@@ -255,11 +265,11 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
     }).length;
 
     return (
-      <div className="mb-1">
+      <div className="mb-2">
         <button
           type="button"
           onClick={() => toggleSection(key)}
-          className="w-full flex items-center gap-1 px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-[#8a8e98] hover:text-[#dfe1e5] cursor-pointer select-none"
+          className="w-full flex items-center gap-1 px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#7c8393] hover:text-[#dfe1e5] cursor-pointer select-none"
         >
           {isCollapsed ? (
             <ChevronRight className="w-3.5 h-3.5" />
@@ -267,7 +277,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
             <ChevronDown className="w-3.5 h-3.5" />
           )}
           <span className="flex-1 text-left">{title}</span>
-          <span className="text-[10px] font-normal tabular-nums text-[#6f737a]">
+          <span className="text-[10px] font-normal tabular-nums px-1.5 rounded bg-white/[0.04] text-[#7c8393]">
             {runningInSection > 0 ? `${runningInSection}/${items.length}` : items.length}
           </span>
         </button>
@@ -279,13 +289,13 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
   return (
     <aside
       style={{ width: `${width}px` }}
-      className="shrink-0 h-full bg-[#242529] border-r border-[#34363b] flex flex-col min-h-0"
+      className="shrink-0 h-full bg-[#1c1e24] border-r border-white/[0.07] flex flex-col min-h-0"
     >
       {/* Sidebar Header & Filter */}
-      <div className="shrink-0 p-2 border-b border-[#34363b] space-y-1.5">
+      <div className="shrink-0 p-2.5 border-b border-white/[0.06] space-y-2">
         <div className="flex items-center justify-between px-0.5">
-          <span className="text-[11px] font-semibold tracking-wider text-[#9da0a8] uppercase">
-            Services 服务列表
+          <span className="text-[11px] font-semibold tracking-wider text-[#8d94a3] uppercase">
+            Services 服务面板
           </span>
           <button
             type="button"
@@ -293,10 +303,10 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
               setBatchMode((v) => !v);
               setCheckedIds(new Set());
             }}
-            className={`px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1 cursor-pointer ${
+            className={`px-2 py-0.5 rounded-md text-[11px] flex items-center gap-1 cursor-pointer transition-colors ${
               batchMode
-                ? 'bg-[#2e436e] text-white'
-                : 'text-[#8a8e98] hover:bg-[#313338] hover:text-white'
+                ? 'bg-[#3574f0]/25 text-white border border-[#3574f0]/40'
+                : 'text-[#8d94a3] hover:bg-white/[0.06] hover:text-white'
             }`}
           >
             <CheckSquare className="w-3 h-3" />
@@ -304,19 +314,19 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5 px-2 h-7 rounded bg-[#1e1f22] border border-[#393b40] focus-within:border-[#3574f0]">
-          <Search className="w-3.5 h-3.5 text-[#6f737a]" />
+        <div className="flex items-center gap-1.5 px-2.5 h-7 rounded-lg bg-[#141518] border border-white/[0.07] focus-within:border-[#3574f0]/70 transition-colors">
+          <Search className="w-3.5 h-3.5 text-[#666c7a]" />
           <input
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
             placeholder="过滤服务名称..."
-            className="bg-transparent text-xs text-[#dfe1e5] placeholder-[#6f737a] outline-none flex-1 min-w-0"
+            className="bg-transparent text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none flex-1 min-w-0"
           />
         </div>
 
         {/* Batch Action Strip */}
         {batchMode && (
-          <div className="flex items-center justify-between gap-1 pt-1">
+          <div className="flex items-center justify-between gap-1 pt-0.5">
             <button
               type="button"
               onClick={() =>
@@ -335,7 +345,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 disabled={checkedIds.size === 0}
                 onClick={() => onBatchAction('start', Array.from(checkedIds))}
-                className="px-1.5 py-0.5 rounded bg-[#365e3b] disabled:opacity-40 text-[#c9f2ce] text-[11px] cursor-pointer"
+                className="px-2 py-0.5 rounded-md bg-[#2a6e43] disabled:opacity-35 text-white text-[11px] cursor-pointer"
               >
                 启动
               </button>
@@ -343,7 +353,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 disabled={checkedIds.size === 0}
                 onClick={() => onBatchAction('restart', Array.from(checkedIds))}
-                className="px-1.5 py-0.5 rounded bg-[#313338] disabled:opacity-40 text-[#dfe1e5] text-[11px] border border-[#43454a] cursor-pointer"
+                className="px-2 py-0.5 rounded-md bg-[#282c35] disabled:opacity-35 text-[#e6e8ee] text-[11px] border border-white/[0.08] cursor-pointer"
               >
                 重启
               </button>
@@ -351,7 +361,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 disabled={checkedIds.size === 0}
                 onClick={() => onBatchAction('stop', Array.from(checkedIds))}
-                className="px-1.5 py-0.5 rounded bg-[#4a2328] disabled:opacity-40 text-[#ff8b96] text-[11px] cursor-pointer"
+                className="px-2 py-0.5 rounded-md bg-[#4d2229] disabled:opacity-35 text-[#ff8b96] text-[11px] cursor-pointer"
               >
                 停止
               </button>
@@ -361,14 +371,14 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
       </div>
 
       {/* Tree Content */}
-      <div className="flex-1 overflow-y-auto py-1.5 min-h-0">
+      <div className="flex-1 overflow-y-auto py-2 min-h-0">
         {/* Service Orchestration Groups */}
         {config.groups.length > 0 && (
-          <div className="mb-2">
+          <div className="mb-2.5">
             <button
               type="button"
               onClick={() => toggleSection('groups')}
-              className="w-full flex items-center gap-1 px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-[#8a8e98] hover:text-[#dfe1e5] cursor-pointer select-none"
+              className="w-full flex items-center gap-1 px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#7c8393] hover:text-[#dfe1e5] cursor-pointer select-none"
             >
               {collapsed['groups'] ? (
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -376,7 +386,9 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 <ChevronDown className="w-3.5 h-3.5" />
               )}
               <span className="flex-1 text-left">服务编排组</span>
-              <span className="text-[10px] font-normal text-[#6f737a]">{config.groups.length}</span>
+              <span className="text-[10px] font-normal px-1.5 rounded bg-white/[0.04] text-[#7c8393]">
+                {config.groups.length}
+              </span>
             </button>
             {!collapsed['groups'] &&
               config.groups.map((grp) => {
@@ -391,10 +403,10 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                   <div key={grp.id}>
                     <div
                       onClick={() => onSelectTarget({ kind: 'group', id: grp.id })}
-                      className={`group flex items-center gap-1.5 pl-2 pr-2 py-1.5 cursor-pointer select-none ${
+                      className={`group mx-1.5 my-[1px] rounded-lg flex items-center gap-1.5 pl-1.5 pr-2 py-1.5 cursor-pointer select-none transition-colors ${
                         isSelected
-                          ? 'bg-[#2e436e] text-white'
-                          : 'text-[#dfe1e5] hover:bg-[#313338]'
+                          ? 'bg-[#3574f0]/24 text-white ring-1 ring-[#3574f0]/40'
+                          : 'text-[#d5d8e0] hover:bg-white/[0.045]'
                       }`}
                     >
                       <button
@@ -406,7 +418,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                             [grp.id]: !isExpanded,
                           }));
                         }}
-                        className="p-0.5 text-[#8a8e98] hover:text-white cursor-pointer"
+                        className="p-0.5 text-[#7c8393] hover:text-white cursor-pointer"
                       >
                         {isExpanded ? (
                           <ChevronDown className="w-3 h-3" />
@@ -421,7 +433,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                       <span className="truncate flex-1 text-[12.5px] font-medium">
                         {grp.name}
                       </span>
-                      <span className="group-hover:hidden text-[10px] tabular-nums px-1.5 rounded bg-[#1e1f22]/70 text-[#9da0a8]">
+                      <span className="group-hover:hidden text-[10px] tabular-nums px-1.5 py-[0.5px] rounded-md bg-white/[0.05] text-[#9aa0ae]">
                         {runningInGrp}/{grp.items.length}
                       </span>
                       <div
@@ -432,7 +444,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                           type="button"
                           onClick={() => onStartGroup(grp)}
                           title="一键启动编排组"
-                          className="p-1 rounded hover:bg-[#365e3b] text-[#7ec787] cursor-pointer"
+                          className="p-1 rounded-md hover:bg-[#2f7d4b] text-[#4ade80] hover:text-white cursor-pointer"
                         >
                           <Play className="w-3 h-3 fill-current" />
                         </button>
@@ -441,7 +453,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                             type="button"
                             onClick={() => onStopGroup(grp)}
                             title="全部停止"
-                            className="p-1 rounded hover:bg-[#4a2328] text-[#ff8b96] cursor-pointer"
+                            className="p-1 rounded-md hover:bg-[#5e2a34] text-[#ff8b96] cursor-pointer"
                           >
                             <Square className="w-3 h-3 fill-current" />
                           </button>
@@ -450,7 +462,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                           type="button"
                           onClick={() => onEditGroup(grp)}
                           title="编辑编排组"
-                          className="p-1 rounded hover:bg-[#393b40] text-[#9da0a8] hover:text-white cursor-pointer"
+                          className="p-1 rounded-md hover:bg-white/[0.1] text-[#9aa0ae] hover:text-white cursor-pointer"
                         >
                           <Pencil className="w-3 h-3" />
                         </button>
@@ -458,7 +470,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                           type="button"
                           onClick={() => onDeleteGroup(grp)}
                           title="删除编排组"
-                          className="p-1 rounded hover:bg-[#4a2328] text-[#9da0a8] hover:text-[#ff8b96] cursor-pointer"
+                          className="p-1 rounded-md hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer"
                         >
                           <Trash2 className="w-3 h-3" />
                         </button>
@@ -481,9 +493,11 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
         {renderSection('custom', '自定义 / 其他服务', customServices)}
 
         {config.services.length === 0 && (
-          <div className="px-4 py-8 text-center text-xs text-[#6f737a] space-y-2">
+          <div className="px-4 py-10 text-center text-xs text-[#666c7a] space-y-2">
             <div>还没有配置任何服务</div>
-            <div>点击顶部「扫描目录」「+ 服务」或「加载演示服务」开始使用</div>
+            <div className="text-[11px] leading-relaxed">
+              点击顶部「扫描目录」「+ 服务」或「演示示例」快速开始
+            </div>
           </div>
         )}
       </div>

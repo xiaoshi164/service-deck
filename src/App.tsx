@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Coffee,
+  Copy,
   Cpu,
   ExternalLink,
   FolderSearch,
@@ -15,10 +16,11 @@ import {
   Sparkles,
   Square,
   Terminal,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import type {
   AppConfig,
-  EnvGroup,
   LogEntry,
   PortInfo,
   ServiceConfig,
@@ -36,6 +38,7 @@ import { GroupEditorModal } from './components/GroupEditorModal';
 import { WorkspaceScannerModal } from './components/WorkspaceScannerModal';
 import { EnvGroupsModal } from './components/EnvGroupsModal';
 import { PortManagerDrawer } from './components/PortManagerDrawer';
+import { CommandPalette } from './components/CommandPalette';
 
 function formatUptime(startedAt?: number, nowMs = Date.now()): string {
   if (!startedAt) return '';
@@ -60,11 +63,12 @@ export function App() {
   const [runtimes, setRuntimes] = useState<Record<string, ServiceRuntime>>({});
   const [logsByService, setLogsByService] = useState<Record<string, LogEntry[]>>({});
   const [ports, setPorts] = useState<PortInfo[]>([]);
+  const [wsConnected, setWsConnected] = useState(false);
 
   const [target, setTarget] = useState<ActiveTarget>(null);
   const [activeTab, setActiveTab] = useState<'console' | 'env'>('console');
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
-  const [sidebarWidth, setSidebarWidth] = useState(278);
+  const [sidebarWidth, setSidebarWidth] = useState(282);
   const [nowTick, setNowTick] = useState(Date.now());
   const [toast, setToast] = useState<string | null>(null);
 
@@ -74,10 +78,23 @@ export function App() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [envGroupsOpen, setEnvGroupsOpen] = useState(false);
   const [portDrawer, setPortDrawer] = useState<{ open: boolean; filterPort?: number }>({ open: false });
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+  }, []);
+
+  // Global Ctrl+K Command Palette shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   // Load initial state
@@ -119,6 +136,7 @@ export function App() {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${proto}//${window.location.host}/ws`);
 
+      ws.onopen = () => setWsConnected(true);
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data) as WsServerMessage;
@@ -146,6 +164,7 @@ export function App() {
       };
 
       ws.onclose = () => {
+        setWsConnected(false);
         if (!disposed) {
           reconnectTimer = setTimeout(connect, 1500);
         }
@@ -193,7 +212,7 @@ export function App() {
     const startX = e.clientX;
     const startW = sidebarWidth;
     const onMove = (ev: MouseEvent) => {
-      setSidebarWidth(Math.min(460, Math.max(200, startW + ev.clientX - startX)));
+      setSidebarWidth(Math.min(460, Math.max(210, startW + ev.clientX - startX)));
     };
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
@@ -213,7 +232,6 @@ export function App() {
   const activeGroup =
     target?.kind === 'group' ? config.groups.find((g) => g.id === target.id) : undefined;
 
-  // Detect external port conflicts (port listening by a PID not managed by our running service)
   const conflictByServiceId = useMemo(() => {
     const map = new Map<string, PortInfo>();
     for (const s of config.services) {
@@ -227,6 +245,18 @@ export function App() {
     }
     return map;
   }, [config.services, runtimes, ports]);
+
+  const globalSummary = useMemo(() => {
+    let running = 0;
+    let errors = 0;
+    let warns = 0;
+    for (const r of Object.values(runtimes)) {
+      if (r.status === 'running' || r.status === 'starting') running++;
+      errors += r.errorCount || 0;
+      warns += r.warnCount || 0;
+    }
+    return { running, errors, warns };
+  }, [runtimes]);
 
   // Actions
   const handleSelectServicePreset = async (serviceId: string, presetId: string) => {
@@ -299,7 +329,6 @@ export function App() {
     showToast('已加载 3 个演示服务与 1 个全栈编排组，点击顶部 ▶ 即可体验实时彩色日志！');
   };
 
-  // Build logs for current view (Single service OR Group combined interleaved logs!)
   const displayedLogs = useMemo(() => {
     if (target?.kind === 'service') {
       return logsByService[target.id] || [];
@@ -318,7 +347,7 @@ export function App() {
   const activeServiceConflict = activeService ? conflictByServiceId.get(activeService.id) : undefined;
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#1e1f22] text-[#dfe1e5] overflow-hidden">
+    <div className="h-screen w-screen flex flex-col bg-[#181a1f] text-[#e6e8ee] overflow-hidden">
       {/* Top IDEA Run Configuration Toolbar */}
       <TopRunBar
         config={config}
@@ -340,6 +369,7 @@ export function App() {
         onOpenPortManager={() => setPortDrawer({ open: true })}
         onOpenNewService={() => setServiceModal({ open: true, editing: null })}
         onOpenNewGroup={() => setGroupModal({ open: true, editing: null })}
+        onOpenPalette={() => setPaletteOpen(true)}
         onInstallDemo={() => void handleInstallDemo()}
       />
 
@@ -380,45 +410,47 @@ export function App() {
           }}
           onBatchAction={(action, ids) => {
             void api.batchAction(action, ids).then(() => {
-              showToast(`已执行批量${action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启'} (${ids.length} 个服务)`);
+              showToast(
+                `已执行批量${action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启'} (${ids.length} 个服务)`
+              );
             });
           }}
         />
 
-        {/* Drag Resizer */}
+        {/* Subtle Drag Resizer */}
         <div
           onMouseDown={startResizingSidebar}
-          className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[#3574f0] transition-colors"
+          className="w-[3px] shrink-0 cursor-col-resize bg-transparent hover:bg-[#3574f0]/80 transition-colors"
         />
 
         {/* Right Detail & Log Console Area */}
-        <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#1b1c1f]">
+        <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#141518]">
           {activeService ? (
             <>
               {/* Service Status & Tab Header */}
-              <div className="shrink-0 bg-[#26282c] border-b border-[#34363b] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="shrink-0 bg-[#1f222a] border-b border-white/[0.07] px-4 py-2 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
                   {activeService.type === 'spring' ? (
                     <Coffee className="w-4 h-4 text-[#6aab73] shrink-0" />
                   ) : activeService.type === 'node' ? (
-                    <Hexagon className="w-4 h-4 text-[#e5c07b] shrink-0" />
+                    <Hexagon className="w-4 h-4 text-[#f0c674] shrink-0" />
                   ) : (
                     <Cpu className="w-4 h-4 text-[#56a8f5] shrink-0" />
                   )}
-                  <h1 className="text-sm font-semibold text-white truncate">
+                  <h1 className="text-[13.5px] font-semibold text-white truncate">
                     {activeService.name}
                   </h1>
 
                   {/* Status Pill */}
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
                       activeRuntime?.status === 'running'
-                        ? 'bg-[#57965c]/20 text-[#7ec787]'
+                        ? 'bg-[#4ade80]/12 border-[#4ade80]/30 text-[#4ade80]'
                         : activeRuntime?.status === 'starting'
-                          ? 'bg-[#3574f0]/20 text-[#70b8ff]'
+                          ? 'bg-[#3574f0]/15 border-[#3574f0]/35 text-[#70b8ff]'
                           : activeRuntime?.status === 'error'
-                            ? 'bg-[#f75464]/20 text-[#ff8b96]'
-                            : 'bg-[#393b40] text-[#9da0a8]'
+                            ? 'bg-[#f75464]/15 border-[#f75464]/35 text-[#ff8b96]'
+                            : 'bg-white/[0.05] border-white/[0.08] text-[#8d94a3]'
                     }`}
                   >
                     {activeRuntime?.status === 'running'
@@ -434,33 +466,44 @@ export function App() {
 
                   {/* Runtime Telemetry */}
                   {activeServiceRunning && activeRuntime && (
-                    <div className="hidden md:flex items-center gap-2.5 text-[11px] text-[#9da0a8] font-mono">
-                      {activeRuntime.pid && <span>PID:{activeRuntime.pid}</span>}
+                    <div className="hidden md:flex items-center gap-2 text-[11px] text-[#8d94a3] font-mono">
+                      {activeRuntime.pid && (
+                        <span className="px-1.5 py-0.5 rounded bg-white/[0.04]">
+                          PID {activeRuntime.pid}
+                        </span>
+                      )}
                       {activeRuntime.startedAt && (
-                        <span>耗时:{formatUptime(activeRuntime.startedAt, nowTick)}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-white/[0.04]">
+                          {formatUptime(activeRuntime.startedAt, nowTick)}
+                        </span>
                       )}
                       {activeRuntime.memoryMb !== undefined && (
-                        <span>内存:{activeRuntime.memoryMb}MB</span>
+                        <span className="px-1.5 py-0.5 rounded bg-white/[0.04]">
+                          {activeRuntime.memoryMb} MB
+                        </span>
                       )}
                       {activeRuntime.detectedPort && (
-                        <span className="text-[#56a8f5]">:{activeRuntime.detectedPort}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#3574f0]/15 text-[#70b8ff]">
+                          :{activeRuntime.detectedPort}
+                        </span>
                       )}
                     </div>
                   )}
 
                   {/* Clickable Detected URLs */}
-                  {activeServiceRunning && activeRuntime?.detectedUrls?.slice(0, 2).map((url) => (
-                    <a
-                      key={url}
-                      href={url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-2 py-0.5 rounded bg-[#3574f0]/15 hover:bg-[#3574f0]/30 border border-[#3574f0]/40 text-[#70b8ff] text-[11px] font-mono inline-flex items-center gap-1"
-                    >
-                      {url}
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
-                  ))}
+                  {activeServiceRunning &&
+                    activeRuntime?.detectedUrls?.slice(0, 2).map((url) => (
+                      <a
+                        key={url}
+                        href={url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2 py-0.5 rounded-md bg-[#3574f0]/15 hover:bg-[#3574f0]/28 border border-[#3574f0]/35 text-[#70b8ff] text-[11px] font-mono inline-flex items-center gap-1 transition-colors"
+                      >
+                        {url}
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    ))}
 
                   {/* Port Conflict Inline Alert */}
                   {activeServiceConflict && (
@@ -469,7 +512,7 @@ export function App() {
                       onClick={() =>
                         setPortDrawer({ open: true, filterPort: activeServiceConflict.port })
                       }
-                      className="px-2 py-0.5 rounded bg-[#e5c07b]/20 hover:bg-[#e5c07b]/30 border border-[#e5c07b]/50 text-[#e5c07b] text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                      className="px-2 py-0.5 rounded-md bg-[#f0c674]/15 hover:bg-[#f0c674]/25 border border-[#f0c674]/40 text-[#f0c674] text-[11px] inline-flex items-center gap-1 cursor-pointer"
                     >
                       <AlertTriangle className="w-3 h-3" />
                       端口 {activeServiceConflict.port} 被 {activeServiceConflict.processName} 占用
@@ -477,16 +520,16 @@ export function App() {
                   )}
                 </div>
 
-                {/* Right: Sub-Tabs & Edit */}
+                {/* Right: Segmented Sub-Tabs & Edit */}
                 <div className="flex items-center gap-1.5">
-                  <div className="flex items-center bg-[#1e1f22] p-0.5 rounded border border-[#393b40]">
+                  <div className="flex items-center bg-[#141518] p-0.5 rounded-lg border border-white/[0.07]">
                     <button
                       type="button"
                       onClick={() => setActiveTab('console')}
-                      className={`px-2.5 py-1 rounded text-xs flex items-center gap-1.5 cursor-pointer ${
+                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
                         activeTab === 'console'
-                          ? 'bg-[#2e436e] text-white font-medium'
-                          : 'text-[#9da0a8] hover:text-white'
+                          ? 'bg-[#3574f0]/28 text-white font-medium'
+                          : 'text-[#8d94a3] hover:text-white'
                       }`}
                     >
                       <Terminal className="w-3.5 h-3.5" />
@@ -495,10 +538,10 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => setActiveTab('env')}
-                      className={`px-2.5 py-1 rounded text-xs flex items-center gap-1.5 cursor-pointer ${
+                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
                         activeTab === 'env'
-                          ? 'bg-[#2e436e] text-white font-medium'
-                          : 'text-[#9da0a8] hover:text-white'
+                          ? 'bg-[#3574f0]/28 text-white font-medium'
+                          : 'text-[#8d94a3] hover:text-white'
                       }`}
                     >
                       <SlidersHorizontal className="w-3.5 h-3.5" />
@@ -510,7 +553,7 @@ export function App() {
                     type="button"
                     onClick={() => setServiceModal({ open: true, editing: activeService })}
                     title="编辑服务基础命令与目录"
-                    className="p-1.5 rounded bg-[#313338] hover:bg-[#393b40] border border-[#43454a] text-[#9da0a8] hover:text-white cursor-pointer"
+                    className="p-1.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
                   >
                     <Pencil className="w-3.5 h-3.5" />
                   </button>
@@ -548,18 +591,18 @@ export function App() {
           ) : activeGroup ? (
             <>
               {/* Group Combined Console Header */}
-              <div className="shrink-0 bg-[#26282c] border-b border-[#34363b] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="shrink-0 bg-[#1f222a] border-b border-white/[0.07] px-4 py-2 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <Layers className="w-4 h-4 text-[#c77dbb] shrink-0" />
-                  <h1 className="text-sm font-semibold text-white truncate">
+                  <h1 className="text-[13.5px] font-semibold text-white truncate">
                     {activeGroup.name}
                   </h1>
-                  <span className="px-2 py-0.5 rounded bg-[#1e1f22] border border-[#393b40] text-[11px] text-[#9da0a8]">
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-white/[0.08] text-[11px] text-[#9aa0ae]">
                     {activeGroup.launchMode === 'sequential' ? '顺序编排' : '并行编排'} ·{' '}
                     {activeGroup.items.length} 个服务
                   </span>
                   {activeGroup.description && (
-                    <span className="hidden xl:inline text-xs text-[#8a8e98] truncate">
+                    <span className="hidden xl:inline text-xs text-[#7c8393] truncate">
                       {activeGroup.description}
                     </span>
                   )}
@@ -571,9 +614,9 @@ export function App() {
                     onClick={() =>
                       void api.startGroup(activeGroup.id, selectedGroupPresetName || undefined)
                     }
-                    className="h-7 px-2.5 rounded bg-[#365e3b] hover:bg-[#417347] text-[#c9f2ce] text-xs font-medium flex items-center gap-1 cursor-pointer"
+                    className="h-7 px-3 rounded-lg bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
                   >
-                    <Play className="w-3.5 h-3.5 fill-current" />
+                    <Play className="w-3 h-3 fill-current" />
                     一键启动组
                   </button>
                   <button
@@ -581,7 +624,7 @@ export function App() {
                     onClick={() =>
                       void api.restartGroup(activeGroup.id, selectedGroupPresetName || undefined)
                     }
-                    className="h-7 px-2 rounded bg-[#313338] hover:bg-[#393b40] border border-[#43454a] text-[#dfe1e5] text-xs flex items-center gap-1 cursor-pointer"
+                    className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1 cursor-pointer"
                   >
                     <RotateCw className="w-3.5 h-3.5 text-[#56a8f5]" />
                     全部重启
@@ -589,15 +632,15 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => void api.stopGroup(activeGroup.id)}
-                    className="h-7 px-2 rounded bg-[#4a2328] hover:bg-[#612c33] text-[#ff8b96] text-xs flex items-center gap-1 cursor-pointer"
+                    className="h-7 px-2.5 rounded-lg bg-[#472128] hover:bg-[#5e2a34] border border-[#f75464]/20 text-[#ff8b96] text-xs flex items-center gap-1 cursor-pointer"
                   >
-                    <Square className="w-3 h-3 fill-current" />
+                    <Square className="w-2.5 h-2.5 fill-current" />
                     全部停止
                   </button>
                   <button
                     type="button"
                     onClick={() => setGroupModal({ open: true, editing: activeGroup })}
-                    className="p-1.5 rounded bg-[#313338] hover:bg-[#393b40] border border-[#43454a] text-[#9da0a8] hover:text-white cursor-pointer"
+                    className="p-1.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
                   >
                     <Pencil className="w-3.5 h-3.5" />
                   </button>
@@ -625,22 +668,22 @@ export function App() {
               </div>
             </>
           ) : (
-            /* Welcome Empty State */
-            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-              <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#3574f0] to-[#2654b8] flex items-center justify-center mb-4 shadow-lg shadow-[#3574f0]/20">
-                <Play className="w-7 h-7 text-white fill-white ml-1" />
+            /* Polished Welcome Dashboard */
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-radial from-[#1e2436]/40 via-[#141518] to-[#141518]">
+              <div className="w-20 h-20 rounded-2xl overflow-hidden mb-5 shadow-2xl shadow-[#3574f0]/25 ring-1 ring-white/15">
+                <img src="/logo.png" alt="ServiceDeck" className="w-full h-full object-cover" />
               </div>
-              <h2 className="text-lg font-semibold text-white mb-1.5">
-                欢迎使用 ServiceDeck — IDEA 风格服务启动器
+              <h2 className="text-xl font-semibold text-white mb-2 tracking-tight">
+                欢迎使用 ServiceDeck
               </h2>
-              <p className="text-xs text-[#9da0a8] max-w-md mb-6 leading-relaxed">
-                像 IntelliJ IDEA 的 Services 面板一样，选择启动项与配置环境（dev / test / prod / .env / Spring Profile）即可一键运行，并实时查看彩色、可搜索、可按级别过滤的高性能日志控制台。
+              <p className="text-xs text-[#9aa0ae] max-w-lg mb-7 leading-relaxed">
+                IDEA 风格本地服务统一启动与日志控制台：选好启动项和环境（dev / test / prod / .env / Spring Profile）即可一键运行，实时查看彩色、可搜索、可按级别过滤、可聚合的多服务日志。
               </p>
-              <div className="flex flex-wrap justify-center gap-2.5">
+              <div className="flex flex-wrap justify-center gap-3 mb-8">
                 <button
                   type="button"
                   onClick={() => void handleInstallDemo()}
-                  className="px-4 h-9 rounded-md bg-[#3574f0] hover:bg-[#4682f5] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 h-9 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer shadow-lg shadow-[#3574f0]/25"
                 >
                   <Sparkles className="w-4 h-4" />
                   一键加载演示服务体验日志
@@ -648,24 +691,109 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setScannerOpen(true)}
-                  className="px-4 h-9 rounded-md bg-[#2b2d30] hover:bg-[#393b40] border border-[#43454a] text-[#dfe1e5] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 h-9 rounded-lg bg-[#23262f] hover:bg-[#2c303b] border border-white/[0.1] text-[#e6e8ee] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
                 >
                   <FolderSearch className="w-4 h-4 text-[#56a8f5]" />
-                  自动扫描本地项目目录
+                  扫描本地项目目录
                 </button>
                 <button
                   type="button"
                   onClick={() => setServiceModal({ open: true, editing: null })}
-                  className="px-4 h-9 rounded-md bg-[#2b2d30] hover:bg-[#393b40] border border-[#43454a] text-[#dfe1e5] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 h-9 rounded-lg bg-[#23262f] hover:bg-[#2c303b] border border-white/[0.1] text-[#e6e8ee] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Plus className="w-4 h-4 text-[#6aab73]" />
+                  <Plus className="w-4 h-4 text-[#4ade80]" />
                   手动新建服务
                 </button>
+              </div>
+              <div className="flex items-center gap-5 text-[11px] text-[#666c7a]">
+                <span>
+                  <span className="kbd-cap">Ctrl+K</span> 快捷命令面板
+                </span>
+                <span>
+                  <span className="kbd-cap">Ctrl+F</span> 日志实时搜索
+                </span>
               </div>
             </div>
           )}
         </main>
       </div>
+
+      {/* IntelliJ-style Bottom Status Bar */}
+      <footer className="shrink-0 h-6 px-3 bg-[#1b1d23] border-t border-white/[0.07] flex items-center justify-between text-[11px] text-[#7c8393] select-none">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <span className="inline-flex items-center gap-1.5">
+            {wsConnected ? (
+              <>
+                <Wifi className="w-3 h-3 text-[#4ade80]" />
+                <span className="text-[#9aa0ae]">实时日志通道已连接</span>
+              </>
+            ) : (
+              <>
+                <WifiOff className="w-3 h-3 text-[#f0c674]" />
+                <span className="text-[#f0c674]">正在重连...</span>
+              </>
+            )}
+          </span>
+          <span className="text-white/10">|</span>
+          <span>
+            服务 <strong className="text-[#d5d8e0] font-medium">{globalSummary.running}</strong>/
+            {config.services.length} 运行中
+          </span>
+          {globalSummary.errors > 0 && (
+            <span className="text-[#ff8b96] font-medium">ERROR: {globalSummary.errors}</span>
+          )}
+          {globalSummary.warns > 0 && (
+            <span className="text-[#f0c674]">WARN: {globalSummary.warns}</span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-3.5 min-w-0">
+          {activeService && (
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard.writeText(activeService.cwd);
+                showToast('已复制工作目录路径');
+              }}
+              title="点击复制工作目录路径"
+              className="hidden md:inline-flex items-center gap-1 font-mono text-[10.5px] text-[#7c8393] hover:text-[#dfe1e5] truncate max-w-[340px] cursor-pointer"
+            >
+              <span className="truncate">{activeService.cwd}</span>
+              <Copy className="w-2.5 h-2.5 shrink-0 opacity-60" />
+            </button>
+          )}
+          <span className="hidden lg:inline">
+            <span className="kbd-cap">Ctrl+K</span> 切换
+          </span>
+          <span className="hidden lg:inline">
+            <span className="kbd-cap">Ctrl+F</span> 搜日志
+          </span>
+        </div>
+      </footer>
+
+      {/* Command Palette */}
+      {paletteOpen && (
+        <CommandPalette
+          config={config}
+          runtimes={runtimes}
+          onClose={() => setPaletteOpen(false)}
+          onSelectTarget={(t) => {
+            setTarget(t);
+            setActiveTab('console');
+          }}
+          onStartService={(id) => void handleStartService(id)}
+          onStopService={(id) => void handleStopService(id)}
+          onStartGroup={(id) => {
+            const grp = config.groups.find((g) => g.id === id);
+            setTarget({ kind: 'group', id });
+            void api.startGroup(id, grp?.defaultPresetName || undefined);
+          }}
+          onOpenScanner={() => setScannerOpen(true)}
+          onOpenEnvGroups={() => setEnvGroupsOpen(true)}
+          onOpenPortManager={() => setPortDrawer({ open: true })}
+          onOpenNewService={() => setServiceModal({ open: true, editing: null })}
+        />
+      )}
 
       {/* Modals & Drawers */}
       {serviceModal.open && (
@@ -738,7 +866,7 @@ export function App() {
 
       {/* Subtle Toast Notification */}
       {toast && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-md bg-[#2e436e] border border-[#3574f0] text-white text-xs shadow-xl">
+        <div className="fixed bottom-9 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg popover-surface border-[#3574f0]/60 text-white text-xs">
           {toast}
         </div>
       )}

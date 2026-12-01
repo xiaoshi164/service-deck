@@ -1,19 +1,21 @@
 @import "tailwindcss";
 
 :root {
-  --bg-canvas: #1e1f22;
-  --bg-panel: #2b2d30;
-  --bg-elevated: #313338;
-  --bg-hover: #393b40;
-  --bg-selected: #2e436e;
-  --border-subtle: #393b40;
-  --border-strong: #4e5157;
-  --text-primary: #dfe1e5;
-  --text-secondary: #9da0a8;
-  --text-muted: #6f737a;
+  --bg-deep: #141518;
+  --bg-canvas: #181a1f;
+  --bg-sidebar: #1c1e24;
+  --bg-panel: #22252c;
+  --bg-elevated: #282c35;
+  --bg-hover: #2f3440;
+  --bg-selected: rgba(53, 116, 240, 0.22);
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --text-primary: #e6e8ee;
+  --text-secondary: #9aa0ae;
+  --text-muted: #666c7a;
   --accent-blue: #3574f0;
-  --accent-green: #57965c;
-  --accent-yellow: #e5c07b;
+  --accent-green: #4ade80;
+  --accent-yellow: #f0c674;
   --accent-red: #f75464;
 }
 
@@ -30,7 +32,7 @@ body,
   padding: 0;
   background: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 13px;
 }
 
@@ -39,10 +41,10 @@ body,
   font-variant-ligatures: none;
 }
 
-/* IDEA-style subtle dark scrollbars */
+/* Refined dark scrollbars */
 ::-webkit-scrollbar {
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
@@ -50,20 +52,49 @@ body,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #43454a;
-  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.13);
+  border-radius: 6px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #5a5d65;
+  background: rgba(255, 255, 255, 0.24);
   border: 2px solid transparent;
   background-clip: content-box;
 }
 
 ::-webkit-scrollbar-corner {
   background: transparent;
+}
+
+/* Tactile dark dropdown & popover shadow */
+.popover-surface {
+  background: #23262e;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.4);
+}
+
+.kbd-cap {
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #9aa0ae;
+}
+
+.status-glow-green {
+  box-shadow: 0 0 7px rgba(74, 222, 128, 0.65);
+}
+
+.status-glow-blue {
+  box-shadow: 0 0 7px rgba(86, 168, 245, 0.75);
+}
+
+.status-glow-red {
+  box-shadow: 0 0 7px rgba(247, 84, 100, 0.65);
 }
 
 @keyframes pulse-dot {

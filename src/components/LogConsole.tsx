@@ -332,16 +332,31 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     const svcConfig = serviceNameMap.get(entry.serviceId);
     const svcColor = serviceColorMap.get(entry.serviceId) || '#56a8f5';
 
-    let rowTint = 'border-l-2 border-l-transparent hover:bg-[#2a2c31]';
+    let rowTint = 'border-l-2 border-l-transparent hover:bg-white/[0.03]';
     if (isActiveMatch) {
-      rowTint = 'border-l-2 border-l-[#e5a00d] bg-[#3b341c]';
+      rowTint = 'border-l-2 border-l-[#e5a00d] bg-[#e5a00d]/[0.14]';
     } else if (entry.level === 'ERROR') {
-      rowTint = 'border-l-2 border-l-[#f75464] bg-[#f75464]/[0.07] hover:bg-[#f75464]/[0.13]';
+      rowTint = 'border-l-2 border-l-[#f75464] bg-[#f75464]/[0.07] hover:bg-[#f75464]/[0.12]';
     } else if (entry.level === 'WARN') {
-      rowTint = 'border-l-2 border-l-[#e5c07b] bg-[#e5c07b]/[0.05] hover:bg-[#e5c07b]/[0.10]';
+      rowTint = 'border-l-2 border-l-[#f0c674] bg-[#f0c674]/[0.05] hover:bg-[#f0c674]/[0.09]';
     } else if (entry.level === 'SYSTEM') {
       rowTint = 'border-l-2 border-l-[#3574f0] bg-[#3574f0]/[0.06]';
     }
+
+    const levelTag =
+      entry.level === 'ERROR' ? (
+        <span className="shrink-0 w-9 text-center rounded bg-[#f75464]/20 text-[#ff8b96] text-[9.5px] font-semibold leading-[1.5] my-[1px] select-none">
+          ERR
+        </span>
+      ) : entry.level === 'WARN' ? (
+        <span className="shrink-0 w-9 text-center rounded bg-[#f0c674]/18 text-[#f0c674] text-[9.5px] font-semibold leading-[1.5] my-[1px] select-none">
+          WRN
+        </span>
+      ) : entry.level === 'SYSTEM' ? (
+        <span className="shrink-0 w-9 text-center rounded bg-[#3574f0]/20 text-[#70b8ff] text-[9.5px] font-semibold leading-[1.5] my-[1px] select-none">
+          SYS
+        </span>
+      ) : null;
 
     return (
       <div
@@ -350,22 +365,23 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
         style={{
           ...fixedStyle,
           fontSize: `${fontSize}px`,
-          lineHeight: `${Math.round(fontSize * 1.62)}px`,
+          lineHeight: `${Math.round(fontSize * 1.64)}px`,
         }}
-        className={`group/row flex items-start gap-2 px-2.5 font-mono-log select-text ${rowTint} ${
+        className={`group/row flex items-start gap-2 px-3 font-mono-log select-text ${rowTint} ${
           softWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'
         }`}
       >
         {showLineNumbers && (
-          <span className="shrink-0 w-10 text-right text-[#5e626b] select-none text-[11px]">
+          <span className="shrink-0 w-10 text-right text-[#555b68] select-none text-[11px]">
             {rowIdx + 1}
           </span>
         )}
         {showTimestamp && (
-          <span className="shrink-0 text-[#6c7079] select-none text-[11px]">
+          <span className="shrink-0 text-[#5f6675] select-none text-[11px]">
             {formatLogTime(entry.ts)}
           </span>
         )}
+        {levelTag}
         {mode === 'group' && (
           <button
             type="button"
@@ -377,7 +393,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
             {svcConfig?.name || entry.serviceId}
           </button>
         )}
-        <span className="flex-1 min-w-0 text-[#dfe1e5]">
+        <span className="flex-1 min-w-0 text-[#e6e8ee]">
           <AnsiLine raw={entry.raw} highlightRe={searchRe} isActiveMatchRow={isActiveMatch} />
         </span>
         <button
@@ -390,7 +406,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
           title="复制本行"
           className="opacity-0 group-hover/row:opacity-100 shrink-0 p-0.5 text-[#8a8e98] hover:text-white transition-opacity cursor-pointer"
         >
-          {copiedRowId === entry.id ? <Check className="w-3.5 h-3.5 text-[#6aab73]" /> : <Copy className="w-3.5 h-3.5" />}
+          {copiedRowId === entry.id ? <Check className="w-3.5 h-3.5 text-[#4ade80]" /> : <Copy className="w-3.5 h-3.5" />}
         </button>
       </div>
     );
@@ -410,13 +426,13 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   const wrapSliceStart = wrapHiddenCount;
 
   return (
-    <div className="flex flex-col h-full min-h-0 bg-[#1b1c1f]">
+    <div className="flex flex-col h-full min-h-0 bg-[#141518]">
       {/* Primary Log Toolbar */}
-      <div className="shrink-0 flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 bg-[#2b2d30] border-b border-[#393b40]">
+      <div className="shrink-0 flex flex-wrap items-center gap-1.5 px-3 py-1.5 bg-[#1e2027] border-b border-white/[0.07]">
         {/* Search Box */}
         <div
-          className={`flex items-center gap-1 px-2 h-7 rounded bg-[#1e1f22] border ${
-            regexError ? 'border-[#f75464]' : 'border-[#43454a] focus-within:border-[#3574f0]'
+          className={`flex items-center gap-1 px-2.5 h-7 rounded-lg bg-[#141518] border transition-colors ${
+            regexError ? 'border-[#f75464]' : 'border-white/[0.08] focus-within:border-[#3574f0]'
           } min-w-[210px] max-w-[320px] flex-1`}
         >
           <Search className="w-3.5 h-3.5 text-[#7a7e85] shrink-0" />
