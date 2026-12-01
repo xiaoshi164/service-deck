@@ -1,0 +1,441 @@
+use crate::models::{
+    AppConfig, EnvPreset, LoadedEnvFileInfo, ResolvedEnvEntry, ResolvedEnvPreview,
+    ResolvedRuntimes, RuntimeInstall, RuntimeKind, ServiceConfig, ServiceType,
+};
+use crate::runtime_manager::match_best_runtime;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn parse_dot_env(content: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cleaned = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        let Some(eq_idx) = cleaned.find('=') else {
+            continue;
+        };
+        if eq_idx == 0 {
+            continue;
+        }
+        let key = cleaned[..eq_idx].trim().to_string();
+        let mut val = cleaned[eq_idx + 1..].trim().to_string();
+        if ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+            && val.len() >= 2
+        {
+            val = val[1..val.len() - 1]
+                .replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\t", "\t");
+        } else if let Some(comment_idx) = val.find(" #") {
+            val = val[..comment_idx].trim().to_string();
+        }
+        if !key.is_empty() {
+            out.push((key, val));
+        }
+    }
+    out
+}
+
+fn read_env_file_safe(cwd: &str, file_path: &str) -> (LoadedEnvFileInfo, Vec<(String, String)>) {
+    let p = Path::new(file_path);
+    let resolved = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(cwd).join(file_path)
+    };
+    if resolved.exists() && resolved.is_file() {
+        if let Ok(content) = fs::read_to_string(&resolved) {
+            let vars = parse_dot_env(&content);
+            return (
+                LoadedEnvFileInfo {
+                    path: file_path.to_string(),
+                    resolved_path: resolved.to_string_lossy().to_string(),
+                    exists: true,
+                    count: vars.len(),
+                },
+                vars,
+            );
+        }
+    }
+    (
+        LoadedEnvFileInfo {
+            path: file_path.to_string(),
+            resolved_path: resolved.to_string_lossy().to_string(),
+            exists: false,
+            count: 0,
+        },
+        Vec::new(),
+    )
+}
+
+fn detect_spring_tool(command: &str) -> &'static str {
+    let c = command.to_lowercase();
+    if c.contains("mvn") || c.contains("mvnw") {
+        "maven"
+    } else if c.contains("gradle") || c.contains("gradlew") {
+        "gradle"
+    } else if c.contains("-jar") {
+        "jar"
+    } else {
+        "custom"
+    }
+}
+
+pub struct ExecutionResolution {
+    pub preview: ResolvedEnvPreview,
+    pub spawn_env: HashMap<String, String>,
+    pub preset: Option<EnvPreset>,
+}
+
+pub fn resolve_service_execution(
+    service: &ServiceConfig,
+    config: &AppConfig,
+    preset_id_override: Option<&str>,
+    preset_name_override: Option<&str>,
+    all_runtimes: &[RuntimeInstall],
+) -> ExecutionResolution {
+    let preset: Option<EnvPreset> = if let Some(pid) = preset_id_override {
+        service.presets.iter().find(|p| p.id == pid).cloned()
+    } else if let Some(pname) = preset_name_override {
+        service
+            .presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(pname))
+            .cloned()
+    } else {
+        None
+    }
+    .or_else(|| {
+        service
+            .active_preset_id
+            .as_deref()
+            .and_then(|aid| service.presets.iter().find(|p| p.id == aid).cloned())
+    });
+
+    let group_map: HashMap<&str, &crate::models::EnvGroup> = config
+        .env_groups
+        .iter()
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+
+    let mut order: Vec<String> = Vec::new();
+    let mut merged: HashMap<String, ResolvedEnvEntry> = HashMap::new();
+    let mut loaded_files: Vec<LoadedEnvFileInfo> = Vec::new();
+
+    let mut set_var = |key: &str, value: String, source: String| {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !merged.contains_key(trimmed) {
+            order.push(trimmed.to_string());
+        }
+        merged.insert(
+            trimmed.to_string(),
+            ResolvedEnvEntry {
+                key: trimmed.to_string(),
+                value,
+                source,
+            },
+        );
+    };
+
+    // 1. Service base global env groups
+    for gid in &service.env_group_ids {
+        if let Some(group) = group_map.get(gid.as_str()) {
+            for v in &group.vars {
+                if v.enabled == Some(false) {
+                    continue;
+                }
+                set_var(&v.key, v.value.clone(), format!("全局组: {}", group.name));
+            }
+        }
+    }
+
+    // 2. Service base vars
+    for v in &service.vars {
+        if v.enabled == Some(false) {
+            continue;
+        }
+        set_var(&v.key, v.value.clone(), "服务基础配置".into());
+    }
+
+    // 3. Preset env groups
+    if let Some(ref p) = preset {
+        if let Some(ref gids) = p.env_group_ids {
+            for gid in gids {
+                if let Some(group) = group_map.get(gid.as_str()) {
+                    for v in &group.vars {
+                        if v.enabled == Some(false) {
+                            continue;
+                        }
+                        set_var(
+                            &v.key,
+                            v.value.clone(),
+                            format!("环境[{}] · 全局组: {}", p.name, group.name),
+                        );
+                    }
+                }
+            }
+        }
+        // 4. Preset .env files
+        if let Some(ref files) = p.env_files {
+            for ef in files {
+                let ef_t = ef.trim();
+                if ef_t.is_empty() {
+                    continue;
+                }
+                let (info, vars) = read_env_file_safe(&service.cwd, ef_t);
+                loaded_files.push(info);
+                for (k, val) in vars {
+                    set_var(&k, val, format!("文件: {}", ef_t));
+                }
+            }
+        }
+        // 5. Preset override vars
+        if let Some(ref pvars) = p.vars {
+            for v in pvars {
+                if v.enabled == Some(false) {
+                    continue;
+                }
+                set_var(&v.key, v.value.clone(), format!("环境覆盖: {}", p.name));
+            }
+        }
+    }
+
+    let effective_port = preset.as_ref().and_then(|p| p.port).or(service.port);
+    let spring_profile = preset
+        .as_ref()
+        .and_then(|p| p.spring_profile.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(port) = effective_port {
+        if service.r#type == ServiceType::Node && !merged.contains_key("PORT") {
+            set_var("PORT", port.to_string(), "端口配置".into());
+        }
+    }
+
+    if service.r#type == ServiceType::Spring {
+        set_var("SPRING_OUTPUT_ANSI_ENABLED", "ALWAYS".into(), "内置日志彩色支持".into());
+        if let Some(ref sp) = spring_profile {
+            set_var(
+                "SPRING_PROFILES_ACTIVE",
+                sp.clone(),
+                format!("Spring Profile ({})", sp),
+            );
+        }
+        if let Some(port) = effective_port {
+            set_var("SERVER_PORT", port.to_string(), "端口配置".into());
+        }
+    } else if !merged.contains_key("FORCE_COLOR") {
+        set_var("FORCE_COLOR", "1".into(), "内置日志彩色支持".into());
+    }
+
+    if let Some(ref p) = preset {
+        if !merged.contains_key("APP_ENV") {
+            set_var("APP_ENV", p.name.clone(), format!("预设环境: {}", p.name));
+        }
+    }
+
+    // Build command
+    let mut parts: Vec<String> = vec![service.command.trim().to_string()];
+    if let Some(ref a) = service.args {
+        if !a.trim().is_empty() {
+            parts.push(a.trim().to_string());
+        }
+    }
+
+    let combined_jvm = [
+        service.jvm_args.as_deref().map(str::trim).unwrap_or(""),
+        preset
+            .as_ref()
+            .and_then(|p| p.jvm_args.as_deref())
+            .map(str::trim)
+            .unwrap_or(""),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+
+    let extra_args = preset
+        .as_ref()
+        .and_then(|p| p.extra_args.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if service.r#type == ServiceType::Spring {
+        let tool = service
+            .spring_build_tool
+            .as_deref()
+            .unwrap_or_else(|| detect_spring_tool(&service.command));
+        match tool {
+            "jar" => {
+                let full_cmd = parts.join(" ");
+                let jvm_enc = format!("-Dfile.encoding=UTF-8 {}", combined_jvm).trim().to_string();
+                let rebuilt = if let Some(idx) = full_cmd.find(" -jar ") {
+                    format!("{} {}{}", &full_cmd[..idx], jvm_enc, &full_cmd[idx..])
+                } else {
+                    full_cmd
+                };
+                let mut sargs = vec![rebuilt.clone()];
+                if let Some(ref sp) = spring_profile {
+                    if !rebuilt.contains("spring.profiles.active") {
+                        sargs.push(format!("--spring.profiles.active={}", sp));
+                    }
+                }
+                if let Some(port) = effective_port {
+                    if !rebuilt.contains("server.port") {
+                        sargs.push(format!("--server.port={}", port));
+                    }
+                }
+                if let Some(ea) = extra_args {
+                    sargs.push(ea.to_string());
+                }
+                parts = vec![sargs.join(" ")];
+            }
+            "maven" => {
+                let jvm_enc = format!("-Dfile.encoding=UTF-8 {}", combined_jvm).trim().to_string();
+                let joined = parts.join(" ");
+                if !jvm_enc.is_empty() && !joined.contains("spring-boot.run.jvmArguments") {
+                    parts.push(format!("\"-Dspring-boot.run.jvmArguments={}\"", jvm_enc));
+                }
+                if let Some(ref sp) = spring_profile {
+                    if !joined.contains("spring-boot.run.profiles") {
+                        parts.push(format!("-Dspring-boot.run.profiles={}", sp));
+                    }
+                }
+                if let Some(ea) = extra_args {
+                    parts.push(ea.to_string());
+                }
+            }
+            "gradle" => {
+                if let Some(ref sp) = spring_profile {
+                    parts.push(format!("--args=\"--spring.profiles.active={}\"", sp));
+                }
+                if let Some(ea) = extra_args {
+                    parts.push(ea.to_string());
+                }
+            }
+            _ => {
+                if let Some(ea) = extra_args {
+                    parts.push(ea.to_string());
+                }
+            }
+        }
+    } else if let Some(ea) = extra_args {
+        parts.push(ea.to_string());
+    }
+
+    let final_command = parts.join(" ").trim().to_string();
+
+    // Runtime resolution & PATH/JAVA_HOME injection
+    let mut resolved_runtimes = ResolvedRuntimes::default();
+    let mut path_prefixes: Vec<String> = Vec::new();
+
+    if service.r#type == ServiceType::Spring || service.java_runtime_id.is_some() {
+        let req_major = service
+            .required_runtime
+            .as_ref()
+            .filter(|r| r.kind == RuntimeKind::Java)
+            .and_then(|r| r.major);
+        if let Some(java_rt) = match_best_runtime(
+            all_runtimes,
+            RuntimeKind::Java,
+            service.java_runtime_id.as_deref(),
+            req_major,
+        ) {
+            set_var(
+                "JAVA_HOME",
+                java_rt.home_dir.clone(),
+                format!("运行环境: {}", java_rt.name),
+            );
+            path_prefixes.push(PathBuf::from(&java_rt.home_dir).join("bin").to_string_lossy().to_string());
+            resolved_runtimes.java = Some(java_rt);
+        }
+
+        let needs_maven = service.spring_build_tool.as_deref() == Some("maven")
+            || service.command.to_lowercase().contains("mvn")
+            || service.maven_runtime_id.is_some();
+        if needs_maven {
+            if let Some(mvn_rt) = match_best_runtime(
+                all_runtimes,
+                RuntimeKind::Maven,
+                service.maven_runtime_id.as_deref(),
+                None,
+            ) {
+                set_var(
+                    "MAVEN_HOME",
+                    mvn_rt.home_dir.clone(),
+                    format!("运行环境: {}", mvn_rt.name),
+                );
+                path_prefixes.push(PathBuf::from(&mvn_rt.home_dir).join("bin").to_string_lossy().to_string());
+                resolved_runtimes.maven = Some(mvn_rt);
+            }
+        }
+    }
+
+    if service.r#type == ServiceType::Node || service.node_runtime_id.is_some() {
+        let req_major = service
+            .required_runtime
+            .as_ref()
+            .filter(|r| r.kind == RuntimeKind::Node)
+            .and_then(|r| r.major);
+        if let Some(node_rt) = match_best_runtime(
+            all_runtimes,
+            RuntimeKind::Node,
+            service.node_runtime_id.as_deref(),
+            req_major,
+        ) {
+            path_prefixes.push(node_rt.home_dir.clone());
+            resolved_runtimes.node = Some(node_rt);
+        }
+    }
+
+    let env_entries: Vec<ResolvedEnvEntry> = order
+        .into_iter()
+        .filter_map(|k| merged.remove(&k))
+        .collect();
+
+    let mut spawn_env: HashMap<String, String> = std::env::vars().collect();
+    for entry in &env_entries {
+        spawn_env.insert(entry.key.clone(), entry.value.clone());
+    }
+
+    if !path_prefixes.is_empty() {
+        let current_path = spawn_env
+            .get("PATH")
+            .or_else(|| spawn_env.get("Path"))
+            .cloned()
+            .unwrap_or_default();
+        let mut combined = path_prefixes;
+        if !current_path.is_empty() {
+            combined.push(current_path);
+        }
+        let new_path = combined.join(";");
+        spawn_env.insert("PATH".into(), new_path.clone());
+        spawn_env.insert("Path".into(), new_path);
+    }
+
+    ExecutionResolution {
+        preview: ResolvedEnvPreview {
+            command: final_command,
+            cwd: service.cwd.clone(),
+            port: effective_port,
+            spring_profile,
+            preset_name: preset.as_ref().map(|p| p.name.clone()),
+            resolved_runtimes: Some(resolved_runtimes),
+            env_entries,
+            loaded_files,
+        },
+        spawn_env,
+        preset,
+    }
+}

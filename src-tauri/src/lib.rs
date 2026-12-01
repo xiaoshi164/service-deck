@@ -1,0 +1,128 @@
+mod env_resolver;
+mod models;
+mod port_manager;
+mod process_manager;
+mod runtime_manager;
+mod scanner;
+mod server;
+mod storage;
+
+use server::{start_axum_server, AppState};
+use std::sync::Arc;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::webview::NewWindowResponse;
+use tauri::window::Color;
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = tauri::Builder::default()
+        .setup(|app| {
+            let (app_state, port) = tauri::async_runtime::block_on(async {
+                let state = AppState::new();
+                let port = start_axum_server(Arc::clone(&state), 19527)
+                    .await
+                    .expect("Failed to start ServiceDeck Rust backend server");
+                (state, port)
+            });
+
+            app.manage(app_state);
+
+            let url_str = format!("http://127.0.0.1:{}", port);
+            let url: tauri::Url = url_str.parse().expect("Invalid local server URL");
+
+            // Create native dark WebView2 window
+            let _win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                .title("ServiceDeck — IDEA 风格服务启动器")
+                .inner_size(1420.0, 880.0)
+                .min_inner_size(960.0, 620.0)
+                .background_color(Color(24, 26, 31, 255))
+                .on_navigation(move |nav_url| {
+                    let is_local_app = nav_url.host_str() == Some("127.0.0.1")
+                        && nav_url.port() == Some(port);
+                    if is_local_app {
+                        true
+                    } else {
+                        let _ = open::that(nav_url.as_str());
+                        false
+                    }
+                })
+                .on_new_window(|new_url, _features| {
+                    if new_url.scheme() == "http" || new_url.scheme() == "https" {
+                        let _ = open::that(new_url.as_str());
+                    }
+                    NewWindowResponse::Deny
+                })
+                .build()?;
+
+            // System Tray Icon (click to toggle window, menu to show/hide/quit)
+            let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let hide_item = MenuItem::with_id(app, "hide", "最小化到托盘", true, None::<&str>)?;
+            let quit_item =
+                MenuItem::with_id(app, "quit", "退出并停止所有服务", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &hide_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("ServiceDeck — IDEA 风格服务启动器")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "hide" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.hide();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(w) = app.get_webview_window("main") {
+                            if w.is_visible().unwrap_or(false) {
+                                let _ = w.hide();
+                            } else {
+                                let _ = w.show();
+                                let _ = w.unminimize();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app)?;
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building ServiceDeck Tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                let pm = Arc::clone(&state.pm);
+                tauri::async_runtime::block_on(async move {
+                    pm.stop_all().await;
+                });
+            }
+        }
+    });
+}

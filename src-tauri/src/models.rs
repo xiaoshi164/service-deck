@@ -1,0 +1,449 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceType {
+    Spring,
+    Node,
+    Custom,
+}
+
+impl Default for ServiceType {
+    fn default() -> Self {
+        Self::Custom
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeKind {
+    Java,
+    Node,
+    Maven,
+}
+
+impl RuntimeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Java => "java",
+            Self::Node => "node",
+            Self::Maven => "maven",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeSource {
+    System,
+    Detected,
+    Manual,
+    Managed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeInstall {
+    pub id: String,
+    pub kind: RuntimeKind,
+    pub name: String,
+    pub version: String,
+    pub major: u32,
+    pub home_dir: String,
+    pub executable_path: String,
+    pub source: RuntimeSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeRequirement {
+    pub kind: RuntimeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub major: Option<u32>,
+    pub raw_version: String,
+    pub source_file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_maven: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeCatalogItem {
+    pub id: String,
+    pub kind: RuntimeKind,
+    pub label: String,
+    pub version: String,
+    pub major: u32,
+    pub description: String,
+    pub urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeDownloadTask {
+    pub task_id: String,
+    pub catalog_id: String,
+    pub kind: RuntimeKind,
+    pub label: String,
+    pub target_dir: String,
+    pub status: String,
+    pub percent: u32,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<RuntimeInstall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_service_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvVarItem {
+    pub key: String,
+    pub value: String,
+    #[serde(default = "default_true_opt")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+fn default_true_opt() -> Option<bool> {
+    Some(true)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub vars: Vec<EnvVarItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spring_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_files: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_group_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jvm_args: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_args: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vars: Option<Vec<EnvVarItem>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub r#type: ServiceType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    pub cwd: String,
+    pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spring_build_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jvm_args: Option<String>,
+    #[serde(default)]
+    pub spring_config_files: Vec<String>,
+    #[serde(default)]
+    pub discovered_env_files: Vec<String>,
+    #[serde(default)]
+    pub env_group_ids: Vec<String>,
+    #[serde(default)]
+    pub vars: Vec<EnvVarItem>,
+    #[serde(default)]
+    pub presets: Vec<EnvPreset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_preset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_pattern: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_runtime: Option<RuntimeRequirement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub java_runtime_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_runtime_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maven_runtime_id: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceGroupItem {
+    pub service_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_for_ready: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_preset_name: Option<String>,
+    #[serde(default = "default_launch_mode")]
+    pub launch_mode: String,
+    #[serde(default)]
+    pub items: Vec<ServiceGroupItem>,
+}
+
+fn default_launch_mode() -> String {
+    "sequential".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub services: Vec<ServiceConfig>,
+    #[serde(default)]
+    pub env_groups: Vec<EnvGroup>,
+    #[serde(default)]
+    pub groups: Vec<ServiceGroup>,
+    #[serde(default = "default_preset_names")]
+    pub global_preset_names: Vec<String>,
+    #[serde(default)]
+    pub recent_scan_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_storage_dir: Option<String>,
+    #[serde(default)]
+    pub custom_runtimes: Vec<RuntimeInstall>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+fn default_preset_names() -> Vec<String> {
+    vec!["dev".into(), "test".into(), "prod".into()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceRuntimeStatus {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceRuntime {
+    pub service_id: String,
+    pub status: ServiceRuntimeStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_preset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_preset_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_port: Option<u16>,
+    #[serde(default)]
+    pub detected_urls: Vec<String>,
+    pub error_count: u64,
+    pub warn_count: u64,
+    pub log_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_command: Option<String>,
+}
+
+impl ServiceRuntime {
+    pub fn stopped(service_id: String) -> Self {
+        Self {
+            service_id,
+            status: ServiceRuntimeStatus::Stopped,
+            pid: None,
+            started_at: None,
+            stopped_at: None,
+            exit_code: None,
+            active_preset_id: None,
+            active_preset_name: None,
+            detected_port: None,
+            detected_urls: Vec::new(),
+            error_count: 0,
+            warn_count: 0,
+            log_count: 0,
+            memory_mb: None,
+            resolved_command: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogEntry {
+    pub id: u64,
+    pub service_id: String,
+    pub ts: u64,
+    pub stream: String,
+    pub level: String,
+    pub raw: String,
+    pub plain: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedEnvEntry {
+    pub key: String,
+    pub value: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadedEnvFileInfo {
+    pub path: String,
+    pub resolved_path: String,
+    pub exists: bool,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedRuntimes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub java: Option<RuntimeInstall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<RuntimeInstall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maven: Option<RuntimeInstall>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedEnvPreview {
+    pub command: String,
+    pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spring_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_runtimes: Option<ResolvedRuntimes>,
+    pub env_entries: Vec<ResolvedEnvEntry>,
+    pub loaded_files: Vec<LoadedEnvFileInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortInfo {
+    pub port: u16,
+    pub protocol: String,
+    pub local_address: String,
+    pub pid: u32,
+    pub process_name: String,
+    pub state: String,
+    pub matched_service_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedServiceCandidate {
+    pub temp_id: String,
+    pub name: String,
+    pub r#type: ServiceType,
+    pub cwd: String,
+    pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spring_build_tool: Option<String>,
+    pub spring_profiles: Vec<String>,
+    pub spring_config_files: Vec<String>,
+    pub env_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scripts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_runtime: Option<RuntimeRequirement>,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub already_exists: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsServerMessage {
+    Snapshot {
+        runtimes: HashMap<String, ServiceRuntime>,
+    },
+    Status {
+        runtime: ServiceRuntime,
+    },
+    Logs {
+        #[serde(rename = "serviceId")]
+        service_id: String,
+        entries: Vec<LogEntry>,
+    },
+    LogsCleared {
+        #[serde(rename = "serviceId")]
+        service_id: String,
+    },
+    ConfigUpdated {
+        config: AppConfig,
+    },
+    RuntimeDownload {
+        task: RuntimeDownloadTask,
+    },
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

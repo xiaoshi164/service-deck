@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-server/
 release/
+src-tauri/target/
 data/
 demo-services/
 *.log

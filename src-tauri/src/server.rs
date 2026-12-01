@@ -1,0 +1,1120 @@
+use crate::env_resolver::resolve_service_execution;
+use crate::models::{
+    now_ms, AppConfig, EnvGroup, RuntimeDownloadTask, RuntimeKind, ServiceConfig, ServiceGroup,
+    ServiceType, WsServerMessage,
+};
+use crate::port_manager::{kill_process_tree, list_listening_ports};
+use crate::process_manager::ProcessManager;
+use crate::runtime_manager::{
+    detect_project_runtime_requirement, discover_all_runtimes, download_and_install_runtime,
+    inspect_runtime_directory, runtime_catalog,
+};
+use crate::scanner::scan_workspace_directory;
+use crate::storage::{
+    default_runtime_storage_dir, ensure_demo_services_installed, load_config, save_config,
+};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use rust_embed::Embed;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{broadcast, RwLock};
+use tower_http::cors::CorsLayer;
+
+#[derive(Embed)]
+#[folder = "../dist"]
+struct FrontendAssets;
+
+pub struct AppState {
+    pub config: RwLock<AppConfig>,
+    pub pm: Arc<ProcessManager>,
+    pub ws_tx: broadcast::Sender<String>,
+    pub download_tasks: RwLock<HashMap<String, RuntimeDownloadTask>>,
+}
+
+impl AppState {
+    pub fn new() -> Arc<Self> {
+        let (ws_tx, _) = broadcast::channel::<String>(512);
+        let pm = ProcessManager::new(ws_tx.clone());
+        Arc::new(Self {
+            config: RwLock::new(load_config()),
+            pm,
+            ws_tx,
+            download_tasks: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub fn broadcast(&self, msg: &WsServerMessage) {
+        if let Ok(text) = serde_json::to_string(msg) {
+            let _ = self.ws_tx.send(text);
+        }
+    }
+
+    pub async fn persist_and_broadcast(&self) {
+        let cfg = self.config.read().await.clone();
+        save_config(&cfg);
+        self.broadcast(&WsServerMessage::ConfigUpdated { config: cfg });
+    }
+}
+
+fn err_json(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Result<u16, String> {
+    let app = Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/api/health", get(health))
+        .route("/api/bootstrap", get(bootstrap))
+        .route("/api/demo/install", post(install_demo))
+        // Services
+        .route("/api/services", post(create_service))
+        .route("/api/services/batch-import", post(batch_import_services))
+        .route("/api/services/batch-action", post(batch_action))
+        .route(
+            "/api/services/{id}",
+            put(update_service).delete(delete_service),
+        )
+        .route("/api/services/{id}/preview-env", post(preview_env))
+        .route("/api/services/{id}/detect-runtime", post(detect_service_runtime))
+        .route("/api/services/{id}/start", post(start_service))
+        .route("/api/services/{id}/stop", post(stop_service))
+        .route("/api/services/{id}/restart", post(restart_service))
+        .route("/api/services/{id}/stdin", post(send_stdin))
+        .route("/api/services/{id}/logs", get(get_logs))
+        .route("/api/services/{id}/logs/clear", post(clear_logs))
+        .route("/api/logs/multi", post(get_multi_logs))
+        // Env Groups
+        .route("/api/env-groups", post(create_env_group))
+        .route(
+            "/api/env-groups/{id}",
+            put(update_env_group).delete(delete_env_group),
+        )
+        // Service Groups
+        .route("/api/groups", post(create_group))
+        .route("/api/groups/{id}", put(update_group).delete(delete_group))
+        .route("/api/groups/{id}/start", post(start_group))
+        .route("/api/groups/{id}/stop", post(stop_group))
+        .route("/api/groups/{id}/restart", post(restart_group))
+        // Scanner & System
+        .route("/api/scan", post(scan_directory))
+        .route("/api/system/pick-folder", post(pick_folder))
+        // Runtimes
+        .route("/api/runtimes", get(list_runtimes))
+        .route("/api/runtimes/rescan", post(rescan_runtimes))
+        .route("/api/runtimes/storage-dir", put(set_storage_dir))
+        .route("/api/runtimes/add-dir", post(add_runtime_dir))
+        .route("/api/runtimes/download", post(download_runtime))
+        .route("/api/runtimes/{id}", delete(delete_runtime))
+        // Ports
+        .route("/api/ports", get(list_ports))
+        .route("/api/ports/kill", post(kill_port))
+        // Static frontend fallback
+        .fallback(serve_static)
+        .layer(CorsLayer::permissive())
+        .with_state(state);
+
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", preferred_port)).await {
+        Ok(l) => l,
+        Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    Ok(actual_port)
+}
+
+async fn serve_static(uri: Uri) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    let path = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
+
+    let asset = FrontendAssets::get(path).or_else(|| FrontendAssets::get("index.html"));
+    match asset {
+        Some(content) => {
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            ([(header::CONTENT_TYPE, mime.as_ref())], content.data).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+    }
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
+    let (mut sender, mut receiver) = socket.split();
+    let services = state.config.read().await.services.clone();
+    let runtimes = state.pm.get_all_runtimes(&services).await;
+    if let Ok(snap) = serde_json::to_string(&WsServerMessage::Snapshot { runtimes }) {
+        let _ = sender.send(Message::Text(snap.into())).await;
+    }
+
+    let mut rx = state.ws_tx.subscribe();
+    let send_task = tokio::spawn(async move {
+        while let Ok(msg) = rx.recv().await {
+            if sender.send(Message::Text(msg.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(_)) = receiver.next().await {}
+    send_task.abort();
+}
+
+async fn health() -> impl IntoResponse {
+    Json(json!({ "ok": true, "engine": "rust-tauri", "version": "2.0.0" }))
+}
+
+async fn bootstrap(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().await.clone();
+    let runtimes = state.pm.get_all_runtimes(&cfg.services).await;
+    Json(json!({ "config": cfg, "runtimes": runtimes }))
+}
+
+async fn install_demo(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    {
+        let mut cfg = state.config.write().await;
+        ensure_demo_services_installed(&mut cfg);
+    }
+    state.persist_and_broadcast().await;
+    let cfg = state.config.read().await.clone();
+    let runtimes = state.pm.get_all_runtimes(&cfg.services).await;
+    Json(json!({ "config": cfg, "runtimes": runtimes }))
+}
+
+fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String> {
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("服务名称不能为空")?
+        .to_string();
+    let cwd = v
+        .get("cwd")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("工作目录不能为空")?
+        .to_string();
+    let command = v
+        .get("command")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("启动命令不能为空")?
+        .to_string();
+
+    let svc_type: ServiceType = v
+        .get("type")
+        .cloned()
+        .and_then(|x| serde_json::from_value(x).ok())
+        .unwrap_or(ServiceType::Custom);
+
+    let presets = v
+        .get("presets")
+        .cloned()
+        .and_then(|x| serde_json::from_value::<Vec<crate::models::EnvPreset>>(x).ok())
+        .unwrap_or_default();
+
+    let active_preset_id = v
+        .get("activePresetId")
+        .and_then(|x| x.as_str())
+        .map(str::to_string)
+        .or_else(|| presets.first().map(|p| p.id.clone()));
+
+    let required_runtime = v
+        .get("requiredRuntime")
+        .cloned()
+        .and_then(|x| serde_json::from_value(x).ok())
+        .or_else(|| detect_project_runtime_requirement(&cwd, Some(&svc_type)));
+
+    Ok(ServiceConfig {
+        id: v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("svc-{}-{}", now, rand_suffix())),
+        name,
+        r#type: svc_type,
+        category: v.get("category").and_then(|x| x.as_str()).map(str::to_string),
+        cwd,
+        command,
+        args: v.get("args").and_then(|x| x.as_str()).map(str::to_string),
+        port: v.get("port").and_then(|x| x.as_u64()).map(|n| n as u16),
+        spring_build_tool: v
+            .get("springBuildTool")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        jvm_args: v.get("jvmArgs").and_then(|x| x.as_str()).map(str::to_string),
+        spring_config_files: v
+            .get("springConfigFiles")
+            .cloned()
+            .and_then(|x| serde_json::from_value(x).ok())
+            .unwrap_or_default(),
+        discovered_env_files: v
+            .get("discoveredEnvFiles")
+            .cloned()
+            .and_then(|x| serde_json::from_value(x).ok())
+            .unwrap_or_default(),
+        env_group_ids: v
+            .get("envGroupIds")
+            .cloned()
+            .and_then(|x| serde_json::from_value(x).ok())
+            .unwrap_or_default(),
+        vars: v
+            .get("vars")
+            .cloned()
+            .and_then(|x| serde_json::from_value(x).ok())
+            .unwrap_or_default(),
+        presets,
+        active_preset_id,
+        ready_pattern: v
+            .get("readyPattern")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        required_runtime,
+        java_runtime_id: v
+            .get("javaRuntimeId")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        node_runtime_id: v
+            .get("nodeRuntimeId")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        maven_runtime_id: v
+            .get("mavenRuntimeId")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+fn rand_suffix() -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(12345);
+    format!("{:x}", n)
+}
+
+async fn create_service(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let now = now_ms();
+    match build_service_from_value(body, now) {
+        Ok(svc) => {
+            state.config.write().await.services.push(svc.clone());
+            state.persist_and_broadcast().await;
+            Json(svc).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn batch_import_services(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let items = body
+        .get("services")
+        .and_then(|s| s.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let now = now_ms();
+    let mut created = Vec::new();
+    {
+        let mut cfg = state.config.write().await;
+        for (i, v) in items.into_iter().enumerate() {
+            if let Ok(mut svc) = build_service_from_value(v, now + i as u64) {
+                svc.id = format!("svc-{}-{}", now + i as u64, i);
+                cfg.services.push(svc.clone());
+                created.push(svc);
+            }
+        }
+    }
+    state.persist_and_broadcast().await;
+    let cfg = state.config.read().await.clone();
+    Json(json!({ "created": created, "config": cfg })).into_response()
+}
+
+async fn update_service(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(patch): Json<Value>,
+) -> Response {
+    let updated_opt = {
+        let mut cfg = state.config.write().await;
+        if let Some(svc) = cfg.services.iter_mut().find(|s| s.id == id) {
+            if let Ok(mut base_val) = serde_json::to_value(&*svc) {
+                if let (Some(base_obj), Some(patch_obj)) =
+                    (base_val.as_object_mut(), patch.as_object())
+                {
+                    for (k, v) in patch_obj {
+                        if k != "id" {
+                            base_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                    base_obj.insert("updatedAt".into(), json!(now_ms()));
+                }
+                if let Ok(merged) = serde_json::from_value::<ServiceConfig>(base_val) {
+                    *svc = merged.clone();
+                    Some(merged)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    match updated_opt {
+        Some(updated) => {
+            state.persist_and_broadcast().await;
+            Json(updated).into_response()
+        }
+        None => err_json(StatusCode::NOT_FOUND, "未找到对应服务或配置格式无效"),
+    }
+}
+
+async fn delete_service(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let _ = state.pm.stop_service(&id).await;
+    {
+        let mut cfg = state.config.write().await;
+        cfg.services.retain(|s| s.id != id);
+        for g in &mut cfg.groups {
+            g.items.retain(|it| it.service_id != id);
+        }
+    }
+    state.persist_and_broadcast().await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PresetReq {
+    preset_id: Option<String>,
+    preset_name: Option<String>,
+    clear_previous_logs: Option<bool>,
+}
+
+async fn preview_env(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<PresetReq>>,
+) -> Response {
+    let cfg = state.config.read().await.clone();
+    let Some(svc) = cfg.services.iter().find(|s| s.id == id) else {
+        return err_json(StatusCode::NOT_FOUND, "未找到服务");
+    };
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let all_runtimes = discover_all_runtimes(&cfg).await;
+    let res = resolve_service_execution(
+        svc,
+        &cfg,
+        req.preset_id.as_deref(),
+        req.preset_name.as_deref(),
+        &all_runtimes,
+    );
+    Json(res.preview).into_response()
+}
+
+async fn detect_service_runtime(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let updated = {
+        let mut cfg = state.config.write().await;
+        if let Some(svc) = cfg.services.iter_mut().find(|s| s.id == id) {
+            let req = detect_project_runtime_requirement(&svc.cwd, Some(&svc.r#type));
+            svc.required_runtime = req.clone();
+            svc.updated_at = now_ms();
+            Some((svc.clone(), req))
+        } else {
+            None
+        }
+    };
+    match updated {
+        Some((svc, req)) => {
+            state.persist_and_broadcast().await;
+            Json(json!({ "service": svc, "requiredRuntime": req })).into_response()
+        }
+        None => err_json(StatusCode::NOT_FOUND, "未找到服务"),
+    }
+}
+
+async fn start_service(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<PresetReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let svc_opt = {
+        let mut cfg = state.config.write().await;
+        if let Some(svc) = cfg.services.iter_mut().find(|s| s.id == id) {
+            if let Some(ref pid) = req.preset_id {
+                if svc.presets.iter().any(|p| &p.id == pid) {
+                    svc.active_preset_id = Some(pid.clone());
+                }
+            }
+            Some(svc.clone())
+        } else {
+            None
+        }
+    };
+    let Some(svc) = svc_opt else {
+        return err_json(StatusCode::NOT_FOUND, "未找到服务");
+    };
+    if req.preset_id.is_some() {
+        state.persist_and_broadcast().await;
+    }
+    let cfg = state.config.read().await.clone();
+    match state
+        .pm
+        .start_service(
+            svc,
+            cfg,
+            req.preset_id,
+            req.preset_name,
+            req.clear_previous_logs.unwrap_or(false),
+        )
+        .await
+    {
+        Ok(rt) => Json(rt).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn stop_service(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let rt = state.pm.stop_service(&id).await;
+    Json(rt).into_response()
+}
+
+async fn restart_service(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<PresetReq>>,
+) -> Response {
+    let _ = state.pm.stop_service(&id).await;
+    start_service(State(state), AxumPath(id), body).await
+}
+
+#[derive(Deserialize)]
+struct StdinReq {
+    input: String,
+}
+
+async fn send_stdin(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<StdinReq>,
+) -> Response {
+    if state.pm.send_input(&id, body.input).await {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        err_json(StatusCode::BAD_REQUEST, "服务未运行或不支持标准输入")
+    }
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    limit: Option<usize>,
+}
+
+async fn get_logs(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<LogsQuery>,
+) -> impl IntoResponse {
+    let entries = state.pm.get_logs(&id, q.limit).await;
+    Json(json!({ "entries": entries }))
+}
+
+async fn clear_logs(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    state.pm.clear_logs(&id).await;
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MultiLogsReq {
+    service_ids: Vec<String>,
+}
+
+async fn get_multi_logs(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<MultiLogsReq>,
+) -> impl IntoResponse {
+    let mut merged = Vec::new();
+    for sid in body.service_ids {
+        merged.extend(state.pm.get_logs(&sid, None).await);
+    }
+    merged.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.id.cmp(&b.id)));
+    if merged.len() > 10_000 {
+        let start = merged.len() - 10_000;
+        merged = merged.split_off(start);
+    }
+    Json(json!({ "entries": merged }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchActionReq {
+    action: String,
+    service_ids: Vec<String>,
+    preset_name: Option<String>,
+}
+
+async fn batch_action(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<BatchActionReq>,
+) -> Response {
+    let cfg = state.config.read().await.clone();
+    let map: HashMap<String, ServiceConfig> = cfg
+        .services
+        .iter()
+        .map(|s| (s.id.clone(), s.clone()))
+        .collect();
+    for id in body.service_ids {
+        match body.action.as_str() {
+            "stop" => {
+                let _ = state.pm.stop_service(&id).await;
+            }
+            "start" => {
+                if let Some(svc) = map.get(&id).cloned() {
+                    let _ = state
+                        .pm
+                        .start_service(svc, cfg.clone(), None, body.preset_name.clone(), false)
+                        .await;
+                }
+            }
+            "restart" => {
+                if let Some(svc) = map.get(&id).cloned() {
+                    let _ = state.pm.stop_service(&id).await;
+                    let _ = state
+                        .pm
+                        .start_service(svc, cfg.clone(), None, body.preset_name.clone(), false)
+                        .await;
+                }
+            }
+            _ => {}
+        }
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn create_env_group(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let name = body
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(name) = name else {
+        return err_json(StatusCode::BAD_REQUEST, "环境变量组名称不能为空");
+    };
+    let group = EnvGroup {
+        id: body
+            .get("id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("env-grp-{}-{}", now_ms(), rand_suffix())),
+        name: name.to_string(),
+        description: body.get("description").and_then(|x| x.as_str()).map(str::to_string),
+        color: body
+            .get("color")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .or_else(|| Some("#3574F0".into())),
+        vars: body
+            .get("vars")
+            .cloned()
+            .and_then(|x| serde_json::from_value(x).ok())
+            .unwrap_or_default(),
+    };
+    state.config.write().await.env_groups.push(group.clone());
+    state.persist_and_broadcast().await;
+    Json(group).into_response()
+}
+
+async fn update_env_group(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(patch): Json<Value>,
+) -> Response {
+    let updated = {
+        let mut cfg = state.config.write().await;
+        if let Some(g) = cfg.env_groups.iter_mut().find(|g| g.id == id) {
+            if let Ok(mut base) = serde_json::to_value(&*g) {
+                if let (Some(bo), Some(po)) = (base.as_object_mut(), patch.as_object()) {
+                    for (k, v) in po {
+                        if k != "id" {
+                            bo.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                if let Ok(merged) = serde_json::from_value::<EnvGroup>(base) {
+                    *g = merged.clone();
+                    Some(merged)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    match updated {
+        Some(g) => {
+            state.persist_and_broadcast().await;
+            Json(g).into_response()
+        }
+        None => err_json(StatusCode::NOT_FOUND, "未找到环境变量组"),
+    }
+}
+
+async fn delete_env_group(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    {
+        let mut cfg = state.config.write().await;
+        cfg.env_groups.retain(|g| g.id != id);
+        for s in &mut cfg.services {
+            s.env_group_ids.retain(|gid| gid != &id);
+            for p in &mut s.presets {
+                if let Some(ref mut gids) = p.env_group_ids {
+                    gids.retain(|gid| gid != &id);
+                }
+            }
+        }
+    }
+    state.persist_and_broadcast().await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn create_group(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let Some(name) = body
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return err_json(StatusCode::BAD_REQUEST, "编排组名称不能为空");
+    };
+    let grp = ServiceGroup {
+        id: body
+            .get("id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("grp-{}-{}", now_ms(), rand_suffix())),
+        name: name.to_string(),
+        description: body.get("description").and_then(|x| x.as_str()).map(str::to_string),
+        color: body
+            .get("color")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .or_else(|| Some("#3574F0".into())),
+        default_preset_name: body
+            .get("defaultPresetName")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        launch_mode: body
+            .get("launchMode")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| "sequential".into()),
+        items: body
+            .get("items")
+            .cloned()
+            .and_then(|x| serde_json::from_value(x).ok())
+            .unwrap_or_default(),
+    };
+    state.config.write().await.groups.push(grp.clone());
+    state.persist_and_broadcast().await;
+    Json(grp).into_response()
+}
+
+async fn update_group(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(patch): Json<Value>,
+) -> Response {
+    let updated = {
+        let mut cfg = state.config.write().await;
+        if let Some(g) = cfg.groups.iter_mut().find(|g| g.id == id) {
+            if let Ok(mut base) = serde_json::to_value(&*g) {
+                if let (Some(bo), Some(po)) = (base.as_object_mut(), patch.as_object()) {
+                    for (k, v) in po {
+                        if k != "id" {
+                            bo.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                if let Ok(merged) = serde_json::from_value::<ServiceGroup>(base) {
+                    *g = merged.clone();
+                    Some(merged)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    match updated {
+        Some(g) => {
+            state.persist_and_broadcast().await;
+            Json(g).into_response()
+        }
+        None => err_json(StatusCode::NOT_FOUND, "未找到编排组"),
+    }
+}
+
+async fn delete_group(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    state.config.write().await.groups.retain(|g| g.id != id);
+    state.persist_and_broadcast().await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn start_group(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<PresetReq>>,
+) -> Response {
+    let cfg = state.config.read().await.clone();
+    let Some(group) = cfg.groups.iter().find(|g| g.id == id).cloned() else {
+        return err_json(StatusCode::NOT_FOUND, "未找到编排组");
+    };
+    let pname = body.and_then(|b| b.0.preset_name);
+    let pm = Arc::clone(&state.pm);
+    tokio::spawn(async move {
+        pm.start_group(group, cfg, pname).await;
+    });
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn stop_group(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let cfg = state.config.read().await.clone();
+    let Some(group) = cfg.groups.iter().find(|g| g.id == id).cloned() else {
+        return err_json(StatusCode::NOT_FOUND, "未找到编排组");
+    };
+    state.pm.stop_group(&group).await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn restart_group(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<PresetReq>>,
+) -> Response {
+    let cfg = state.config.read().await.clone();
+    let Some(group) = cfg.groups.iter().find(|g| g.id == id).cloned() else {
+        return err_json(StatusCode::NOT_FOUND, "未找到编排组");
+    };
+    state.pm.stop_group(&group).await;
+    let pname = body.and_then(|b| b.0.preset_name);
+    let pm = Arc::clone(&state.pm);
+    tokio::spawn(async move {
+        pm.start_group(group, cfg, pname).await;
+    });
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PathReq {
+    path: String,
+}
+
+async fn scan_directory(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PathReq>,
+) -> Response {
+    let dir = body.path.trim().to_string();
+    if dir.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "请输入要扫描的目录路径");
+    }
+    let existing = state.config.read().await.services.clone();
+    match scan_workspace_directory(&dir, &existing) {
+        Ok(candidates) => {
+            {
+                let mut cfg = state.config.write().await;
+                if !cfg.recent_scan_paths.contains(&dir) {
+                    cfg.recent_scan_paths.insert(0, dir);
+                    cfg.recent_scan_paths.truncate(8);
+                }
+            }
+            state.persist_and_broadcast().await;
+            Json(json!({ "candidates": candidates })).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn pick_folder() -> impl IntoResponse {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("选择目录")
+        .pick_folder()
+        .await
+        .map(|h| h.path().to_string_lossy().to_string());
+    Json(json!({ "path": picked }))
+}
+
+async fn list_runtimes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().await.clone();
+    let installed = discover_all_runtimes(&cfg).await;
+    let storage_dir = cfg
+        .runtime_storage_dir
+        .unwrap_or_else(|| default_runtime_storage_dir().to_string_lossy().to_string());
+    let active_tasks: Vec<RuntimeDownloadTask> =
+        state.download_tasks.read().await.values().cloned().collect();
+    Json(json!({
+        "installed": installed,
+        "catalog": runtime_catalog(),
+        "storageDir": storage_dir,
+        "activeTasks": active_tasks,
+    }))
+}
+
+async fn rescan_runtimes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().await.clone();
+    let installed = discover_all_runtimes(&cfg).await;
+    let storage_dir = cfg
+        .runtime_storage_dir
+        .unwrap_or_else(|| default_runtime_storage_dir().to_string_lossy().to_string());
+    Json(json!({ "installed": installed, "storageDir": storage_dir }))
+}
+
+async fn set_storage_dir(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PathReq>,
+) -> Response {
+    let dir = body.path.trim();
+    if dir.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "请指定有效的环境存放目录");
+    }
+    let resolved = PathBuf::from(dir);
+    if let Err(e) = fs::create_dir_all(&resolved) {
+        return err_json(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let resolved_str = resolved.to_string_lossy().to_string();
+    state.config.write().await.runtime_storage_dir = Some(resolved_str.clone());
+    state.persist_and_broadcast().await;
+    let cfg = state.config.read().await.clone();
+    let installed = discover_all_runtimes(&cfg).await;
+    Json(json!({ "storageDir": resolved_str, "installed": installed })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddRuntimeDirReq {
+    path: String,
+    kind: Option<RuntimeKind>,
+    bind_service_id: Option<String>,
+}
+
+async fn add_runtime_dir(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<AddRuntimeDirReq>,
+) -> Response {
+    let Some(found) = inspect_runtime_directory(
+        body.path.trim(),
+        body.kind,
+        crate::models::RuntimeSource::Manual,
+    )
+    .await
+    else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "该目录下未检测到有效的 java.exe (bin/java.exe)、node.exe 或 mvn.cmd (bin/mvn.cmd)",
+        );
+    };
+
+    {
+        let mut cfg = state.config.write().await;
+        cfg.custom_runtimes.retain(|r| {
+            !(r.kind == found.kind && r.home_dir.eq_ignore_ascii_case(&found.home_dir))
+        });
+        cfg.custom_runtimes.push(found.clone());
+        if let Some(ref sid) = body.bind_service_id {
+            if let Some(svc) = cfg.services.iter_mut().find(|s| &s.id == sid) {
+                match found.kind {
+                    RuntimeKind::Java => svc.java_runtime_id = Some(found.id.clone()),
+                    RuntimeKind::Node => svc.node_runtime_id = Some(found.id.clone()),
+                    RuntimeKind::Maven => svc.maven_runtime_id = Some(found.id.clone()),
+                }
+                svc.updated_at = now_ms();
+            }
+        }
+    }
+    state.persist_and_broadcast().await;
+    let cfg = state.config.read().await.clone();
+    let installed = discover_all_runtimes(&cfg).await;
+    Json(json!({ "added": found, "installed": installed })).into_response()
+}
+
+async fn delete_runtime(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    {
+        let mut cfg = state.config.write().await;
+        cfg.custom_runtimes.retain(|r| r.id != id);
+        for s in &mut cfg.services {
+            if s.java_runtime_id.as_deref() == Some(id.as_str()) {
+                s.java_runtime_id = None;
+            }
+            if s.node_runtime_id.as_deref() == Some(id.as_str()) {
+                s.node_runtime_id = None;
+            }
+            if s.maven_runtime_id.as_deref() == Some(id.as_str()) {
+                s.maven_runtime_id = None;
+            }
+        }
+    }
+    state.persist_and_broadcast().await;
+    let cfg = state.config.read().await.clone();
+    let installed = discover_all_runtimes(&cfg).await;
+    Json(json!({ "installed": installed }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadRuntimeReq {
+    catalog_id: String,
+    target_dir: Option<String>,
+    bind_service_id: Option<String>,
+}
+
+async fn download_runtime(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<DownloadRuntimeReq>,
+) -> Response {
+    if body.catalog_id.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "请指定要下载的运行环境版本");
+    }
+    let target_dir = body
+        .target_dir
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            state
+                .config
+                .try_read()
+                .ok()
+                .and_then(|c| c.runtime_storage_dir.clone())
+        })
+        .unwrap_or_else(|| default_runtime_storage_dir().to_string_lossy().to_string());
+
+    {
+        let mut cfg = state.config.write().await;
+        if cfg.runtime_storage_dir.as_deref() != Some(target_dir.as_str()) {
+            cfg.runtime_storage_dir = Some(target_dir.clone());
+        }
+    }
+    state.persist_and_broadcast().await;
+
+    let state_bg = Arc::clone(&state);
+    let tdir_clone = target_dir.clone();
+    let bind_sid = body.bind_service_id.clone();
+
+    tokio::spawn(async move {
+        let state_prog = Arc::clone(&state_bg);
+        let res = download_and_install_runtime(
+            body.catalog_id,
+            tdir_clone,
+            bind_sid.clone(),
+            move |task| {
+                let s = Arc::clone(&state_prog);
+                let t = task.clone();
+                tokio::spawn(async move {
+                    s.download_tasks.write().await.insert(t.task_id.clone(), t.clone());
+                    s.broadcast(&WsServerMessage::RuntimeDownload { task: t });
+                });
+            },
+        )
+        .await;
+
+        if let Ok(rt) = res {
+            {
+                let mut cfg = state_bg.config.write().await;
+                cfg.custom_runtimes.retain(|r| {
+                    !(r.kind == rt.kind && r.home_dir.eq_ignore_ascii_case(&rt.home_dir))
+                });
+                cfg.custom_runtimes.push(rt.clone());
+                if let Some(ref sid) = bind_sid {
+                    if let Some(svc) = cfg.services.iter_mut().find(|s| &s.id == sid) {
+                        match rt.kind {
+                            RuntimeKind::Java => svc.java_runtime_id = Some(rt.id.clone()),
+                            RuntimeKind::Node => svc.node_runtime_id = Some(rt.id.clone()),
+                            RuntimeKind::Maven => svc.maven_runtime_id = Some(rt.id.clone()),
+                        }
+                        svc.updated_at = now_ms();
+                    }
+                }
+            }
+            state_bg.persist_and_broadcast().await;
+        }
+    });
+
+    Json(json!({ "ok": true, "targetDir": target_dir })).into_response()
+}
+
+async fn list_ports(State(state): State<Arc<AppState>>) -> Response {
+    let services = state.config.read().await.services.clone();
+    match list_listening_ports(&services).await {
+        Ok(ports) => Json(json!({ "ports": ports })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct KillPortReq {
+    pid: u32,
+}
+
+async fn kill_port(Json(body): Json<KillPortReq>) -> Response {
+    match kill_process_tree(body.pid).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}

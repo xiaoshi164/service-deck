@@ -1,6 +1,6 @@
 {
   "name": "service-launcher",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "private": true,
   "author": "ServiceDeck",
   "main": "electron/main.cjs",
@@ -10,6 +10,7 @@
     "dev": "concurrently -n API,WEB -c blue,green \"npm run dev:server\" \"npm run dev:client\"",
     "dev:server": "tsx watch server/index.ts",
     "dev:client": "vite",
+    "build:web": "vite build",
     "build": "vite build && tsc -p tsconfig.server.json",
     "start": "node dist-server/server/index.js",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
