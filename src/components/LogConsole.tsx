@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ChevronDown,
@@ -87,13 +87,66 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   const [copiedRowId, setCopiedRowId] = useState<number | null>(null);
   const [stdinValue, setStdinValue] = useState('');
 
-  // Virtual scroll state (used when softWrap === false)
+  // Virtual scroll & bulletproof auto-scroll state
   const containerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(500);
   const [unseenCount, setUnseenCount] = useState(0);
-  const prevEntriesLenRef = useRef(entries.length);
+  const prevLastEntryIdRef = useRef(entries.length > 0 ? entries[entries.length - 1].id : 0);
+  const autoScrollRef = useRef(true);
+  const isProgrammaticScrollRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
+  const userDraggingRef = useRef(false);
+  const scrollRafRef = useRef<number | null>(null);
+
+  const setAutoScrollState = useCallback((next: boolean) => {
+    autoScrollRef.current = next;
+    setAutoScroll(next);
+    if (next) {
+      setUnseenCount(0);
+    }
+  }, []);
+
+  const snapToBottom = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    isProgrammaticScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+    setScrollTop(el.scrollTop);
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
+    }
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const cur = containerRef.current;
+      if (cur && autoScrollRef.current) {
+        cur.scrollTop = cur.scrollHeight;
+        lastScrollTopRef.current = cur.scrollTop;
+        setScrollTop(cur.scrollTop);
+      }
+      requestAnimationFrame(() => {
+        isProgrammaticScrollRef.current = false;
+      });
+    });
+  }, []);
+
+  // Release scrollbar dragging state on pointerup anywhere in window
+  useEffect(() => {
+    const onPointerUp = () => {
+      userDraggingRef.current = false;
+    };
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
 
   // Assign deterministic colors for services in group mode
   const serviceColorMap = useMemo(() => {
@@ -104,11 +157,14 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     return map;
   }, [activeServiceIds]);
 
-  // Reset hidden services when switching group
+  // Reset view state when switching service or group
   useEffect(() => {
     setHiddenServiceIds(new Set());
     setWrapVisibleLimit(1500);
-  }, [exportFileName]);
+    setAutoScrollState(true);
+    prevLastEntryIdRef.current = entries.length > 0 ? entries[entries.length - 1].id : 0;
+    snapToBottom();
+  }, [exportFileName, setAutoScrollState, snapToBottom]);
 
   // Ctrl+F focuses search bar
   useEffect(() => {
@@ -123,17 +179,20 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Measure viewport height
+  // Measure viewport height & keep pinned to bottom on resize when autoScroll is active
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const ro = new ResizeObserver(() => {
       setViewportHeight(el.clientHeight || 500);
+      if (autoScrollRef.current) {
+        snapToBottom();
+      }
     });
     ro.observe(el);
     setViewportHeight(el.clientHeight || 500);
     return () => ro.disconnect();
-  }, []);
+  }, [snapToBottom]);
 
   // Build search RegExp safely
   const { searchRe, regexError } = useMemo(() => {
@@ -201,49 +260,98 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   const activeMatchRowIndex =
     matchedRowIndices.length > 0 ? matchedRowIndices[activeMatchCursor] : -1;
 
-  // Track unseen logs when autoScroll is paused
+  const lastFilteredEntryId =
+    filteredEntries.length > 0 ? filteredEntries[filteredEntries.length - 1].id : 0;
+  const lastEntryId = entries.length > 0 ? entries[entries.length - 1].id : 0;
+
+  // Track unseen logs when autoScroll is paused (works even after buffer hits MAX_LOG_LINES)
   useEffect(() => {
-    const delta = entries.length - prevEntriesLenRef.current;
-    prevEntriesLenRef.current = entries.length;
-    if (delta > 0 && !autoScroll) {
-      setUnseenCount((c) => c + delta);
-    } else if (autoScroll) {
+    const prevId = prevLastEntryIdRef.current;
+    prevLastEntryIdRef.current = lastEntryId;
+    if (lastEntryId === 0) {
+      setUnseenCount(0);
+      return;
+    }
+    if (lastEntryId > prevId && !autoScrollRef.current) {
+      let added = 0;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].id <= prevId) break;
+        added++;
+      }
+      if (added > 0) {
+        setUnseenCount((c) => c + added);
+      }
+    } else if (autoScrollRef.current) {
       setUnseenCount(0);
     }
-  }, [entries.length, autoScroll]);
+  }, [entries, lastEntryId, autoScroll]);
 
   const scrollToBottom = useCallback(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-    setAutoScroll(true);
-    setUnseenCount(0);
-  }, []);
+    setAutoScrollState(true);
+    snapToBottom();
+  }, [setAutoScrollState, snapToBottom]);
 
-  // Auto-scroll effect when new logs arrive
-  useEffect(() => {
-    if (!autoScroll) return;
+  // Auto-scroll immediately before paint whenever new logs arrive (even at MAX_LOG_LINES)
+  useLayoutEffect(() => {
+    if (!autoScrollRef.current) return;
+    snapToBottom();
+  }, [filteredEntries.length, lastFilteredEntryId, autoScroll, softWrap, fontSize, snapToBottom]);
+
+  const handleWheel = useCallback(
+    (e: React.WheelEvent<HTMLDivElement>) => {
+      if (e.deltaY < 0 && autoScrollRef.current) {
+        isProgrammaticScrollRef.current = false;
+        if (scrollRafRef.current !== null) {
+          cancelAnimationFrame(scrollRafRef.current);
+          scrollRafRef.current = null;
+        }
+        setAutoScrollState(false);
+      }
+    },
+    [setAutoScrollState]
+  );
+
+  const handlePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     const el = containerRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [filteredEntries.length, autoScroll, softWrap]);
+    const rect = el.getBoundingClientRect();
+    // User clicked/grabbed the vertical scrollbar on the right edge
+    if (e.clientX >= rect.right - 20) {
+      userDraggingRef.current = true;
+      isProgrammaticScrollRef.current = false;
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    }
+  }, []);
 
   const handleScroll = useCallback(() => {
     const el = containerRef.current;
     if (!el) return;
-    setScrollTop(el.scrollTop);
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom <= 28) {
-      if (!autoScroll) {
-        setAutoScroll(true);
-        setUnseenCount(0);
-      }
-    } else {
-      if (autoScroll) {
-        setAutoScroll(false);
-      }
+    const currentTop = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = currentTop;
+    setScrollTop(currentTop);
+
+    if (isProgrammaticScrollRef.current) {
+      return;
     }
-  }, [autoScroll]);
+
+    const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight;
+    if (distanceFromBottom <= 48) {
+      if (!autoScrollRef.current) {
+        setAutoScrollState(true);
+      }
+      return;
+    }
+
+    // Only pause auto-scroll when the user genuinely scrolled upward or dragged the scrollbar.
+    // Streaming log growth increases scrollHeight without decreasing scrollTop, so it never breaks autoScroll.
+    if (autoScrollRef.current && (currentTop < prevTop - 2 || userDraggingRef.current)) {
+      setAutoScrollState(false);
+    }
+  }, [setAutoScrollState]);
 
   const rowHeight = Math.round(fontSize * 1.62);
 
@@ -254,7 +362,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
         ((nextCursor % matchedRowIndices.length) + matchedRowIndices.length) %
         matchedRowIndices.length;
       setActiveMatchCursor(wrapped);
-      setAutoScroll(false);
+      setAutoScrollState(false);
       const targetIdx = matchedRowIndices[wrapped];
 
       const el = containerRef.current;
@@ -577,7 +685,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
         <div className="flex items-center gap-0.5">
           <button
             type="button"
-            onClick={() => (autoScroll ? setAutoScroll(false) : scrollToBottom())}
+            onClick={() => (autoScroll ? setAutoScrollState(false) : scrollToBottom())}
             title="自动滚动到最新日志"
             className={`px-1.5 h-7 rounded text-xs cursor-pointer flex items-center gap-1 border ${
               autoScroll
@@ -703,6 +811,9 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
         <div
           ref={containerRef}
           onScroll={handleScroll}
+          onWheel={handleWheel}
+          onPointerDown={handlePointerDown}
+          style={{ overflowAnchor: 'none' }}
           className="h-full w-full overflow-auto py-1.5"
         >
           {filteredEntries.length === 0 ? (

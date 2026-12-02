@@ -533,7 +533,10 @@ impl ProcessManager {
         let mut cmd = Command::new("cmd.exe");
         #[cfg(windows)]
         {
-            cmd.raw_arg("/C").raw_arg(&resolved.preview.command);
+            cmd.raw_arg("/D")
+                .raw_arg("/S")
+                .raw_arg("/C")
+                .raw_arg(format!("\"{}\"", resolved.preview.command));
         }
         #[cfg(not(windows))]
         {
