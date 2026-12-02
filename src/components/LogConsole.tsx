@@ -55,6 +55,8 @@ interface LogConsoleProps {
   onClear?: () => void;
   onJumpToService?: (serviceId: string) => void;
   exportFileName: string;
+  fontSize?: number;
+  onChangeFontSize?: (next: number) => void;
 }
 
 export const LogConsole: React.FC<LogConsoleProps> = ({
@@ -67,6 +69,8 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   onClear,
   onJumpToService,
   exportFileName,
+  fontSize: controlledFontSize,
+  onChangeFontSize,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [useRegex, setUseRegex] = useState(false);
@@ -79,7 +83,19 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   const [softWrap, setSoftWrap] = useState(true);
   const [showTimestamp, setShowTimestamp] = useState(true);
   const [showLineNumbers, setShowLineNumbers] = useState(false);
-  const [fontSize, setFontSize] = useState(12.5);
+  const [localFontSize, setLocalFontSize] = useState(13);
+  const fontSize = controlledFontSize ?? localFontSize;
+  const updateFontSize = useCallback(
+    (updater: (prev: number) => number) => {
+      const next = Math.min(22, Math.max(10.5, Math.round(updater(fontSize) * 2) / 2));
+      if (onChangeFontSize) {
+        onChangeFontSize(next);
+      } else {
+        setLocalFontSize(next);
+      }
+    },
+    [fontSize, onChangeFontSize]
+  );
   const [wrapVisibleLimit, setWrapVisibleLimit] = useState(1500);
 
   const [activeMatchCursor, setActiveMatchCursor] = useState(0);
@@ -736,16 +752,16 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
           <div className="flex items-center border border-[#393b40] rounded mx-0.5">
             <button
               type="button"
-              onClick={() => setFontSize((s) => Math.max(10.5, s - 1))}
-              title="缩小字体"
+              onClick={() => updateFontSize((s) => s - 1)}
+              title={`缩小日志字体（当前 ${fontSize}px）`}
               className="p-1 text-[#9da0a8] hover:text-white hover:bg-[#393b40] cursor-pointer"
             >
               <Minus className="w-3 h-3" />
             </button>
             <button
               type="button"
-              onClick={() => setFontSize((s) => Math.min(17, s + 1))}
-              title="放大字体"
+              onClick={() => updateFontSize((s) => s + 1)}
+              title={`放大日志字体（当前 ${fontSize}px）`}
               className="p-1 text-[#9da0a8] hover:text-white hover:bg-[#393b40] cursor-pointer"
             >
               <Plus className="w-3 h-3" />

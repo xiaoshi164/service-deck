@@ -39,7 +39,14 @@ import type {
   WsServerMessage,
 } from '../shared/types';
 import { api } from './lib/api';
-import { applyTheme, getSavedTheme, type AppTheme } from './lib/theme';
+import {
+  applyTheme,
+  applyTypography,
+  getSavedTheme,
+  getSavedTypography,
+  type AppTheme,
+  type DisplayTypography,
+} from './lib/theme';
 import { TopRunBar, type ActiveTarget } from './components/TopRunBar';
 import { ServicesSidebar } from './components/ServicesSidebar';
 import { LogConsole } from './components/LogConsole';
@@ -91,6 +98,7 @@ export function App() {
   const [configWarning, setConfigWarning] = useState<ConfigLoadWarning | null>(null);
   const [resettingConfig, setResettingConfig] = useState(false);
   const [theme, setTheme] = useState<AppTheme>(() => getSavedTheme());
+  const [typography, setTypography] = useState<DisplayTypography>(() => getSavedTypography());
   const [isDesktop, setIsDesktop] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
 
@@ -204,6 +212,10 @@ export function App() {
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);
+
+  useEffect(() => {
+    applyTypography(typography);
+  }, [typography]);
 
   useEffect(() => {
     void loadBootstrap();
@@ -999,6 +1011,10 @@ export function App() {
                     onSendStdin={(txt) => void api.sendStdin(activeService.id, txt)}
                     onClear={() => void api.clearLogs(activeService.id)}
                     exportFileName={activeService.name}
+                    fontSize={typography.logFontSize}
+                    onChangeFontSize={(next) =>
+                      setTypography((prev) => ({ ...prev, logFontSize: next }))
+                    }
                   />
                 ) : (
                   <EnvConfigPanel
@@ -1183,6 +1199,10 @@ export function App() {
                       setActiveTab('console');
                     }}
                     exportFileName={activeGroup.name}
+                    fontSize={typography.logFontSize}
+                    onChangeFontSize={(next) =>
+                      setTypography((prev) => ({ ...prev, logFontSize: next }))
+                    }
                   />
                 ) : (
                   <GroupConfigPanel
@@ -1416,6 +1436,8 @@ export function App() {
           initialTab={settingsModal.tab}
           theme={theme}
           onChangeTheme={setTheme}
+          typography={typography}
+          onChangeTypography={setTypography}
           installedRuntimes={installedRuntimes}
           runtimeCatalog={runtimeCatalog}
           runtimeStorageDir={runtimeStorageDir}

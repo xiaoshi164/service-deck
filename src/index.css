@@ -257,7 +257,20 @@
   box-sizing: border-box;
 }
 
-html,
+:root {
+  --ui-font-scale: 1;
+  --log-font-size: 13px;
+}
+
+html {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  font-size: calc(13px * var(--ui-font-scale, 1));
+  -webkit-font-smoothing: antialiased;
+}
+
 body,
 #root {
   height: 100%;
@@ -267,7 +280,7 @@ body,
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-family: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: 13px;
+  font-size: 1rem;
 }
 
 select option,
@@ -801,4 +814,59 @@ select optgroup {
 [data-theme="sage"] .bg-white\/\[0\.09\],
 [data-theme="sage"] .bg-\[\#43454a\] {
   background-color: var(--border-strong) !important;
+}
+
+/* ============================================================================
+   Global UI Font Scale (Scales arbitrary pixel text sizes alongside rem scale)
+   ============================================================================ */
+.text-\[9\.5px\]  { font-size: calc(9.5px  * var(--ui-font-scale, 1)) !important; }
+.text-\[10px\]    { font-size: calc(10px   * var(--ui-font-scale, 1)) !important; }
+.text-\[10\.5px\] { font-size: calc(10.5px * var(--ui-font-scale, 1)) !important; }
+.text-\[11px\]    { font-size: calc(11px   * var(--ui-font-scale, 1)) !important; }
+.text-\[11\.5px\] { font-size: calc(11.5px * var(--ui-font-scale, 1)) !important; }
+.text-\[12\.5px\] { font-size: calc(12.5px * var(--ui-font-scale, 1)) !important; }
+.text-\[13px\]    { font-size: calc(13px   * var(--ui-font-scale, 1)) !important; }
+.text-\[13\.5px\] { font-size: calc(13.5px * var(--ui-font-scale, 1)) !important; }
+.text-\[14px\]    { font-size: calc(14px   * var(--ui-font-scale, 1)) !important; }
+
+/* Keep frameless topbar proportional when UI font scale increases */
+.h-\[50px\] {
+  height: calc(50px * var(--ui-font-scale, 1)) !important;
+}
+
+/* ============================================================================
+   Low-DPI / Low-Resolution Screen Crisp Text Boost
+   Restores native Windows ClearType subpixel rendering & raises muted contrast
+   ============================================================================ */
+[data-crisp-text="true"],
+[data-crisp-text="true"] body {
+  -webkit-font-smoothing: auto !important;
+  text-rendering: optimizeLegibility;
+}
+
+[data-crisp-text="true"][data-theme="obsidian"],
+[data-crisp-text="true"][data-theme="tokyo"],
+[data-crisp-text="true"][data-theme="catppuccin"] {
+  --text-secondary: #bcc6dc;
+  --text-muted: #8c97b2;
+}
+
+[data-crisp-text="true"][data-theme="alabaster"],
+[data-crisp-text="true"][data-theme="rose"],
+[data-crisp-text="true"][data-theme="sage"] {
+  --text-secondary: #2d3748;
+  --text-muted: #526071;
+}
+
+[data-crisp-text="true"] .font-mono-log {
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+[data-crisp-text="true"] .text-\[9\.5px\],
+[data-crisp-text="true"] .text-\[10px\],
+[data-crisp-text="true"] .text-\[10\.5px\],
+[data-crisp-text="true"] .text-\[11px\],
+[data-crisp-text="true"] .text-xs {
+  font-weight: 500;
 }

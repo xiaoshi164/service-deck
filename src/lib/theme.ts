@@ -155,3 +155,72 @@ export function applyTheme(theme: AppTheme): void {
     // ignore
   }
 }
+
+/* ============================================================================
+   UI Font Scale, Log Console Font Size & Low-DPI Crispness Settings
+   ============================================================================ */
+
+export interface DisplayTypography {
+  uiScale: number;
+  logFontSize: number;
+  crispText: boolean;
+}
+
+export interface UiScalePreset {
+  scale: number;
+  label: string;
+  hint: string;
+}
+
+export const UI_SCALE_PRESETS: UiScalePreset[] = [
+  { scale: 0.92, label: '紧凑', hint: '高分屏信息密集' },
+  { scale: 1.0, label: '标准', hint: '默认 · 高分屏' },
+  { scale: 1.15, label: '舒适', hint: '1080p 推荐' },
+  { scale: 1.25, label: '大字号', hint: '低分屏清晰' },
+  { scale: 1.4, label: '超大', hint: '低分屏 / 护眼' },
+];
+
+export const DEFAULT_TYPOGRAPHY: DisplayTypography = {
+  uiScale: 1.0,
+  logFontSize: 13,
+  crispText: false,
+};
+
+const TYPOGRAPHY_STORAGE_KEY = 'servicedeck-typography';
+
+function clampNumber(val: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num * 100) / 100));
+}
+
+export function normalizeTypography(raw: Partial<DisplayTypography> | null | undefined): DisplayTypography {
+  return {
+    uiScale: clampNumber(raw?.uiScale, 0.85, 1.55, DEFAULT_TYPOGRAPHY.uiScale),
+    logFontSize: clampNumber(raw?.logFontSize, 10.5, 22, DEFAULT_TYPOGRAPHY.logFontSize),
+    crispText: Boolean(raw?.crispText),
+  };
+}
+
+export function getSavedTypography(): DisplayTypography {
+  try {
+    const raw = window.localStorage.getItem(TYPOGRAPHY_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_TYPOGRAPHY };
+    return normalizeTypography(JSON.parse(raw) as Partial<DisplayTypography>);
+  } catch {
+    return { ...DEFAULT_TYPOGRAPHY };
+  }
+}
+
+export function applyTypography(typography: DisplayTypography): void {
+  const normalized = normalizeTypography(typography);
+  const html = document.documentElement;
+  html.style.setProperty('--ui-font-scale', String(normalized.uiScale));
+  html.style.setProperty('--log-font-size', `${normalized.logFontSize}px`);
+  html.dataset.crispText = normalized.crispText ? 'true' : 'false';
+  try {
+    window.localStorage.setItem(TYPOGRAPHY_STORAGE_KEY, JSON.stringify(normalized));
+  } catch {
+    // ignore
+  }
+}

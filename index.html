@@ -15,11 +15,24 @@
           if (!(t in valid)) t = 'obsidian';
           document.documentElement.dataset.theme = t;
           document.documentElement.classList.toggle('dark', valid[t] === 0);
+          var rawTypo = localStorage.getItem('servicedeck-typography');
+          if (rawTypo) {
+            var typo = JSON.parse(rawTypo);
+            var sc = Number(typo && typo.uiScale);
+            if (isFinite(sc) && sc >= 0.85 && sc <= 1.55) {
+              document.documentElement.style.setProperty('--ui-font-scale', String(sc));
+            }
+            var lfs = Number(typo && typo.logFontSize);
+            if (isFinite(lfs) && lfs >= 10.5 && lfs <= 22) {
+              document.documentElement.style.setProperty('--log-font-size', lfs + 'px');
+            }
+            document.documentElement.dataset.crispText = typo && typo.crispText ? 'true' : 'false';
+          }
         } catch (e) {}
       })();
     </script>
   </head>
-  <body class="bg-[#181a1f] text-[#e6e8ee] antialiased selection:bg-[#214283] selection:text-white overflow-hidden">
+  <body class="bg-[#181a1f] text-[#e6e8ee] selection:bg-[#214283] selection:text-white overflow-hidden">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
