@@ -1,5 +1,5 @@
 export type ServiceType = 'spring' | 'node' | 'custom';
-export type RuntimeKind = 'java' | 'node' | 'maven';
+export type RuntimeKind = 'java' | 'node' | 'maven' | 'gradle';
 
 export interface RuntimeInstall {
   id: string;
@@ -18,6 +18,7 @@ export interface RuntimeRequirement {
   rawVersion: string;
   sourceFile: string;
   needsMaven?: boolean;
+  needsGradle?: boolean;
 }
 
 export interface RuntimeCatalogItem {
@@ -95,6 +96,7 @@ export interface ServiceConfig {
   javaRuntimeId?: string;
   nodeRuntimeId?: string;
   mavenRuntimeId?: string;
+  gradleRuntimeId?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -207,6 +209,7 @@ export interface ResolvedEnvPreview {
     java?: RuntimeInstall;
     node?: RuntimeInstall;
     maven?: RuntimeInstall;
+    gradle?: RuntimeInstall;
   };
   envEntries: ResolvedEnvEntry[];
   loadedFiles: LoadedEnvFileInfo[];

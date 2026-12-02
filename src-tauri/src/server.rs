@@ -711,6 +711,10 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
             .get("mavenRuntimeId")
             .and_then(|x| x.as_str())
             .map(str::to_string),
+        gradle_runtime_id: v
+            .get("gradleRuntimeId")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
         created_at: now,
         updated_at: now,
     })
@@ -1456,7 +1460,7 @@ async fn add_runtime_dir(
     else {
         return err_json(
             StatusCode::BAD_REQUEST,
-            "该目录下未检测到有效的 java.exe (bin/java.exe)、node.exe 或 mvn.cmd (bin/mvn.cmd)",
+            "该目录下未检测到有效的 java.exe (bin/java.exe)、node.exe、mvn.cmd (bin/mvn.cmd) 或 gradle.bat (bin/gradle.bat)",
         );
     };
 
@@ -1475,6 +1479,7 @@ async fn add_runtime_dir(
                         RuntimeKind::Java => svc.java_runtime_id = Some(found_clone.id.clone()),
                         RuntimeKind::Node => svc.node_runtime_id = Some(found_clone.id.clone()),
                         RuntimeKind::Maven => svc.maven_runtime_id = Some(found_clone.id.clone()),
+                        RuntimeKind::Gradle => svc.gradle_runtime_id = Some(found_clone.id.clone()),
                     }
                     svc.updated_at = now_ms();
                 }
@@ -1560,6 +1565,9 @@ async fn delete_runtime(
                 }
                 if s.maven_runtime_id.as_deref() == Some(id.as_str()) {
                     s.maven_runtime_id = None;
+                }
+                if s.gradle_runtime_id.as_deref() == Some(id.as_str()) {
+                    s.gradle_runtime_id = None;
                 }
             }
             Ok(())
@@ -1659,6 +1667,7 @@ async fn download_runtime(
                                 RuntimeKind::Java => svc.java_runtime_id = Some(rt.id.clone()),
                                 RuntimeKind::Node => svc.node_runtime_id = Some(rt.id.clone()),
                                 RuntimeKind::Maven => svc.maven_runtime_id = Some(rt.id.clone()),
+                                RuntimeKind::Gradle => svc.gradle_runtime_id = Some(rt.id.clone()),
                             }
                             svc.updated_at = now_ms();
                         }

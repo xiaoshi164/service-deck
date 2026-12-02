@@ -21,6 +21,7 @@ pub enum RuntimeKind {
     Java,
     Node,
     Maven,
+    Gradle,
 }
 
 impl RuntimeKind {
@@ -29,6 +30,7 @@ impl RuntimeKind {
             Self::Java => "java",
             Self::Node => "node",
             Self::Maven => "maven",
+            Self::Gradle => "gradle",
         }
     }
 }
@@ -65,6 +67,8 @@ pub struct RuntimeRequirement {
     pub source_file: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_maven: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_gradle: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +194,8 @@ pub struct ServiceConfig {
     pub node_runtime_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maven_runtime_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gradle_runtime_id: Option<String>,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
@@ -414,6 +420,8 @@ pub struct ResolvedRuntimes {
     pub node: Option<RuntimeInstall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maven: Option<RuntimeInstall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gradle: Option<RuntimeInstall>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -111,6 +111,30 @@ pub fn runtime_catalog() -> Vec<RuntimeCatalogItem> {
                 "https://archive.apache.org/dist/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.zip".into(),
             ],
         },
+        RuntimeCatalogItem {
+            id: "gradle-8.12".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 8.12.1".into(),
+            version: "8.12.1".into(),
+            major: 8,
+            description: "绿色免安装 Gradle 8.x，支持 JDK 17 / 21 与现代 Spring Boot 3.x / 4.x 项目".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-8.12.1-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-8.12.1-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "gradle-7.6".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 7.6.4".into(),
+            version: "7.6.4".into(),
+            major: 7,
+            description: "经典 Gradle 7.x，适合 JDK 8 / 11 / 17 与传统 Spring Boot 2.x 项目".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-7.6.4-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-7.6.4-bin.zip".into(),
+            ],
+        },
     ]
 }
 
@@ -146,7 +170,10 @@ pub fn detect_project_runtime_requirement(
         || gradle_groovy.exists()
     {
         let has_mvnw = dir.join("mvnw.cmd").exists() || dir.join("mvnw").exists();
+        let has_gradlew = dir.join("gradlew.bat").exists() || dir.join("gradlew").exists();
+        let has_gradle_file = gradle_kts.exists() || gradle_groovy.exists();
         let needs_maven = Some(pom_path.exists() && !has_mvnw);
+        let needs_gradle = Some(has_gradle_file && !has_gradlew);
 
         if java_ver_file.exists() {
             if let Ok(raw) = fs::read_to_string(&java_ver_file) {
@@ -158,6 +185,7 @@ pub fn detect_project_runtime_requirement(
                         raw_version: t.to_string(),
                         source_file: ".java-version".into(),
                         needs_maven,
+                        needs_gradle,
                     });
                 }
             }
@@ -183,6 +211,7 @@ pub fn detect_project_runtime_requirement(
                                         raw_version: val.to_string(),
                                         source_file: "pom.xml".into(),
                                         needs_maven,
+                                        needs_gradle: Some(false),
                                     });
                                 }
                             }
@@ -199,6 +228,7 @@ pub fn detect_project_runtime_requirement(
                                 raw_version: format!("{}+ (Spring Boot {}.x)", inferred, sb_major),
                                 source_file: "pom.xml".into(),
                                 needs_maven,
+                                needs_gradle: Some(false),
                             });
                         }
                     }
@@ -231,6 +261,7 @@ pub fn detect_project_runtime_requirement(
                                     raw_version: val.to_string(),
                                     source_file: gp.file_name().unwrap().to_string_lossy().to_string(),
                                     needs_maven: Some(false),
+                                    needs_gradle,
                                 });
                             }
                         }
@@ -246,6 +277,7 @@ pub fn detect_project_runtime_requirement(
                 raw_version: "任意 JDK".into(),
                 source_file: "项目类型".into(),
                 needs_maven,
+                needs_gradle,
             });
         }
     }
@@ -266,6 +298,7 @@ pub fn detect_project_runtime_requirement(
                             raw_version: t.to_string(),
                             source_file: vf.file_name().unwrap().to_string_lossy().to_string(),
                             needs_maven: None,
+                            needs_gradle: None,
                         });
                     }
                 }
@@ -283,6 +316,7 @@ pub fn detect_project_runtime_requirement(
                                 raw_version: t.to_string(),
                                 source_file: "package.json (engines.node)".into(),
                                 needs_maven: None,
+                                needs_gradle: None,
                             });
                         }
                     }
@@ -296,6 +330,7 @@ pub fn detect_project_runtime_requirement(
                 raw_version: "任意 Node.js".into(),
                 source_file: "package.json".into(),
                 needs_maven: None,
+                needs_gradle: None,
             });
         }
     }
@@ -359,6 +394,30 @@ async fn probe_maven(exe: &Path) -> Option<(String, u32)> {
     Some((ver, major))
 }
 
+async fn probe_gradle(exe: &Path) -> Option<(String, u32)> {
+    let mut cmd = Command::new("cmd.exe");
+    #[cfg(windows)]
+    {
+        cmd.raw_arg("/C")
+            .raw_arg(format!("\"{}\" -v", exe.to_string_lossy()));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.args(["/C", &format!("\"{}\" -v", exe.to_string_lossy())]);
+    }
+    hide_window(&mut cmd);
+    let out = cmd.output().await.ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let re = Regex::new(r"(?i)Gradle\s+([0-9.]+)").ok()?;
+    let ver = re.captures(&combined)?.get(1)?.as_str().to_string();
+    let major = parse_major(&ver).unwrap_or(8);
+    Some((ver, major))
+}
+
 fn normalize_dir_for_id(dir: &Path) -> String {
     let raw = dir.to_string_lossy().replace('/', "\\").to_lowercase();
     let trimmed = raw.trim_end_matches('\\');
@@ -413,7 +472,12 @@ pub async fn inspect_runtime_directory(
     if let Some(pk) = preferred_kind {
         kinds.push(pk);
     }
-    for k in [RuntimeKind::Java, RuntimeKind::Node, RuntimeKind::Maven] {
+    for k in [
+        RuntimeKind::Java,
+        RuntimeKind::Node,
+        RuntimeKind::Maven,
+        RuntimeKind::Gradle,
+    ] {
         if !kinds.contains(&k) {
             kinds.push(k);
         }
@@ -480,6 +544,24 @@ pub async fn inspect_runtime_directory(
                     });
                 }
             }
+            RuntimeKind::Gradle => {
+                let exe = dir.join("bin").join("gradle.bat");
+                if exe.exists() {
+                    let (version, major) = probe_gradle(&exe)
+                        .await
+                        .unwrap_or_else(|| ("8.x".into(), 8));
+                    return Some(RuntimeInstall {
+                        id: make_runtime_id(RuntimeKind::Gradle, &dir),
+                        kind: RuntimeKind::Gradle,
+                        name: format!("Gradle {}", version),
+                        version,
+                        major,
+                        home_dir: dir.to_string_lossy().to_string(),
+                        executable_path: exe.to_string_lossy().to_string(),
+                        source,
+                    });
+                }
+            }
         }
     }
     None
@@ -529,10 +611,11 @@ pub async fn discover_all_runtimes(config: &AppConfig) -> Vec<RuntimeInstall> {
         }
     };
 
-    let (java_bins, node_bins, mvn_bins) = tokio::join!(
+    let (java_bins, node_bins, mvn_bins, gradle_bins) = tokio::join!(
         where_exec("java.exe"),
         where_exec("node.exe"),
-        where_exec("mvn.cmd")
+        where_exec("mvn.cmd"),
+        where_exec("gradle.bat")
     );
 
     for jb in java_bins {
@@ -550,12 +633,20 @@ pub async fn discover_all_runtimes(config: &AppConfig) -> Vec<RuntimeInstall> {
             push_job(home.to_path_buf(), RuntimeKind::Maven, RuntimeSource::System);
         }
     }
+    for gb in gradle_bins {
+        if let Some(home) = gb.parent().and_then(|p| p.parent()) {
+            push_job(home.to_path_buf(), RuntimeKind::Gradle, RuntimeSource::System);
+        }
+    }
 
     if let Ok(jh) = std::env::var("JAVA_HOME") {
         push_job(PathBuf::from(jh), RuntimeKind::Java, RuntimeSource::System);
     }
     if let Ok(mh) = std::env::var("MAVEN_HOME") {
         push_job(PathBuf::from(mh), RuntimeKind::Maven, RuntimeSource::System);
+    }
+    if let Ok(gh) = std::env::var("GRADLE_HOME") {
+        push_job(PathBuf::from(gh), RuntimeKind::Gradle, RuntimeSource::System);
     }
 
     let user_home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -591,6 +682,17 @@ pub async fn discover_all_runtimes(config: &AppConfig) -> Vec<RuntimeInstall> {
         }
     }
 
+    // Common local Gradle install paths
+    for gp in [
+        PathBuf::from("C:\\Gradle"),
+        program_files.join("Gradle"),
+        user_home.join("scoop").join("apps").join("gradle"),
+    ] {
+        for sub in list_subdirs(&gp) {
+            push_job(sub, RuntimeKind::Gradle, RuntimeSource::Detected);
+        }
+    }
+
     if storage_dir.exists() {
         for sub in list_subdirs(&storage_dir) {
             let lname = sub
@@ -601,6 +703,8 @@ pub async fn discover_all_runtimes(config: &AppConfig) -> Vec<RuntimeInstall> {
                 RuntimeKind::Node
             } else if lname.contains("maven") || lname.contains("mvn") {
                 RuntimeKind::Maven
+            } else if lname.contains("gradle") {
+                RuntimeKind::Gradle
             } else {
                 RuntimeKind::Java
             };

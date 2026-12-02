@@ -184,15 +184,16 @@ export function resolveServiceExecution(
     setVar('APP_ENV', preset.name, `预设环境: ${preset.name}`);
   }
 
-  // Resolve bound / auto-matched runtimes (JDK / Node / Maven) before building command
+  // Resolve bound / auto-matched runtimes (JDK / Node / Maven / Gradle) before building command
   const resolvedRuntimes: {
     java?: RuntimeInstall;
     node?: RuntimeInstall;
     maven?: RuntimeInstall;
+    gradle?: RuntimeInstall;
   } = {};
   const pathPrefixes: string[] = [];
 
-  if (service.type === 'spring' || service.javaRuntimeId) {
+  if (service.type === 'spring' || service.javaRuntimeId || service.gradleRuntimeId) {
     const javaRt = matchBestRuntime(
       allRuntimes,
       'java',
@@ -205,9 +206,10 @@ export function resolveServiceExecution(
       pathPrefixes.push(path.join(javaRt.homeDir, 'bin'));
     }
 
+    const cmdLower = service.command.toLowerCase();
     const needsMaven =
       service.springBuildTool === 'maven' ||
-      service.command.toLowerCase().includes('mvn') ||
+      cmdLower.includes('mvn') ||
       !!service.mavenRuntimeId;
     if (needsMaven) {
       const mvnRt = matchBestRuntime(allRuntimes, 'maven', service.mavenRuntimeId);
@@ -215,6 +217,19 @@ export function resolveServiceExecution(
         resolvedRuntimes.maven = mvnRt;
         setVar('MAVEN_HOME', mvnRt.homeDir, `运行环境: ${mvnRt.name}`);
         pathPrefixes.push(path.join(mvnRt.homeDir, 'bin'));
+      }
+    }
+
+    const needsGradle =
+      (service.springBuildTool === 'gradle' && !cmdLower.includes('gradlew')) ||
+      (cmdLower.includes('gradle') && !cmdLower.includes('gradlew')) ||
+      !!service.gradleRuntimeId;
+    if (needsGradle) {
+      const gradleRt = matchBestRuntime(allRuntimes, 'gradle', service.gradleRuntimeId);
+      if (gradleRt) {
+        resolvedRuntimes.gradle = gradleRt;
+        setVar('GRADLE_HOME', gradleRt.homeDir, `运行环境: ${gradleRt.name}`);
+        pathPrefixes.push(path.join(gradleRt.homeDir, 'bin'));
       }
     }
   }
@@ -278,12 +293,20 @@ export function resolveServiceExecution(
       }
     } else if (tool === 'gradle') {
       const joined = parts.join(' ');
+      const explicitJava = Boolean(
+        service.javaRuntimeId &&
+          service.javaRuntimeId !== 'auto' &&
+          service.javaRuntimeId !== 'system'
+      );
       if (resolvedRuntimes.java) {
         if (!joined.includes('org.gradle.java.home')) {
           parts.push(`"-Dorg.gradle.java.home=${resolvedRuntimes.java.homeDir}"`);
         }
         if (!joined.includes('org.gradle.java.installations.paths')) {
           parts.push(`"-Porg.gradle.java.installations.paths=${resolvedRuntimes.java.homeDir}"`);
+        }
+        if (explicitJava && !joined.includes('org.gradle.java.installations.auto-detect')) {
+          parts.push('-Porg.gradle.java.installations.auto-detect=false');
         }
       }
       if (springProfile) {

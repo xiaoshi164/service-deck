@@ -118,6 +118,30 @@ export const RUNTIME_CATALOG: RuntimeCatalogItem[] = [
       'https://archive.apache.org/dist/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.zip',
     ],
   },
+  {
+    id: 'gradle-8.12',
+    kind: 'gradle',
+    label: 'Gradle 8.12.1',
+    version: '8.12.1',
+    major: 8,
+    description: '绿色免安装 Gradle 8.x，支持 JDK 17 / 21 与现代 Spring Boot 3.x / 4.x 项目',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-8.12.1-bin.zip',
+      'https://services.gradle.org/distributions/gradle-8.12.1-bin.zip',
+    ],
+  },
+  {
+    id: 'gradle-7.6',
+    kind: 'gradle',
+    label: 'Gradle 7.6.4',
+    version: '7.6.4',
+    major: 7,
+    description: '经典 Gradle 7.x，适合 JDK 8 / 11 / 17 与传统 Spring Boot 2.x 项目',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-7.6.4-bin.zip',
+      'https://services.gradle.org/distributions/gradle-7.6.4-bin.zip',
+    ],
+  },
 ];
 
 function parseMajorVersion(raw: string): number | undefined {
@@ -142,14 +166,17 @@ export function detectProjectRuntimeRequirement(
 
   if (type === 'spring' || fs.existsSync(pomPath) || fs.existsSync(gradleKts) || fs.existsSync(gradleGroovy)) {
     const hasMvnw = fs.existsSync(path.join(dir, 'mvnw.cmd')) || fs.existsSync(path.join(dir, 'mvnw'));
+    const hasGradlew = fs.existsSync(path.join(dir, 'gradlew.bat')) || fs.existsSync(path.join(dir, 'gradlew'));
+    const hasGradleFile = fs.existsSync(gradleKts) || fs.existsSync(gradleGroovy);
     const needsMaven = fs.existsSync(pomPath) && !hasMvnw;
+    const needsGradle = hasGradleFile && !hasGradlew;
 
     if (fs.existsSync(javaVerFile)) {
       try {
         const raw = fs.readFileSync(javaVerFile, 'utf-8').trim();
         const major = parseMajorVersion(raw);
         if (major) {
-          return { kind: 'java', major, rawVersion: raw, sourceFile: '.java-version', needsMaven };
+          return { kind: 'java', major, rawVersion: raw, sourceFile: '.java-version', needsMaven, needsGradle };
         }
       } catch {
         // ignore
@@ -308,15 +335,34 @@ async function probeNodeExecutable(exePath: string): Promise<{ version: string; 
 
 async function probeMavenExecutable(exePath: string): Promise<{ version: string; major: number } | null> {
   try {
-    const res = await execFileAsync('cmd.exe', ['/c', `"${exePath}" -v`], {
+    const res = await execFileAsync('cmd.exe', ['/d', '/s', '/c', `""${exePath}" -v"`], {
       timeout: 6000,
       windowsHide: true,
+      windowsVerbatimArguments: true,
     });
     const out = `${res.stdout || ''}\n${res.stderr || ''}`;
     const m = out.match(/Apache Maven\s+([0-9.]+)/i);
     if (!m) return null;
     const version = m[1];
     const major = parseMajorVersion(version) || 3;
+    return { version, major };
+  } catch {
+    return null;
+  }
+}
+
+async function probeGradleExecutable(exePath: string): Promise<{ version: string; major: number } | null> {
+  try {
+    const res = await execFileAsync('cmd.exe', ['/d', '/s', '/c', `""${exePath}" -v"`], {
+      timeout: 8000,
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    });
+    const out = `${res.stdout || ''}\n${res.stderr || ''}`;
+    const m = out.match(/Gradle\s+([0-9.]+)/i);
+    if (!m) return null;
+    const version = m[1];
+    const major = parseMajorVersion(version) || 8;
     return { version, major };
   } catch {
     return null;
@@ -367,8 +413,11 @@ export async function inspectRuntimeDirectory(
   }
 
   const kindsToTry: RuntimeKind[] = preferredKind
-    ? [preferredKind, ...(['java', 'node', 'maven'] as RuntimeKind[]).filter((k) => k !== preferredKind)]
-    : ['java', 'node', 'maven'];
+    ? [
+        preferredKind,
+        ...(['java', 'node', 'maven', 'gradle'] as RuntimeKind[]).filter((k) => k !== preferredKind),
+      ]
+    : ['java', 'node', 'maven', 'gradle'];
 
   for (const kind of kindsToTry) {
     if (kind === 'java') {
@@ -423,6 +472,22 @@ export async function inspectRuntimeDirectory(
           major: info?.major || 3,
           homeDir: dir,
           executablePath: mvnCmd,
+          source,
+        };
+      }
+    } else if (kind === 'gradle') {
+      const gradleBat = path.join(dir, 'bin', 'gradle.bat');
+      if (fs.existsSync(gradleBat)) {
+        const info = await probeGradleExecutable(gradleBat);
+        const version = info?.version || '8.x';
+        return {
+          id: makeRuntimeId('gradle', dir),
+          kind: 'gradle',
+          name: `Gradle ${version}`,
+          version,
+          major: info?.major || 8,
+          homeDir: dir,
+          executablePath: gradleBat,
           source,
         };
       }
@@ -483,19 +548,22 @@ export async function discoverAllRuntimes(
   };
 
   // 1. System PATH executables
-  const [javaBins, nodeBins, mvnBins] = await Promise.all([
+  const [javaBins, nodeBins, mvnBins, gradleBins] = await Promise.all([
     whereExecutable('java.exe'),
     whereExecutable('node.exe'),
     whereExecutable('mvn.cmd'),
+    whereExecutable('gradle.bat'),
   ]);
   for (const jb of javaBins) addCandidate(path.dirname(path.dirname(jb)), 'java', 'system');
   for (const nb of nodeBins) addCandidate(path.dirname(nb), 'node', 'system');
   for (const mb of mvnBins) addCandidate(path.dirname(path.dirname(mb)), 'maven', 'system');
+  for (const gb of gradleBins) addCandidate(path.dirname(path.dirname(gb)), 'gradle', 'system');
 
   // 2. Environment variables
   if (process.env.JAVA_HOME) addCandidate(process.env.JAVA_HOME, 'java', 'system');
   if (process.env.MAVEN_HOME) addCandidate(process.env.MAVEN_HOME, 'maven', 'system');
   if (process.env.M2_HOME) addCandidate(process.env.M2_HOME, 'maven', 'system');
+  if (process.env.GRADLE_HOME) addCandidate(process.env.GRADLE_HOME, 'gradle', 'system');
 
   // 3. Common Windows JDK & Node locations (including IDEA ~/.jdks & nvm!)
   const userHome = os.homedir();
@@ -532,6 +600,17 @@ export async function discoverAllRuntimes(
     }
   }
 
+  // Common local Gradle install paths
+  for (const parent of [
+    'C:\\Gradle',
+    path.join(programFiles, 'Gradle'),
+    path.join(userHome, 'scoop', 'apps', 'gradle'),
+  ]) {
+    for (const sub of listImmediateSubdirs(parent)) {
+      addCandidate(sub, 'gradle', 'detected');
+    }
+  }
+
   // 4. Managed storage directory (check both direct subdirs and nested extracted dirs)
   if (fs.existsSync(storageDir)) {
     for (const sub of listImmediateSubdirs(storageDir)) {
@@ -540,7 +619,9 @@ export async function discoverAllRuntimes(
         ? 'node'
         : name.includes('maven') || name.includes('mvn')
           ? 'maven'
-          : 'java';
+          : name.includes('gradle')
+            ? 'gradle'
+            : 'java';
       addCandidate(sub, guessedKind, 'managed');
       for (const nested of listImmediateSubdirs(sub)) {
         addCandidate(nested, guessedKind, 'managed');

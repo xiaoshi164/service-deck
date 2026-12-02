@@ -377,6 +377,9 @@ export class ProcessManager {
         preview.resolvedRuntimes.maven
           ? `${preview.resolvedRuntimes.maven.name} (${preview.resolvedRuntimes.maven.homeDir})`
           : null,
+        preview.resolvedRuntimes.gradle
+          ? `${preview.resolvedRuntimes.gradle.name} (${preview.resolvedRuntimes.gradle.homeDir})`
+          : null,
         preview.resolvedRuntimes.node
           ? `${preview.resolvedRuntimes.node.name} (${preview.resolvedRuntimes.node.homeDir})`
           : null,

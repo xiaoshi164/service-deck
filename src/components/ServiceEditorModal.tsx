@@ -29,6 +29,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const [readyPattern, setReadyPattern] = useState(initial?.readyPattern || '');
   const [javaRuntimeId, setJavaRuntimeId] = useState<string>(initial?.javaRuntimeId || 'auto');
   const [mavenRuntimeId, setMavenRuntimeId] = useState<string>(initial?.mavenRuntimeId || 'auto');
+  const [gradleRuntimeId, setGradleRuntimeId] = useState<string>(initial?.gradleRuntimeId || 'auto');
   const [nodeRuntimeId, setNodeRuntimeId] = useState<string>(initial?.nodeRuntimeId || 'auto');
   const [autoCreatePresets, setAutoCreatePresets] = useState(!initial);
   const [error, setError] = useState('');
@@ -36,6 +37,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 
   const javaRuntimes = installedRuntimes.filter((r) => r.kind === 'java');
   const mavenRuntimes = installedRuntimes.filter((r) => r.kind === 'maven');
+  const gradleRuntimes = installedRuntimes.filter((r) => r.kind === 'gradle');
   const nodeRuntimes = installedRuntimes.filter((r) => r.kind === 'node');
 
   const handleTypeChange = (next: ServiceType) => {
@@ -95,6 +97,11 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
           ? mavenRuntimeId === 'auto'
             ? null
             : mavenRuntimeId
+          : null) as unknown as string | undefined,
+        gradleRuntimeId: (type === 'spring' || type === 'custom'
+          ? gradleRuntimeId === 'auto'
+            ? null
+            : gradleRuntimeId
           : null) as unknown as string | undefined,
         nodeRuntimeId: (type === 'node' || type === 'custom'
           ? nodeRuntimeId === 'auto'
@@ -294,6 +301,30 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                           <option value={mavenRuntimeId}>已绑定 · {mavenRuntimeId}</option>
                         )}
                       {mavenRuntimes.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} · {r.homeDir}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {(type === 'spring' || type === 'custom') && (
+                  <div>
+                    <label className="block text-[11px] text-[#9da0a8] mb-1">Gradle 版本（可选）</label>
+                    <select
+                      value={gradleRuntimeId}
+                      onChange={(e) => setGradleRuntimeId(e.target.value)}
+                      className="w-full h-8 px-2 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs text-white outline-none"
+                    >
+                      <option value="auto">自动匹配（自带 gradlew 优先）</option>
+                      <option value="system">使用系统默认 PATH</option>
+                      {gradleRuntimeId !== 'auto' &&
+                        gradleRuntimeId !== 'system' &&
+                        !gradleRuntimes.some((r) => r.id === gradleRuntimeId) && (
+                          <option value={gradleRuntimeId}>已绑定 · {gradleRuntimeId}</option>
+                        )}
+                      {gradleRuntimes.map((r) => (
                         <option key={r.id} value={r.id}>
                           {r.name} · {r.homeDir}
                         </option>

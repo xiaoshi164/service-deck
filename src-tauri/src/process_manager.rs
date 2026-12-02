@@ -512,6 +512,9 @@ impl ProcessManager {
             if let Some(ref m) = rr.maven {
                 parts.push(format!("{} ({})", m.name, m.home_dir));
             }
+            if let Some(ref g) = rr.gradle {
+                parts.push(format!("{} ({})", g.name, g.home_dir));
+            }
             if let Some(ref n) = rr.node {
                 parts.push(format!("{} ({})", n.name, n.home_dir));
             }

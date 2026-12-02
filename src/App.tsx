@@ -1331,7 +1331,9 @@ export function App() {
                 ? { javaRuntimeId: rt.id }
                 : rt.kind === 'node'
                   ? { nodeRuntimeId: rt.id }
-                  : { mavenRuntimeId: rt.id };
+                  : rt.kind === 'gradle'
+                    ? { gradleRuntimeId: rt.id }
+                    : { mavenRuntimeId: rt.id };
             const updated = await api.updateService(sid, patch);
             setConfig((prev) => ({
               ...prev,
@@ -1345,7 +1347,9 @@ export function App() {
                 ? { javaRuntimeId: null }
                 : kind === 'node'
                   ? { nodeRuntimeId: null }
-                  : { mavenRuntimeId: null };
+                  : kind === 'gradle'
+                    ? { gradleRuntimeId: null }
+                    : { mavenRuntimeId: null };
             const updated = await api.updateService(sid, patch as unknown as Partial<ServiceConfig>);
             setConfig((prev) => ({
               ...prev,

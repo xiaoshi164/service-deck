@@ -457,6 +457,7 @@ app.post('/api/services', async (req, res) => {
     javaRuntimeId: body.javaRuntimeId,
     nodeRuntimeId: body.nodeRuntimeId,
     mavenRuntimeId: body.mavenRuntimeId,
+    gradleRuntimeId: body.gradleRuntimeId,
     createdAt: now,
     updatedAt: now,
   };
@@ -535,6 +536,7 @@ app.put('/api/services/:id', async (req, res) => {
         'javaRuntimeId',
         'nodeRuntimeId',
         'mavenRuntimeId',
+        'gradleRuntimeId',
         'activePresetId',
         'args',
         'jvmArgs',
@@ -957,7 +959,7 @@ app.put('/api/runtimes/storage-dir', async (req, res) => {
 
 app.post('/api/runtimes/add-dir', async (req, res) => {
   const dir = String(req.body?.path || '').trim();
-  const preferredKind = req.body?.kind as 'java' | 'node' | 'maven' | undefined;
+  const preferredKind = req.body?.kind as 'java' | 'node' | 'maven' | 'gradle' | undefined;
   const bindServiceId = req.body?.bindServiceId as string | undefined;
   if (!dir) {
     res.status(400).json({ error: '请选择或输入运行环境目录' });
@@ -966,7 +968,8 @@ app.post('/api/runtimes/add-dir', async (req, res) => {
   const found = await inspectRuntimeDirectory(dir, preferredKind, 'manual');
   if (!found) {
     res.status(400).json({
-      error: '该目录下未检测到有效的 java.exe (bin/java.exe)、node.exe 或 mvn.cmd (bin/mvn.cmd)',
+      error:
+        '该目录下未检测到有效的 java.exe (bin/java.exe)、node.exe、mvn.cmd (bin/mvn.cmd) 或 gradle.bat (bin/gradle.bat)',
     });
     return;
   }
@@ -984,6 +987,7 @@ app.post('/api/runtimes/add-dir', async (req, res) => {
           if (found.kind === 'java') draft.services[sIdx].javaRuntimeId = found.id;
           else if (found.kind === 'node') draft.services[sIdx].nodeRuntimeId = found.id;
           else if (found.kind === 'maven') draft.services[sIdx].mavenRuntimeId = found.id;
+          else if (found.kind === 'gradle') draft.services[sIdx].gradleRuntimeId = found.id;
           draft.services[sIdx].updatedAt = Date.now();
         }
       }
@@ -1041,6 +1045,7 @@ app.delete('/api/runtimes/:id', async (req, res) => {
         if (s.javaRuntimeId === id) s.javaRuntimeId = undefined;
         if (s.nodeRuntimeId === id) s.nodeRuntimeId = undefined;
         if (s.mavenRuntimeId === id) s.mavenRuntimeId = undefined;
+        if (s.gradleRuntimeId === id) s.gradleRuntimeId = undefined;
       }
     });
     invalidateRuntimeCache();
@@ -1096,6 +1101,7 @@ app.post('/api/runtimes/download', async (req, res) => {
             if (runtime.kind === 'java') draft.services[sIdx].javaRuntimeId = runtime.id;
             else if (runtime.kind === 'node') draft.services[sIdx].nodeRuntimeId = runtime.id;
             else if (runtime.kind === 'maven') draft.services[sIdx].mavenRuntimeId = runtime.id;
+            else if (runtime.kind === 'gradle') draft.services[sIdx].gradleRuntimeId = runtime.id;
             draft.services[sIdx].updatedAt = Date.now();
           }
         }

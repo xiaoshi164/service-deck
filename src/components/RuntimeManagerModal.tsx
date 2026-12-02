@@ -48,6 +48,7 @@ const SOURCE_LABELS: Record<RuntimeInstall['source'], string> = {
 function KindIcon({ kind }: { kind: RuntimeKind }) {
   if (kind === 'java') return <Coffee className="w-4 h-4 text-[#6aab73] shrink-0" />;
   if (kind === 'node') return <Hexagon className="w-4 h-4 text-[#f0c674] shrink-0" />;
+  if (kind === 'gradle') return <Package className="w-4 h-4 text-[#38bdf8] shrink-0" />;
   return <Package className="w-4 h-4 text-[#56a8f5] shrink-0" />;
 }
 
@@ -192,7 +193,7 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
             <HardDrive className="w-4 h-4 text-[#38bdf8] shrink-0" />
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-white">
-                运行环境管理中心（JDK / Node.js / Maven）
+                运行环境管理中心（JDK / Node.js / Maven / Gradle）
               </h2>
               <p className="text-[11px] text-[#8d94a3] truncate">
                 {bindService
@@ -260,9 +261,17 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                       bindService.mavenRuntimeId}
                   </span>
                 )}
+                {bindService.gradleRuntimeId && (
+                  <span className="px-2 py-0.5 rounded bg-[#38bdf8]/15 border border-[#38bdf8]/35 text-[#38bdf8]">
+                    Gradle:{' '}
+                    {installed.find((r) => r.id === bindService.gradleRuntimeId)?.name ||
+                      bindService.gradleRuntimeId}
+                  </span>
+                )}
                 {!bindService.javaRuntimeId &&
                   !bindService.nodeRuntimeId &&
-                  !bindService.mavenRuntimeId && (
+                  !bindService.mavenRuntimeId &&
+                  !bindService.gradleRuntimeId && (
                     <span className="text-[#7c8393]">当前：自动匹配项目需求</span>
                   )}
               </div>
@@ -336,6 +345,7 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                 { id: 'java', label: 'JDK' },
                 { id: 'node', label: 'Node.js' },
                 { id: 'maven', label: 'Maven' },
+                { id: 'gradle', label: 'Gradle' },
               ] as const
             ).map((k) => (
               <button
@@ -375,7 +385,7 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
               <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-[#e6e8ee]">
-                    手动添加本机已有的 JDK / Node / Maven 目录
+                    手动添加本机已有的 JDK / Node / Maven / Gradle 目录
                   </span>
                   <button
                     type="button"
@@ -394,7 +404,7 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') void submitManualDir(manualDir);
                     }}
-                    placeholder="输入或选择 JDK / Node / Maven 根目录（如 C:\Java\jdk-17 或 D:\nvm\v20.18.0）"
+                    placeholder="输入或选择 JDK / Node / Maven / Gradle 根目录（如 C:\Java\jdk-17 或 C:\Gradle\gradle-8.12.1）"
                     className="flex-1 h-7 px-2.5 rounded-lg bg-[#141518] border border-white/[0.08] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
                   />
                   <button
@@ -439,7 +449,8 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                       !!bindService &&
                       ((rt.kind === 'java' && bindService.javaRuntimeId === rt.id) ||
                         (rt.kind === 'node' && bindService.nodeRuntimeId === rt.id) ||
-                        (rt.kind === 'maven' && bindService.mavenRuntimeId === rt.id));
+                        (rt.kind === 'maven' && bindService.mavenRuntimeId === rt.id) ||
+                        (rt.kind === 'gradle' && bindService.gradleRuntimeId === rt.id));
 
                     return (
                       <div

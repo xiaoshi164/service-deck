@@ -503,6 +503,7 @@ setInterval(() => {
             java_runtime_id: None,
             node_runtime_id: None,
             maven_runtime_id: None,
+            gradle_runtime_id: None,
             created_at: now,
             updated_at: now,
         });
@@ -561,6 +562,7 @@ setInterval(() => {
             java_runtime_id: None,
             node_runtime_id: None,
             maven_runtime_id: None,
+            gradle_runtime_id: None,
             created_at: now,
             updated_at: now,
         });
@@ -630,6 +632,7 @@ setInterval(() => {
             java_runtime_id: None,
             node_runtime_id: None,
             maven_runtime_id: None,
+            gradle_runtime_id: None,
             created_at: now,
             updated_at: now,
         });

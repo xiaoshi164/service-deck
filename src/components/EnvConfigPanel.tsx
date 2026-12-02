@@ -176,6 +176,7 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
   const javaRuntimes = installedRuntimes.filter((r) => r.kind === 'java');
   const nodeRuntimes = installedRuntimes.filter((r) => r.kind === 'node');
   const mavenRuntimes = installedRuntimes.filter((r) => r.kind === 'maven');
+  const gradleRuntimes = installedRuntimes.filter((r) => r.kind === 'gradle');
 
   return (
     <div className="h-full overflow-y-auto p-4 space-y-4 bg-[#181a1f]">
@@ -292,6 +293,39 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
                     </option>
                   )}
                 {mavenRuntimes.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} · {r.homeDir}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {(service.type === 'spring' || service.type === 'custom') && (
+            <div>
+              <label className="block text-[11px] text-[#8d94a3] mb-1">Gradle 版本（可选）</label>
+              <select
+                value={service.gradleRuntimeId || 'auto'}
+                onChange={(e) =>
+                  void onUpdateService(service.id, {
+                    gradleRuntimeId: (e.target.value === 'auto'
+                      ? null
+                      : e.target.value) as unknown as string | undefined,
+                  })
+                }
+                className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-xs text-white outline-none focus:border-[#3574f0]"
+              >
+                <option value="auto">自动匹配（自带 gradlew 优先）</option>
+                <option value="system">使用系统默认 PATH</option>
+                {service.gradleRuntimeId &&
+                  service.gradleRuntimeId !== 'auto' &&
+                  service.gradleRuntimeId !== 'system' &&
+                  !gradleRuntimes.some((r) => r.id === service.gradleRuntimeId) && (
+                    <option value={service.gradleRuntimeId}>
+                      已绑定（未在列表中）· {service.gradleRuntimeId}
+                    </option>
+                  )}
+                {gradleRuntimes.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.name} · {r.homeDir}
                   </option>

@@ -354,6 +354,35 @@ pub fn resolve_service_execution(
                 resolved_runtimes.maven = Some(mvn_rt);
             }
         }
+
+        let cmd_lower = service.command.to_lowercase();
+        let needs_gradle = (service.spring_build_tool.as_deref() == Some("gradle")
+            && !cmd_lower.contains("gradlew"))
+            || (cmd_lower.contains("gradle") && !cmd_lower.contains("gradlew"))
+            || service.gradle_runtime_id.is_some();
+        if needs_gradle {
+            if let Some(gradle_rt) = match_best_runtime(
+                all_runtimes,
+                RuntimeKind::Gradle,
+                service.gradle_runtime_id.as_deref(),
+                None,
+            ) {
+                insert_var(
+                    &mut order,
+                    &mut merged,
+                    "GRADLE_HOME",
+                    gradle_rt.home_dir.clone(),
+                    format!("运行环境: {}", gradle_rt.name),
+                );
+                path_prefixes.push(
+                    PathBuf::from(&gradle_rt.home_dir)
+                        .join("bin")
+                        .to_string_lossy()
+                        .to_string(),
+                );
+                resolved_runtimes.gradle = Some(gradle_rt);
+            }
+        }
     }
 
     if service.r#type == ServiceType::Node || service.node_runtime_id.is_some() {
@@ -447,6 +476,11 @@ pub fn resolve_service_execution(
             }
             "gradle" => {
                 let joined = parts.join(" ");
+                let explicit_java = service
+                    .java_runtime_id
+                    .as_deref()
+                    .map(|id| !id.is_empty() && id != "auto" && id != "system")
+                    .unwrap_or(false);
                 if let Some(ref java_rt) = resolved_runtimes.java {
                     if !joined.contains("org.gradle.java.home") {
                         parts.push(format!("\"-Dorg.gradle.java.home={}\"", java_rt.home_dir));
@@ -456,6 +490,10 @@ pub fn resolve_service_execution(
                             "\"-Porg.gradle.java.installations.paths={}\"",
                             java_rt.home_dir
                         ));
+                    }
+                    if explicit_java && !joined.contains("org.gradle.java.installations.auto-detect")
+                    {
+                        parts.push("-Porg.gradle.java.installations.auto-detect=false".into());
                     }
                 }
                 if let Some(ref sp) = spring_profile {
