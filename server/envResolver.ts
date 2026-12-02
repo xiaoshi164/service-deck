@@ -19,8 +19,18 @@ import java.util.jar.JarOutputStream
 import java.util.jar.Manifest
 
 gradle.projectsEvaluated {
+    def sdMainClass = System.getProperty('servicedeck.mainClass') ?: gradle.startParameter.projectProperties['servicedeck.mainClass']
     allprojects { proj ->
         proj.tasks.matching { it instanceof JavaExec }.configureEach { JavaExec task ->
+            if (sdMainClass && task.name.toLowerCase().contains('bootrun')) {
+                try {
+                    if (task.hasProperty('mainClass')) {
+                        task.mainClass.set(sdMainClass)
+                    } else if (task.hasProperty('main')) {
+                        task.main = sdMainClass
+                    }
+                } catch (Throwable ignored) {}
+            }
             task.doFirst {
                 def cp = task.classpath
                 if (cp == null) return
@@ -188,7 +198,17 @@ export function resolveServiceExecution(
     mergedMap.set(trimmed, { key: trimmed, value, source });
   };
 
-  // 1. Service base global env groups
+  // 0. Per-group shared env vars (automatically inherited by every service in the group)
+  for (const grp of config.groups || []) {
+    if (grp.items?.some((it) => it.serviceId === service.id)) {
+      for (const v of grp.vars || []) {
+        if (v.enabled === false) continue;
+        setVar(v.key, v.value, `分组变量: ${grp.name}`);
+      }
+    }
+  }
+
+  // 1. Service base global env groups (legacy backward compatibility)
   for (const gid of service.envGroupIds || []) {
     const group = groupMap.get(gid);
     if (!group) continue;

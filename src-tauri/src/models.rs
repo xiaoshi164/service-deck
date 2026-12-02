@@ -229,6 +229,8 @@ pub struct ServiceGroup {
     pub launch_mode: String,
     #[serde(default)]
     pub items: Vec<ServiceGroupItem>,
+    #[serde(default)]
+    pub vars: Vec<EnvVarItem>,
 }
 
 fn default_launch_mode() -> String {
@@ -477,6 +479,18 @@ pub struct ScannedServiceCandidate {
     pub description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub already_exists: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchOption {
+    pub label: String,
+    pub command: String,
+    pub category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

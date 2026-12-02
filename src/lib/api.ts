@@ -2,6 +2,7 @@ import type {
   AppConfig,
   ConfigLoadWarning,
   EnvGroup,
+  LaunchOption,
   LogEntry,
   McpCallRecord,
   McpConfig,
@@ -198,6 +199,30 @@ export const api = {
     request<{ path: string | null }>('/api/system/pick-folder', {
       method: 'POST',
     }),
+
+  inspectLaunchOptions: (path: string) =>
+    request<{ options: LaunchOption[] }>('/api/system/inspect-launch-options', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+
+  // Desktop frameless window controls
+  getWindowState: () =>
+    request<{ isDesktop: boolean; isMaximized: boolean }>('/api/window/state'),
+
+  minimizeWindow: () =>
+    request<{ ok: boolean }>('/api/window/minimize', { method: 'POST' }),
+
+  toggleMaximizeWindow: () =>
+    request<{ ok: boolean; isMaximized: boolean }>('/api/window/toggle-maximize', {
+      method: 'POST',
+    }),
+
+  closeWindow: () =>
+    request<{ ok: boolean }>('/api/window/close', { method: 'POST' }),
+
+  startWindowDragging: () =>
+    request<{ ok: boolean }>('/api/window/start-dragging', { method: 'POST' }),
 
   // Ports
   listPorts: () => request<{ ports: PortInfo[] }>('/api/ports'),

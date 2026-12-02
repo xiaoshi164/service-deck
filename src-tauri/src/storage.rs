@@ -651,6 +651,7 @@ setInterval(() => {
                 ServiceGroupItem { service_id: "demo-spring-order".into(), preset_id: None, delay_ms: Some(300), wait_for_ready: Some(true) },
                 ServiceGroupItem { service_id: "demo-node-web".into(), preset_id: None, delay_ms: Some(200), wait_for_ready: Some(false) },
             ],
+            vars: Vec::new(),
         });
     }
 

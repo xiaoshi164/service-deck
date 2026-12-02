@@ -1,4 +1,4 @@
-use crate::models::{ScannedServiceCandidate, ServiceConfig, ServiceType};
+use crate::models::{LaunchOption, ScannedServiceCandidate, ServiceConfig, ServiceType};
 use crate::runtime_manager::detect_project_runtime_requirement;
 use regex::Regex;
 use std::collections::HashSet;
@@ -331,4 +331,387 @@ fn walk(
     for sub in subdirs {
         walk(&sub, depth + 1, max_depth, existing_keys, candidates, counter);
     }
+}
+
+fn collect_spring_main_classes(base_dir: &Path, limit: usize) -> Vec<(String, String)> {
+    let mut results: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut visited_files: usize = 0;
+
+    fn walk_src(
+        dir: &Path,
+        visited: &mut usize,
+        limit: usize,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<(String, String)>,
+        pkg_re: &Regex,
+        class_re: &Regex,
+    ) {
+        if *visited >= 500 || out.len() >= limit {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            if *visited >= 500 || out.len() >= limit {
+                break;
+            }
+            let p = entry.path();
+            if p.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                walk_src(&p, visited, limit, seen, out, pkg_re, class_re);
+            } else if p.is_file() {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if ext != "java" && ext != "kt" {
+                    continue;
+                }
+                *visited += 1;
+                let Ok(content) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                let is_spring_app = content.contains("@SpringBootApplication")
+                    || content.contains("SpringApplication.run(")
+                    || content.contains("runApplication<");
+                if !is_spring_app {
+                    continue;
+                }
+                let pkg = pkg_re
+                    .captures(&content)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().trim().to_string())
+                    .unwrap_or_default();
+                let cls = class_re
+                    .captures(&content)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().trim().to_string())
+                    .or_else(|| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+                    .unwrap_or_default();
+                if cls.is_empty() {
+                    continue;
+                }
+                let fqn = if pkg.is_empty() {
+                    cls.clone()
+                } else {
+                    format!("{}.{}", pkg, cls)
+                };
+                if seen.insert(fqn.clone()) {
+                    out.push((cls, fqn));
+                }
+            }
+        }
+    }
+
+    let pkg_re = Regex::new(r"(?m)^\s*package\s+([a-zA-Z0-9_.]+)\s*;?").unwrap();
+    let class_re = Regex::new(r"(?m)\bclass\s+([A-Za-z0-9_]+)").unwrap();
+
+    for sub in ["src/main/java", "src/main/kotlin"] {
+        let src = base_dir.join(sub);
+        if src.exists() {
+            walk_src(&src, &mut visited_files, limit, &mut seen, &mut results, &pkg_re, &class_re);
+        }
+    }
+    results
+}
+
+fn extract_gradle_custom_tasks(build_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let ignore = [
+        "clean", "test", "check", "build", "jar", "bootjar", "compilejava", "compilekotlin",
+        "processresources", "javadoc", "wrapper", "assemble", "classes", "testclasses",
+    ];
+    let patterns = [
+        r#"tasks\.register(?:<[^>]+>)?\(\s*['"]([A-Za-z0-9_.-]+)['"]"#,
+        r#"(?m)^\s*task\s+([A-Za-z0-9_.-]+)\s*(?:\(|\{)"#,
+        r#"val\s+([A-Za-z0-9_.-]+)\s+by\s+tasks\.registering"#,
+    ];
+    for pat in patterns {
+        if let Ok(re) = Regex::new(pat) {
+            for caps in re.captures_iter(build_text) {
+                let name = caps[1].trim().to_string();
+                let lower = name.to_lowercase();
+                if ignore.contains(&lower.as_str()) {
+                    continue;
+                }
+                if seen.insert(name.clone()) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_gradle_submodules(settings_text: &str) -> Vec<String> {
+    let mut mods = Vec::new();
+    let mut seen = HashSet::new();
+    // Match include(...) or include 'a', 'b' lines
+    let line_re = Regex::new(r#"(?m)^\s*include\b([^\r\n]+)"#).unwrap();
+    let str_re = Regex::new(r#"['"]([^'"]+)['"]"#).unwrap();
+    for line_cap in line_re.captures_iter(settings_text) {
+        let rest = &line_cap[1];
+        for s_cap in str_re.captures_iter(rest) {
+            let raw = s_cap[1].trim().trim_start_matches(':');
+            if !raw.is_empty() && seen.insert(raw.to_string()) {
+                mods.push(raw.to_string());
+            }
+        }
+    }
+    mods
+}
+
+fn collect_jars_in_dir(dir: &Path, rel_prefix: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lower = name.to_lowercase();
+        if !lower.ends_with(".jar")
+            || lower.ends_with("-plain.jar")
+            || lower.ends_with("-sources.jar")
+            || lower.ends_with("-javadoc.jar")
+            || lower.ends_with(".original")
+        {
+            continue;
+        }
+        out.push((name.clone(), format!("{}/{}", rel_prefix, name)));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
+    let dir = Path::new(dir_str);
+    if dir_str.trim().is_empty() || !dir.exists() || !dir.is_dir() {
+        return Vec::new();
+    }
+
+    let mut options: Vec<LaunchOption> = Vec::new();
+    let mut seen_cmds: HashSet<String> = HashSet::new();
+    let mut push_opt = |opt: LaunchOption| {
+        let key = opt.command.to_lowercase();
+        if seen_cmds.insert(key) {
+            options.push(opt);
+        }
+    };
+
+    // 1. Gradle inspection
+    let gradle_groovy = dir.join("build.gradle");
+    let gradle_kts = dir.join("build.gradle.kts");
+    let settings_groovy = dir.join("settings.gradle");
+    let settings_kts = dir.join("settings.gradle.kts");
+    let has_gradle = gradle_groovy.exists()
+        || gradle_kts.exists()
+        || settings_groovy.exists()
+        || settings_kts.exists();
+
+    if has_gradle {
+        let g_cmd = if dir.join("gradlew.bat").exists() {
+            ".\\gradlew.bat"
+        } else {
+            "gradle"
+        };
+
+        let root_build = fs::read_to_string(&gradle_kts)
+            .or_else(|_| fs::read_to_string(&gradle_groovy))
+            .unwrap_or_default();
+
+        if root_build.contains("org.springframework.boot") || root_build.contains("spring-boot") {
+            push_opt(LaunchOption {
+                label: "bootRun (默认)".into(),
+                command: format!("{} bootRun", g_cmd),
+                category: "task".into(),
+                build_tool: Some("gradle".into()),
+                description: Some("Spring Boot 默认启动任务".into()),
+            });
+        }
+        if root_build.contains("'application'") || root_build.contains("\"application\"") || root_build.contains("application {") {
+            push_opt(LaunchOption {
+                label: "run (Application 插件)".into(),
+                command: format!("{} run", g_cmd),
+                category: "task".into(),
+                build_tool: Some("gradle".into()),
+                description: Some("Gradle application 插件运行任务".into()),
+            });
+        }
+
+        // Custom Gradle tasks in root build file
+        for t in extract_gradle_custom_tasks(&root_build) {
+            push_opt(LaunchOption {
+                label: format!("Task · {}", t),
+                command: format!("{} {}", g_cmd, t),
+                category: "task".into(),
+                build_tool: Some("gradle".into()),
+                description: Some("来自 build.gradle 自定义任务".into()),
+            });
+        }
+
+        // Submodules in settings.gradle(.kts)
+        let settings_text = fs::read_to_string(&settings_kts)
+            .or_else(|_| fs::read_to_string(&settings_groovy))
+            .unwrap_or_default();
+        for m in extract_gradle_submodules(&settings_text) {
+            let gradle_path = format!(":{}", m.replace(['/', '\\'], ":"));
+            let mod_dir = dir.join(m.replace(':', std::path::MAIN_SEPARATOR_STR));
+            let mod_build = fs::read_to_string(mod_dir.join("build.gradle.kts"))
+                .or_else(|_| fs::read_to_string(mod_dir.join("build.gradle")))
+                .unwrap_or_default();
+
+            let mod_has_boot = mod_build.contains("org.springframework.boot")
+                || mod_build.contains("spring-boot")
+                || mod_build.contains("bootRun");
+            let mod_has_app = mod_build.contains("'application'")
+                || mod_build.contains("\"application\"")
+                || mod_build.contains("application {");
+
+            if mod_has_boot || !collect_spring_main_classes(&mod_dir, 1).is_empty() {
+                push_opt(LaunchOption {
+                    label: format!("模块 · {}:bootRun", gradle_path),
+                    command: format!("{} {}:bootRun", g_cmd, gradle_path),
+                    category: "module".into(),
+                    build_tool: Some("gradle".into()),
+                    description: Some(format!("子模块 {} 的 Spring Boot 启动", m)),
+                });
+            } else if mod_has_app {
+                push_opt(LaunchOption {
+                    label: format!("模块 · {}:run", gradle_path),
+                    command: format!("{} {}:run", g_cmd, gradle_path),
+                    category: "module".into(),
+                    build_tool: Some("gradle".into()),
+                    description: Some(format!("子模块 {} 的 run 任务", m)),
+                });
+            }
+
+            for t in extract_gradle_custom_tasks(&mod_build) {
+                let tl = t.to_lowercase();
+                if tl.contains("run") || tl.contains("start") || tl.contains("boot") || tl.contains("serve") {
+                    push_opt(LaunchOption {
+                        label: format!("模块任务 · {}:{}", gradle_path, t),
+                        command: format!("{} {}:{}", g_cmd, gradle_path, t),
+                        category: "task".into(),
+                        build_tool: Some("gradle".into()),
+                        description: Some(format!("来自子模块 {}", m)),
+                    });
+                }
+            }
+        }
+
+        // Multiple Spring Boot main classes in root module
+        let main_classes = collect_spring_main_classes(dir, 12);
+        for (simple, fqn) in main_classes {
+            push_opt(LaunchOption {
+                label: format!("启动类 · {}", simple),
+                command: format!("{} bootRun -Pservicedeck.mainClass={}", g_cmd, fqn),
+                category: "mainClass".into(),
+                build_tool: Some("gradle".into()),
+                description: Some(fqn),
+            });
+        }
+
+        // Built JARs in build/libs
+        for (name, rel) in collect_jars_in_dir(&dir.join("build").join("libs"), "build/libs") {
+            push_opt(LaunchOption {
+                label: format!("JAR · {}", name),
+                command: format!("java -jar {}", rel),
+                category: "jar".into(),
+                build_tool: Some("jar".into()),
+                description: Some("直接运行已打包的可执行 JAR".into()),
+            });
+        }
+    }
+
+    // 2. Maven inspection
+    let pom_path = dir.join("pom.xml");
+    if pom_path.exists() {
+        let m_cmd = if dir.join("mvnw.cmd").exists() {
+            ".\\mvnw.cmd"
+        } else {
+            "mvn"
+        };
+        let pom = fs::read_to_string(&pom_path).unwrap_or_default();
+        if pom.contains("spring-boot") || pom.contains("org.springframework.boot") {
+            push_opt(LaunchOption {
+                label: "spring-boot:run (默认)".into(),
+                command: format!("{} spring-boot:run", m_cmd),
+                category: "task".into(),
+                build_tool: Some("maven".into()),
+                description: Some("Maven Spring Boot 默认启动".into()),
+            });
+        }
+
+        if let Ok(mod_re) = Regex::new(r"<module>\s*([^<\s]+)\s*</module>") {
+            for caps in mod_re.captures_iter(&pom) {
+                let m = caps[1].trim();
+                if !m.is_empty() {
+                    push_opt(LaunchOption {
+                        label: format!("模块 · {} (spring-boot:run)", m),
+                        command: format!("{} -pl {} spring-boot:run", m_cmd, m),
+                        category: "module".into(),
+                        build_tool: Some("maven".into()),
+                        description: Some("来自 pom.xml <modules>".into()),
+                    });
+                }
+            }
+        }
+
+        for (simple, fqn) in collect_spring_main_classes(dir, 12) {
+            push_opt(LaunchOption {
+                label: format!("启动类 · {}", simple),
+                command: format!("{} spring-boot:run -Dspring-boot.run.main-class={}", m_cmd, fqn),
+                category: "mainClass".into(),
+                build_tool: Some("maven".into()),
+                description: Some(fqn),
+            });
+        }
+
+        for (name, rel) in collect_jars_in_dir(&dir.join("target"), "target") {
+            push_opt(LaunchOption {
+                label: format!("JAR · {}", name),
+                command: format!("java -jar {}", rel),
+                category: "jar".into(),
+                build_tool: Some("jar".into()),
+                description: Some("直接运行 target 目录下的可执行 JAR".into()),
+            });
+        }
+    }
+
+    // 3. Node.js package.json scripts
+    let pkg_path = dir.join("package.json");
+    if pkg_path.exists() {
+        if let Ok(raw) = fs::read_to_string(&pkg_path) {
+            if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(scripts) = pkg.get("scripts").and_then(|s| s.as_object()) {
+                    let pm = detect_node_pm(dir);
+                    for (k, v) in scripts {
+                        let cmd = if pm == "yarn" {
+                            format!("yarn {}", k)
+                        } else if pm == "pnpm" {
+                            format!("pnpm {}", k)
+                        } else {
+                            format!("npm run {}", k)
+                        };
+                        push_opt(LaunchOption {
+                            label: format!("script · {}", k),
+                            command: cmd,
+                            category: "script".into(),
+                            build_tool: None,
+                            description: v.as_str().map(str::to_string),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    options
 }

@@ -9,7 +9,6 @@ import {
   Play,
   Plus,
   Search,
-  SlidersHorizontal,
   Square,
 } from 'lucide-react';
 import type { AppConfig, ServiceRuntime } from '../../shared/types';
@@ -24,9 +23,9 @@ interface CommandPaletteProps {
   onStopService: (id: string) => void;
   onStartGroup: (id: string) => void;
   onOpenScanner: () => void;
-  onOpenEnvGroups: () => void;
   onOpenPortManager: () => void;
   onOpenNewService: () => void;
+  onOpenNewGroup: () => void;
 }
 
 interface PaletteItem {
@@ -53,9 +52,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onStopService,
   onStartGroup,
   onOpenScanner,
-  onOpenEnvGroups,
   onOpenPortManager,
   onOpenNewService,
+  onOpenNewGroup,
 }) => {
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
@@ -157,14 +156,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         },
       },
       {
-        id: 'act:env',
-        label: '管理全局环境变量组',
-        sublabel: '编辑可复用的数据库、网关、密钥配置',
+        id: 'act:new-group',
+        label: '新建自定义分组',
+        sublabel: '在左侧栏创建服务分组，方便归类与一键启停',
         group: '快捷操作',
-        icon: <SlidersHorizontal className="w-4 h-4 text-[#f0c674]" />,
+        icon: <Layers className="w-4 h-4 text-[#c77dbb]" />,
         action: () => {
           onClose();
-          onOpenEnvGroups();
+          onOpenNewGroup();
         },
       },
       {
@@ -198,9 +197,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onStopService,
     onStartGroup,
     onOpenScanner,
-    onOpenEnvGroups,
     onOpenPortManager,
     onOpenNewService,
+    onOpenNewGroup,
   ]);
 
   useEffect(() => {

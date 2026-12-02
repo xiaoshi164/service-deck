@@ -5,7 +5,6 @@ import {
   FileCode2,
   FolderOpen,
   HardDrive,
-  Layers,
   Play,
   Plus,
   RefreshCw,
@@ -14,7 +13,6 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
-  EnvGroup,
   EnvPreset,
   EnvVarItem,
   ResolvedEnvPreview,
@@ -26,7 +24,6 @@ import { api } from '../lib/api';
 
 interface EnvConfigPanelProps {
   service: ServiceConfig;
-  envGroups: EnvGroup[];
   installedRuntimes: RuntimeInstall[];
   isRunning: boolean;
   runningPresetId?: string;
@@ -50,7 +47,6 @@ function detectSpringToolFromCmd(cmd: string): 'maven' | 'gradle' | 'jar' | 'cus
 
 export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
   service,
-  envGroups,
   installedRuntimes,
   isRunning,
   runningPresetId,
@@ -65,7 +61,6 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
   const [selectedPresetId, setSelectedPresetId] = useState<string>(
     service.activePresetId || service.presets?.[0]?.id || ''
   );
-  const [baseEnvGroupIds, setBaseEnvGroupIds] = useState<string[]>(service.envGroupIds || []);
   const [baseVars, setBaseVars] = useState<EnvVarItem[]>(service.vars || []);
   const [preview, setPreview] = useState<ResolvedEnvPreview | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -76,7 +71,6 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
   useEffect(() => {
     setPresets(service.presets || []);
     setSelectedPresetId(service.activePresetId || service.presets?.[0]?.id || '');
-    setBaseEnvGroupIds(service.envGroupIds || []);
     setBaseVars(service.vars || []);
     setDirty(false);
   }, [service.id, service.updatedAt]);
@@ -110,7 +104,6 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
       await onUpdateService(service.id, {
         presets,
         activePresetId: selectedPresetId || undefined,
-        envGroupIds: baseEnvGroupIds,
         vars: baseVars,
       });
       setDirty(false);
@@ -146,20 +139,6 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
     if (selectedPresetId === id) {
       setSelectedPresetId(next[0]?.id || '');
     }
-    setDirty(true);
-  };
-
-  const togglePresetEnvGroup = (gid: string) => {
-    if (!currentPreset) return;
-    const list = currentPreset.envGroupIds || [];
-    const next = list.includes(gid) ? list.filter((x) => x !== gid) : [...list, gid];
-    patchPreset({ envGroupIds: next });
-  };
-
-  const toggleBaseEnvGroup = (gid: string) => {
-    setBaseEnvGroupIds((prev) =>
-      prev.includes(gid) ? prev.filter((x) => x !== gid) : [...prev, gid]
-    );
     setDirty(true);
   };
 
@@ -656,37 +635,6 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
               />
             </div>
 
-            {/* Attached Global Env Groups for this Preset */}
-            <div className="space-y-1.5 pt-1">
-              <div className="text-[11px] text-[#8a8e98] flex items-center gap-1">
-                <Layers className="w-3.5 h-3.5 text-[#e5c07b]" />
-                该环境叠加的「全局环境变量组」
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {envGroups.map((g) => {
-                  const checked = (currentPreset.envGroupIds || []).includes(g.id);
-                  return (
-                    <button
-                      key={g.id}
-                      type="button"
-                      onClick={() => togglePresetEnvGroup(g.id)}
-                      className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer flex items-center gap-1 ${
-                        checked
-                          ? 'bg-[#2e436e] border-[#3574f0] text-white'
-                          : 'bg-[#1e1f22] border-[#393b40] text-[#9da0a8] hover:text-white'
-                      }`}
-                    >
-                      <span
-                        className="w-2 h-2 rounded-full"
-                        style={{ backgroundColor: g.color || '#3574F0' }}
-                      />
-                      {g.name}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
             {/* Preset Override Key-Value Vars */}
             <div className="space-y-1.5 pt-1">
               <div className="flex items-center justify-between">
@@ -739,34 +687,11 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
             </div>
           </div>
 
-          {/* Right Column: Service Base Env Groups + Live Resolved Preview */}
+          {/* Right Column: Service Base Vars + Live Resolved Preview */}
           <div className="space-y-4">
             <div className="bg-[#26282c] border border-[#393b40] rounded-lg p-3.5 space-y-2.5">
               <div className="text-xs font-semibold text-[#eef0f4]">
-                服务通用基础配置（所有环境共享）
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {envGroups.map((g) => {
-                  const checked = baseEnvGroupIds.includes(g.id);
-                  return (
-                    <button
-                      key={g.id}
-                      type="button"
-                      onClick={() => toggleBaseEnvGroup(g.id)}
-                      className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer flex items-center gap-1 ${
-                        checked
-                          ? 'bg-[#2e436e] border-[#3574f0] text-white'
-                          : 'bg-[#1e1f22] border-[#393b40] text-[#9da0a8] hover:text-white'
-                      }`}
-                    >
-                      <span
-                        className="w-2 h-2 rounded-full"
-                        style={{ backgroundColor: g.color || '#3574F0' }}
-                      />
-                      {g.name}
-                    </button>
-                  );
-                })}
+                服务通用基础变量（所有环境共享）
               </div>
               <div className="flex items-center justify-between pt-1">
                 <span className="text-[11px] text-[#8a8e98]">基础环境变量</span>

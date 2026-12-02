@@ -116,6 +116,7 @@ export interface ServiceGroup {
   defaultPresetName?: string;
   launchMode: 'sequential' | 'parallel';
   items: ServiceGroupItem[];
+  vars?: EnvVarItem[];
 }
 
 export interface McpConfig {
@@ -241,6 +242,14 @@ export interface ScannedServiceCandidate {
   requiredRuntime?: RuntimeRequirement;
   description: string;
   alreadyExists?: boolean;
+}
+
+export interface LaunchOption {
+  label: string;
+  command: string;
+  category: 'task' | 'module' | 'mainClass' | 'jar' | 'script';
+  buildTool?: 'maven' | 'gradle' | 'jar' | 'custom';
+  description?: string;
 }
 
 export interface UpdateAssetInfo {

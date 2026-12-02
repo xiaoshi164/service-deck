@@ -39,14 +39,15 @@ import type {
   WsServerMessage,
 } from '../shared/types';
 import { api } from './lib/api';
+import { applyTheme, getSavedTheme, type AppTheme } from './lib/theme';
 import { TopRunBar, type ActiveTarget } from './components/TopRunBar';
 import { ServicesSidebar } from './components/ServicesSidebar';
 import { LogConsole } from './components/LogConsole';
 import { EnvConfigPanel } from './components/EnvConfigPanel';
+import { GroupConfigPanel } from './components/GroupConfigPanel';
 import { ServiceEditorModal } from './components/ServiceEditorModal';
 import { GroupEditorModal } from './components/GroupEditorModal';
 import { WorkspaceScannerModal } from './components/WorkspaceScannerModal';
-import { EnvGroupsModal } from './components/EnvGroupsModal';
 import { PortManagerDrawer } from './components/PortManagerDrawer';
 import { CommandPalette } from './components/CommandPalette';
 import { RuntimeManagerModal } from './components/RuntimeManagerModal';
@@ -85,18 +86,25 @@ export function App() {
 
   const [target, setTarget] = useState<ActiveTarget>(null);
   const [activeTab, setActiveTab] = useState<'console' | 'env'>('console');
+  const [groupTab, setGroupTab] = useState<'console' | 'config'>('console');
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState(282);
   const [nowTick, setNowTick] = useState(Date.now());
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
   const [configWarning, setConfigWarning] = useState<ConfigLoadWarning | null>(null);
   const [resettingConfig, setResettingConfig] = useState(false);
+  const [theme, setTheme] = useState<AppTheme>(() => getSavedTheme());
+  const [isDesktop, setIsDesktop] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
 
   // Modals & Drawers
-  const [serviceModal, setServiceModal] = useState<{ open: boolean; editing?: ServiceConfig | null }>({ open: false });
+  const [serviceModal, setServiceModal] = useState<{
+    open: boolean;
+    editing?: ServiceConfig | null;
+    defaultGroupId?: string | null;
+  }>({ open: false });
   const [groupModal, setGroupModal] = useState<{ open: boolean; editing?: ServiceGroup | null }>({ open: false });
   const [scannerOpen, setScannerOpen] = useState(false);
-  const [envGroupsOpen, setEnvGroupsOpen] = useState(false);
   const [portDrawer, setPortDrawer] = useState<{ open: boolean; filterPort?: number }>({ open: false });
   const [runtimeModal, setRuntimeModal] = useState<{
     open: boolean;
@@ -198,9 +206,20 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
+
+  useEffect(() => {
     void loadBootstrap();
     void loadRuntimes();
     void api.listPorts().then((r) => setPorts(r.ports)).catch(() => {});
+    void api
+      .getWindowState()
+      .then((ws) => {
+        setIsDesktop(ws.isDesktop);
+        setIsMaximized(ws.isMaximized);
+      })
+      .catch(() => {});
     void api
       .getUpdateStatus()
       .then((s) => {
@@ -583,9 +602,14 @@ export function App() {
         conflictPortCount={conflictByServiceId.size}
         downloadingRuntimeCount={downloadingRuntimeCount}
         updateAvailableVersion={updateCheck?.hasUpdate ? updateCheck.latestVersion : null}
+        theme={theme}
+        isDesktop={isDesktop}
+        isMaximized={isMaximized}
+        onChangeTheme={setTheme}
         onSelectTarget={(t) => {
           setTarget(t);
           setActiveTab('console');
+          setGroupTab('console');
         }}
         onSelectServicePreset={(sid, pid) => void handleSelectServicePreset(sid, pid)}
         onSelectGroupPresetName={setSelectedGroupPresetName}
@@ -593,7 +617,6 @@ export function App() {
         onRestartTarget={handleRestartTarget}
         onStopTarget={handleStopTarget}
         onOpenScanner={() => setScannerOpen(true)}
-        onOpenEnvGroups={() => setEnvGroupsOpen(true)}
         onOpenRuntimes={() => {
           void loadRuntimes();
           setRuntimeModal({
@@ -606,10 +629,19 @@ export function App() {
         onOpenPortManager={() => setPortDrawer({ open: true })}
         onOpenMcp={() => setMcpModalOpen(true)}
         onOpenUpdate={() => setUpdateModalOpen(true)}
-        onOpenNewService={() => setServiceModal({ open: true, editing: null })}
+        onOpenNewService={() => setServiceModal({ open: true, editing: null, defaultGroupId: null })}
         onOpenNewGroup={() => setGroupModal({ open: true, editing: null })}
         onOpenPalette={() => setPaletteOpen(true)}
         onInstallDemo={() => void handleInstallDemo()}
+        onMinimizeWindow={() => void api.minimizeWindow()}
+        onToggleMaximizeWindow={() =>
+          void api
+            .toggleMaximizeWindow()
+            .then((r) => setIsMaximized(r.isMaximized))
+            .catch(() => {})
+        }
+        onCloseWindow={() => void api.closeWindow()}
+        onStartDragging={() => void api.startWindowDragging()}
       />
 
       {/* Corrupted / Unreadable Config Recovery Banner */}
@@ -657,11 +689,12 @@ export function App() {
           onSelectTarget={(t) => {
             setTarget(t);
             setActiveTab('console');
+            setGroupTab('console');
           }}
           onStartService={(id) => void handleStartService(id)}
           onStopService={(id) => void handleStopService(id)}
           onRestartService={(id) => void handleRestartService(id)}
-          onEditService={(svc) => setServiceModal({ open: true, editing: svc })}
+          onEditService={(svc) => setServiceModal({ open: true, editing: svc, defaultGroupId: null })}
           onDeleteService={(svc) => {
             if (window.confirm(`确定删除服务「${svc.name}」吗？`)) {
               void api
@@ -674,31 +707,55 @@ export function App() {
                 );
             }
           }}
+          onCreateGroup={() => setGroupModal({ open: true, editing: null })}
+          onCreateServiceInGroup={(groupId) =>
+            setServiceModal({ open: true, editing: null, defaultGroupId: groupId })
+          }
+          onAddServiceToGroup={(grp, serviceId) => {
+            if (grp.items.some((it) => it.serviceId === serviceId)) return;
+            const nextItems = [...grp.items, { serviceId, waitForReady: true, delayMs: 300 }];
+            void api
+              .updateGroup(grp.id, { items: nextItems })
+              .then(() => showToast(`已将服务加入分组「${grp.name}」`))
+              .catch((err: unknown) =>
+                showToast(`加入分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+              );
+          }}
+          onRemoveServiceFromGroup={(grp, serviceId) => {
+            const nextItems = grp.items.filter((it) => it.serviceId !== serviceId);
+            void api
+              .updateGroup(grp.id, { items: nextItems })
+              .then(() => showToast(`已从分组「${grp.name}」移出`))
+              .catch((err: unknown) =>
+                showToast(`移出分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+              );
+          }}
           onStartGroup={(grp) => {
             setTarget({ kind: 'group', id: grp.id });
+            setGroupTab('console');
             void api
               .startGroup(grp.id, grp.defaultPresetName || undefined)
               .catch((err: unknown) =>
-                showToast(`启动编排组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                showToast(`启动分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
               );
           }}
           onStopGroup={(grp) =>
             void api
               .stopGroup(grp.id)
               .catch((err: unknown) =>
-                showToast(`停止编排组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                showToast(`停止分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
               )
           }
           onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
           onDeleteGroup={(grp) => {
-            if (window.confirm(`确定删除编排组「${grp.name}」吗？`)) {
+            if (window.confirm(`确定删除分组「${grp.name}」吗？（不会删除里面的服务本身）`)) {
               void api
                 .deleteGroup(grp.id)
                 .then(() => {
                   if (target?.kind === 'group' && target.id === grp.id) setTarget(null);
                 })
                 .catch((err: unknown) =>
-                  showToast(`删除编排组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                  showToast(`删除分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
                 );
             }
           }}
@@ -945,7 +1002,6 @@ export function App() {
                 ) : (
                   <EnvConfigPanel
                     service={activeService}
-                    envGroups={config.envGroups}
                     installedRuntimes={installedRuntimes}
                     isRunning={activeServiceRunning}
                     runningPresetId={activeRuntime?.activePresetId}
@@ -1070,9 +1126,36 @@ export function App() {
                       </>
                     );
                   })()}
+                  <div className="flex items-center bg-[#141518] p-0.5 rounded-lg border border-white/[0.07] ml-1">
+                    <button
+                      type="button"
+                      onClick={() => setGroupTab('console')}
+                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        groupTab === 'console'
+                          ? 'bg-[#3574f0]/28 text-white font-medium'
+                          : 'text-[#8d94a3] hover:text-white'
+                      }`}
+                    >
+                      <Terminal className="w-3.5 h-3.5" />
+                      聚合日志
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGroupTab('config')}
+                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        groupTab === 'config'
+                          ? 'bg-[#3574f0]/28 text-white font-medium'
+                          : 'text-[#8d94a3] hover:text-white'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      分组变量与成员
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={() => setGroupModal({ open: true, editing: activeGroup })}
+                    title="编辑分组名称、颜色与启动策略"
                     className="p-1.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
                   >
                     <Pencil className="w-3.5 h-3.5" />
@@ -1080,24 +1163,35 @@ export function App() {
                 </div>
               </div>
 
-              {/* Group Combined Real-Time Log Console */}
+              {/* Group Combined Real-Time Log Console OR Per-Group Env Config */}
               <div className="flex-1 min-h-0">
-                <LogConsole
-                  entries={displayedLogs}
-                  mode="group"
-                  serviceNameMap={serviceNameMap}
-                  activeServiceIds={activeGroup.items.map((it) => it.serviceId)}
-                  onClear={() => {
-                    for (const it of activeGroup.items) {
-                      void api.clearLogs(it.serviceId);
-                    }
-                  }}
-                  onJumpToService={(sid) => {
-                    setTarget({ kind: 'service', id: sid });
-                    setActiveTab('console');
-                  }}
-                  exportFileName={activeGroup.name}
-                />
+                {groupTab === 'console' ? (
+                  <LogConsole
+                    entries={displayedLogs}
+                    mode="group"
+                    serviceNameMap={serviceNameMap}
+                    activeServiceIds={activeGroup.items.map((it) => it.serviceId)}
+                    onClear={() => {
+                      for (const it of activeGroup.items) {
+                        void api.clearLogs(it.serviceId);
+                      }
+                    }}
+                    onJumpToService={(sid) => {
+                      setTarget({ kind: 'service', id: sid });
+                      setActiveTab('console');
+                    }}
+                    exportFileName={activeGroup.name}
+                  />
+                ) : (
+                  <GroupConfigPanel
+                    group={activeGroup}
+                    services={config.services}
+                    onSaveGroup={async (gid, patch) => {
+                      await api.updateGroup(gid, patch);
+                      showToast('分组配置已保存');
+                    }}
+                  />
+                )}
               </div>
             </>
           ) : (
@@ -1236,9 +1330,9 @@ export function App() {
             void api.startGroup(id, grp?.defaultPresetName || undefined);
           }}
           onOpenScanner={() => setScannerOpen(true)}
-          onOpenEnvGroups={() => setEnvGroupsOpen(true)}
           onOpenPortManager={() => setPortDrawer({ open: true })}
-          onOpenNewService={() => setServiceModal({ open: true, editing: null })}
+          onOpenNewService={() => setServiceModal({ open: true, editing: null, defaultGroupId: null })}
+          onOpenNewGroup={() => setGroupModal({ open: true, editing: null })}
         />
       )}
 
@@ -1247,16 +1341,31 @@ export function App() {
         <ServiceEditorModal
           initial={serviceModal.editing}
           installedRuntimes={installedRuntimes}
+          groups={config.groups}
+          defaultGroupId={serviceModal.defaultGroupId}
           onClose={() => setServiceModal({ open: false })}
-          onSave={async (payload, existingId) => {
+          onSave={async (payload, existingId, targetGroupId) => {
             try {
               if (existingId) {
                 await api.updateService(existingId, payload);
                 showToast('服务配置已更新');
               } else {
                 const created = await api.createService(payload);
+                if (targetGroupId) {
+                  const grp = config.groups.find((g) => g.id === targetGroupId);
+                  if (grp && !grp.items.some((it) => it.serviceId === created.id)) {
+                    await api.updateGroup(grp.id, {
+                      items: [
+                        ...grp.items,
+                        { serviceId: created.id, waitForReady: true, delayMs: 300 },
+                      ],
+                    });
+                  }
+                }
                 setTarget({ kind: 'service', id: created.id });
-                showToast(`已创建服务：${created.name}`);
+                showToast(
+                  targetGroupId ? `已创建服务「${created.name}」并加入分组` : `已创建服务：${created.name}`
+                );
               }
             } catch (err: unknown) {
               showToast(`保存服务失败: ${err instanceof Error ? err.message : String(err)}`, true);
@@ -1275,14 +1384,14 @@ export function App() {
             try {
               if (existingId) {
                 await api.updateGroup(existingId, payload);
-                showToast('编排组已更新');
+                showToast('自定义分组已更新');
               } else {
                 const created = await api.createGroup(payload);
                 setTarget({ kind: 'group', id: created.id });
-                showToast(`已创建编排组：${created.name}`);
+                showToast(`已创建自定义分组：${created.name}`);
               }
             } catch (err: unknown) {
-              showToast(`保存编排组失败: ${err instanceof Error ? err.message : String(err)}`, true);
+              showToast(`保存分组失败: ${err instanceof Error ? err.message : String(err)}`, true);
               throw err;
             }
           }}
@@ -1297,19 +1406,6 @@ export function App() {
             await loadBootstrap();
             showToast('服务导入成功！');
           }}
-        />
-      )}
-
-      {envGroupsOpen && (
-        <EnvGroupsModal
-          groups={config.envGroups}
-          onClose={() => setEnvGroupsOpen(false)}
-          onCreate={(payload) => api.createEnvGroup(payload)}
-          onUpdate={async (id, patch) => {
-            await api.updateEnvGroup(id, patch);
-            showToast('环境变量组已保存');
-          }}
-          onDelete={(id) => api.deleteEnvGroup(id).then(() => {})}
         />
       )}
 

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { ScannedServiceCandidate, ServiceConfig } from '../shared/types.js';
+import type { LaunchOption, ScannedServiceCandidate, ServiceConfig } from '../shared/types.js';
 import { detectProjectRuntimeRequirement } from './runtimeManager.js';
 
 const execFileAsync = promisify(execFile);
@@ -301,4 +301,322 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
   } catch {
     return null;
   }
+}
+
+function collectSpringMainClasses(baseDir: string, limit = 12): Array<{ simple: string; fqn: string }> {
+  const results: Array<{ simple: string; fqn: string }> = [];
+  const seen = new Set<string>();
+  let visited = 0;
+
+  const walkSrc = (dir: string) => {
+    if (visited >= 500 || results.length >= limit) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (visited >= 500 || results.length >= limit) break;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue;
+        walkSrc(full);
+      } else if (entry.isFile() && (entry.name.endsWith('.java') || entry.name.endsWith('.kt'))) {
+        visited++;
+        let content = '';
+        try {
+          content = fs.readFileSync(full, 'utf-8');
+        } catch {
+          continue;
+        }
+        if (
+          !content.includes('@SpringBootApplication') &&
+          !content.includes('SpringApplication.run(') &&
+          !content.includes('runApplication<')
+        ) {
+          continue;
+        }
+        const pkg = content.match(/^\s*package\s+([a-zA-Z0-9_.]+)\s*;?/m)?.[1]?.trim() || '';
+        const simple =
+          content.match(/\bclass\s+([A-Za-z0-9_]+)/m)?.[1]?.trim() ||
+          path.basename(entry.name, path.extname(entry.name));
+        if (!simple) continue;
+        const fqn = pkg ? `${pkg}.${simple}` : simple;
+        if (!seen.has(fqn)) {
+          seen.add(fqn);
+          results.push({ simple, fqn });
+        }
+      }
+    }
+  };
+
+  for (const sub of ['src/main/java', 'src/main/kotlin']) {
+    const src = path.join(baseDir, sub);
+    if (fs.existsSync(src)) walkSrc(src);
+  }
+  return results;
+}
+
+function extractGradleCustomTasks(buildText: string): string[] {
+  const ignore = new Set([
+    'clean', 'test', 'check', 'build', 'jar', 'bootjar', 'compilejava', 'compilekotlin',
+    'processresources', 'javadoc', 'wrapper', 'assemble', 'classes', 'testclasses',
+  ]);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const regexes = [
+    /tasks\.register(?:<[^>]+>)?\(\s*['"]([A-Za-z0-9_.-]+)['"]/g,
+    /^\s*task\s+([A-Za-z0-9_.-]+)\s*(?:\(|\{)/gm,
+    /val\s+([A-Za-z0-9_.-]+)\s+by\s+tasks\.registering/g,
+  ];
+  for (const re of regexes) {
+    for (const m of buildText.matchAll(re)) {
+      const name = m[1].trim();
+      if (ignore.has(name.toLowerCase())) continue;
+      if (!seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+  }
+  return out;
+}
+
+function extractGradleSubmodules(settingsText: string): string[] {
+  const mods: string[] = [];
+  const seen = new Set<string>();
+  for (const lineMatch of settingsText.matchAll(/^\s*include\b([^\r\n]+)/gm)) {
+    for (const strMatch of lineMatch[1].matchAll(/['"]([^'"]+)['"]/g)) {
+      const raw = strMatch[1].trim().replace(/^:/, '');
+      if (raw && !seen.has(raw)) {
+        seen.add(raw);
+        mods.push(raw);
+      }
+    }
+  }
+  return mods;
+}
+
+function collectExecutableJars(dir: string, relPrefix: string): Array<{ name: string; rel: string }> {
+  if (!fs.existsSync(dir)) return [];
+  try {
+    return fs
+      .readdirSync(dir)
+      .filter((name) => {
+        const l = name.toLowerCase();
+        return (
+          l.endsWith('.jar') &&
+          !l.endsWith('-plain.jar') &&
+          !l.endsWith('-sources.jar') &&
+          !l.endsWith('-javadoc.jar') &&
+          !l.endsWith('.original')
+        );
+      })
+      .sort()
+      .map((name) => ({ name, rel: `${relPrefix}/${name}` }));
+  } catch {
+    return [];
+  }
+}
+
+export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
+  if (!dirStr?.trim() || !fs.existsSync(dirStr)) return [];
+  const options: LaunchOption[] = [];
+  const seenCmds = new Set<string>();
+  const pushOpt = (opt: LaunchOption) => {
+    const key = opt.command.toLowerCase();
+    if (!seenCmds.has(key)) {
+      seenCmds.add(key);
+      options.push(opt);
+    }
+  };
+
+  const readIfExists = (p: string) => {
+    try {
+      return fs.existsSync(p) ? fs.readFileSync(p, 'utf-8') : '';
+    } catch {
+      return '';
+    }
+  };
+
+  // 1. Gradle
+  const gradleKts = path.join(dirStr, 'build.gradle.kts');
+  const gradleGroovy = path.join(dirStr, 'build.gradle');
+  const settingsKts = path.join(dirStr, 'settings.gradle.kts');
+  const settingsGroovy = path.join(dirStr, 'settings.gradle');
+  if (
+    fs.existsSync(gradleKts) ||
+    fs.existsSync(gradleGroovy) ||
+    fs.existsSync(settingsKts) ||
+    fs.existsSync(settingsGroovy)
+  ) {
+    const gCmd = fs.existsSync(path.join(dirStr, 'gradlew.bat')) ? '.\\gradlew.bat' : 'gradle';
+    const rootBuild = readIfExists(gradleKts) || readIfExists(gradleGroovy);
+    if (rootBuild.includes('org.springframework.boot') || rootBuild.includes('spring-boot')) {
+      pushOpt({
+        label: 'bootRun (默认)',
+        command: `${gCmd} bootRun`,
+        category: 'task',
+        buildTool: 'gradle',
+        description: 'Spring Boot 默认启动任务',
+      });
+    }
+    if (
+      rootBuild.includes("'application'") ||
+      rootBuild.includes('"application"') ||
+      rootBuild.includes('application {')
+    ) {
+      pushOpt({
+        label: 'run (Application 插件)',
+        command: `${gCmd} run`,
+        category: 'task',
+        buildTool: 'gradle',
+        description: 'Gradle application 插件运行任务',
+      });
+    }
+    for (const t of extractGradleCustomTasks(rootBuild)) {
+      pushOpt({
+        label: `Task · ${t}`,
+        command: `${gCmd} ${t}`,
+        category: 'task',
+        buildTool: 'gradle',
+        description: '来自 build.gradle 自定义任务',
+      });
+    }
+
+    const settingsText = readIfExists(settingsKts) || readIfExists(settingsGroovy);
+    for (const m of extractGradleSubmodules(settingsText)) {
+      const gradlePath = `:${m.replace(/[/\\]/g, ':')}`;
+      const modDir = path.join(dirStr, m.replace(/:/g, path.sep));
+      const modBuild =
+        readIfExists(path.join(modDir, 'build.gradle.kts')) ||
+        readIfExists(path.join(modDir, 'build.gradle'));
+      const modHasBoot =
+        modBuild.includes('org.springframework.boot') ||
+        modBuild.includes('spring-boot') ||
+        modBuild.includes('bootRun');
+      const modHasApp =
+        modBuild.includes("'application'") ||
+        modBuild.includes('"application"') ||
+        modBuild.includes('application {');
+      if (modHasBoot || collectSpringMainClasses(modDir, 1).length > 0) {
+        pushOpt({
+          label: `模块 · ${gradlePath}:bootRun`,
+          command: `${gCmd} ${gradlePath}:bootRun`,
+          category: 'module',
+          buildTool: 'gradle',
+          description: `子模块 ${m} 的 Spring Boot 启动`,
+        });
+      } else if (modHasApp) {
+        pushOpt({
+          label: `模块 · ${gradlePath}:run`,
+          command: `${gCmd} ${gradlePath}:run`,
+          category: 'module',
+          buildTool: 'gradle',
+          description: `子模块 ${m} 的 run 任务`,
+        });
+      }
+      for (const t of extractGradleCustomTasks(modBuild)) {
+        const tl = t.toLowerCase();
+        if (tl.includes('run') || tl.includes('start') || tl.includes('boot') || tl.includes('serve')) {
+          pushOpt({
+            label: `模块任务 · ${gradlePath}:${t}`,
+            command: `${gCmd} ${gradlePath}:${t}`,
+            category: 'task',
+            buildTool: 'gradle',
+            description: `来自子模块 ${m}`,
+          });
+        }
+      }
+    }
+
+    for (const { simple, fqn } of collectSpringMainClasses(dirStr, 12)) {
+      pushOpt({
+        label: `启动类 · ${simple}`,
+        command: `${gCmd} bootRun -Pservicedeck.mainClass=${fqn}`,
+        category: 'mainClass',
+        buildTool: 'gradle',
+        description: fqn,
+      });
+    }
+
+    for (const j of collectExecutableJars(path.join(dirStr, 'build', 'libs'), 'build/libs')) {
+      pushOpt({
+        label: `JAR · ${j.name}`,
+        command: `java -jar ${j.rel}`,
+        category: 'jar',
+        buildTool: 'jar',
+        description: '直接运行已打包的可执行 JAR',
+      });
+    }
+  }
+
+  // 2. Maven
+  const pomPath = path.join(dirStr, 'pom.xml');
+  if (fs.existsSync(pomPath)) {
+    const mCmd = fs.existsSync(path.join(dirStr, 'mvnw.cmd')) ? '.\\mvnw.cmd' : 'mvn';
+    const pom = readIfExists(pomPath);
+    if (pom.includes('spring-boot') || pom.includes('org.springframework.boot')) {
+      pushOpt({
+        label: 'spring-boot:run (默认)',
+        command: `${mCmd} spring-boot:run`,
+        category: 'task',
+        buildTool: 'maven',
+        description: 'Maven Spring Boot 默认启动',
+      });
+    }
+    for (const mm of pom.matchAll(/<module>\s*([^<\s]+)\s*<\/module>/g)) {
+      const m = mm[1].trim();
+      if (m) {
+        pushOpt({
+          label: `模块 · ${m} (spring-boot:run)`,
+          command: `${mCmd} -pl ${m} spring-boot:run`,
+          category: 'module',
+          buildTool: 'maven',
+          description: '来自 pom.xml <modules>',
+        });
+      }
+    }
+    for (const { simple, fqn } of collectSpringMainClasses(dirStr, 12)) {
+      pushOpt({
+        label: `启动类 · ${simple}`,
+        command: `${mCmd} spring-boot:run -Dspring-boot.run.main-class=${fqn}`,
+        category: 'mainClass',
+        buildTool: 'maven',
+        description: fqn,
+      });
+    }
+    for (const j of collectExecutableJars(path.join(dirStr, 'target'), 'target')) {
+      pushOpt({
+        label: `JAR · ${j.name}`,
+        command: `java -jar ${j.rel}`,
+        category: 'jar',
+        buildTool: 'jar',
+        description: '直接运行 target 目录下的可执行 JAR',
+      });
+    }
+  }
+
+  // 3. Node.js
+  const pkgPath = path.join(dirStr, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { scripts?: Record<string, string> };
+      const pm = detectNodePackageManager(dirStr);
+      for (const [k, v] of Object.entries(pkg.scripts || {})) {
+        const cmd = pm === 'yarn' ? `yarn ${k}` : pm === 'pnpm' ? `pnpm ${k}` : `npm run ${k}`;
+        pushOpt({
+          label: `script · ${k}`,
+          command: cmd,
+          category: 'script',
+          description: v,
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return options;
 }

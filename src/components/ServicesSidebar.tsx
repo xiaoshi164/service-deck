@@ -5,14 +5,18 @@ import {
   ChevronRight,
   Coffee,
   Cpu,
+  Folder,
+  FolderOpen,
+  FolderPlus,
   Hexagon,
-  Layers,
   Pencil,
   Play,
+  Plus,
   RotateCw,
   Search,
   Square,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
   AppConfig,
@@ -33,6 +37,10 @@ interface ServicesSidebarProps {
   onRestartService: (id: string) => void;
   onEditService: (svc: ServiceConfig) => void;
   onDeleteService: (svc: ServiceConfig) => void;
+  onCreateGroup: () => void;
+  onCreateServiceInGroup: (groupId: string) => void;
+  onAddServiceToGroup: (group: ServiceGroup, serviceId: string) => void;
+  onRemoveServiceFromGroup: (group: ServiceGroup, serviceId: string) => void;
   onStartGroup: (group: ServiceGroup) => void;
   onStopGroup: (group: ServiceGroup) => void;
   onEditGroup: (group: ServiceGroup) => void;
@@ -93,6 +101,10 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
   onRestartService,
   onEditService,
   onDeleteService,
+  onCreateGroup,
+  onCreateServiceInGroup,
+  onAddServiceToGroup,
+  onRemoveServiceFromGroup,
   onStartGroup,
   onStopGroup,
   onEditGroup,
@@ -104,6 +116,8 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [addingToGroupId, setAddingToGroupId] = useState<string | null>(null);
+  const [assigningServiceId, setAssigningServiceId] = useState<string | null>(null);
 
   const q = filterText.trim().toLowerCase();
 
@@ -117,14 +131,28 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
     );
   }, [config.services, q]);
 
-  const springServices = filteredServices.filter((s) => s.type === 'spring');
-  const nodeServices = filteredServices.filter((s) => s.type === 'node');
-  const customServices = filteredServices.filter((s) => s.type === 'custom');
-
   const serviceMap = useMemo(
     () => new Map(config.services.map((s) => [s.id, s])),
     [config.services]
   );
+
+  const groupedServiceIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of config.groups) {
+      for (const it of g.items) set.add(it.serviceId);
+    }
+    return set;
+  }, [config.groups]);
+
+  // Ungrouped services (or all matching services if no custom groups exist yet)
+  const ungroupedServices = useMemo(() => {
+    if (config.groups.length === 0) return filteredServices;
+    return filteredServices.filter((s) => !groupedServiceIds.has(s.id));
+  }, [config.groups.length, filteredServices, groupedServiceIds]);
+
+  const springUngrouped = ungroupedServices.filter((s) => s.type === 'spring');
+  const nodeUngrouped = ungroupedServices.filter((s) => s.type === 'node');
+  const customUngrouped = ungroupedServices.filter((s) => s.type === 'custom');
 
   const toggleSection = (key: string) =>
     setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -138,7 +166,8 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
     });
   };
 
-  const renderServiceRow = (svc: ServiceConfig, indented = false) => {
+  const renderServiceRow = (svc: ServiceConfig, parentGroup?: ServiceGroup) => {
+    const indented = Boolean(parentGroup);
     const rt = runtimes[svc.id];
     const isRunning = rt?.status === 'running' || rt?.status === 'starting';
     const isSelected = target?.kind === 'service' && target.id === svc.id;
@@ -146,112 +175,166 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
     const presetLabel = rt?.activePresetName || activePreset?.name;
 
     return (
-      <div
-        key={`${indented ? 'g-' : ''}${svc.id}`}
-        onClick={() => onSelectTarget({ kind: 'service', id: svc.id })}
-        className={`group mx-1.5 my-[1px] rounded-lg flex items-center gap-1.5 pr-2 py-1.5 cursor-pointer select-none transition-colors ${
-          indented ? 'pl-6' : 'pl-2.5'
-        } ${
-          isSelected
-            ? 'bg-[#3574f0]/24 text-white ring-1 ring-[#3574f0]/40'
-            : 'text-[#d5d8e0] hover:bg-white/[0.045]'
-        }`}
-      >
-        {batchMode && !indented && (
-          <input
-            type="checkbox"
-            checked={checkedIds.has(svc.id)}
-            onClick={(e) => e.stopPropagation()}
-            onChange={() => toggleChecked(svc.id)}
-            className="accent-[#3574f0] cursor-pointer"
-          />
-        )}
-        <StatusDot status={rt?.status} />
-        <ServiceTypeIcon type={svc.type} />
-        <span className="truncate flex-1 text-[12.5px]" title={svc.name}>
-          {svc.name}
-        </span>
-
-        {/* Error / Warn Counter Badges */}
-        {rt && rt.errorCount > 0 && (
-          <span
-            title={`${rt.errorCount} 条 ERROR 日志`}
-            className="px-1.5 py-[0.5px] rounded-full bg-[#f75464]/20 border border-[#f75464]/35 text-[#ff8b96] text-[10px] font-semibold tabular-nums shrink-0"
-          >
-            E:{rt.errorCount}
-          </span>
-        )}
-        {rt && rt.warnCount > 0 && rt.errorCount === 0 && (
-          <span
-            title={`${rt.warnCount} 条 WARN 日志`}
-            className="px-1.5 py-[0.5px] rounded-full bg-[#f0c674]/15 border border-[#f0c674]/30 text-[#f0c674] text-[10px] tabular-nums shrink-0"
-          >
-            W:{rt.warnCount}
-          </span>
-        )}
-
-        {/* Active Preset Pill */}
-        {presetLabel && (
-          <span className="group-hover:hidden px-1.5 py-[0.5px] rounded-md bg-white/[0.05] border border-white/[0.08] text-[10px] text-[#9aa0ae] shrink-0">
-            {presetLabel}
-          </span>
-        )}
-
-        {/* Inline Hover Actions */}
+      <div key={`${parentGroup ? parentGroup.id + '-' : ''}${svc.id}`}>
         <div
-          className="hidden group-hover:flex items-center gap-0.5 shrink-0"
-          onClick={(e) => e.stopPropagation()}
+          onClick={() => onSelectTarget({ kind: 'service', id: svc.id })}
+          className={`group mx-1.5 my-[1px] rounded-lg flex items-center gap-1.5 pr-2 py-1.5 cursor-pointer select-none transition-colors ${
+            indented ? 'pl-6' : 'pl-2.5'
+          } ${
+            isSelected
+              ? 'bg-[#3574f0]/24 text-white ring-1 ring-[#3574f0]/40'
+              : 'text-[#d5d8e0] hover:bg-white/[0.045]'
+          }`}
         >
-          {!isRunning ? (
+          {batchMode && !indented && (
+            <input
+              type="checkbox"
+              checked={checkedIds.has(svc.id)}
+              onClick={(e) => e.stopPropagation()}
+              onChange={() => toggleChecked(svc.id)}
+              className="accent-[#3574f0] cursor-pointer"
+            />
+          )}
+          <StatusDot status={rt?.status} />
+          <ServiceTypeIcon type={svc.type} />
+          <span className="truncate flex-1 text-[12.5px]" title={svc.name}>
+            {svc.name}
+          </span>
+
+          {rt && rt.errorCount > 0 && (
+            <span
+              title={`${rt.errorCount} 条 ERROR 日志`}
+              className="px-1.5 py-[0.5px] rounded-full bg-[#f75464]/20 border border-[#f75464]/35 text-[#ff8b96] text-[10px] font-semibold tabular-nums shrink-0"
+            >
+              E:{rt.errorCount}
+            </span>
+          )}
+          {rt && rt.warnCount > 0 && rt.errorCount === 0 && (
+            <span
+              title={`${rt.warnCount} 条 WARN 日志`}
+              className="px-1.5 py-[0.5px] rounded-full bg-[#f0c674]/15 border border-[#f0c674]/30 text-[#f0c674] text-[10px] tabular-nums shrink-0"
+            >
+              W:{rt.warnCount}
+            </span>
+          )}
+
+          {presetLabel && (
+            <span className="group-hover:hidden px-1.5 py-[0.5px] rounded-md bg-white/[0.05] border border-white/[0.08] text-[10px] text-[#9aa0ae] shrink-0">
+              {presetLabel}
+            </span>
+          )}
+
+          <div
+            className="hidden group-hover:flex items-center gap-0.5 shrink-0"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {!isRunning ? (
+              <button
+                type="button"
+                onClick={() => onStartService(svc.id)}
+                title="启动"
+                className="p-1 rounded-md hover:bg-[#2f7d4b] text-[#4ade80] hover:text-white cursor-pointer"
+              >
+                <Play className="w-3 h-3 fill-current" />
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onRestartService(svc.id)}
+                  title="重启"
+                  className="p-1 rounded-md hover:bg-white/[0.1] text-[#56a8f5] cursor-pointer"
+                >
+                  <RotateCw className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onStopService(svc.id)}
+                  title="停止"
+                  className="p-1 rounded-md hover:bg-[#5e2a34] text-[#ff8b96] cursor-pointer"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                </button>
+              </>
+            )}
             <button
               type="button"
-              onClick={() => onStartService(svc.id)}
-              title="启动"
-              className="p-1 rounded-md hover:bg-[#2f7d4b] text-[#4ade80] hover:text-white cursor-pointer"
+              onClick={() => onEditService(svc)}
+              title="编辑配置"
+              className="p-1 rounded-md hover:bg-white/[0.1] text-[#9aa0ae] hover:text-white cursor-pointer"
             >
-              <Play className="w-3 h-3 fill-current" />
+              <Pencil className="w-3 h-3" />
             </button>
-          ) : (
-            <>
+            {parentGroup ? (
               <button
                 type="button"
-                onClick={() => onRestartService(svc.id)}
-                title="重启"
-                className="p-1 rounded-md hover:bg-white/[0.1] text-[#56a8f5] cursor-pointer"
-              >
-                <RotateCw className="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onStopService(svc.id)}
-                title="停止"
-                className="p-1 rounded-md hover:bg-[#5e2a34] text-[#ff8b96] cursor-pointer"
-              >
-                <Square className="w-3 h-3 fill-current" />
-              </button>
-            </>
-          )}
-          {!indented && (
-            <>
-              <button
-                type="button"
-                onClick={() => onEditService(svc)}
-                title="编辑配置"
-                className="p-1 rounded-md hover:bg-white/[0.1] text-[#9aa0ae] hover:text-white cursor-pointer"
-              >
-                <Pencil className="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onDeleteService(svc)}
-                title="删除服务"
+                onClick={() => onRemoveServiceFromGroup(parentGroup, svc.id)}
+                title={`从「${parentGroup.name}」移出（不删除服务本身）`}
                 className="p-1 rounded-md hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer"
               >
-                <Trash2 className="w-3 h-3" />
+                <X className="w-3 h-3" />
               </button>
-            </>
-          )}
+            ) : (
+              <>
+                {config.groups.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAssigningServiceId((cur) => (cur === svc.id ? null : svc.id))
+                    }
+                    title="加入自定义分组"
+                    className="p-1 rounded-md hover:bg-white/[0.1] text-[#9aa0ae] hover:text-[#56a8f5] cursor-pointer"
+                  >
+                    <FolderPlus className="w-3 h-3" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onDeleteService(svc)}
+                  title="删除服务"
+                  className="p-1 rounded-md hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </>
+            )}
+          </div>
         </div>
+
+        {/* Inline quick group-assign picker for ungrouped service */}
+        {!parentGroup && assigningServiceId === svc.id && config.groups.length > 0 && (
+          <div className="mx-3 mb-1.5 p-2 rounded-lg bg-[#141518] border border-[#3574f0]/40 space-y-1">
+            <div className="flex items-center justify-between text-[10.5px] text-[#8d94a3]">
+              <span>将「{svc.name}」加入分组：</span>
+              <button
+                type="button"
+                onClick={() => setAssigningServiceId(null)}
+                className="text-[#7c8393] hover:text-white cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {config.groups.map((grp) => (
+                <button
+                  key={grp.id}
+                  type="button"
+                  onClick={() => {
+                    onAddServiceToGroup(grp, svc.id);
+                    setAssigningServiceId(null);
+                  }}
+                  className="px-2 py-0.5 rounded bg-[#23262f] hover:bg-[#3574f0] border border-white/[0.08] text-[11px] text-[#dfe1e5] hover:text-white flex items-center gap-1 cursor-pointer"
+                >
+                  <span
+                    className="w-2 h-2 rounded-full"
+                    style={{ backgroundColor: grp.color || '#3574F0' }}
+                  />
+                  {grp.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     );
   };
@@ -281,7 +364,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
             {runningInSection > 0 ? `${runningInSection}/${items.length}` : items.length}
           </span>
         </button>
-        {!isCollapsed && <div>{items.map((s) => renderServiceRow(s, false))}</div>}
+        {!isCollapsed && <div>{items.map((s) => renderServiceRow(s))}</div>}
       </div>
     );
   };
@@ -293,25 +376,36 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
     >
       {/* Sidebar Header & Filter */}
       <div className="shrink-0 p-2.5 border-b border-white/[0.06] space-y-2">
-        <div className="flex items-center justify-between px-0.5">
-          <span className="text-[11px] font-semibold tracking-wider text-[#8d94a3] uppercase">
+        <div className="flex items-center justify-between gap-1 px-0.5">
+          <span className="text-[11px] font-semibold tracking-wider text-[#8d94a3] uppercase truncate">
             Services 服务面板
           </span>
-          <button
-            type="button"
-            onClick={() => {
-              setBatchMode((v) => !v);
-              setCheckedIds(new Set());
-            }}
-            className={`px-2 py-0.5 rounded-md text-[11px] flex items-center gap-1 cursor-pointer transition-colors ${
-              batchMode
-                ? 'bg-[#3574f0]/25 text-white border border-[#3574f0]/40'
-                : 'text-[#8d94a3] hover:bg-white/[0.06] hover:text-white'
-            }`}
-          >
-            <CheckSquare className="w-3 h-3" />
-            批量
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={onCreateGroup}
+              title="新建自定义分组（支持分组内共享环境变量与一键启停）"
+              className="px-2 py-0.5 rounded-md text-[11px] bg-[#3574f0]/18 hover:bg-[#3574f0]/32 border border-[#3574f0]/35 text-[#70b8ff] hover:text-white flex items-center gap-1 cursor-pointer transition-colors"
+            >
+              <FolderPlus className="w-3 h-3" />
+              <span>分组</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setBatchMode((v) => !v);
+                setCheckedIds(new Set());
+              }}
+              className={`px-1.5 py-0.5 rounded-md text-[11px] flex items-center gap-1 cursor-pointer transition-colors ${
+                batchMode
+                  ? 'bg-[#3574f0]/25 text-white border border-[#3574f0]/40'
+                  : 'text-[#8d94a3] hover:bg-white/[0.06] hover:text-white'
+              }`}
+            >
+              <CheckSquare className="w-3 h-3" />
+              批量
+            </button>
+          </div>
         </div>
 
         <div className="flex items-center gap-1.5 px-2.5 h-7 rounded-lg bg-[#141518] border border-white/[0.07] focus-within:border-[#3574f0]/70 transition-colors">
@@ -319,7 +413,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
           <input
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
-            placeholder="过滤服务名称..."
+            placeholder="过滤服务或分组..."
             className="bg-transparent text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none flex-1 min-w-0"
           />
         </div>
@@ -372,125 +466,259 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
 
       {/* Tree Content */}
       <div className="flex-1 overflow-y-auto py-2 min-h-0">
-        {/* Service Orchestration Groups */}
-        {config.groups.length > 0 && (
-          <div className="mb-2.5">
+        {/* Custom Groups (always visible so user can organize freely) */}
+        <div className="mb-2.5">
+          <div className="flex items-center justify-between px-2.5 py-1">
             <button
               type="button"
               onClick={() => toggleSection('groups')}
-              className="w-full flex items-center gap-1 px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#7c8393] hover:text-[#dfe1e5] cursor-pointer select-none"
+              className="flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#7c8393] hover:text-[#dfe1e5] cursor-pointer select-none"
             >
               {collapsed['groups'] ? (
                 <ChevronRight className="w-3.5 h-3.5" />
               ) : (
                 <ChevronDown className="w-3.5 h-3.5" />
               )}
-              <span className="flex-1 text-left">服务编排组</span>
+              <span>自定义分组</span>
               <span className="text-[10px] font-normal px-1.5 rounded bg-white/[0.04] text-[#7c8393]">
                 {config.groups.length}
               </span>
             </button>
-            {!collapsed['groups'] &&
-              config.groups.map((grp) => {
-                const isSelected = target?.kind === 'group' && target.id === grp.id;
-                const isExpanded = expandedGroups[grp.id] !== false;
-                const runningInGrp = grp.items.filter((it) => {
-                  const st = runtimes[it.serviceId]?.status;
-                  return st === 'running' || st === 'starting';
-                }).length;
+            <button
+              type="button"
+              onClick={onCreateGroup}
+              title="新建分组"
+              className="p-0.5 rounded hover:bg-white/[0.08] text-[#7c8393] hover:text-white cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
 
-                return (
-                  <div key={grp.id}>
-                    <div
-                      onClick={() => onSelectTarget({ kind: 'group', id: grp.id })}
-                      className={`group mx-1.5 my-[1px] rounded-lg flex items-center gap-1.5 pl-1.5 pr-2 py-1.5 cursor-pointer select-none transition-colors ${
-                        isSelected
-                          ? 'bg-[#3574f0]/24 text-white ring-1 ring-[#3574f0]/40'
-                          : 'text-[#d5d8e0] hover:bg-white/[0.045]'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setExpandedGroups((prev) => ({
-                            ...prev,
-                            [grp.id]: !isExpanded,
-                          }));
-                        }}
-                        className="p-0.5 text-[#7c8393] hover:text-white cursor-pointer"
-                      >
-                        {isExpanded ? (
-                          <ChevronDown className="w-3 h-3" />
-                        ) : (
-                          <ChevronRight className="w-3 h-3" />
-                        )}
-                      </button>
-                      <Layers
-                        className="w-3.5 h-3.5 shrink-0"
-                        style={{ color: grp.color || '#c77dbb' }}
-                      />
-                      <span className="truncate flex-1 text-[12.5px] font-medium">
-                        {grp.name}
-                      </span>
-                      <span className="group-hover:hidden text-[10px] tabular-nums px-1.5 py-[0.5px] rounded-md bg-white/[0.05] text-[#9aa0ae]">
-                        {runningInGrp}/{grp.items.length}
-                      </span>
+          {!collapsed['groups'] && (
+            <>
+              {config.groups.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={onCreateGroup}
+                  className="mx-2 my-1 w-[calc(100%-16px)] py-2 px-2.5 rounded-lg border border-dashed border-white/[0.12] hover:border-[#3574f0]/60 text-[11px] text-[#7c8393] hover:text-[#dfe1e5] flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <FolderPlus className="w-3.5 h-3.5 text-[#56a8f5]" />
+                  <span>新建自定义分组（归类服务 & 分组变量）</span>
+                </button>
+              ) : (
+                config.groups.map((grp) => {
+                  const isSelected = target?.kind === 'group' && target.id === grp.id;
+                  const isExpanded = expandedGroups[grp.id] !== false;
+                  const grpServices = grp.items
+                    .map((it) => serviceMap.get(it.serviceId))
+                    .filter((s): s is ServiceConfig => Boolean(s));
+                  const matchedGrpServices = q
+                    ? grpServices.filter(
+                        (s) =>
+                          s.name.toLowerCase().includes(q) ||
+                          s.command.toLowerCase().includes(q) ||
+                          grp.name.toLowerCase().includes(q)
+                      )
+                    : grpServices;
+                  if (q && !grp.name.toLowerCase().includes(q) && matchedGrpServices.length === 0) {
+                    return null;
+                  }
+                  const runningInGrp = grpServices.filter((s) => {
+                    const st = runtimes[s.id]?.status;
+                    return st === 'running' || st === 'starting';
+                  }).length;
+                  const envCount = (grp.vars || []).filter((v) => v.enabled !== false && v.key.trim()).length;
+                  const unaddedForGroup = config.services.filter(
+                    (s) => !grp.items.some((it) => it.serviceId === s.id)
+                  );
+                  const isAdding = addingToGroupId === grp.id;
+
+                  return (
+                    <div key={grp.id}>
                       <div
-                        className="hidden group-hover:flex items-center gap-0.5 shrink-0"
-                        onClick={(e) => e.stopPropagation()}
+                        onClick={() => onSelectTarget({ kind: 'group', id: grp.id })}
+                        className={`group mx-1.5 my-[1px] rounded-lg flex items-center gap-1.5 pl-1.5 pr-2 py-1.5 cursor-pointer select-none transition-colors ${
+                          isSelected
+                            ? 'bg-[#3574f0]/24 text-white ring-1 ring-[#3574f0]/40'
+                            : 'text-[#d5d8e0] hover:bg-white/[0.045]'
+                        }`}
                       >
                         <button
                           type="button"
-                          onClick={() => onStartGroup(grp)}
-                          title="一键启动编排组"
-                          className="p-1 rounded-md hover:bg-[#2f7d4b] text-[#4ade80] hover:text-white cursor-pointer"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedGroups((prev) => ({
+                              ...prev,
+                              [grp.id]: !isExpanded,
+                            }));
+                          }}
+                          className="p-0.5 text-[#7c8393] hover:text-white cursor-pointer"
                         >
-                          <Play className="w-3 h-3 fill-current" />
+                          {isExpanded ? (
+                            <ChevronDown className="w-3 h-3" />
+                          ) : (
+                            <ChevronRight className="w-3 h-3" />
+                          )}
                         </button>
-                        {runningInGrp > 0 && (
+                        {isExpanded ? (
+                          <FolderOpen
+                            className="w-3.5 h-3.5 shrink-0"
+                            style={{ color: grp.color || '#56a8f5' }}
+                          />
+                        ) : (
+                          <Folder
+                            className="w-3.5 h-3.5 shrink-0"
+                            style={{ color: grp.color || '#56a8f5' }}
+                          />
+                        )}
+                        <span className="truncate flex-1 text-[12.5px] font-medium">
+                          {grp.name}
+                        </span>
+                        {envCount > 0 && (
+                          <span
+                            title={`分组共享环境变量 ${envCount} 项`}
+                            className="group-hover:hidden px-1 py-[0.5px] rounded bg-[#f0c674]/15 text-[#f0c674] text-[9.5px] font-mono"
+                          >
+                            ENV:{envCount}
+                          </span>
+                        )}
+                        <span className="group-hover:hidden text-[10px] tabular-nums px-1.5 py-[0.5px] rounded-md bg-white/[0.05] text-[#9aa0ae]">
+                          {runningInGrp}/{grpServices.length}
+                        </span>
+                        <div
+                          className="hidden group-hover:flex items-center gap-0.5 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           <button
                             type="button"
-                            onClick={() => onStopGroup(grp)}
-                            title="全部停止"
-                            className="p-1 rounded-md hover:bg-[#5e2a34] text-[#ff8b96] cursor-pointer"
+                            onClick={() => {
+                              setExpandedGroups((prev) => ({ ...prev, [grp.id]: true }));
+                              setAddingToGroupId((cur) => (cur === grp.id ? null : grp.id));
+                            }}
+                            title="添加服务到此分组"
+                            className="p-1 rounded-md hover:bg-[#3574f0]/30 text-[#70b8ff] hover:text-white cursor-pointer"
                           >
-                            <Square className="w-3 h-3 fill-current" />
+                            <Plus className="w-3 h-3" />
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onEditGroup(grp)}
-                          title="编辑编排组"
-                          className="p-1 rounded-md hover:bg-white/[0.1] text-[#9aa0ae] hover:text-white cursor-pointer"
-                        >
-                          <Pencil className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteGroup(grp)}
-                          title="删除编排组"
-                          className="p-1 rounded-md hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
+                          {grpServices.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => onStartGroup(grp)}
+                              title="一键启动组内服务"
+                              className="p-1 rounded-md hover:bg-[#2f7d4b] text-[#4ade80] hover:text-white cursor-pointer"
+                            >
+                              <Play className="w-3 h-3 fill-current" />
+                            </button>
+                          )}
+                          {runningInGrp > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => onStopGroup(grp)}
+                              title="停止组内全部服务"
+                              className="p-1 rounded-md hover:bg-[#5e2a34] text-[#ff8b96] cursor-pointer"
+                            >
+                              <Square className="w-3 h-3 fill-current" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onEditGroup(grp)}
+                            title="编辑分组名称、成员与分组环境变量"
+                            className="p-1 rounded-md hover:bg-white/[0.1] text-[#9aa0ae] hover:text-white cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteGroup(grp)}
+                            title="删除分组（不会删除里面的服务）"
+                            className="p-1 rounded-md hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
                       </div>
+
+                      {/* Inline Quick Add Service Strip */}
+                      {isAdding && (
+                        <div className="mx-3 my-1 p-2 rounded-lg bg-[#141518] border border-[#3574f0]/40 space-y-1.5">
+                          <div className="flex items-center justify-between text-[10.5px] text-[#8d94a3]">
+                            <span>添加服务到「{grp.name}」：</span>
+                            <button
+                              type="button"
+                              onClick={() => setAddingToGroupId(null)}
+                              className="text-[#7c8393] hover:text-white cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                          {unaddedForGroup.length > 0 ? (
+                            <div className="flex flex-wrap gap-1 max-h-28 overflow-y-auto">
+                              {unaddedForGroup.map((s) => (
+                                <button
+                                  key={s.id}
+                                  type="button"
+                                  onClick={() => onAddServiceToGroup(grp, s.id)}
+                                  className="px-2 py-0.5 rounded bg-[#23262f] hover:bg-[#3574f0] border border-white/[0.08] text-[11px] text-[#dfe1e5] hover:text-white flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Plus className="w-2.5 h-2.5" />
+                                  {s.name}
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="text-[10.5px] text-[#666c7a]">
+                              现有服务均已在该分组中
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAddingToGroupId(null);
+                              onCreateServiceInGroup(grp.id);
+                            }}
+                            className="w-full py-1 rounded bg-[#282c35] hover:bg-[#3574f0] text-[11px] text-[#70b8ff] hover:text-white flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <Plus className="w-3 h-3" />
+                            新建服务并加入此分组
+                          </button>
+                        </div>
+                      )}
+
+                      {isExpanded && (
+                        <>
+                          {matchedGrpServices.length > 0 ? (
+                            matchedGrpServices.map((svc) => renderServiceRow(svc, grp))
+                          ) : !q && !isAdding ? (
+                            <button
+                              type="button"
+                              onClick={() => setAddingToGroupId(grp.id)}
+                              className="ml-6 mr-2 my-0.5 w-[calc(100%-32px)] py-1 px-2 rounded text-[11px] text-[#666c7a] hover:text-[#dfe1e5] hover:bg-white/[0.04] flex items-center gap-1 cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>添加服务到此分组</span>
+                            </button>
+                          ) : null}
+                        </>
+                      )}
                     </div>
+                  );
+                })
+              )}
+            </>
+          )}
+        </div>
 
-                    {isExpanded &&
-                      grp.items.map((it) => {
-                        const svc = serviceMap.get(it.serviceId);
-                        return svc ? renderServiceRow(svc, true) : null;
-                      })}
-                  </div>
-                );
-              })}
-          </div>
+        {/* Ungrouped Services (grouped by type when no custom groups, or under 未分组服务) */}
+        {config.groups.length === 0 ? (
+          <>
+            {renderSection('spring', 'Java / Spring Boot', springUngrouped)}
+            {renderSection('node', 'Node.js / 前端', nodeUngrouped)}
+            {renderSection('custom', '自定义 / 其他服务', customUngrouped)}
+          </>
+        ) : (
+          renderSection('ungrouped', '未分组服务', ungroupedServices)
         )}
-
-        {renderSection('spring', 'Java / Spring Boot', springServices)}
-        {renderSection('node', 'Node.js / 前端', nodeServices)}
-        {renderSection('custom', '自定义 / 其他服务', customServices)}
 
         {config.services.length === 0 && (
           <div className="px-4 py-10 text-center text-xs text-[#666c7a] space-y-2">

@@ -1,6 +1,12 @@
-import React, { useState } from 'react';
-import { Coffee, Cpu, FolderOpen, HardDrive, Hexagon, X } from 'lucide-react';
-import type { RuntimeInstall, ServiceConfig, ServiceType } from '../../shared/types';
+import React, { useEffect, useState } from 'react';
+import { Coffee, Cpu, FolderOpen, HardDrive, Hexagon, RefreshCw, Sparkles, X } from 'lucide-react';
+import type {
+  LaunchOption,
+  RuntimeInstall,
+  ServiceConfig,
+  ServiceGroup,
+  ServiceType,
+} from '../../shared/types';
 import { api } from '../lib/api';
 
 type SpringBuildTool = 'maven' | 'gradle' | 'jar' | 'custom';
@@ -34,13 +40,21 @@ function detectSpringToolFromCmd(cmd: string): SpringBuildTool {
 interface ServiceEditorModalProps {
   initial?: ServiceConfig | null;
   installedRuntimes?: RuntimeInstall[];
+  groups?: ServiceGroup[];
+  defaultGroupId?: string | null;
   onClose: () => void;
-  onSave: (payload: Partial<ServiceConfig>, existingId?: string) => Promise<void>;
+  onSave: (
+    payload: Partial<ServiceConfig>,
+    existingId?: string,
+    targetGroupId?: string | null
+  ) => Promise<void>;
 }
 
 export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   initial,
   installedRuntimes = [],
+  groups = [],
+  defaultGroupId = null,
   onClose,
   onSave,
 }) => {
@@ -65,9 +79,41 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const [mavenRuntimeId, setMavenRuntimeId] = useState<string>(initial?.mavenRuntimeId || 'auto');
   const [gradleRuntimeId, setGradleRuntimeId] = useState<string>(initial?.gradleRuntimeId || 'auto');
   const [nodeRuntimeId, setNodeRuntimeId] = useState<string>(initial?.nodeRuntimeId || 'auto');
+  const [selectedGroupId, setSelectedGroupId] = useState<string>(defaultGroupId || '');
+  const [launchOptions, setLaunchOptions] = useState<LaunchOption[]>([]);
+  const [scanningLaunchOpts, setScanningLaunchOpts] = useState(false);
   const [autoCreatePresets, setAutoCreatePresets] = useState(!initial);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const loadLaunchOptions = async (dirPath: string) => {
+    const trimmed = dirPath.trim();
+    if (!trimmed) {
+      setLaunchOptions([]);
+      return;
+    }
+    setScanningLaunchOpts(true);
+    try {
+      const res = await api.inspectLaunchOptions(trimmed);
+      setLaunchOptions(res.options || []);
+    } catch {
+      setLaunchOptions([]);
+    } finally {
+      setScanningLaunchOpts(false);
+    }
+  };
+
+  useEffect(() => {
+    const trimmed = cwd.trim();
+    if (!trimmed) {
+      setLaunchOptions([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void loadLaunchOptions(trimmed);
+    }, 260);
+    return () => clearTimeout(timer);
+  }, [cwd]);
 
   const javaRuntimes = installedRuntimes.filter((r) => r.kind === 'java');
   const mavenRuntimes = installedRuntimes.filter((r) => r.kind === 'maven');
@@ -207,7 +253,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
         payload.activePresetId = payload.presets[0].id;
       }
 
-      await onSave(payload, initial?.id);
+      await onSave(payload, initial?.id, !initial ? selectedGroupId || null : undefined);
       onClose();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
@@ -402,7 +448,83 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                 }
                 className="w-full h-8 px-2.5 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs font-mono text-[#7ec787] outline-none"
               />
+
+              {/* Auto-discovered launch options for current project directory */}
+              {cwd.trim() && (
+                <div className="mt-2 p-2.5 rounded-lg bg-[#1c1e24] border border-[#393b40] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-[#9da0a8] flex items-center gap-1">
+                      <Sparkles className="w-3 h-3 text-[#56a8f5]" />
+                      {scanningLaunchOpts
+                        ? '正在扫描当前项目可用的启动方式...'
+                        : launchOptions.length > 0
+                          ? `当前项目检测到 ${launchOptions.length} 种启动方式（点击一键填入）`
+                          : '未在项目目录中检测到额外的模块/任务/启动类'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void loadLaunchOptions(cwd)}
+                      disabled={scanningLaunchOpts}
+                      className="text-[10.5px] text-[#56a8f5] hover:underline flex items-center gap-0.5 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${scanningLaunchOpts ? 'animate-spin' : ''}`} />
+                      刷新
+                    </button>
+                  </div>
+                  {launchOptions.length > 0 && (
+                    <div className="max-h-32 overflow-y-auto flex flex-wrap gap-1.5">
+                      {launchOptions.map((opt) => {
+                        const active = command.trim() === opt.command.trim();
+                        return (
+                          <button
+                            key={opt.command}
+                            type="button"
+                            onClick={() => {
+                              setCommand(opt.command);
+                              if (opt.buildTool) {
+                                setSpringBuildTool(opt.buildTool);
+                              } else if (type === 'spring') {
+                                const detected = detectSpringToolFromCmd(opt.command);
+                                if (detected !== 'custom') setSpringBuildTool(detected);
+                              }
+                            }}
+                            title={`${opt.command}${opt.description ? `\n${opt.description}` : ''}`}
+                            className={`px-2 py-1 rounded-md border text-[11px] text-left cursor-pointer transition-colors max-w-full ${
+                              active
+                                ? 'bg-[#3574f0]/25 border-[#3574f0] text-white'
+                                : 'bg-[#141518] border-white/[0.08] text-[#c8cbd2] hover:border-[#3574f0]/60 hover:text-white'
+                            }`}
+                          >
+                            <div className="font-medium truncate">{opt.label}</div>
+                            <div className="text-[10px] font-mono text-[#7c8393] truncate">
+                              {opt.command}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
+
+            {!initial && groups.length > 0 && (
+              <div className="col-span-2">
+                <label className="block text-xs text-[#9da0a8] mb-1">归属自定义分组（可选）</label>
+                <select
+                  value={selectedGroupId}
+                  onChange={(e) => setSelectedGroupId(e.target.value)}
+                  className="w-full h-8 px-2 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs text-white outline-none"
+                >
+                  <option value="">不加入分组（放在未分组服务）</option>
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name} ({g.items.length} 个服务)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {/* Runtime Version Selectors directly inside Create/Edit Service Modal */}
             <div className="col-span-2 p-3 rounded-lg bg-[#212328] border border-[#393b40] space-y-2">

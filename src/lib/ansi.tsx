@@ -14,24 +14,24 @@ export interface AnsiSegment {
   style: AnsiStyle;
 }
 
-// JetBrains Darcula / New UI tuned terminal palette
+// Theme-aware ANSI terminal palette driven by CSS variables (auto-adapts to Dark / Light / Slate / Warm)
 const STANDARD_COLORS: Record<number, string> = {
-  30: '#6f737a',
-  31: '#f75464',
-  32: '#6aab73',
-  33: '#e5c07b',
-  34: '#56a8f5',
-  35: '#c77dbb',
-  36: '#2aacb8',
-  37: '#dfe1e5',
-  90: '#7a7e85',
-  91: '#ff6b7a',
-  92: '#7ec787',
-  93: '#f2d08a',
-  94: '#70b8ff',
-  95: '#de92d3',
-  96: '#47c5d1',
-  97: '#ffffff',
+  30: 'var(--ansi-black, #6f737a)',
+  31: 'var(--ansi-red, #f75464)',
+  32: 'var(--ansi-green, #6aab73)',
+  33: 'var(--ansi-yellow, #e5c07b)',
+  34: 'var(--ansi-blue, #56a8f5)',
+  35: 'var(--ansi-magenta, #c77dbb)',
+  36: 'var(--ansi-cyan, #2aacb8)',
+  37: 'var(--ansi-white, #dfe1e5)',
+  90: 'var(--ansi-bright-black, #7a7e85)',
+  91: 'var(--ansi-bright-red, #ff6b7a)',
+  92: 'var(--ansi-bright-green, #7ec787)',
+  93: 'var(--ansi-bright-yellow, #f2d08a)',
+  94: 'var(--ansi-bright-blue, #70b8ff)',
+  95: 'var(--ansi-bright-magenta, #de92d3)',
+  96: 'var(--ansi-bright-cyan, #47c5d1)',
+  97: 'var(--ansi-bright-white, #ffffff)',
 };
 
 const BG_COLORS: Record<number, string> = {

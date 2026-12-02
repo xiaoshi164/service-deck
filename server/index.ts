@@ -24,7 +24,11 @@ import {
 } from './storage.js';
 import { ProcessManager } from './processManager.js';
 import { resolveServiceExecution } from './envResolver.js';
-import { openNativeFolderDialog, scanWorkspaceDirectory } from './scanner.js';
+import {
+  inspectProjectLaunchOptions,
+  openNativeFolderDialog,
+  scanWorkspaceDirectory,
+} from './scanner.js';
 import { killProcessTree, listListeningPorts } from './portManager.js';
 import { createMcpController } from './mcp.js';
 import { createUpdaterController, getAppVersion } from './updater.js';
@@ -810,6 +814,7 @@ app.post('/api/groups', async (req, res) => {
     defaultPresetName: body.defaultPresetName?.trim() || undefined,
     launchMode: body.launchMode || 'sequential',
     items: body.items || [],
+    vars: body.vars || [],
   };
   try {
     await commitConfig((draft) => {
@@ -917,6 +922,21 @@ app.post('/api/system/pick-folder', async (_req, res) => {
   const selected = await openNativeFolderDialog();
   res.json({ path: selected });
 });
+
+app.post('/api/system/inspect-launch-options', (req, res) => {
+  const dir = String(req.body?.path || '').trim();
+  const options = inspectProjectLaunchOptions(dir);
+  res.json({ options });
+});
+
+app.get('/api/window/state', (_req, res) => {
+  res.json({ isDesktop: false, isMaximized: false });
+});
+
+app.post('/api/window/minimize', (_req, res) => res.json({ ok: true }));
+app.post('/api/window/toggle-maximize', (_req, res) => res.json({ ok: true, isMaximized: false }));
+app.post('/api/window/close', (_req, res) => res.json({ ok: true }));
+app.post('/api/window/start-dragging', (_req, res) => res.json({ ok: true }));
 
 // --- Runtime Manager (JDK / Node / Maven) ---
 app.get('/api/runtimes', async (_req, res) => {

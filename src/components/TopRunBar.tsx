@@ -4,21 +4,25 @@ import {
   Check,
   ChevronDown,
   Coffee,
+  Copy,
   Cpu,
   FolderSearch,
   HardDrive,
   Hexagon,
   Layers,
   Loader2,
+  Maximize2,
+  Minus,
   Network,
+  Palette,
   Play,
   Plug,
   Plus,
   RotateCw,
   Search,
-  SlidersHorizontal,
   Sparkles,
   Square,
+  X,
 } from 'lucide-react';
 import type {
   AppConfig,
@@ -26,6 +30,7 @@ import type {
   ServiceGroup,
   ServiceRuntime,
 } from '../../shared/types';
+import { THEME_OPTIONS, type AppTheme } from '../lib/theme';
 
 export type ActiveTarget =
   | { kind: 'service'; id: string }
@@ -40,6 +45,10 @@ interface TopRunBarProps {
   conflictPortCount: number;
   downloadingRuntimeCount: number;
   updateAvailableVersion?: string | null;
+  theme: AppTheme;
+  isDesktop?: boolean;
+  isMaximized?: boolean;
+  onChangeTheme: (next: AppTheme) => void;
   onSelectTarget: (t: ActiveTarget) => void;
   onSelectServicePreset: (serviceId: string, presetId: string) => void;
   onSelectGroupPresetName: (presetName: string) => void;
@@ -47,7 +56,6 @@ interface TopRunBarProps {
   onRestartTarget: () => void;
   onStopTarget: () => void;
   onOpenScanner: () => void;
-  onOpenEnvGroups: () => void;
   onOpenRuntimes: () => void;
   onOpenPortManager: () => void;
   onOpenMcp: () => void;
@@ -56,6 +64,10 @@ interface TopRunBarProps {
   onOpenNewGroup: () => void;
   onOpenPalette: () => void;
   onInstallDemo: () => void;
+  onMinimizeWindow?: () => void;
+  onToggleMaximizeWindow?: () => void;
+  onCloseWindow?: () => void;
+  onStartDragging?: () => void;
 }
 
 function SmallStatusDot({ status }: { status?: ServiceRuntime['status'] }) {
@@ -81,6 +93,10 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   conflictPortCount,
   downloadingRuntimeCount,
   updateAvailableVersion,
+  theme,
+  isDesktop = false,
+  isMaximized = false,
+  onChangeTheme,
   onSelectTarget,
   onSelectServicePreset,
   onSelectGroupPresetName,
@@ -88,7 +104,6 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   onRestartTarget,
   onStopTarget,
   onOpenScanner,
-  onOpenEnvGroups,
   onOpenRuntimes,
   onOpenPortManager,
   onOpenMcp,
@@ -97,12 +112,18 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   onOpenNewGroup,
   onOpenPalette,
   onInstallDemo,
+  onMinimizeWindow,
+  onToggleMaximizeWindow,
+  onCloseWindow,
+  onStartDragging,
 }) => {
   const [targetMenuOpen, setTargetMenuOpen] = useState(false);
   const [envMenuOpen, setEnvMenuOpen] = useState(false);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [targetSearch, setTargetSearch] = useState('');
   const targetRef = useRef<HTMLDivElement>(null);
   const envRef = useRef<HTMLDivElement>(null);
+  const themeRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -112,10 +133,18 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
       if (envRef.current && !envRef.current.contains(e.target as Node)) {
         setEnvMenuOpen(false);
       }
+      if (themeRef.current && !themeRef.current.contains(e.target as Node)) {
+        setThemeMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
+
+  const isInteractiveElement = (el: EventTarget | null) => {
+    if (!(el instanceof HTMLElement)) return false;
+    return Boolean(el.closest('button, input, select, a, [data-no-drag="true"]'));
+  };
 
   const runningCount = Object.values(runtimes).filter(
     (r) => r.status === 'running' || r.status === 'starting'
@@ -250,7 +279,18 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   }, [config.services, targetSearch]);
 
   return (
-    <header className="shrink-0 h-[52px] px-3.5 bg-gradient-to-b from-[#262932] to-[#21232a] border-b border-white/[0.07] flex items-center justify-between gap-3 select-none relative z-30">
+    <header
+      onMouseDown={(e) => {
+        if (!isDesktop || e.button !== 0 || e.detail >= 2) return;
+        if (isInteractiveElement(e.target)) return;
+        onStartDragging?.();
+      }}
+      onDoubleClick={(e) => {
+        if (!isDesktop || isInteractiveElement(e.target)) return;
+        onToggleMaximizeWindow?.();
+      }}
+      className="shrink-0 h-[50px] pl-3.5 pr-2 bg-gradient-to-b from-[#262932] to-[#21232a] border-b border-white/[0.07] flex items-center justify-between gap-2.5 select-none relative z-30"
+    >
       {/* Left: Brand & Live Running Pill */}
       <div className="flex items-center gap-2.5 shrink-0">
         <div className="w-8 h-8 rounded-lg overflow-hidden ring-1 ring-white/15 shadow-md shadow-black/40 bg-[#1a1d26] flex items-center justify-center">
@@ -618,7 +658,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
         <button
           type="button"
           onClick={onOpenRuntimes}
-          title="自动识别、选择目录或一键下载 JDK / Node.js / Maven 运行环境"
+          title="自动识别、选择目录或一键下载 JDK / Node.js / Maven / Gradle 运行环境"
           className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
         >
           <HardDrive className="w-3.5 h-3.5 text-[#4ade80]" />
@@ -628,15 +668,64 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           )}
         </button>
 
-        <button
-          type="button"
-          onClick={onOpenEnvGroups}
-          title="管理全局可复用环境变量组"
-          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5 text-[#f0c674]" />
-          <span className="hidden xl:inline">环境变量</span>
-        </button>
+        {/* Theme Switcher */}
+        <div ref={themeRef} className="relative" data-no-drag="true">
+          <button
+            type="button"
+            onClick={() => {
+              setThemeMenuOpen((v) => !v);
+              setTargetMenuOpen(false);
+              setEnvMenuOpen(false);
+            }}
+            title="切换界面主题（暗夜 / 柔蓝 / 浅色 / 暖纸护眼）"
+            className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
+          >
+            <Palette className="w-3.5 h-3.5 text-[#c77dbb]" />
+            <span className="hidden xl:inline">主题</span>
+          </button>
+
+          {themeMenuOpen && (
+            <div className="absolute right-0 top-9 w-60 popover-surface rounded-xl overflow-hidden py-1.5 z-50">
+              <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#666c7a]">
+                界面外观主题
+              </div>
+              {THEME_OPTIONS.map((opt) => {
+                const active = theme === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      onChangeTheme(opt.id);
+                      setThemeMenuOpen(false);
+                    }}
+                    className={`w-full px-3 py-2 text-left flex items-center gap-2.5 cursor-pointer transition-colors ${
+                      active ? 'bg-[#3574f0]/20 text-white' : 'text-[#d5d8e0] hover:bg-white/[0.05]'
+                    }`}
+                  >
+                    <span
+                      className="w-6 h-5 rounded-md border border-white/20 overflow-hidden flex shrink-0 shadow-sm"
+                      style={{ backgroundColor: opt.swatchBg }}
+                    >
+                      <span className="w-2 h-full" style={{ backgroundColor: opt.swatchSidebar }} />
+                      <span className="flex-1 flex items-end justify-end p-0.5">
+                        <span
+                          className="w-1.5 h-1.5 rounded-full"
+                          style={{ backgroundColor: opt.swatchAccent }}
+                        />
+                      </span>
+                    </span>
+                    <div className="flex-1 min-w-0">
+                      <div className="text-xs font-medium">{opt.label}</div>
+                      <div className="text-[10px] text-[#7c8393] truncate">{opt.description}</div>
+                    </div>
+                    {active && <Check className="w-3.5 h-3.5 text-[#4ade80] shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
         <button
           type="button"
@@ -701,11 +790,48 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
         <button
           type="button"
           onClick={onOpenNewGroup}
-          title="新建服务编排组"
+          title="新建自定义分组"
           className="h-7 px-2 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1 cursor-pointer"
         >
           <Layers className="w-3.5 h-3.5 text-[#c77dbb]" />
         </button>
+
+        {/* Integrated Frameless Desktop Window Controls */}
+        {isDesktop && (
+          <>
+            <div className="h-4 w-px bg-white/[0.09] mx-1" />
+            <div className="flex items-center gap-0.5" data-no-drag="true">
+              <button
+                type="button"
+                onClick={onMinimizeWindow}
+                title="最小化"
+                className="w-7 h-7 rounded-md hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={onToggleMaximizeWindow}
+                title={isMaximized ? '向下还原' : '最大化'}
+                className="w-7 h-7 rounded-md hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+              >
+                {isMaximized ? (
+                  <Copy className="w-3 h-3" />
+                ) : (
+                  <Maximize2 className="w-3 h-3" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={onCloseWindow}
+                title="关闭应用"
+                className="w-7 h-7 rounded-md hover:bg-[#d93f4c] text-[#9aa0ae] hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </header>
   );

@@ -17,7 +17,8 @@ use crate::runtime_manager::{
     detect_project_runtime_requirement, discover_all_runtimes, download_and_install_runtime,
     inspect_runtime_directory, runtime_catalog,
 };
-use crate::scanner::scan_workspace_directory;
+use crate::scanner::{inspect_project_launch_options, scan_workspace_directory};
+use tauri::Manager;
 use crate::storage::{
     backup_corrupted_config_and_reset, default_runtime_storage_dir, ensure_demo_services_installed,
     load_config_detailed, load_or_create_auth_token, save_config, write_instance_info,
@@ -442,6 +443,13 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         // Scanner & System
         .route("/api/scan", post(scan_directory))
         .route("/api/system/pick-folder", post(pick_folder))
+        .route("/api/system/inspect-launch-options", post(inspect_launch_options_handler))
+        // Desktop Window Controls (frameless Tauri window)
+        .route("/api/window/state", get(get_window_state))
+        .route("/api/window/minimize", post(window_minimize))
+        .route("/api/window/toggle-maximize", post(window_toggle_maximize))
+        .route("/api/window/close", post(window_close))
+        .route("/api/window/start-dragging", post(window_start_dragging))
         // Runtimes
         .route("/api/runtimes", get(list_runtimes))
         .route("/api/runtimes/rescan", post(rescan_runtimes))
@@ -1227,6 +1235,11 @@ async fn create_group(State(state): State<Arc<AppState>>, Json(body): Json<Value
             .cloned()
             .and_then(|x| serde_json::from_value(x).ok())
             .unwrap_or_default(),
+        vars: body
+            .get("vars")
+            .cloned()
+            .and_then(|x| serde_json::from_value(x).ok())
+            .unwrap_or_default(),
     };
     match state
         .commit_config(|cfg| {
@@ -1383,6 +1396,73 @@ async fn pick_folder() -> impl IntoResponse {
         .await
         .map(|h| h.path().to_string_lossy().to_string());
     Json(json!({ "path": picked }))
+}
+
+async fn inspect_launch_options_handler(Json(body): Json<Value>) -> impl IntoResponse {
+    let dir = body
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let options = tokio::task::spawn_blocking(move || inspect_project_launch_options(&dir))
+        .await
+        .unwrap_or_default();
+    Json(json!({ "options": options }))
+}
+
+async fn get_window_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let handle = state.app_handle.read().await.clone();
+    if let Some(app) = handle {
+        if let Some(w) = app.get_webview_window("main") {
+            let maximized = w.is_maximized().unwrap_or(false);
+            return Json(json!({ "isDesktop": true, "isMaximized": maximized }));
+        }
+    }
+    Json(json!({ "isDesktop": false, "isMaximized": false }))
+}
+
+async fn window_minimize(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Some(app) = state.app_handle.read().await.clone() {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.minimize();
+        }
+    }
+    Json(json!({ "ok": true }))
+}
+
+async fn window_toggle_maximize(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut is_maximized = false;
+    if let Some(app) = state.app_handle.read().await.clone() {
+        if let Some(w) = app.get_webview_window("main") {
+            if w.is_maximized().unwrap_or(false) {
+                let _ = w.unmaximize();
+                is_maximized = false;
+            } else {
+                let _ = w.maximize();
+                is_maximized = true;
+            }
+        }
+    }
+    Json(json!({ "ok": true, "isMaximized": is_maximized }))
+}
+
+async fn window_close(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Some(app) = state.app_handle.read().await.clone() {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.close();
+        }
+    }
+    Json(json!({ "ok": true }))
+}
+
+async fn window_start_dragging(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Some(app) = state.app_handle.read().await.clone() {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.start_dragging();
+        }
+    }
+    Json(json!({ "ok": true }))
 }
 
 async fn list_runtimes(State(state): State<Arc<AppState>>) -> impl IntoResponse {

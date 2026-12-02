@@ -42,9 +42,11 @@ pub fn run() {
             let url_str = format!("http://127.0.0.1:{}", port);
             let url: tauri::Url = url_str.parse().expect("Invalid local server URL");
 
-            // Create native dark WebView2 window with unified icon
+            // Create frameless WebView2 window with native shadow and unified icon
             let mut win_builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("ServiceDeck")
+                .decorations(false)
+                .shadow(true)
                 .inner_size(1420.0, 880.0)
                 .min_inner_size(960.0, 620.0)
                 .background_color(Color(24, 26, 31, 255))
