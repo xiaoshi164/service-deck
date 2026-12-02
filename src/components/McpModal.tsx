@@ -17,6 +17,7 @@ import type { McpCallRecord, McpConfig } from '../../shared/types';
 import { api } from '../lib/api';
 
 interface McpModalProps {
+  embedded?: boolean;
   onClose: () => void;
   onConfigChanged?: (cfg: McpConfig) => void;
 }
@@ -61,7 +62,11 @@ function maskToken(token: string): string {
   return `${token.slice(0, 6)}••••••••••••••••${token.slice(-6)}`;
 }
 
-export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) => {
+export const McpModal: React.FC<McpModalProps> = ({
+  embedded = false,
+  onClose,
+  onConfigChanged,
+}) => {
   const [mcpConfig, setMcpConfig] = useState<McpConfig>({
     enabled: true,
     mode: 'readonly',
@@ -209,10 +214,16 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
   const displaySnippets = buildSnippets(tokenForDisplay);
   const copySnippets = buildSnippets(tokenForCopy);
 
-  return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
-      <div className="w-full max-w-3xl max-h-[88vh] popover-surface rounded-xl overflow-hidden flex flex-col">
-        {/* Header */}
+  const inner = (
+    <div
+      className={
+        embedded
+          ? 'w-full h-full flex flex-col overflow-hidden bg-[#181a1f]'
+          : 'w-full max-w-3xl max-h-[88vh] popover-surface rounded-xl overflow-hidden flex flex-col'
+      }
+    >
+      {/* Header */}
+      {!embedded && (
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#21242c]">
           <div className="flex items-center gap-2.5">
             <Plug className="w-4 h-4 text-[#38bdf8]" />
@@ -242,6 +253,7 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4 min-h-0">
           {saveError && (
@@ -500,15 +512,23 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
             <Shield className="w-3.5 h-3.5 text-[#4ade80]" />
             凭据仅保存在本机数据目录 auth.token 中，请勿泄露给不可信网页或外部脚本
           </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] text-xs text-white cursor-pointer"
-          >
-            关闭
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] text-xs text-white cursor-pointer"
+            >
+              关闭
+            </button>
+          )}
         </div>
       </div>
+  );
+
+  if (embedded) return inner;
+  return (
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
+      {inner}
     </div>
   );
 };

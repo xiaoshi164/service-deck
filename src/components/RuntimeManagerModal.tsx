@@ -32,6 +32,7 @@ interface RuntimeManagerModalProps {
   initialTab?: 'installed' | 'download';
   initialFilterKind?: RuntimeKind | 'all';
   initialServiceId?: string | null;
+  embedded?: boolean;
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onBindToService?: (serviceId: string, runtime: RuntimeInstall) => Promise<void>;
@@ -61,6 +62,7 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
   initialTab = 'installed',
   initialFilterKind = 'all',
   initialServiceId = null,
+  embedded = false,
   onClose,
   onRefresh,
   onBindToService,
@@ -192,22 +194,43 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
     }
   };
 
-  const filteredInstalled = installed.filter(
-    (r) => kindFilter === 'all' || r.kind === kindFilter
-  );
-  const filteredCatalog = catalog.filter(
-    (c) => kindFilter === 'all' || c.kind === kindFilter
-  );
+  const allowedKindsForBindService: Set<RuntimeKind> | null =
+    bindService?.type === 'spring'
+      ? new Set<RuntimeKind>(['java', 'maven', 'gradle'])
+      : bindService?.type === 'node'
+        ? new Set<RuntimeKind>(['node'])
+        : null;
+
+  useEffect(() => {
+    if (allowedKindsForBindService && kindFilter !== 'all' && !allowedKindsForBindService.has(kindFilter)) {
+      setKindFilter('all');
+    }
+  }, [bindService?.id, bindService?.type]);
+
+  const filteredInstalled = installed.filter((r) => {
+    if (allowedKindsForBindService && !allowedKindsForBindService.has(r.kind)) return false;
+    return kindFilter === 'all' || r.kind === kindFilter;
+  });
+  const filteredCatalog = catalog.filter((c) => {
+    if (allowedKindsForBindService && !allowedKindsForBindService.has(c.kind)) return false;
+    return kindFilter === 'all' || c.kind === kindFilter;
+  });
 
   const taskByCatalogId = new Map<string, RuntimeDownloadTask>();
   for (const t of Object.values(downloadTasks)) {
     taskByCatalogId.set(t.catalogId, t);
   }
 
-  return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
-      <div className="w-full max-w-3xl max-h-[88vh] popover-surface rounded-xl overflow-hidden flex flex-col">
-        {/* Header */}
+  const inner = (
+    <div
+      className={
+        embedded
+          ? 'h-full w-full flex flex-col overflow-hidden bg-[#181a1f]'
+          : 'w-full max-w-3xl max-h-[88vh] popover-surface rounded-xl overflow-hidden flex flex-col'
+      }
+    >
+      {/* Header */}
+      {!embedded && (
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#21242c]">
           <div className="flex items-center gap-2 min-w-0">
             <HardDrive className="w-4 h-4 text-[#38bdf8] shrink-0" />
@@ -234,6 +257,7 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
 
         {/* Target Project Selector Strip */}
         {services.length > 0 && (
@@ -367,7 +391,14 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                 { id: 'maven', label: 'Maven' },
                 { id: 'gradle', label: 'Gradle' },
               ] as const
-            ).map((k) => (
+            )
+              .filter(
+                (k) =>
+                  k.id === 'all' ||
+                  !allowedKindsForBindService ||
+                  allowedKindsForBindService.has(k.id)
+              )
+              .map((k) => (
               <button
                 key={k.id}
                 type="button"
@@ -597,7 +628,8 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
           ) : (
             /* One-Click Download Catalog */
             <div className="space-y-3">
-              {(kindFilter === 'all' || kindFilter === 'gradle') && (
+              {(!allowedKindsForBindService || allowedKindsForBindService.has('gradle')) &&
+                (kindFilter === 'all' || kindFilter === 'gradle') && (
                 <div className="p-3 rounded-xl bg-[#181a1f] border border-[#38bdf8]/25 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-medium text-[#e6e8ee] flex items-center gap-1.5">
@@ -775,6 +807,12 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
           )}
         </div>
       </div>
+  );
+
+  if (embedded) return inner;
+  return (
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
+      {inner}
     </div>
   );
 };

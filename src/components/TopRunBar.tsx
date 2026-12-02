@@ -1,25 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDownToLine,
   Check,
   ChevronDown,
   Coffee,
   Copy,
   Cpu,
   FolderSearch,
-  HardDrive,
   Hexagon,
   Layers,
   Loader2,
   Maximize2,
   Minus,
-  Network,
-  Palette,
   Play,
-  Plug,
   Plus,
   RotateCw,
   Search,
+  Settings,
   Sparkles,
   Square,
   X,
@@ -30,7 +26,6 @@ import type {
   ServiceGroup,
   ServiceRuntime,
 } from '../../shared/types';
-import { THEME_OPTIONS, type AppTheme } from '../lib/theme';
 
 export type ActiveTarget =
   | { kind: 'service'; id: string }
@@ -45,10 +40,8 @@ interface TopRunBarProps {
   conflictPortCount: number;
   downloadingRuntimeCount: number;
   updateAvailableVersion?: string | null;
-  theme: AppTheme;
   isDesktop?: boolean;
   isMaximized?: boolean;
-  onChangeTheme: (next: AppTheme) => void;
   onSelectTarget: (t: ActiveTarget) => void;
   onSelectServicePreset: (serviceId: string, presetId: string) => void;
   onSelectGroupPresetName: (presetName: string) => void;
@@ -56,12 +49,8 @@ interface TopRunBarProps {
   onRestartTarget: () => void;
   onStopTarget: () => void;
   onOpenScanner: () => void;
-  onOpenRuntimes: () => void;
-  onOpenPortManager: () => void;
-  onOpenMcp: () => void;
-  onOpenUpdate: () => void;
+  onOpenSettings: () => void;
   onOpenNewService: () => void;
-  onOpenNewGroup: () => void;
   onOpenPalette: () => void;
   onInstallDemo: () => void;
   onMinimizeWindow?: () => void;
@@ -93,10 +82,8 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   conflictPortCount,
   downloadingRuntimeCount,
   updateAvailableVersion,
-  theme,
   isDesktop = false,
   isMaximized = false,
-  onChangeTheme,
   onSelectTarget,
   onSelectServicePreset,
   onSelectGroupPresetName,
@@ -104,12 +91,8 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   onRestartTarget,
   onStopTarget,
   onOpenScanner,
-  onOpenRuntimes,
-  onOpenPortManager,
-  onOpenMcp,
-  onOpenUpdate,
+  onOpenSettings,
   onOpenNewService,
-  onOpenNewGroup,
   onOpenPalette,
   onInstallDemo,
   onMinimizeWindow,
@@ -119,11 +102,9 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
 }) => {
   const [targetMenuOpen, setTargetMenuOpen] = useState(false);
   const [envMenuOpen, setEnvMenuOpen] = useState(false);
-  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [targetSearch, setTargetSearch] = useState('');
   const targetRef = useRef<HTMLDivElement>(null);
   const envRef = useRef<HTMLDivElement>(null);
-  const themeRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -133,13 +114,13 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
       if (envRef.current && !envRef.current.contains(e.target as Node)) {
         setEnvMenuOpen(false);
       }
-      if (themeRef.current && !themeRef.current.contains(e.target as Node)) {
-        setThemeMenuOpen(false);
-      }
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
+
+  const hasSettingsNotice =
+    Boolean(updateAvailableVersion) || conflictPortCount > 0 || downloadingRuntimeCount > 0;
 
   const isInteractiveElement = (el: EventTarget | null) => {
     if (!(el instanceof HTMLElement)) return false;
@@ -657,128 +638,6 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
 
         <button
           type="button"
-          onClick={onOpenRuntimes}
-          title="自动识别、选择目录或一键下载 JDK / Node.js / Maven / Gradle 运行环境"
-          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
-        >
-          <HardDrive className="w-3.5 h-3.5 text-[#4ade80]" />
-          <span className="hidden xl:inline">运行环境</span>
-          {downloadingRuntimeCount > 0 && (
-            <span className="w-2 h-2 rounded-full bg-[#38bdf8] animate-pulse-dot" />
-          )}
-        </button>
-
-        {/* Theme Switcher */}
-        <div ref={themeRef} className="relative" data-no-drag="true">
-          <button
-            type="button"
-            onClick={() => {
-              setThemeMenuOpen((v) => !v);
-              setTargetMenuOpen(false);
-              setEnvMenuOpen(false);
-            }}
-            title="切换界面主题（暗夜 / 柔蓝 / 浅色 / 暖纸护眼）"
-            className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
-          >
-            <Palette className="w-3.5 h-3.5 text-[#c77dbb]" />
-            <span className="hidden xl:inline">主题</span>
-          </button>
-
-          {themeMenuOpen && (
-            <div className="absolute right-0 top-9 w-60 popover-surface rounded-xl overflow-hidden py-1.5 z-50">
-              <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#666c7a]">
-                界面外观主题
-              </div>
-              {THEME_OPTIONS.map((opt) => {
-                const active = theme === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      onChangeTheme(opt.id);
-                      setThemeMenuOpen(false);
-                    }}
-                    className={`w-full px-3 py-2 text-left flex items-center gap-2.5 cursor-pointer transition-colors ${
-                      active ? 'bg-[#3574f0]/20 text-white' : 'text-[#d5d8e0] hover:bg-white/[0.05]'
-                    }`}
-                  >
-                    <span
-                      className="w-6 h-5 rounded-md border border-white/20 overflow-hidden flex shrink-0 shadow-sm"
-                      style={{ backgroundColor: opt.swatchBg }}
-                    >
-                      <span className="w-2 h-full" style={{ backgroundColor: opt.swatchSidebar }} />
-                      <span className="flex-1 flex items-end justify-end p-0.5">
-                        <span
-                          className="w-1.5 h-1.5 rounded-full"
-                          style={{ backgroundColor: opt.swatchAccent }}
-                        />
-                      </span>
-                    </span>
-                    <div className="flex-1 min-w-0">
-                      <div className="text-xs font-medium">{opt.label}</div>
-                      <div className="text-[10px] text-[#7c8393] truncate">{opt.description}</div>
-                    </div>
-                    {active && <Check className="w-3.5 h-3.5 text-[#4ade80] shrink-0" />}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <button
-          type="button"
-          onClick={onOpenPortManager}
-          title="查看本机端口占用并一键释放"
-          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
-        >
-          <Network className="w-3.5 h-3.5 text-[#38bdf8]" />
-          <span className="hidden xl:inline">端口</span>
-          {conflictPortCount > 0 && (
-            <span className="px-1.5 rounded-full bg-[#f0c674] text-[#141518] text-[10px] font-bold">
-              {conflictPortCount}
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenMcp}
-          title="MCP Server 设置与一键接入配置（供 AI 助手直连查日志与启停服务）"
-          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
-        >
-          <Plug className="w-3.5 h-3.5 text-[#38bdf8]" />
-          <span>MCP</span>
-          <span
-            className={`w-1.5 h-1.5 rounded-full ${
-              config.mcp?.enabled !== false ? 'bg-[#4ade80]' : 'bg-[#555b68]'
-            }`}
-          />
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenUpdate}
-          title={
-            updateAvailableVersion
-              ? `发现新版本 v${updateAvailableVersion}，点击在线更新`
-              : '检查在线更新'
-          }
-          className={`h-7 px-2 rounded-lg border text-xs flex items-center gap-1 cursor-pointer transition-colors ${
-            updateAvailableVersion
-              ? 'bg-[#3574f0]/20 hover:bg-[#3574f0]/30 border-[#3574f0]/50 text-[#70b8ff] font-medium'
-              : 'bg-[#282c35] hover:bg-[#323744] border-white/[0.08] text-[#9aa0ae] hover:text-white'
-          }`}
-        >
-          <ArrowDownToLine className="w-3.5 h-3.5" />
-          {updateAvailableVersion && (
-            <span className="text-[11px] font-mono">v{updateAvailableVersion}</span>
-          )}
-        </button>
-
-        <button
-          type="button"
           onClick={onOpenNewService}
           title="手动新建服务启动项"
           className="h-7 px-2.5 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] text-white text-xs font-medium flex items-center gap-1 cursor-pointer shadow-sm shadow-[#3574f0]/25"
@@ -789,11 +648,29 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
 
         <button
           type="button"
-          onClick={onOpenNewGroup}
-          title="新建自定义分组"
-          className="h-7 px-2 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1 cursor-pointer"
+          onClick={onOpenSettings}
+          title={
+            updateAvailableVersion
+              ? `设置（发现新版本 v${updateAvailableVersion}）`
+              : conflictPortCount > 0
+                ? `设置（发现 ${conflictPortCount} 个端口冲突）`
+                : '设置（界面主题 / 运行环境 / 端口 / MCP / 检查更新）'
+          }
+          className="relative h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
         >
-          <Layers className="w-3.5 h-3.5 text-[#c77dbb]" />
+          <Settings className="w-3.5 h-3.5 text-[#9aa0ae]" />
+          <span className="hidden lg:inline">设置</span>
+          {hasSettingsNotice && (
+            <span
+              className={`w-2 h-2 rounded-full ${
+                conflictPortCount > 0
+                  ? 'bg-[#f0c674]'
+                  : downloadingRuntimeCount > 0
+                    ? 'bg-[#38bdf8] animate-pulse-dot'
+                    : 'bg-[#3574f0]'
+              }`}
+            />
+          )}
         </button>
 
         {/* Integrated Frameless Desktop Window Controls */}

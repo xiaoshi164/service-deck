@@ -18,6 +18,7 @@ interface UpdateModalProps {
   currentVersion: string;
   checkResult: UpdateCheckResult | null;
   task: UpdateDownloadTask;
+  embedded?: boolean;
   onCheckResult: (res: UpdateCheckResult) => void;
   onTaskUpdate: (task: UpdateDownloadTask) => void;
   onClose: () => void;
@@ -41,6 +42,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   currentVersion,
   checkResult,
   task,
+  embedded = false,
   onCheckResult,
   onTaskUpdate,
   onClose,
@@ -134,10 +136,16 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const selectedAsset =
     variant === 'setup' ? checkResult?.setupAsset : checkResult?.portableAsset;
 
-  return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
-      <div className="w-full max-w-xl max-h-[88vh] popover-surface rounded-xl overflow-hidden flex flex-col">
-        {/* Header */}
+  const inner = (
+    <div
+      className={
+        embedded
+          ? 'w-full h-full flex flex-col overflow-hidden bg-[#181a1f]'
+          : 'w-full max-w-xl max-h-[88vh] popover-surface rounded-xl overflow-hidden flex flex-col'
+      }
+    >
+      {/* Header */}
+      {!embedded && (
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#21242c]">
           <div className="flex items-center gap-2.5">
             <Sparkles className="w-4 h-4 text-[#56a8f5]" />
@@ -156,6 +164,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3.5 min-h-0">
           {/* Version Summary Card */}
@@ -433,6 +442,12 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           </div>
         </div>
       </div>
+  );
+
+  if (embedded) return inner;
+  return (
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
+      {inner}
     </div>
   );
 };

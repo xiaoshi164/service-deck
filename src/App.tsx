@@ -48,11 +48,8 @@ import { GroupConfigPanel } from './components/GroupConfigPanel';
 import { ServiceEditorModal } from './components/ServiceEditorModal';
 import { GroupEditorModal } from './components/GroupEditorModal';
 import { WorkspaceScannerModal } from './components/WorkspaceScannerModal';
-import { PortManagerDrawer } from './components/PortManagerDrawer';
 import { CommandPalette } from './components/CommandPalette';
-import { RuntimeManagerModal } from './components/RuntimeManagerModal';
-import { McpModal } from './components/McpModal';
-import { UpdateModal } from './components/UpdateModal';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 
 function formatUptime(startedAt?: number, nowMs = Date.now()): string {
   if (!startedAt) return '';
@@ -105,16 +102,15 @@ export function App() {
   }>({ open: false });
   const [groupModal, setGroupModal] = useState<{ open: boolean; editing?: ServiceGroup | null }>({ open: false });
   const [scannerOpen, setScannerOpen] = useState(false);
-  const [portDrawer, setPortDrawer] = useState<{ open: boolean; filterPort?: number }>({ open: false });
-  const [runtimeModal, setRuntimeModal] = useState<{
+  const [settingsModal, setSettingsModal] = useState<{
     open: boolean;
-    tab?: 'installed' | 'download';
-    kind?: RuntimeKind | 'all';
-    bindServiceId?: string | null;
-  }>({ open: false });
+    tab: SettingsTab;
+    runtimeTab?: 'installed' | 'download';
+    runtimeKind?: RuntimeKind | 'all';
+    runtimeServiceId?: string | null;
+    filterPort?: number;
+  }>({ open: false, tab: 'appearance' });
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [mcpModalOpen, setMcpModalOpen] = useState(false);
-  const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [appVersion, setAppVersion] = useState('2.3.0');
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
   const [updateTask, setUpdateTask] = useState<UpdateDownloadTask>({
@@ -602,10 +598,8 @@ export function App() {
         conflictPortCount={conflictByServiceId.size}
         downloadingRuntimeCount={downloadingRuntimeCount}
         updateAvailableVersion={updateCheck?.hasUpdate ? updateCheck.latestVersion : null}
-        theme={theme}
         isDesktop={isDesktop}
         isMaximized={isMaximized}
-        onChangeTheme={setTheme}
         onSelectTarget={(t) => {
           setTarget(t);
           setActiveTab('console');
@@ -617,20 +611,21 @@ export function App() {
         onRestartTarget={handleRestartTarget}
         onStopTarget={handleStopTarget}
         onOpenScanner={() => setScannerOpen(true)}
-        onOpenRuntimes={() => {
+        onOpenSettings={() => {
           void loadRuntimes();
-          setRuntimeModal({
+          setSettingsModal({
             open: true,
-            tab: 'installed',
-            kind: 'all',
-            bindServiceId: activeService?.id || null,
+            tab: updateCheck?.hasUpdate
+              ? 'update'
+              : conflictByServiceId.size > 0
+                ? 'ports'
+                : 'appearance',
+            runtimeTab: 'installed',
+            runtimeKind: 'all',
+            runtimeServiceId: activeService?.id || null,
           });
         }}
-        onOpenPortManager={() => setPortDrawer({ open: true })}
-        onOpenMcp={() => setMcpModalOpen(true)}
-        onOpenUpdate={() => setUpdateModalOpen(true)}
         onOpenNewService={() => setServiceModal({ open: true, editing: null, defaultGroupId: null })}
-        onOpenNewGroup={() => setGroupModal({ open: true, editing: null })}
         onOpenPalette={() => setPaletteOpen(true)}
         onInstallDemo={() => void handleInstallDemo()}
         onMinimizeWindow={() => void api.minimizeWindow()}
@@ -868,11 +863,12 @@ export function App() {
                         type="button"
                         onClick={() => {
                           void loadRuntimes();
-                          setRuntimeModal({
+                          setSettingsModal({
                             open: true,
-                            tab: 'installed',
-                            kind: activeServiceRuntimeState.kind,
-                            bindServiceId: activeService.id,
+                            tab: 'runtimes',
+                            runtimeTab: 'installed',
+                            runtimeKind: activeServiceRuntimeState.kind,
+                            runtimeServiceId: activeService.id,
                           });
                         }}
                         title={`当前运行环境：${activeServiceRuntimeState.matched.homeDir}（点击切换或下载其他版本）`}
@@ -905,11 +901,12 @@ export function App() {
                           type="button"
                           onClick={() => {
                             void loadRuntimes();
-                            setRuntimeModal({
+                            setSettingsModal({
                               open: true,
-                              tab: 'download',
-                              kind: activeServiceRuntimeState.kind,
-                              bindServiceId: activeService.id,
+                              tab: 'runtimes',
+                              runtimeTab: 'download',
+                              runtimeKind: activeServiceRuntimeState.kind,
+                              runtimeServiceId: activeService.id,
                             });
                           }}
                           className="px-1.5 py-[1px] rounded bg-[#3574f0] hover:bg-[#4682f5] text-white inline-flex items-center gap-0.5 cursor-pointer"
@@ -925,7 +922,11 @@ export function App() {
                     <button
                       type="button"
                       onClick={() =>
-                        setPortDrawer({ open: true, filterPort: activeServiceConflict.port })
+                        setSettingsModal({
+                          open: true,
+                          tab: 'ports',
+                          filterPort: activeServiceConflict.port,
+                        })
                       }
                       className="px-2 py-0.5 rounded-md bg-[#f0c674]/15 hover:bg-[#f0c674]/25 border border-[#f0c674]/40 text-[#f0c674] text-[11px] inline-flex items-center gap-1 cursor-pointer"
                     >
@@ -1025,11 +1026,12 @@ export function App() {
                     onRestartWithPreset={(sid, pid) => void handleRestartService(sid, pid)}
                     onOpenRuntimeManager={(tab, kind) => {
                       void loadRuntimes();
-                      setRuntimeModal({
+                      setSettingsModal({
                         open: true,
-                        tab,
-                        kind: kind || 'all',
-                        bindServiceId: activeService.id,
+                        tab: 'runtimes',
+                        runtimeTab: tab,
+                        runtimeKind: kind || 'all',
+                        runtimeServiceId: activeService.id,
                       });
                     }}
                     onPickRuntimeDirForService={handlePickRuntimeDirForService}
@@ -1297,7 +1299,7 @@ export function App() {
           </span>
           <button
             type="button"
-            onClick={() => setUpdateModalOpen(true)}
+            onClick={() => setSettingsModal({ open: true, tab: 'update' })}
             title="点击检查或下载最新版本"
             className={`font-mono text-[10.5px] px-1.5 py-[1px] rounded cursor-pointer transition-colors ${
               updateCheck?.hasUpdate
@@ -1330,7 +1332,7 @@ export function App() {
             void api.startGroup(id, grp?.defaultPresetName || undefined);
           }}
           onOpenScanner={() => setScannerOpen(true)}
-          onOpenPortManager={() => setPortDrawer({ open: true })}
+          onOpenPortManager={() => setSettingsModal({ open: true, tab: 'ports' })}
           onOpenNewService={() => setServiceModal({ open: true, editing: null, defaultGroupId: null })}
           onOpenNewGroup={() => setGroupModal({ open: true, editing: null })}
         />
@@ -1409,19 +1411,21 @@ export function App() {
         />
       )}
 
-      {runtimeModal.open && (
-        <RuntimeManagerModal
-          installed={installedRuntimes}
-          catalog={runtimeCatalog}
-          storageDir={runtimeStorageDir}
-          downloadTasks={runtimeDownloads}
+      {settingsModal.open && (
+        <SettingsModal
+          initialTab={settingsModal.tab}
+          theme={theme}
+          onChangeTheme={setTheme}
+          installedRuntimes={installedRuntimes}
+          runtimeCatalog={runtimeCatalog}
+          runtimeStorageDir={runtimeStorageDir}
+          runtimeDownloads={runtimeDownloads}
           services={config.services}
-          initialTab={runtimeModal.tab}
-          initialFilterKind={runtimeModal.kind}
-          initialServiceId={runtimeModal.bindServiceId}
-          onClose={() => setRuntimeModal({ open: false })}
-          onRefresh={loadRuntimes}
-          onBindToService={async (sid, rt) => {
+          initialRuntimeTab={settingsModal.runtimeTab}
+          initialRuntimeKind={settingsModal.runtimeKind}
+          initialRuntimeServiceId={settingsModal.runtimeServiceId}
+          onRefreshRuntimes={loadRuntimes}
+          onBindRuntimeToService={async (sid, rt) => {
             const patch: Partial<ServiceConfig> =
               rt.kind === 'java'
                 ? { javaRuntimeId: rt.id }
@@ -1437,7 +1441,7 @@ export function App() {
             }));
             showToast(`已将 ${rt.name} 绑定到「${updated.name}」`);
           }}
-          onUnbindFromService={async (sid, kind) => {
+          onUnbindRuntimeFromService={async (sid, kind) => {
             const patch =
               kind === 'java'
                 ? { javaRuntimeId: null }
@@ -1453,33 +1457,17 @@ export function App() {
             }));
             showToast(`已恢复「${updated.name}」为自动匹配运行环境`);
           }}
-        />
-      )}
-
-      {mcpModalOpen && (
-        <McpModal
-          onClose={() => setMcpModalOpen(false)}
-          onConfigChanged={(mcp) => setConfig((prev) => ({ ...prev, mcp }))}
-        />
-      )}
-
-      {updateModalOpen && (
-        <UpdateModal
-          currentVersion={appVersion}
-          checkResult={updateCheck}
-          task={updateTask}
-          onCheckResult={setUpdateCheck}
-          onTaskUpdate={setUpdateTask}
-          onClose={() => setUpdateModalOpen(false)}
-        />
-      )}
-
-      {portDrawer.open && (
-        <PortManagerDrawer
-          services={config.services}
-          initialFilterPort={portDrawer.filterPort}
-          onClose={() => setPortDrawer({ open: false })}
+          initialFilterPort={settingsModal.filterPort}
+          conflictPortCount={conflictByServiceId.size}
           onPortsChanged={setPorts}
+          mcpEnabled={config.mcp?.enabled !== false}
+          onMcpConfigChanged={(mcp) => setConfig((prev) => ({ ...prev, mcp }))}
+          currentVersion={appVersion}
+          updateCheck={updateCheck}
+          updateTask={updateTask}
+          onUpdateCheckResult={setUpdateCheck}
+          onUpdateTaskChange={setUpdateTask}
+          onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
         />
       )}
 

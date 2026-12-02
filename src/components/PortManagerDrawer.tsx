@@ -6,6 +6,7 @@ import { api } from '../lib/api';
 interface PortManagerDrawerProps {
   services: ServiceConfig[];
   initialFilterPort?: number;
+  embedded?: boolean;
   onClose: () => void;
   onPortsChanged?: (ports: PortInfo[]) => void;
 }
@@ -13,6 +14,7 @@ interface PortManagerDrawerProps {
 export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
   services,
   initialFilterPort,
+  embedded = false,
   onClose,
   onPortsChanged,
 }) => {
@@ -72,24 +74,30 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
     }
   };
 
-  return (
-    <div className="fixed inset-0 z-50 bg-black/50 flex justify-end">
-      <div className="w-full max-w-2xl h-full bg-[#242529] border-l border-[#393b40] shadow-2xl flex flex-col">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-[#393b40] bg-[#2b2d30]">
-          <div className="flex items-center gap-2">
-            <Network className="w-4 h-4 text-[#2aacb8]" />
-            <h2 className="text-sm font-semibold text-white">端口占用检测与一键释放</h2>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void fetchPorts()}
-              disabled={loading}
-              className="px-2.5 h-7 rounded bg-[#313338] hover:bg-[#393b40] border border-[#43454a] text-xs text-[#dfe1e5] flex items-center gap-1 cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              刷新
-            </button>
+  const inner = (
+    <div
+      className={
+        embedded
+          ? 'w-full h-full bg-[#181a1f] flex flex-col overflow-hidden'
+          : 'w-full max-w-2xl h-full bg-[#242529] border-l border-[#393b40] shadow-2xl flex flex-col'
+      }
+    >
+      <div className="flex items-center justify-between px-4 py-3 border-b border-[#393b40] bg-[#2b2d30]">
+        <div className="flex items-center gap-2">
+          <Network className="w-4 h-4 text-[#2aacb8]" />
+          <h2 className="text-sm font-semibold text-white">端口占用检测与一键释放</h2>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void fetchPorts()}
+            disabled={loading}
+            className="px-2.5 h-7 rounded bg-[#313338] hover:bg-[#393b40] border border-[#43454a] text-xs text-[#dfe1e5] flex items-center gap-1 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            刷新
+          </button>
+          {!embedded && (
             <button
               type="button"
               onClick={onClose}
@@ -97,8 +105,9 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
             >
               <X className="w-4 h-4" />
             </button>
-          </div>
+          )}
         </div>
+      </div>
 
         <div className="p-3 border-b border-[#34363b] flex items-center gap-2">
           <div className="flex-1 flex items-center gap-1.5 px-2.5 h-8 rounded bg-[#1e1f22] border border-[#393b40] focus-within:border-[#3574f0]">
@@ -197,6 +206,12 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
           </table>
         </div>
       </div>
+  );
+
+  if (embedded) return inner;
+  return (
+    <div className="fixed inset-0 z-50 bg-black/50 flex justify-end">
+      {inner}
     </div>
   );
 };
