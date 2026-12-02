@@ -1,3 +1,4 @@
+pub mod diagnosis;
 mod env_resolver;
 mod mcp;
 pub mod models;

@@ -1,6 +1,6 @@
 {
   "name": "service-launcher",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "private": true,
   "author": "ServiceDeck",
   "main": "electron/main.cjs",
@@ -14,6 +14,11 @@
     "build": "vite build && tsc -p tsconfig.server.json",
     "start": "node dist-server/server/index.js",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "harness:invariants": "node scripts/harness/check-invariants.mjs",
+    "harness:unit": "node --test scripts/harness/test-diagnosis.mjs",
+    "harness:verify": "node scripts/harness/verify-backend.mjs",
+    "harness:check": "npm run typecheck && npm run harness:invariants",
+    "harness:all": "npm run typecheck && npm run build && npm run harness:invariants && npm run harness:unit && npm run harness:verify",
     "dist:exe": "npm run build && electron-builder --win portable"
   },
   "build": {

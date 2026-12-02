@@ -38,10 +38,12 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Typecheck & Build frontend (dist/)
+      - name: Typecheck, Build & Harness Verification
         run: |
-          npm run typecheck
-          npm run build:web
+          npm run harness:all
+
+      - name: Rust Unit Tests (Harness)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build Tauri v2 release binary & NSIS installer
         run: npx --yes @tauri-apps/cli@^2 build --bundles nsis

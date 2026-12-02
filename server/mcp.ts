@@ -10,6 +10,8 @@ import type { ProcessManager } from './processManager.js';
 import { resolveServiceExecution } from './envResolver.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
 import { killProcessTree, listListeningPorts } from './portManager.js';
+import { getAppVersion } from './updater.js';
+import { diagnoseLatestFailure, type ErrorDiagnosis } from '../shared/errorDiagnosis.js';
 
 const WRITE_TOOLS = new Set([
   'start_service',
@@ -19,6 +21,7 @@ const WRITE_TOOLS = new Set([
   'stop_group',
   'clear_logs',
   'kill_port',
+  'verify_service',
 ]);
 
 const SENSITIVE_KEY_PARTS = [
@@ -181,7 +184,255 @@ export const MCP_TOOL_DEFINITIONS = [
       properties: { port: { type: 'integer' }, pid: { type: 'integer' } },
     },
   },
+  {
+    name: 'diagnose_service',
+    description:
+      'Analyze the latest launch logs and runtime state of a service to extract structured root-cause diagnosis (port conflict, JDK mismatch, Spring failure, DB connection, missing dependency, deepest Java Caused-by stack frame) without dumping raw logs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        service: { type: 'string', description: 'Service name or ID.' },
+        includeLogExcerpt: {
+          type: 'boolean',
+          description: 'Include markdown log excerpt in diagnosis.copyText (default: true).',
+        },
+      },
+      required: ['service'],
+    },
+  },
+  {
+    name: 'probe_service_http',
+    description:
+      'Send a safe loopback-only HTTP smoke probe (127.0.0.1 / localhost / [::1]) to a managed service or local URL and verify status code, latency, and optional response body substring.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        service: {
+          type: 'string',
+          description: 'Service name or ID (auto-resolves http://127.0.0.1:<port><path>).',
+        },
+        path: {
+          type: 'string',
+          description: 'HTTP path appended to service port (default: "/").',
+        },
+        url: {
+          type: 'string',
+          description: 'Explicit loopback URL override (must target 127.0.0.1, localhost, or [::1]).',
+        },
+        method: {
+          type: 'string',
+          enum: ['GET', 'HEAD', 'POST'],
+          description: 'HTTP method (default: GET).',
+        },
+        expectedStatus: {
+          type: 'integer',
+          description: 'Expected exact HTTP status code (default: any 2xx/3xx).',
+        },
+        expectBodyContains: {
+          type: 'string',
+          description: 'Optional substring that must appear in the response body.',
+        },
+        timeoutMs: {
+          type: 'integer',
+          description: 'Request timeout in milliseconds (500-15000, default: 5000).',
+        },
+      },
+    },
+  },
+  {
+    name: 'verify_service',
+    description:
+      'End-to-end Runtime Harness verification loop: restart/start/ensure a service is running, wait for real readiness, optionally run a loopback HTTP smoke probe, and return a deterministic pass/fail verdict with structured root-cause diagnosis on failure.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        service: { type: 'string', description: 'Service name or ID.' },
+        action: {
+          type: 'string',
+          enum: ['restart', 'ensure_running', 'start', 'check_only'],
+          description: 'Verification lifecycle action (default: restart).',
+        },
+        preset: { type: 'string', description: 'Optional environment preset name or ID.' },
+        clearPreviousLogs: {
+          type: 'boolean',
+          description: 'Clear previous logs before launching (default: true for start/restart).',
+        },
+        waitTimeoutMs: {
+          type: 'integer',
+          description: 'Readiness wait timeout in milliseconds (2000-120000, default: 25000).',
+        },
+        healthPath: {
+          type: 'string',
+          description: 'Optional loopback HTTP path to probe after readiness (e.g. "/actuator/health").',
+        },
+        expectedStatus: {
+          type: 'integer',
+          description: 'Expected exact HTTP status code for healthPath probe.',
+        },
+        expectBodyContains: {
+          type: 'string',
+          description: 'Optional substring expected in healthPath response body.',
+        },
+      },
+      required: ['service'],
+    },
+  },
 ];
+
+interface LoopbackProbeResult {
+  ok: boolean;
+  url: string;
+  method: string;
+  status: number | null;
+  expectedStatus: number | null;
+  latencyMs: number;
+  bodyMatch: boolean | null;
+  bodyPreview: string;
+  error: string | null;
+}
+
+function validateLoopbackUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`无效的探测 URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('probe_service_http 仅支持 http/https 协议。');
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  if (!isLoopback) {
+    throw new Error('出于安全限制，probe_service_http 仅允许探测本机回环地址 (127.0.0.1 / localhost / [::1])。');
+  }
+  return parsed;
+}
+
+async function runLoopbackHttpProbe(opts: {
+  url: string;
+  method?: string;
+  expectedStatus?: number;
+  expectBodyContains?: string;
+  timeoutMs?: number;
+  authToken: string;
+}): Promise<LoopbackProbeResult> {
+  const parsed = validateLoopbackUrl(opts.url);
+  const method = ['GET', 'HEAD', 'POST'].includes((opts.method || 'GET').toUpperCase())
+    ? (opts.method || 'GET').toUpperCase()
+    : 'GET';
+  const timeoutMs = Math.min(15000, Math.max(500, Number(opts.timeoutMs || 5000)));
+  const expectedStatus =
+    opts.expectedStatus !== undefined && Number.isFinite(Number(opts.expectedStatus))
+      ? Number(opts.expectedStatus)
+      : null;
+  const expectBody = opts.expectBodyContains ? String(opts.expectBodyContains) : null;
+
+  const started = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(parsed.toString(), {
+      method,
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    const text = method === 'HEAD' ? '' : await resp.text();
+    const latencyMs = Date.now() - started;
+    const statusOk =
+      expectedStatus !== null
+        ? resp.status === expectedStatus
+        : resp.status >= 200 && resp.status < 400;
+    const bodyMatch = expectBody !== null ? text.includes(expectBody) : null;
+    const ok = statusOk && (bodyMatch === null || bodyMatch);
+    const cleaned = redactText(text, opts.authToken);
+    const bodyPreview = cleaned.length > 400 ? `${cleaned.slice(0, 400)}…` : cleaned;
+    return {
+      ok,
+      url: parsed.toString(),
+      method,
+      status: resp.status,
+      expectedStatus,
+      latencyMs,
+      bodyMatch,
+      bodyPreview,
+      error: ok
+        ? null
+        : !statusOk
+          ? `HTTP 状态码不符合预期（实际 ${resp.status}，期望 ${expectedStatus ?? '2xx/3xx'}）`
+          : `响应体未包含预期内容: ${expectBody}`,
+    };
+  } catch (err: unknown) {
+    const latencyMs = Date.now() - started;
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      url: parsed.toString(),
+      method,
+      status: null,
+      expectedStatus,
+      latencyMs,
+      bodyMatch: expectBody !== null ? false : null,
+      bodyPreview: '',
+      error: redactText(msg, opts.authToken),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function resolveServiceProbeUrl(
+  svc: ServiceConfig,
+  rtPort: number | undefined,
+  rtUrls: string[],
+  rawPath?: string
+): string {
+  const pathPart = rawPath && rawPath.trim() ? (rawPath.trim().startsWith('/') ? rawPath.trim() : `/${rawPath.trim()}`) : '/';
+  const port = rtPort ?? svc.port;
+  if (port) {
+    return `http://127.0.0.1:${port}${pathPart}`;
+  }
+  const firstLocal = rtUrls.find((u) => /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(u));
+  if (firstLocal) {
+    const base = firstLocal.replace(/\/+$/, '');
+    return `${base}${pathPart}`;
+  }
+  throw new Error(`服务「${svc.name}」未配置端口且尚未探测到监听端口，请传入显式 \`url\` 或为服务配置端口。`);
+}
+
+function buildSuggestedNextSteps(
+  status: string,
+  diagnosis: ErrorDiagnosis | null,
+  hasPort: boolean
+): string[] {
+  const steps: string[] = [];
+  if (diagnosis) {
+    if (diagnosis.category === 'port_conflict' && diagnosis.conflictPort) {
+      steps.push(`调用 kill_port(port=${diagnosis.conflictPort}) 释放冲突端口，或修改服务端口后重试。`);
+    } else if (diagnosis.category === 'jdk_mismatch') {
+      steps.push('调用 list_runtimes 查看可用 JDK，并为该服务切换匹配版本的 JDK。');
+    } else if (diagnosis.suggestion) {
+      steps.push(diagnosis.suggestion);
+    }
+    if (diagnosis.stackFrame) {
+      steps.push(`重点排查栈帧: ${diagnosis.stackFrame}`);
+    }
+    steps.push('修复代码或配置后，调用 verify_service 进行端到端重启与验收。');
+    return steps;
+  }
+  if (status === 'stopped') {
+    steps.push('服务当前未运行，可调用 start_service 或 verify_service 启动并验证。');
+  } else if (status === 'starting') {
+    steps.push('服务正在启动中，可稍后调用 get_service_status 或 verify_service(action="check_only") 确认就绪状态。');
+  } else if (status === 'running') {
+    steps.push(
+      hasPort
+        ? '服务运行正常，可调用 probe_service_http 验证具体业务健康检查接口。'
+        : '服务进程运行正常，可通过 get_logs 进一步确认业务日志。'
+    );
+  }
+  return steps;
+}
 
 function findService(services: ServiceConfig[], query: string): ServiceConfig {
   const q = (query || '').trim();
@@ -401,7 +652,7 @@ export function createMcpController(deps: {
           clearPreviousLogs: Boolean(args.clearPreviousLogs),
         });
         if (args.waitForReady !== false) {
-          await new Promise((r) => setTimeout(r, 1500));
+          await deps.pm.waitForServiceReady(latestSvc.id, 25000);
         }
         return JSON.stringify(
           {
@@ -454,6 +705,191 @@ export function createMcpController(deps: {
         return `已终止进程树 PID: ${pids.join(', ')}`;
       }
 
+      case 'diagnose_service': {
+        const svc = findService(cfg.services, String(args.service || ''));
+        const rt = deps.pm.getRuntime(svc.id);
+        const logs = deps.pm.getLogs(svc.id);
+        const includeLogExcerpt = args.includeLogExcerpt !== false;
+        const rawDiag = diagnoseLatestFailure(logs, svc, rt, { allowNonErrorStatus: true });
+        const diagnosis = rawDiag
+          ? includeLogExcerpt
+            ? rawDiag
+            : { ...rawDiag, copyText: '' }
+          : null;
+        const recentErrorLogs = logs
+          .filter((l) => l.level === 'ERROR' || l.stream === 'stderr')
+          .slice(-12)
+          .map((l) => `[${formatTs(l.ts)}][${l.level}] ${l.plain}`);
+        const port = rt.detectedPort ?? svc.port;
+        const healthy = rt.status === 'running' && !diagnosis && rt.errorCount === 0;
+        return JSON.stringify(
+          {
+            service: {
+              id: svc.id,
+              name: svc.name,
+              type: svc.type,
+              port,
+              urls: rt.detectedUrls,
+            },
+            status: rt.status,
+            healthy,
+            exitCode: rt.exitCode ?? null,
+            startupDurationMs: rt.startupDurationMs ?? null,
+            errorCount: rt.errorCount,
+            warnCount: rt.warnCount,
+            lastError: rt.lastError ?? null,
+            diagnosis,
+            recentErrorLogs,
+            suggestedNextSteps: buildSuggestedNextSteps(rt.status, rawDiag, Boolean(port)),
+          },
+          null,
+          2
+        );
+      }
+
+      case 'probe_service_http': {
+        const explicitUrl = String(args.url || '').trim();
+        const svcQuery = String(args.service || '').trim();
+        const pathArg = String(args.path || '/');
+        let targetUrl: string;
+        if (explicitUrl) {
+          targetUrl = explicitUrl;
+        } else if (svcQuery) {
+          const svc = findService(cfg.services, svcQuery);
+          const rt = deps.pm.getRuntime(svc.id);
+          targetUrl = resolveServiceProbeUrl(svc, rt.detectedPort, rt.detectedUrls, pathArg);
+        } else {
+          throw new Error('请提供 `service` 或 `url` 参数');
+        }
+        const probe = await runLoopbackHttpProbe({
+          url: targetUrl,
+          method: args.method ? String(args.method) : 'GET',
+          expectedStatus: args.expectedStatus !== undefined ? Number(args.expectedStatus) : undefined,
+          expectBodyContains:
+            args.expectBodyContains !== undefined ? String(args.expectBodyContains) : undefined,
+          timeoutMs: args.timeoutMs !== undefined ? Number(args.timeoutMs) : undefined,
+          authToken: deps.getAuthToken(),
+        });
+        return JSON.stringify(probe, null, 2);
+      }
+
+      case 'verify_service': {
+        const svc = findService(cfg.services, String(args.service || ''));
+        const actionRaw = String(args.action || 'restart').toLowerCase();
+        const action = ['restart', 'ensure_running', 'start', 'check_only'].includes(actionRaw)
+          ? actionRaw
+          : 'restart';
+        const presetArg = String(args.preset || '').trim();
+        const waitTimeoutMs = Math.min(120000, Math.max(2000, Number(args.waitTimeoutMs || 25000)));
+        const clearPrev =
+          args.clearPreviousLogs !== undefined
+            ? Boolean(args.clearPreviousLogs)
+            : action === 'restart' || action === 'start';
+
+        const foundPreset = presetArg
+          ? svc.presets.find(
+              (p) => p.id === presetArg || p.name.toLowerCase() === presetArg.toLowerCase()
+            )
+          : undefined;
+        if (foundPreset && svc.activePresetId !== foundPreset.id) {
+          await deps.commitConfig((draft) => {
+            const target = draft.services.find((s) => s.id === svc.id);
+            if (target) target.activePresetId = foundPreset.id;
+          });
+        }
+
+        const currentRt = deps.pm.getRuntime(svc.id);
+        const shouldLaunch =
+          action === 'restart' ||
+          action === 'start' ||
+          (action === 'ensure_running' && currentRt.status !== 'running');
+
+        if (action === 'restart') {
+          await deps.pm.stopService(svc.id);
+        }
+        if (shouldLaunch) {
+          const latestCfg = deps.getConfig();
+          const latestSvc = latestCfg.services.find((s) => s.id === svc.id) || svc;
+          await deps.pm.startService(latestSvc, latestCfg, {
+            presetId: foundPreset?.id,
+            presetName: !foundPreset && presetArg ? presetArg : undefined,
+            clearPreviousLogs: clearPrev,
+          });
+          await deps.pm.waitForServiceReady(latestSvc.id, waitTimeoutMs);
+        }
+
+        const latestCfg = deps.getConfig();
+        const latestSvc = latestCfg.services.find((s) => s.id === svc.id) || svc;
+        const rt = deps.pm.getRuntime(latestSvc.id);
+        const logs = deps.pm.getLogs(latestSvc.id);
+        const healthPath = String(args.healthPath || '').trim();
+
+        let httpProbe: LoopbackProbeResult | null = null;
+        if (healthPath && rt.status === 'running') {
+          const probeUrl = resolveServiceProbeUrl(
+            latestSvc,
+            rt.detectedPort,
+            rt.detectedUrls,
+            healthPath
+          );
+          for (let attempt = 0; attempt < 4; attempt++) {
+            httpProbe = await runLoopbackHttpProbe({
+              url: probeUrl,
+              method: 'GET',
+              expectedStatus:
+                args.expectedStatus !== undefined ? Number(args.expectedStatus) : undefined,
+              expectBodyContains:
+                args.expectBodyContains !== undefined
+                  ? String(args.expectBodyContains)
+                  : undefined,
+              timeoutMs: 5000,
+              authToken: deps.getAuthToken(),
+            });
+            if (httpProbe.ok || attempt === 3) break;
+            await new Promise((r) => setTimeout(r, 400));
+          }
+        }
+
+        const diagnosis = diagnoseLatestFailure(logs, latestSvc, rt, {
+          allowNonErrorStatus: true,
+        });
+        const recentErrorLogs = logs
+          .filter((l) => l.level === 'ERROR' || l.stream === 'stderr')
+          .slice(-12)
+          .map((l) => `[${formatTs(l.ts)}][${l.level}] ${l.plain}`);
+
+        const runtimePassed = rt.status === 'running';
+        const probePassed = !healthPath || Boolean(httpProbe?.ok);
+        const verdict = runtimePassed && probePassed ? 'pass' : 'fail';
+        const summary =
+          verdict === 'pass'
+            ? `服务「${latestSvc.name}」验证通过（status=running${httpProbe ? `, HTTP ${httpProbe.status} ${httpProbe.latencyMs}ms` : ''}）`
+            : !runtimePassed
+              ? `服务「${latestSvc.name}」未能就绪（status=${rt.status}${diagnosis ? `, 根因: ${diagnosis.headline}` : ''}）`
+              : `服务「${latestSvc.name}」进程运行中，但 HTTP 探活失败：${httpProbe?.error || 'unknown'}`;
+
+        return JSON.stringify(
+          {
+            verdict,
+            summary,
+            service: { id: latestSvc.id, name: latestSvc.name, type: latestSvc.type },
+            action,
+            status: rt.status,
+            pid: rt.pid ?? null,
+            port: rt.detectedPort ?? latestSvc.port ?? null,
+            urls: rt.detectedUrls,
+            startupDurationMs: rt.startupDurationMs ?? null,
+            errorCount: rt.errorCount,
+            warnCount: rt.warnCount,
+            httpProbe,
+            diagnosis,
+            recentErrorLogs,
+          },
+          null,
+          2
+        );
+      }
+
       default:
         throw new Error(`未知的 MCP 工具: ${name}`);
     }
@@ -495,7 +931,9 @@ export function createMcpController(deps: {
           result: {
             protocolVersion: String(params.protocolVersion || '2025-03-26'),
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: 'servicedeck', version: '2.2.0' },
+            serverInfo: { name: 'servicedeck', version: getAppVersion() },
+            instructions:
+              'ServiceDeck manages local microservices, Spring Boot/Node apps, environment presets, ports, runtimes, and real-time logs. Use `list_services` to discover services, `diagnose_service` for structured root-cause analysis, `probe_service_http` for safe loopback HTTP smoke checks, `get_logs` for live logs, and `verify_service` / `start_service` / `restart_service` when full-control mode is enabled.',
           },
         });
         return;

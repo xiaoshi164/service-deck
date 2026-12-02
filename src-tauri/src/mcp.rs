@@ -1,5 +1,9 @@
+use crate::diagnosis::{diagnose_latest_failure, ErrorDiagnosis};
 use crate::env_resolver::resolve_service_execution;
-use crate::models::{now_ms, McpCallRecord, McpConfig, ServiceConfig, ServiceGroup};
+use crate::models::{
+    now_ms, McpCallRecord, McpConfig, ServiceConfig, ServiceGroup, ServiceRuntime,
+    ServiceRuntimeStatus,
+};
 use crate::port_manager::{kill_process_tree, list_listening_ports};
 use crate::runtime_manager::discover_all_runtimes;
 use crate::server::{AppState, CommitError};
@@ -8,10 +12,11 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 const WRITE_TOOLS: &[&str] = &[
     "start_service",
@@ -21,6 +26,7 @@ const WRITE_TOOLS: &[&str] = &[
     "stop_group",
     "clear_logs",
     "kill_port",
+    "verify_service",
 ];
 
 pub fn tool_definitions() -> Value {
@@ -173,8 +179,256 @@ pub fn tool_definitions() -> Value {
                     "pid": { "type": "integer", "description": "Optional explicit PID to terminate." }
                 }
             }
+        },
+        {
+            "name": "diagnose_service",
+            "description": "Analyze the latest launch logs and runtime state of a service to extract structured root-cause diagnosis (port conflict, JDK mismatch, Spring failure, DB connection, missing dependency, deepest Java Caused-by stack frame) without dumping raw logs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": { "type": "string", "description": "Service name or ID." },
+                    "includeLogExcerpt": { "type": "boolean", "description": "Include markdown log excerpt in diagnosis.copyText (default: true)." }
+                },
+                "required": ["service"]
+            }
+        },
+        {
+            "name": "probe_service_http",
+            "description": "Send a safe loopback-only HTTP smoke probe (127.0.0.1 / localhost / [::1]) to a managed service or local URL and verify status code, latency, and optional response body substring.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": { "type": "string", "description": "Service name or ID (auto-resolves http://127.0.0.1:<port><path>)." },
+                    "path": { "type": "string", "description": "HTTP path appended to service port (default: \"/\")." },
+                    "url": { "type": "string", "description": "Explicit loopback URL override (must target 127.0.0.1, localhost, or [::1])." },
+                    "method": { "type": "string", "enum": ["GET", "HEAD", "POST"], "description": "HTTP method (default: GET)." },
+                    "expectedStatus": { "type": "integer", "description": "Expected exact HTTP status code (default: any 2xx/3xx)." },
+                    "expectBodyContains": { "type": "string", "description": "Optional substring that must appear in the response body." },
+                    "timeoutMs": { "type": "integer", "description": "Request timeout in milliseconds (500-15000, default: 5000)." }
+                }
+            }
+        },
+        {
+            "name": "verify_service",
+            "description": "End-to-end Runtime Harness verification loop: restart/start/ensure a service is running, wait for real readiness, optionally run a loopback HTTP smoke probe, and return a deterministic pass/fail verdict with structured root-cause diagnosis on failure.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": { "type": "string", "description": "Service name or ID." },
+                    "action": { "type": "string", "enum": ["restart", "ensure_running", "start", "check_only"], "description": "Verification lifecycle action (default: restart)." },
+                    "preset": { "type": "string", "description": "Optional environment preset name or ID." },
+                    "clearPreviousLogs": { "type": "boolean", "description": "Clear previous logs before launching (default: true for start/restart)." },
+                    "waitTimeoutMs": { "type": "integer", "description": "Readiness wait timeout in milliseconds (2000-120000, default: 25000)." },
+                    "healthPath": { "type": "string", "description": "Optional loopback HTTP path to probe after readiness (e.g. \"/actuator/health\")." },
+                    "expectedStatus": { "type": "integer", "description": "Expected exact HTTP status code for healthPath probe." },
+                    "expectBodyContains": { "type": "string", "description": "Optional substring expected in healthPath response body." }
+                },
+                "required": ["service"]
+            }
         }
     ])
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoopbackProbeResult {
+    ok: bool,
+    url: String,
+    method: String,
+    status: Option<u16>,
+    expected_status: Option<u16>,
+    latency_ms: u64,
+    body_match: Option<bool>,
+    body_preview: String,
+    error: Option<String>,
+}
+
+fn validate_loopback_url(raw_url: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw_url).map_err(|_| format!("无效的探测 URL: {}", raw_url))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("probe_service_http 仅支持 http/https 协议。".into());
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
+    if !is_loopback {
+        return Err(
+            "出于安全限制，probe_service_http 仅允许探测本机回环地址 (127.0.0.1 / localhost / [::1])。"
+                .into(),
+        );
+    }
+    Ok(parsed)
+}
+
+fn resolve_service_probe_url(
+    svc: &ServiceConfig,
+    rt: Option<&ServiceRuntime>,
+    raw_path: &str,
+) -> Result<String, String> {
+    let trimmed = raw_path.trim();
+    let path_part = if trimmed.is_empty() {
+        "/".to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{}", trimmed)
+    };
+    if let Some(port) = rt.and_then(|r| r.detected_port).or(svc.port) {
+        return Ok(format!("http://127.0.0.1:{}{}", port, path_part));
+    }
+    if let Some(rt_ref) = rt {
+        for url in &rt_ref.detected_urls {
+            if validate_loopback_url(url).is_ok() {
+                let base = url.trim_end_matches('/');
+                return Ok(format!("{}{}", base, path_part));
+            }
+        }
+    }
+    Err(format!(
+        "服务「{}」未配置端口且尚未探测到监听端口，请传入显式 `url` 或为服务配置端口。",
+        svc.name
+    ))
+}
+
+async fn run_loopback_http_probe(
+    raw_url: &str,
+    method_str: &str,
+    expected_status: Option<u16>,
+    expect_body: Option<&str>,
+    timeout_ms: u64,
+    auth_token: &str,
+) -> Result<LoopbackProbeResult, String> {
+    let parsed = validate_loopback_url(raw_url)?;
+    let normalized_method = match method_str.to_ascii_uppercase().as_str() {
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        _ => "GET",
+    };
+    let req_method = match normalized_method {
+        "HEAD" => reqwest::Method::HEAD,
+        "POST" => reqwest::Method::POST,
+        _ => reqwest::Method::GET,
+    };
+    let clamped_timeout = timeout_ms.clamp(500, 15_000);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(clamped_timeout))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 探测客户端失败: {}", e))?;
+
+    let started = Instant::now();
+    let resp_res = client.request(req_method, parsed.clone()).send().await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    match resp_res {
+        Ok(resp) => {
+            let status_code = resp.status().as_u16();
+            let text = if normalized_method == "HEAD" {
+                String::new()
+            } else {
+                resp.text().await.unwrap_or_default()
+            };
+            let status_ok = match expected_status {
+                Some(exp) => status_code == exp,
+                None => (200..400).contains(&status_code),
+            };
+            let body_match = expect_body.map(|needle| text.contains(needle));
+            let ok = status_ok && body_match.unwrap_or(true);
+            let cleaned = redact_text(&text, auth_token);
+            let body_preview = if cleaned.chars().count() > 400 {
+                let prefix: String = cleaned.chars().take(400).collect();
+                format!("{}…", prefix)
+            } else {
+                cleaned
+            };
+            let error = if ok {
+                None
+            } else if !status_ok {
+                let exp_label = expected_status
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "2xx/3xx".to_string());
+                Some(format!(
+                    "HTTP 状态码不符合预期（实际 {}，期望 {}）",
+                    status_code, exp_label
+                ))
+            } else {
+                Some(format!(
+                    "响应体未包含预期内容: {}",
+                    expect_body.unwrap_or("")
+                ))
+            };
+            Ok(LoopbackProbeResult {
+                ok,
+                url: parsed.to_string(),
+                method: normalized_method.into(),
+                status: Some(status_code),
+                expected_status,
+                latency_ms,
+                body_match,
+                body_preview,
+                error,
+            })
+        }
+        Err(err) => Ok(LoopbackProbeResult {
+            ok: false,
+            url: parsed.to_string(),
+            method: normalized_method.into(),
+            status: None,
+            expected_status,
+            latency_ms,
+            body_match: expect_body.map(|_| false),
+            body_preview: String::new(),
+            error: Some(redact_text(&err.to_string(), auth_token)),
+        }),
+    }
+}
+
+fn build_suggested_next_steps(
+    status: &ServiceRuntimeStatus,
+    diagnosis: Option<&ErrorDiagnosis>,
+    has_port: bool,
+) -> Vec<String> {
+    let mut steps = Vec::new();
+    if let Some(diag) = diagnosis {
+        if diag.category == "port_conflict" {
+            if let Some(port) = diag.conflict_port {
+                steps.push(format!(
+                    "调用 kill_port(port={}) 释放冲突端口，或修改服务端口后重试。",
+                    port
+                ));
+            }
+        } else if diag.category == "jdk_mismatch" {
+            steps.push("调用 list_runtimes 查看可用 JDK，并为该服务切换匹配版本的 JDK。".into());
+        } else if let Some(ref s) = diag.suggestion {
+            steps.push(s.clone());
+        }
+        if let Some(ref frame) = diag.stack_frame {
+            steps.push(format!("重点排查栈帧: {}", frame));
+        }
+        steps.push("修复代码或配置后，调用 verify_service 进行端到端重启与验收。".into());
+        return steps;
+    }
+
+    match status {
+        ServiceRuntimeStatus::Stopped => {
+            steps.push("服务当前未运行，可调用 start_service 或 verify_service 启动并验证。".into());
+        }
+        ServiceRuntimeStatus::Starting => {
+            steps.push(
+                "服务正在启动中，可稍后调用 get_service_status 或 verify_service(action=\"check_only\") 确认就绪状态。"
+                    .into(),
+            );
+        }
+        ServiceRuntimeStatus::Running => {
+            if has_port {
+                steps.push("服务运行正常，可调用 probe_service_http 验证具体业务健康检查接口。".into());
+            } else {
+                steps.push("服务进程运行正常，可通过 get_logs 进一步确认业务日志。".into());
+            }
+        }
+        _ => {}
+    }
+    steps
 }
 
 fn find_service<'a>(services: &'a [ServiceConfig], query: &str) -> Result<&'a ServiceConfig, String> {
@@ -673,6 +927,313 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             Ok(format!("已终止进程树 PID: {:?}", pids))
         }
 
+        "diagnose_service" => {
+            let query = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
+            let svc = find_service(&cfg.services, query)?.clone();
+            let include_excerpt = args
+                .get("includeLogExcerpt")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let rts = state.pm.get_all_runtimes(&cfg.services).await;
+            let rt_owned = rts
+                .get(&svc.id)
+                .cloned()
+                .unwrap_or_else(|| ServiceRuntime::stopped(svc.id.clone()));
+            let logs = state.pm.get_logs(&svc.id, None).await;
+            let raw_diag = diagnose_latest_failure(&logs, Some(&svc), Some(&rt_owned), true);
+            let diag_out = raw_diag.as_ref().map(|d| {
+                let mut cloned = d.clone();
+                if !include_excerpt {
+                    cloned.copy_text.clear();
+                }
+                cloned
+            });
+            let recent_error_logs: Vec<String> = logs
+                .iter()
+                .filter(|l| l.level == "ERROR" || l.stream == "stderr")
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|l| format!("[{}][{}] {}", format_ts_short(l.ts), l.level, l.plain))
+                .collect();
+            let port = rt_owned.detected_port.or(svc.port);
+            let healthy = rt_owned.status == ServiceRuntimeStatus::Running
+                && raw_diag.is_none()
+                && rt_owned.error_count == 0;
+            let next_steps =
+                build_suggested_next_steps(&rt_owned.status, raw_diag.as_ref(), port.is_some());
+
+            Ok(serde_json::to_string_pretty(&json!({
+                "service": {
+                    "id": svc.id,
+                    "name": svc.name,
+                    "type": svc.r#type,
+                    "port": port,
+                    "urls": rt_owned.detected_urls,
+                },
+                "status": rt_owned.status,
+                "healthy": healthy,
+                "exitCode": rt_owned.exit_code,
+                "startupDurationMs": rt_owned.startup_duration_ms,
+                "errorCount": rt_owned.error_count,
+                "warnCount": rt_owned.warn_count,
+                "lastError": rt_owned.last_error,
+                "diagnosis": diag_out,
+                "recentErrorLogs": recent_error_logs,
+                "suggestedNextSteps": next_steps,
+            }))
+            .unwrap_or_default())
+        }
+
+        "probe_service_http" => {
+            let explicit_url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let svc_query = args
+                .get("service")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let path_arg = args.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+            let target_url = if let Some(u) = explicit_url {
+                u.to_string()
+            } else if let Some(q) = svc_query {
+                let svc = find_service(&cfg.services, q)?;
+                let rts = state.pm.get_all_runtimes(&cfg.services).await;
+                resolve_service_probe_url(svc, rts.get(&svc.id), path_arg)?
+            } else {
+                return Err("请提供 `service` 或 `url` 参数".into());
+            };
+            let method = args.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+            let expected_status = args
+                .get("expectedStatus")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u16);
+            let expect_body = args.get("expectBodyContains").and_then(|v| v.as_str());
+            let timeout_ms = args
+                .get("timeoutMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5000);
+            let probe = run_loopback_http_probe(
+                &target_url,
+                method,
+                expected_status,
+                expect_body,
+                timeout_ms,
+                &state.auth_token,
+            )
+            .await?;
+            Ok(serde_json::to_string_pretty(&probe).unwrap_or_default())
+        }
+
+        "verify_service" => {
+            let query = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
+            let svc = find_service(&cfg.services, query)?.clone();
+            let action_raw = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("restart")
+                .to_ascii_lowercase();
+            let action = match action_raw.as_str() {
+                "restart" | "ensure_running" | "start" | "check_only" => action_raw.as_str(),
+                _ => "restart",
+            };
+            let preset_arg = args
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let wait_timeout_ms = args
+                .get("waitTimeoutMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(25_000)
+                .clamp(2_000, 120_000);
+            let clear_prev = args
+                .get("clearPreviousLogs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(action == "restart" || action == "start");
+
+            let (preset_id, preset_name) = match preset_arg {
+                Some(p) => {
+                    if let Some(found) = svc
+                        .presets
+                        .iter()
+                        .find(|pr| pr.id == p || pr.name.eq_ignore_ascii_case(p))
+                    {
+                        (Some(found.id.clone()), None)
+                    } else {
+                        (None, Some(p.to_string()))
+                    }
+                }
+                None => (None, None),
+            };
+            if let Some(ref pid) = preset_id {
+                let svc_id = svc.id.clone();
+                let pid_clone = pid.clone();
+                state
+                    .commit_config(|wcfg| {
+                        if let Some(s) = wcfg.services.iter_mut().find(|s| s.id == svc_id) {
+                            s.active_preset_id = Some(pid_clone);
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(CommitError::into_message)?;
+            }
+
+            let cur_rts = state.pm.get_all_runtimes(&cfg.services).await;
+            let cur_running = cur_rts
+                .get(&svc.id)
+                .map(|r| r.status == ServiceRuntimeStatus::Running)
+                .unwrap_or(false);
+            let should_launch = action == "restart"
+                || action == "start"
+                || (action == "ensure_running" && !cur_running);
+
+            if action == "restart" {
+                state.pm.stop_service(&svc.id).await?;
+            }
+            if should_launch {
+                let fresh_cfg = state.config.read().await.clone();
+                let latest_svc = fresh_cfg
+                    .services
+                    .iter()
+                    .find(|s| s.id == svc.id)
+                    .cloned()
+                    .unwrap_or_else(|| svc.clone());
+                let _ = state
+                    .pm
+                    .start_service(latest_svc, fresh_cfg, preset_id, preset_name, clear_prev)
+                    .await?;
+                state.pm.wait_for_ready(&svc.id, wait_timeout_ms).await;
+            }
+
+            let latest_cfg = state.config.read().await.clone();
+            let latest_svc = latest_cfg
+                .services
+                .iter()
+                .find(|s| s.id == svc.id)
+                .cloned()
+                .unwrap_or(svc);
+            let rts = state.pm.get_all_runtimes(&latest_cfg.services).await;
+            let rt_owned = rts
+                .get(&latest_svc.id)
+                .cloned()
+                .unwrap_or_else(|| ServiceRuntime::stopped(latest_svc.id.clone()));
+            let logs = state.pm.get_logs(&latest_svc.id, None).await;
+
+            let health_path = args
+                .get("healthPath")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let expected_status = args
+                .get("expectedStatus")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u16);
+            let expect_body = args.get("expectBodyContains").and_then(|v| v.as_str());
+
+            let mut http_probe: Option<LoopbackProbeResult> = None;
+            if let Some(hp) = health_path {
+                if rt_owned.status == ServiceRuntimeStatus::Running {
+                    let probe_url =
+                        resolve_service_probe_url(&latest_svc, Some(&rt_owned), hp)?;
+                    for attempt in 0..4u8 {
+                        let res = run_loopback_http_probe(
+                            &probe_url,
+                            "GET",
+                            expected_status,
+                            expect_body,
+                            5000,
+                            &state.auth_token,
+                        )
+                        .await?;
+                        let is_ok = res.ok;
+                        http_probe = Some(res);
+                        if is_ok || attempt == 3 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                }
+            }
+
+            let diagnosis = diagnose_latest_failure(&logs, Some(&latest_svc), Some(&rt_owned), true);
+            let recent_error_logs: Vec<String> = logs
+                .iter()
+                .filter(|l| l.level == "ERROR" || l.stream == "stderr")
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|l| format!("[{}][{}] {}", format_ts_short(l.ts), l.level, l.plain))
+                .collect();
+
+            let runtime_passed = rt_owned.status == ServiceRuntimeStatus::Running;
+            let probe_passed = health_path.is_none()
+                || http_probe.as_ref().map(|p| p.ok).unwrap_or(false);
+            let verdict = if runtime_passed && probe_passed {
+                "pass"
+            } else {
+                "fail"
+            };
+            let summary = if verdict == "pass" {
+                let probe_info = http_probe
+                    .as_ref()
+                    .map(|p| format!(", HTTP {} {}ms", p.status.unwrap_or(0), p.latency_ms))
+                    .unwrap_or_default();
+                format!(
+                    "服务「{}」验证通过（status=running{}）",
+                    latest_svc.name, probe_info
+                )
+            } else if !runtime_passed {
+                let reason = diagnosis
+                    .as_ref()
+                    .map(|d| format!(", 根因: {}", d.headline))
+                    .unwrap_or_default();
+                format!(
+                    "服务「{}」未能就绪（status={:?}{}）",
+                    latest_svc.name, rt_owned.status, reason
+                )
+            } else {
+                format!(
+                    "服务「{}」进程运行中，但 HTTP 探活失败：{}",
+                    latest_svc.name,
+                    http_probe
+                        .as_ref()
+                        .and_then(|p| p.error.as_deref())
+                        .unwrap_or("unknown")
+                )
+            };
+
+            Ok(serde_json::to_string_pretty(&json!({
+                "verdict": verdict,
+                "summary": summary,
+                "service": {
+                    "id": latest_svc.id,
+                    "name": latest_svc.name,
+                    "type": latest_svc.r#type,
+                },
+                "action": action,
+                "status": rt_owned.status,
+                "pid": rt_owned.pid,
+                "port": rt_owned.detected_port.or(latest_svc.port),
+                "urls": rt_owned.detected_urls,
+                "startupDurationMs": rt_owned.startup_duration_ms,
+                "errorCount": rt_owned.error_count,
+                "warnCount": rt_owned.warn_count,
+                "httpProbe": http_probe,
+                "diagnosis": diagnosis,
+                "recentErrorLogs": recent_error_logs,
+            }))
+            .unwrap_or_default())
+        }
+
         other => Err(format!("未知的 MCP 工具: {}", other)),
     }
 }
@@ -740,7 +1301,7 @@ pub async fn mcp_post_handler(
                         "name": "servicedeck",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "ServiceDeck manages local microservices, Spring Boot/Node apps, environment presets, ports, runtimes, and real-time logs. Use `list_services` to discover services, `get_logs` to inspect live logs or ERROR stack traces, and `start_service`/`restart_service` when full-control mode is enabled."
+                    "instructions": "ServiceDeck manages local microservices, Spring Boot/Node apps, environment presets, ports, runtimes, and real-time logs. Use `list_services` to discover services, `diagnose_service` for structured root-cause analysis, `probe_service_http` for safe loopback HTTP smoke checks, `get_logs` for live logs, and `verify_service` / `start_service` / `restart_service` when full-control mode is enabled."
                 }
             })
         }
@@ -1195,6 +1756,40 @@ pub async fn install_mcp_client(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_url_guard_allows_local_and_rejects_remote() {
+        assert!(validate_loopback_url("http://127.0.0.1:8080/health").is_ok());
+        assert!(validate_loopback_url("http://localhost:5179/").is_ok());
+        assert!(validate_loopback_url("http://[::1]:19527/api/health").is_ok());
+
+        assert!(validate_loopback_url("http://example.com/health").is_err());
+        assert!(validate_loopback_url("http://127.0.0.1@evil.com/").is_err());
+        assert!(validate_loopback_url("http://192.168.1.10:8080/").is_err());
+        assert!(validate_loopback_url("file:///C:/Windows/win.ini").is_err());
+    }
+
+    #[test]
+    fn tool_definitions_include_runtime_harness_tools() {
+        let defs = tool_definitions();
+        let arr = defs.as_array().expect("tool_definitions must be an array");
+        let names: Vec<&str> = arr
+            .iter()
+            .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
+            .collect();
+        assert_eq!(names.len(), 16);
+        assert!(names.contains(&"diagnose_service"));
+        assert!(names.contains(&"probe_service_http"));
+        assert!(names.contains(&"verify_service"));
+        assert!(WRITE_TOOLS.contains(&"verify_service"));
+        assert!(!WRITE_TOOLS.contains(&"diagnose_service"));
+        assert!(!WRITE_TOOLS.contains(&"probe_service_http"));
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UninstallMcpClientReq {
@@ -1255,5 +1850,39 @@ pub async fn uninstall_mcp_client(Json(body): Json<UninstallMcpClientReq>) -> Re
         }))
         .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_url_guard_allows_local_and_rejects_remote() {
+        assert!(validate_loopback_url("http://127.0.0.1:8080/health").is_ok());
+        assert!(validate_loopback_url("http://localhost:5179/").is_ok());
+        assert!(validate_loopback_url("http://[::1]:19527/api/health").is_ok());
+
+        assert!(validate_loopback_url("http://example.com/health").is_err());
+        assert!(validate_loopback_url("http://127.0.0.1@evil.com/").is_err());
+        assert!(validate_loopback_url("http://192.168.1.10:8080/").is_err());
+        assert!(validate_loopback_url("file:///C:/Windows/win.ini").is_err());
+    }
+
+    #[test]
+    fn tool_definitions_include_runtime_harness_tools() {
+        let defs = tool_definitions();
+        let arr = defs.as_array().expect("tool_definitions must be an array");
+        let names: Vec<&str> = arr
+            .iter()
+            .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
+            .collect();
+        assert_eq!(names.len(), 16);
+        assert!(names.contains(&"diagnose_service"));
+        assert!(names.contains(&"probe_service_http"));
+        assert!(names.contains(&"verify_service"));
+        assert!(WRITE_TOOLS.contains(&"verify_service"));
+        assert!(!WRITE_TOOLS.contains(&"diagnose_service"));
+        assert!(!WRITE_TOOLS.contains(&"probe_service_http"));
     }
 }
