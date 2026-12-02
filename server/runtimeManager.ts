@@ -119,27 +119,147 @@ export const RUNTIME_CATALOG: RuntimeCatalogItem[] = [
     ],
   },
   {
-    id: 'gradle-8.12',
+    id: 'gradle-9.9.3',
+    kind: 'gradle',
+    label: 'Gradle 9.9.3',
+    version: '9.9.3',
+    major: 9,
+    description: '最新 Gradle 9.x，支持 JDK 17–25 与最新 Spring Boot 项目',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-9.9.3-bin.zip',
+      'https://services.gradle.org/distributions/gradle-9.9.3-bin.zip',
+    ],
+  },
+  {
+    id: 'gradle-9.0.0',
+    kind: 'gradle',
+    label: 'Gradle 9.0.0',
+    version: '9.0.0',
+    major: 9,
+    description: 'Gradle 9.0 正式版，需 JDK 17+，适合从 8.14 迁移的新项目',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-9.0.0-bin.zip',
+      'https://services.gradle.org/distributions/gradle-9.0.0-bin.zip',
+    ],
+  },
+  {
+    id: 'gradle-8.14.8',
+    kind: 'gradle',
+    label: 'Gradle 8.14.8',
+    version: '8.14.8',
+    major: 8,
+    description: 'Gradle 8.x 最终稳定维护版，支持 JDK 8–24 与 Spring Boot 3.x / 4.x',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-8.14.8-bin.zip',
+      'https://services.gradle.org/distributions/gradle-8.14.8-bin.zip',
+    ],
+  },
+  {
+    id: 'gradle-8.13',
+    kind: 'gradle',
+    label: 'Gradle 8.13',
+    version: '8.13',
+    major: 8,
+    description: 'Gradle 8.13，支持 JDK 23/24 工具链与现代 Spring Boot 3.x',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-8.13-bin.zip',
+      'https://services.gradle.org/distributions/gradle-8.13-bin.zip',
+    ],
+  },
+  {
+    id: 'gradle-8.12.1',
     kind: 'gradle',
     label: 'Gradle 8.12.1',
     version: '8.12.1',
     major: 8,
-    description: '绿色免安装 Gradle 8.x，支持 JDK 17 / 21 与现代 Spring Boot 3.x / 4.x 项目',
+    description: 'Gradle 8.12.1，支持 JDK 17 / 21 / 23 与 Spring Boot 3.4+',
     urls: [
       'https://mirrors.cloud.tencent.com/gradle/gradle-8.12.1-bin.zip',
       'https://services.gradle.org/distributions/gradle-8.12.1-bin.zip',
     ],
   },
   {
-    id: 'gradle-7.6',
+    id: 'gradle-8.11.1',
     kind: 'gradle',
-    label: 'Gradle 7.6.4',
-    version: '7.6.4',
-    major: 7,
-    description: '经典 Gradle 7.x，适合 JDK 8 / 11 / 17 与传统 Spring Boot 2.x 项目',
+    label: 'Gradle 8.11.1',
+    version: '8.11.1',
+    major: 8,
+    description: 'Gradle 8.11.1，兼容 Spring Boot 3.3 / 3.4 与 Kotlin 2.0',
     urls: [
-      'https://mirrors.cloud.tencent.com/gradle/gradle-7.6.4-bin.zip',
-      'https://services.gradle.org/distributions/gradle-7.6.4-bin.zip',
+      'https://mirrors.cloud.tencent.com/gradle/gradle-8.11.1-bin.zip',
+      'https://services.gradle.org/distributions/gradle-8.11.1-bin.zip',
+    ],
+  },
+  {
+    id: 'gradle-8.10.2',
+    kind: 'gradle',
+    label: 'Gradle 8.10.2',
+    version: '8.10.2',
+    major: 8,
+    description: 'Gradle 8.10.2，支持 JDK 23，Spring Boot 3.3 / Android 常用稳定版',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-8.10.2-bin.zip',
+      'https://services.gradle.org/distributions/gradle-8.10.2-bin.zip',
+    ],
+  },
+  {
+    id: 'gradle-8.8',
+    kind: 'gradle',
+    label: 'Gradle 8.8',
+    version: '8.8',
+    major: 8,
+    description: 'Gradle 8.8，支持 JDK 22，兼容 Spring Boot 3.2 / 3.3 项目',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-8.8-bin.zip',
+      'https://services.gradle.org/distributions/gradle-8.8-bin.zip',
+    ],
+  },
+  {
+    id: 'gradle-8.5',
+    kind: 'gradle',
+    label: 'Gradle 8.5',
+    version: '8.5',
+    major: 8,
+    description: 'Gradle 8.5，首个完整支持 JDK 21 的经典 8.x 版本',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-8.5-bin.zip',
+      'https://services.gradle.org/distributions/gradle-8.5-bin.zip',
+    ],
+  },
+  {
+    id: 'gradle-7.6.6',
+    kind: 'gradle',
+    label: 'Gradle 7.6.6',
+    version: '7.6.6',
+    major: 7,
+    description: 'Gradle 7.x 最终稳定版，支持 JDK 8–19 与 Spring Boot 2.7 / 3.0',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-7.6.6-bin.zip',
+      'https://services.gradle.org/distributions/gradle-7.6.6-bin.zip',
+    ],
+  },
+  {
+    id: 'gradle-7.4.2',
+    kind: 'gradle',
+    label: 'Gradle 7.4.2',
+    version: '7.4.2',
+    major: 7,
+    description: '经典 Gradle 7.4，兼容 JDK 8 / 11 / 17 与传统 Spring Boot 2.x 项目',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-7.4.2-bin.zip',
+      'https://services.gradle.org/distributions/gradle-7.4.2-bin.zip',
+    ],
+  },
+  {
+    id: 'gradle-6.9.4',
+    kind: 'gradle',
+    label: 'Gradle 6.9.4',
+    version: '6.9.4',
+    major: 6,
+    description: 'Gradle 6.x 最终版，适合 JDK 8 / 11 传统老项目维护',
+    urls: [
+      'https://mirrors.cloud.tencent.com/gradle/gradle-6.9.4-bin.zip',
+      'https://services.gradle.org/distributions/gradle-6.9.4-bin.zip',
     ],
   },
 ];
@@ -745,6 +865,30 @@ export function getActiveDownloadTasks(): RuntimeDownloadTask[] {
   return Array.from(activeTasks.values());
 }
 
+export function resolveCatalogItem(catalogId: string): RuntimeCatalogItem | undefined {
+  const exact = RUNTIME_CATALOG.find((c) => c.id === catalogId);
+  if (exact) return exact;
+  if (catalogId.startsWith('gradle-')) {
+    const ver = catalogId.slice('gradle-'.length).trim().replace(/^v/i, '');
+    if (/^\d+\.\d+(?:\.\d+)?$/.test(ver)) {
+      const major = Number(ver.split('.')[0]);
+      return {
+        id: `gradle-${ver}`,
+        kind: 'gradle',
+        label: `Gradle ${ver}`,
+        version: ver,
+        major,
+        description: `自定义指定 Gradle ${ver} 绿色发行版`,
+        urls: [
+          `https://mirrors.cloud.tencent.com/gradle/gradle-${ver}-bin.zip`,
+          `https://services.gradle.org/distributions/gradle-${ver}-bin.zip`,
+        ],
+      };
+    }
+  }
+  return undefined;
+}
+
 export async function downloadAndInstallRuntime(options: {
   catalogId: string;
   targetDir: string;
@@ -752,7 +896,7 @@ export async function downloadAndInstallRuntime(options: {
   onProgress: (task: RuntimeDownloadTask) => void;
   onInstalled: (runtime: RuntimeInstall, bindServiceId?: string) => void;
 }): Promise<RuntimeDownloadTask> {
-  const item = RUNTIME_CATALOG.find((c) => c.id === options.catalogId);
+  const item = resolveCatalogItem(options.catalogId);
   if (!item) {
     throw new Error(`未找到下载项: ${options.catalogId}`);
   }

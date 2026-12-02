@@ -112,27 +112,147 @@ pub fn runtime_catalog() -> Vec<RuntimeCatalogItem> {
             ],
         },
         RuntimeCatalogItem {
-            id: "gradle-8.12".into(),
+            id: "gradle-9.9.3".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 9.9.3".into(),
+            version: "9.9.3".into(),
+            major: 9,
+            description: "最新 Gradle 9.x，支持 JDK 17–25 与最新 Spring Boot 项目".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-9.9.3-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-9.9.3-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "gradle-9.0.0".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 9.0.0".into(),
+            version: "9.0.0".into(),
+            major: 9,
+            description: "Gradle 9.0 正式版，需 JDK 17+，适合从 8.14 迁移的新项目".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-9.0.0-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-9.0.0-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "gradle-8.14.8".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 8.14.8".into(),
+            version: "8.14.8".into(),
+            major: 8,
+            description: "Gradle 8.x 最终稳定维护版，支持 JDK 8–24 与 Spring Boot 3.x / 4.x".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-8.14.8-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-8.14.8-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "gradle-8.13".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 8.13".into(),
+            version: "8.13".into(),
+            major: 8,
+            description: "Gradle 8.13，支持 JDK 23/24 工具链与现代 Spring Boot 3.x".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-8.13-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-8.13-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "gradle-8.12.1".into(),
             kind: RuntimeKind::Gradle,
             label: "Gradle 8.12.1".into(),
             version: "8.12.1".into(),
             major: 8,
-            description: "绿色免安装 Gradle 8.x，支持 JDK 17 / 21 与现代 Spring Boot 3.x / 4.x 项目".into(),
+            description: "Gradle 8.12.1，支持 JDK 17 / 21 / 23 与 Spring Boot 3.4+".into(),
             urls: vec![
                 "https://mirrors.cloud.tencent.com/gradle/gradle-8.12.1-bin.zip".into(),
                 "https://services.gradle.org/distributions/gradle-8.12.1-bin.zip".into(),
             ],
         },
         RuntimeCatalogItem {
-            id: "gradle-7.6".into(),
+            id: "gradle-8.11.1".into(),
             kind: RuntimeKind::Gradle,
-            label: "Gradle 7.6.4".into(),
-            version: "7.6.4".into(),
-            major: 7,
-            description: "经典 Gradle 7.x，适合 JDK 8 / 11 / 17 与传统 Spring Boot 2.x 项目".into(),
+            label: "Gradle 8.11.1".into(),
+            version: "8.11.1".into(),
+            major: 8,
+            description: "Gradle 8.11.1，兼容 Spring Boot 3.3 / 3.4 与 Kotlin 2.0".into(),
             urls: vec![
-                "https://mirrors.cloud.tencent.com/gradle/gradle-7.6.4-bin.zip".into(),
-                "https://services.gradle.org/distributions/gradle-7.6.4-bin.zip".into(),
+                "https://mirrors.cloud.tencent.com/gradle/gradle-8.11.1-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "gradle-8.10.2".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 8.10.2".into(),
+            version: "8.10.2".into(),
+            major: 8,
+            description: "Gradle 8.10.2，支持 JDK 23，Spring Boot 3.3 / Android 常用稳定版".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-8.10.2-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-8.10.2-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "gradle-8.8".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 8.8".into(),
+            version: "8.8".into(),
+            major: 8,
+            description: "Gradle 8.8，支持 JDK 22，兼容 Spring Boot 3.2 / 3.3 项目".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-8.8-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-8.8-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "gradle-8.5".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 8.5".into(),
+            version: "8.5".into(),
+            major: 8,
+            description: "Gradle 8.5，首个完整支持 JDK 21 的经典 8.x 版本".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-8.5-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-8.5-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "gradle-7.6.6".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 7.6.6".into(),
+            version: "7.6.6".into(),
+            major: 7,
+            description: "Gradle 7.x 最终稳定版，支持 JDK 8–19 与 Spring Boot 2.7 / 3.0".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-7.6.6-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-7.6.6-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "gradle-7.4.2".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 7.4.2".into(),
+            version: "7.4.2".into(),
+            major: 7,
+            description: "经典 Gradle 7.4，兼容 JDK 8 / 11 / 17 与传统 Spring Boot 2.x 项目".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-7.4.2-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-7.4.2-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "gradle-6.9.4".into(),
+            kind: RuntimeKind::Gradle,
+            label: "Gradle 6.9.4".into(),
+            version: "6.9.4".into(),
+            major: 6,
+            description: "Gradle 6.x 最终版，适合 JDK 8 / 11 传统老项目维护".into(),
+            urls: vec![
+                "https://mirrors.cloud.tencent.com/gradle/gradle-6.9.4-bin.zip".into(),
+                "https://services.gradle.org/distributions/gradle-6.9.4-bin.zip".into(),
             ],
         },
     ]
@@ -833,6 +953,32 @@ fn extract_zip_sync(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn resolve_catalog_item(catalog_id: &str) -> Option<RuntimeCatalogItem> {
+    if let Some(found) = runtime_catalog().into_iter().find(|c| c.id == catalog_id) {
+        return Some(found);
+    }
+    if let Some(raw_ver) = catalog_id.strip_prefix("gradle-") {
+        let ver = raw_ver.trim().trim_start_matches(['v', 'V']);
+        let re = Regex::new(r"^\d+\.\d+(?:\.\d+)?$").ok()?;
+        if re.is_match(ver) {
+            let major = ver.split('.').next()?.parse::<u32>().ok()?;
+            return Some(RuntimeCatalogItem {
+                id: format!("gradle-{}", ver),
+                kind: RuntimeKind::Gradle,
+                label: format!("Gradle {}", ver),
+                version: ver.to_string(),
+                major,
+                description: format!("自定义指定 Gradle {} 绿色发行版", ver),
+                urls: vec![
+                    format!("https://mirrors.cloud.tencent.com/gradle/gradle-{}-bin.zip", ver),
+                    format!("https://services.gradle.org/distributions/gradle-{}-bin.zip", ver),
+                ],
+            });
+        }
+    }
+    None
+}
+
 pub async fn download_and_install_runtime<F>(
     catalog_id: String,
     target_dir_str: String,
@@ -842,9 +988,7 @@ pub async fn download_and_install_runtime<F>(
 where
     F: Fn(RuntimeDownloadTask) + Send + Sync + 'static,
 {
-    let item = runtime_catalog()
-        .into_iter()
-        .find(|c| c.id == catalog_id)
+    let item = resolve_catalog_item(&catalog_id)
         .ok_or_else(|| format!("未找到下载项: {}", catalog_id))?;
 
     let target_dir = PathBuf::from(&target_dir_str);

@@ -76,6 +76,7 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
   const [rescanning, setRescanning] = useState(false);
   const [manualDir, setManualDir] = useState('');
   const [addingManual, setAddingManual] = useState(false);
+  const [customGradleVer, setCustomGradleVer] = useState('');
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
@@ -167,6 +168,25 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
         targetDir: dirInput.trim() || storageDir,
         bindServiceId: bindService?.id,
       });
+    } catch (err: unknown) {
+      setMessage({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const handleDownloadCustomGradle = async () => {
+    const ver = customGradleVer.trim().replace(/^v/i, '');
+    if (!/^\d+\.\d+(?:\.\d+)?$/.test(ver)) {
+      setMessage({ type: 'err', text: '请输入合法的 Gradle 版本号，例如 8.7、7.5.1 或 9.4.1' });
+      return;
+    }
+    setMessage(null);
+    try {
+      await api.downloadRuntime({
+        catalogId: `gradle-${ver}`,
+        targetDir: dirInput.trim() || storageDir,
+        bindServiceId: bindService?.id,
+      });
+      setCustomGradleVer('');
     } catch (err: unknown) {
       setMessage({ type: 'err', text: err instanceof Error ? err.message : String(err) });
     }
@@ -282,7 +302,7 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
         {/* Download Storage Directory Setting Bar */}
         <div className="px-4 py-2.5 bg-[#191b20] border-b border-white/[0.07] space-y-1.5">
           <div className="flex items-center justify-between text-[11px] text-[#9aa0ae]">
-            <span>环境下载存放目录（一键下载的绿色 JDK / Node / Maven 将直接解压到此目录并使用）</span>
+            <span>环境下载存放目录（一键下载的绿色 JDK / Node / Maven / Gradle 将直接解压到此目录并使用）</span>
           </div>
           <div className="flex gap-1.5">
             <input
@@ -576,11 +596,82 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
             </>
           ) : (
             /* One-Click Download Catalog */
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            <div className="space-y-3">
+              {(kindFilter === 'all' || kindFilter === 'gradle') && (
+                <div className="p-3 rounded-xl bg-[#181a1f] border border-[#38bdf8]/25 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-[#e6e8ee] flex items-center gap-1.5">
+                      <Package className="w-3.5 h-3.5 text-[#38bdf8]" />
+                      下载任意 Gradle 版本（腾讯云镜像优先，支持所有官方历史版本）
+                    </span>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      value={customGradleVer}
+                      onChange={(e) => setCustomGradleVer(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleDownloadCustomGradle();
+                      }}
+                      placeholder="输入任意版本号，例如: 8.7 / 7.5.1 / 9.4.1"
+                      className="flex-1 h-7 px-2.5 rounded-lg bg-[#141518] border border-white/[0.08] focus:border-[#38bdf8] text-xs font-mono text-white outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadCustomGradle()}
+                      disabled={!customGradleVer.trim()}
+                      className="px-3 h-7 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-35 text-xs text-white flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {bindService ? '下载并绑定' : '下载该版本'}
+                    </button>
+                  </div>
+                  {Object.values(downloadTasks)
+                    .filter(
+                      (t) =>
+                        t.kind === 'gradle' &&
+                        !catalog.some((c) => c.id === t.catalogId)
+                    )
+                    .map((t) => {
+                      const busy = t.status === 'downloading' || t.status === 'extracting';
+                      return (
+                        <div key={t.taskId} className="space-y-1 pt-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span
+                              className={
+                                t.status === 'error'
+                                  ? 'text-[#ff8b96]'
+                                  : t.status === 'completed'
+                                    ? 'text-[#4ade80]'
+                                    : 'text-[#70b8ff]'
+                              }
+                            >
+                              {t.label}：{t.message}
+                            </span>
+                            {busy && <span className="font-mono text-[#9aa0ae]">{t.percent}%</span>}
+                          </div>
+                          {busy && (
+                            <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                              <div
+                                className="h-full bg-gradient-to-r from-[#3574f0] to-[#4ade80] transition-all duration-200"
+                                style={{ width: `${Math.max(4, t.percent)}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
               {filteredCatalog.map((item) => {
-                const existing = installed.find(
-                  (r) => r.kind === item.kind && r.major === item.major
-                );
+                const existing = installed.find((r) => {
+                  if (r.kind !== item.kind) return false;
+                  if (item.kind === 'gradle' || item.kind === 'maven') {
+                    return r.version === item.version;
+                  }
+                  return r.major === item.major;
+                });
                 const task = taskByCatalogId.get(item.id);
                 const isBusy =
                   task?.status === 'downloading' || task?.status === 'extracting';
@@ -610,7 +701,10 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                         )}
                         {existing && !isBusy && (
                           <span className="px-1.5 py-0.5 rounded bg-[#4ade80]/15 text-[#4ade80] text-[10px] inline-flex items-center gap-0.5">
-                            <Check className="w-3 h-3" /> 已有 v{existing.major}
+                            <Check className="w-3 h-3" /> 已有{' '}
+                            {item.kind === 'gradle' || item.kind === 'maven'
+                              ? `v${existing.version}`
+                              : `v${existing.major}`}
                           </span>
                         )}
                       </div>
@@ -676,6 +770,7 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                   </div>
                 );
               })}
+              </div>
             </div>
           )}
         </div>
