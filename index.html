@@ -8,10 +8,13 @@
     <script>
       (function () {
         try {
-          var t = localStorage.getItem('servicedeck-theme') || 'dark';
-          if (t !== 'dark' && t !== 'light' && t !== 'slate' && t !== 'warm') t = 'dark';
+          var legacy = { dark: 'obsidian', slate: 'tokyo', light: 'alabaster', warm: 'rose' };
+          var valid = { obsidian: 0, tokyo: 0, catppuccin: 0, alabaster: 1, rose: 1, sage: 1 };
+          var t = localStorage.getItem('servicedeck-theme') || 'obsidian';
+          if (legacy[t]) t = legacy[t];
+          if (!(t in valid)) t = 'obsidian';
           document.documentElement.dataset.theme = t;
-          document.documentElement.classList.toggle('dark', t === 'dark' || t === 'slate');
+          document.documentElement.classList.toggle('dark', valid[t] === 0);
         } catch (e) {}
       })();
     </script>
