@@ -6,6 +6,7 @@ import {
   FolderOpen,
   HardDrive,
   Hexagon,
+  Link2Off,
   Loader2,
   Package,
   Plus,
@@ -27,12 +28,14 @@ interface RuntimeManagerModalProps {
   catalog: RuntimeCatalogItem[];
   storageDir: string;
   downloadTasks: Record<string, RuntimeDownloadTask>;
+  services: ServiceConfig[];
   initialTab?: 'installed' | 'download';
   initialFilterKind?: RuntimeKind | 'all';
-  bindService?: ServiceConfig | null;
+  initialServiceId?: string | null;
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onBindToService?: (serviceId: string, runtime: RuntimeInstall) => Promise<void>;
+  onUnbindFromService?: (serviceId: string, kind: RuntimeKind) => Promise<void>;
 }
 
 const SOURCE_LABELS: Record<RuntimeInstall['source'], string> = {
@@ -53,15 +56,20 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
   catalog,
   storageDir,
   downloadTasks,
+  services,
   initialTab = 'installed',
   initialFilterKind = 'all',
-  bindService,
+  initialServiceId = null,
   onClose,
   onRefresh,
   onBindToService,
+  onUnbindFromService,
 }) => {
   const [tab, setTab] = useState<'installed' | 'download'>(initialTab);
   const [kindFilter, setKindFilter] = useState<RuntimeKind | 'all'>(initialFilterKind);
+  const [selectedServiceId, setSelectedServiceId] = useState<string>(
+    initialServiceId || services[0]?.id || ''
+  );
   const [dirInput, setDirInput] = useState(storageDir);
   const [savingDir, setSavingDir] = useState(false);
   const [rescanning, setRescanning] = useState(false);
@@ -72,6 +80,9 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
   useEffect(() => {
     setDirInput(storageDir);
   }, [storageDir]);
+
+  // Always resolve the LIVE ServiceConfig from latest `services` so bound state updates immediately
+  const bindService = services.find((s) => s.id === selectedServiceId) || null;
 
   const handlePickStorageDir = async () => {
     const res = await api.pickFolder();
@@ -174,23 +185,24 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
-      <div className="w-full max-w-3xl max-h-[86vh] popover-surface rounded-xl overflow-hidden flex flex-col">
+      <div className="w-full max-w-3xl max-h-[88vh] popover-surface rounded-xl overflow-hidden flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#21242c]">
-          <div className="flex items-center gap-2">
-            <HardDrive className="w-4 h-4 text-[#38bdf8]" />
-            <div>
+          <div className="flex items-center gap-2 min-w-0">
+            <HardDrive className="w-4 h-4 text-[#38bdf8] shrink-0" />
+            <div className="min-w-0">
               <h2 className="text-sm font-semibold text-white">
                 运行环境管理中心（JDK / Node.js / Maven）
               </h2>
-              {bindService && (
-                <p className="text-[11px] text-[#70b8ff]">
-                  正在为服务「{bindService.name}」配置运行环境
-                  {bindService.requiredRuntime
-                    ? ` · 检测到需要 ${bindService.requiredRuntime.kind.toUpperCase()} ${bindService.requiredRuntime.rawVersion}`
-                    : ''}
-                </p>
-              )}
+              <p className="text-[11px] text-[#8d94a3] truncate">
+                {bindService
+                  ? `当前目标项目：「${bindService.name}」${
+                      bindService.requiredRuntime
+                        ? ` · 检测到需要 ${bindService.requiredRuntime.kind.toUpperCase()} ${bindService.requiredRuntime.rawVersion}`
+                        : ''
+                    }`
+                  : '选择下方目标项目即可一键为指定项目绑定任意版本'}
+              </p>
             </div>
           </div>
           <button
@@ -201,6 +213,62 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {/* Target Project Selector Strip */}
+        {services.length > 0 && (
+          <div className="px-4 py-2 bg-[#1c2029] border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 flex-1 min-w-[220px]">
+              <span className="text-[11px] font-medium text-[#70b8ff] shrink-0">
+                为指定项目选用版本：
+              </span>
+              <select
+                value={selectedServiceId}
+                onChange={(e) => {
+                  setSelectedServiceId(e.target.value);
+                  setMessage(null);
+                }}
+                className="flex-1 max-w-sm h-7 px-2.5 rounded-lg bg-[#141518] border border-[#3574f0]/40 focus:border-[#3574f0] text-xs text-white outline-none"
+              >
+                <option value="">（仅管理全局环境，不绑定项目）</option>
+                {services.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.type.toUpperCase()})
+                  </option>
+                ))}
+              </select>
+            </div>
+            {bindService && (
+              <div className="flex items-center gap-1.5 text-[10.5px] text-[#9aa0ae] flex-wrap">
+                {bindService.javaRuntimeId && (
+                  <span className="px-2 py-0.5 rounded bg-[#4ade80]/12 border border-[#4ade80]/30 text-[#4ade80]">
+                    JDK:{' '}
+                    {installed.find((r) => r.id === bindService.javaRuntimeId)?.name ||
+                      bindService.javaRuntimeId}
+                  </span>
+                )}
+                {bindService.nodeRuntimeId && (
+                  <span className="px-2 py-0.5 rounded bg-[#f0c674]/12 border border-[#f0c674]/30 text-[#f0c674]">
+                    Node:{' '}
+                    {installed.find((r) => r.id === bindService.nodeRuntimeId)?.name ||
+                      bindService.nodeRuntimeId}
+                  </span>
+                )}
+                {bindService.mavenRuntimeId && (
+                  <span className="px-2 py-0.5 rounded bg-[#3574f0]/15 border border-[#3574f0]/35 text-[#70b8ff]">
+                    Maven:{' '}
+                    {installed.find((r) => r.id === bindService.mavenRuntimeId)?.name ||
+                      bindService.mavenRuntimeId}
+                  </span>
+                )}
+                {!bindService.javaRuntimeId &&
+                  !bindService.nodeRuntimeId &&
+                  !bindService.mavenRuntimeId && (
+                    <span className="text-[#7c8393]">当前：自动匹配项目需求</span>
+                  )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Download Storage Directory Setting Bar */}
         <div className="px-4 py-2.5 bg-[#191b20] border-b border-white/[0.07] space-y-1.5">
@@ -368,7 +436,7 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                 <div className="space-y-1.5">
                   {filteredInstalled.map((rt) => {
                     const isBound =
-                      bindService &&
+                      !!bindService &&
                       ((rt.kind === 'java' && bindService.javaRuntimeId === rt.id) ||
                         (rt.kind === 'node' && bindService.nodeRuntimeId === rt.id) ||
                         (rt.kind === 'maven' && bindService.mavenRuntimeId === rt.id));
@@ -384,14 +452,14 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                       >
                         <KindIcon kind={rt.kind} />
                         <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-xs font-semibold text-white">{rt.name}</span>
                             <span className="px-1.5 py-[1px] rounded bg-white/[0.06] text-[10px] text-[#9aa0ae]">
                               {SOURCE_LABELS[rt.source]}
                             </span>
                             {isBound && (
-                              <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/15 text-[#4ade80] text-[10px] font-medium">
-                                当前服务已绑定
+                              <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/15 text-[#4ade80] text-[10px] font-medium inline-flex items-center gap-0.5">
+                                <Check className="w-3 h-3" /> 当前项目已选用
                               </span>
                             )}
                           </div>
@@ -405,15 +473,48 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                             <button
                               type="button"
                               onClick={async () => {
-                                await onBindToService(bindService.id, rt);
-                                setMessage({
-                                  type: 'ok',
-                                  text: `已将 ${rt.name} 绑定到「${bindService.name}」`,
-                                });
+                                setMessage(null);
+                                try {
+                                  await onBindToService(bindService.id, rt);
+                                  setMessage({
+                                    type: 'ok',
+                                    text: `已将 ${rt.name} 绑定到「${bindService.name}」`,
+                                  });
+                                } catch (err: unknown) {
+                                  setMessage({
+                                    type: 'err',
+                                    text: err instanceof Error ? err.message : String(err),
+                                  });
+                                }
                               }}
                               className="px-2.5 h-7 rounded-lg bg-[#2f7d4b] hover:bg-[#379258] text-white text-xs cursor-pointer"
                             >
-                              选用此环境
+                              选用此版本
+                            </button>
+                          )}
+                          {bindService && onUnbindFromService && isBound && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setMessage(null);
+                                try {
+                                  await onUnbindFromService(bindService.id, rt.kind);
+                                  setMessage({
+                                    type: 'ok',
+                                    text: `已恢复「${bindService.name}」为自动匹配模式`,
+                                  });
+                                } catch (err: unknown) {
+                                  setMessage({
+                                    type: 'err',
+                                    text: err instanceof Error ? err.message : String(err),
+                                  });
+                                }
+                              }}
+                              title="取消固定绑定，恢复自动匹配项目需求"
+                              className="px-2 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#c8cdd8] text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Link2Off className="w-3 h-3" />
+                              取消绑定
                             </button>
                           )}
                           {(rt.source === 'manual' || rt.source === 'managed') && (

@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
 :root {
+  color-scheme: dark;
   --bg-deep: #141518;
   --bg-canvas: #181a1f;
   --bg-sidebar: #1c1e24;
@@ -34,6 +35,12 @@ body,
   color: var(--text-primary);
   font-family: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 13px;
+}
+
+select option,
+select optgroup {
+  background-color: #1e2027;
+  color: #e6e8ee;
 }
 
 .font-mono-log {

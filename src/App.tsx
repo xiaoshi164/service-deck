@@ -99,7 +99,7 @@ export function App() {
     open: boolean;
     tab?: 'installed' | 'download';
     kind?: RuntimeKind | 'all';
-    bindService?: ServiceConfig | null;
+    bindServiceId?: string | null;
   }>({ open: false });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
@@ -469,7 +469,11 @@ export function App() {
         ? 'java'
         : activeService.type === 'node'
           ? 'node'
-          : activeService.requiredRuntime?.kind || null;
+          : activeService.javaRuntimeId
+            ? 'java'
+            : activeService.nodeRuntimeId
+              ? 'node'
+              : activeService.requiredRuntime?.kind || null;
     if (!kind) return null;
 
     const boundId =
@@ -483,6 +487,8 @@ export function App() {
     let matched: RuntimeInstall | undefined;
     if (boundId && boundId !== 'auto' && boundId !== 'system') {
       matched = list.find((r) => r.id === boundId);
+    } else if (boundId === 'system') {
+      matched = list.find((r) => r.source === 'system') || list[0];
     } else if (reqMajor) {
       matched =
         list.find((r) => r.major === reqMajor) ||
@@ -549,14 +555,15 @@ export function App() {
         onStopTarget={handleStopTarget}
         onOpenScanner={() => setScannerOpen(true)}
         onOpenEnvGroups={() => setEnvGroupsOpen(true)}
-        onOpenRuntimes={() =>
+        onOpenRuntimes={() => {
+          void loadRuntimes();
           setRuntimeModal({
             open: true,
             tab: 'installed',
             kind: 'all',
-            bindService: activeService || null,
-          })
-        }
+            bindServiceId: activeService?.id || null,
+          });
+        }}
         onOpenPortManager={() => setPortDrawer({ open: true })}
         onOpenMcp={() => setMcpModalOpen(true)}
         onOpenNewService={() => setServiceModal({ open: true, editing: null })}
@@ -762,14 +769,15 @@ export function App() {
                     (activeServiceRuntimeState.matched ? (
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          void loadRuntimes();
                           setRuntimeModal({
                             open: true,
                             tab: 'installed',
                             kind: activeServiceRuntimeState.kind,
-                            bindService: activeService,
-                          })
-                        }
+                            bindServiceId: activeService.id,
+                          });
+                        }}
                         title={`当前运行环境：${activeServiceRuntimeState.matched.homeDir}（点击切换或下载其他版本）`}
                         className="px-2 py-0.5 rounded-md bg-white/[0.045] hover:bg-white/[0.09] border border-white/[0.08] text-[#c8cdd8] text-[11px] font-mono inline-flex items-center gap-1 cursor-pointer transition-colors"
                       >
@@ -798,14 +806,15 @@ export function App() {
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            void loadRuntimes();
                             setRuntimeModal({
                               open: true,
                               tab: 'download',
                               kind: activeServiceRuntimeState.kind,
-                              bindService: activeService,
-                            })
-                          }
+                              bindServiceId: activeService.id,
+                            });
+                          }}
                           className="px-1.5 py-[1px] rounded bg-[#3574f0] hover:bg-[#4682f5] text-white inline-flex items-center gap-0.5 cursor-pointer"
                         >
                           <Download className="w-3 h-3" />
@@ -902,7 +911,11 @@ export function App() {
                     runningPresetId={activeRuntime?.activePresetId}
                     onUpdateService={async (id, patch) => {
                       try {
-                        await api.updateService(id, patch);
+                        const updated = await api.updateService(id, patch);
+                        setConfig((prev) => ({
+                          ...prev,
+                          services: prev.services.map((s) => (s.id === updated.id ? updated : s)),
+                        }));
                         showToast('环境配置已保存');
                       } catch (err: unknown) {
                         showToast(
@@ -914,14 +927,15 @@ export function App() {
                     }}
                     onStartWithPreset={(sid, pid) => void handleStartService(sid, pid)}
                     onRestartWithPreset={(sid, pid) => void handleRestartService(sid, pid)}
-                    onOpenRuntimeManager={(tab, kind) =>
+                    onOpenRuntimeManager={(tab, kind) => {
+                      void loadRuntimes();
                       setRuntimeModal({
                         open: true,
                         tab,
                         kind: kind || 'all',
-                        bindService: activeService,
-                      })
-                    }
+                        bindServiceId: activeService.id,
+                      });
+                    }}
                     onPickRuntimeDirForService={handlePickRuntimeDirForService}
                     onDetectRuntimeForService={handleDetectRuntimeForService}
                   />
@@ -1178,6 +1192,7 @@ export function App() {
       {serviceModal.open && (
         <ServiceEditorModal
           initial={serviceModal.editing}
+          installedRuntimes={installedRuntimes}
           onClose={() => setServiceModal({ open: false })}
           onSave={async (payload, existingId) => {
             try {
@@ -1250,9 +1265,10 @@ export function App() {
           catalog={runtimeCatalog}
           storageDir={runtimeStorageDir}
           downloadTasks={runtimeDownloads}
+          services={config.services}
           initialTab={runtimeModal.tab}
           initialFilterKind={runtimeModal.kind}
-          bindService={runtimeModal.bindService}
+          initialServiceId={runtimeModal.bindServiceId}
           onClose={() => setRuntimeModal({ open: false })}
           onRefresh={loadRuntimes}
           onBindToService={async (sid, rt) => {
@@ -1262,8 +1278,26 @@ export function App() {
                 : rt.kind === 'node'
                   ? { nodeRuntimeId: rt.id }
                   : { mavenRuntimeId: rt.id };
-            await api.updateService(sid, patch);
-            showToast(`已将 ${rt.name} 绑定到当前服务`);
+            const updated = await api.updateService(sid, patch);
+            setConfig((prev) => ({
+              ...prev,
+              services: prev.services.map((s) => (s.id === updated.id ? updated : s)),
+            }));
+            showToast(`已将 ${rt.name} 绑定到「${updated.name}」`);
+          }}
+          onUnbindFromService={async (sid, kind) => {
+            const patch =
+              kind === 'java'
+                ? { javaRuntimeId: null }
+                : kind === 'node'
+                  ? { nodeRuntimeId: null }
+                  : { mavenRuntimeId: null };
+            const updated = await api.updateService(sid, patch as unknown as Partial<ServiceConfig>);
+            setConfig((prev) => ({
+              ...prev,
+              services: prev.services.map((s) => (s.id === updated.id ? updated : s)),
+            }));
+            showToast(`已恢复「${updated.name}」为自动匹配运行环境`);
           }}
         />
       )}

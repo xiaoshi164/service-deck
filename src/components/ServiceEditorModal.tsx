@@ -1,16 +1,18 @@
 import React, { useState } from 'react';
-import { Coffee, Cpu, FolderOpen, Hexagon, X } from 'lucide-react';
-import type { ServiceConfig, ServiceType } from '../../shared/types';
+import { Coffee, Cpu, FolderOpen, HardDrive, Hexagon, X } from 'lucide-react';
+import type { RuntimeInstall, ServiceConfig, ServiceType } from '../../shared/types';
 import { api } from '../lib/api';
 
 interface ServiceEditorModalProps {
   initial?: ServiceConfig | null;
+  installedRuntimes?: RuntimeInstall[];
   onClose: () => void;
   onSave: (payload: Partial<ServiceConfig>, existingId?: string) => Promise<void>;
 }
 
 export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   initial,
+  installedRuntimes = [],
   onClose,
   onSave,
 }) => {
@@ -25,9 +27,16 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   >(initial?.springBuildTool || 'maven');
   const [jvmArgs, setJvmArgs] = useState(initial?.jvmArgs || '');
   const [readyPattern, setReadyPattern] = useState(initial?.readyPattern || '');
+  const [javaRuntimeId, setJavaRuntimeId] = useState<string>(initial?.javaRuntimeId || 'auto');
+  const [mavenRuntimeId, setMavenRuntimeId] = useState<string>(initial?.mavenRuntimeId || 'auto');
+  const [nodeRuntimeId, setNodeRuntimeId] = useState<string>(initial?.nodeRuntimeId || 'auto');
   const [autoCreatePresets, setAutoCreatePresets] = useState(!initial);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const javaRuntimes = installedRuntimes.filter((r) => r.kind === 'java');
+  const mavenRuntimes = installedRuntimes.filter((r) => r.kind === 'maven');
+  const nodeRuntimes = installedRuntimes.filter((r) => r.kind === 'node');
 
   const handleTypeChange = (next: ServiceType) => {
     setType(next);
@@ -70,11 +79,28 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
         type,
         cwd: cwd.trim(),
         command: command.trim(),
-        args: args.trim() || undefined,
+        args: (args.trim() || null) as unknown as string | undefined,
         port: port ? Number(port) : undefined,
         springBuildTool: type === 'spring' ? springBuildTool : undefined,
-        jvmArgs: type === 'spring' ? jvmArgs.trim() || undefined : undefined,
-        readyPattern: readyPattern.trim() || undefined,
+        jvmArgs: (type === 'spring' ? jvmArgs.trim() || null : null) as unknown as
+          | string
+          | undefined,
+        readyPattern: (readyPattern.trim() || null) as unknown as string | undefined,
+        javaRuntimeId: (type === 'spring' || type === 'custom'
+          ? javaRuntimeId === 'auto'
+            ? null
+            : javaRuntimeId
+          : null) as unknown as string | undefined,
+        mavenRuntimeId: (type === 'spring' || type === 'custom'
+          ? mavenRuntimeId === 'auto'
+            ? null
+            : mavenRuntimeId
+          : null) as unknown as string | undefined,
+        nodeRuntimeId: (type === 'node' || type === 'custom'
+          ? nodeRuntimeId === 'auto'
+            ? null
+            : nodeRuntimeId
+          : null) as unknown as string | undefined,
       };
 
       if (!initial && autoCreatePresets) {
@@ -119,8 +145,8 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
-      <div className="w-full max-w-xl bg-[#2b2d30] border border-[#43454a] rounded-lg shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-[#393b40]">
+      <div className="w-full max-w-xl max-h-[90vh] bg-[#2b2d30] border border-[#43454a] rounded-lg shadow-2xl overflow-hidden flex flex-col">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-[#393b40] shrink-0">
           <h2 className="text-sm font-semibold text-white">
             {initial ? `编辑服务：${initial.name}` : '新建服务启动项'}
           </h2>
@@ -133,7 +159,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-4 space-y-3.5">
+        <form onSubmit={handleSubmit} className="p-4 space-y-3.5 overflow-y-auto">
           {/* Service Type Selector */}
           <div className="grid grid-cols-3 gap-2">
             {(
@@ -221,6 +247,87 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
               />
             </div>
 
+            {/* Runtime Version Selectors directly inside Create/Edit Service Modal */}
+            <div className="col-span-2 p-3 rounded-lg bg-[#212328] border border-[#393b40] space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-[#e6e8ee]">
+                <HardDrive className="w-3.5 h-3.5 text-[#4ade80]" />
+                <span>指定运行环境版本</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {(type === 'spring' || type === 'custom') && (
+                  <div>
+                    <label className="block text-[11px] text-[#9da0a8] mb-1">Java / JDK 版本</label>
+                    <select
+                      value={javaRuntimeId}
+                      onChange={(e) => setJavaRuntimeId(e.target.value)}
+                      className="w-full h-8 px-2 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs text-white outline-none"
+                    >
+                      <option value="auto">自动匹配项目需求</option>
+                      <option value="system">使用系统默认 PATH</option>
+                      {javaRuntimeId !== 'auto' &&
+                        javaRuntimeId !== 'system' &&
+                        !javaRuntimes.some((r) => r.id === javaRuntimeId) && (
+                          <option value={javaRuntimeId}>已绑定 · {javaRuntimeId}</option>
+                        )}
+                      {javaRuntimes.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} · {r.homeDir}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {(type === 'spring' || type === 'custom') && (
+                  <div>
+                    <label className="block text-[11px] text-[#9da0a8] mb-1">Maven 版本（可选）</label>
+                    <select
+                      value={mavenRuntimeId}
+                      onChange={(e) => setMavenRuntimeId(e.target.value)}
+                      className="w-full h-8 px-2 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs text-white outline-none"
+                    >
+                      <option value="auto">自动匹配</option>
+                      <option value="system">使用系统默认 PATH</option>
+                      {mavenRuntimeId !== 'auto' &&
+                        mavenRuntimeId !== 'system' &&
+                        !mavenRuntimes.some((r) => r.id === mavenRuntimeId) && (
+                          <option value={mavenRuntimeId}>已绑定 · {mavenRuntimeId}</option>
+                        )}
+                      {mavenRuntimes.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} · {r.homeDir}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {(type === 'node' || type === 'custom') && (
+                  <div className={type === 'node' ? 'sm:col-span-2' : ''}>
+                    <label className="block text-[11px] text-[#9da0a8] mb-1">Node.js 版本</label>
+                    <select
+                      value={nodeRuntimeId}
+                      onChange={(e) => setNodeRuntimeId(e.target.value)}
+                      className="w-full h-8 px-2 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs text-white outline-none"
+                    >
+                      <option value="auto">自动匹配项目需求</option>
+                      <option value="system">使用系统默认 PATH</option>
+                      {nodeRuntimeId !== 'auto' &&
+                        nodeRuntimeId !== 'system' &&
+                        !nodeRuntimes.some((r) => r.id === nodeRuntimeId) && (
+                          <option value={nodeRuntimeId}>已绑定 · {nodeRuntimeId}</option>
+                        )}
+                      {nodeRuntimes.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} · {r.homeDir}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+            </div>
+
             {type === 'spring' && (
               <>
                 <div>
@@ -246,7 +353,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                     value={jvmArgs}
                     onChange={(e) => setJvmArgs(e.target.value)}
                     placeholder="-Xms256m -Xmx1024m"
-                    className="w-full h-8 px-2.5 rounded bg-[#1e1f22] border border-[#393b40] text-xs font-mono text-white outline-none"
+                    className="w-full h-8 px-2.5 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
                   />
                 </div>
               </>
@@ -258,7 +365,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                 value={args}
                 onChange={(e) => setArgs(e.target.value)}
                 placeholder="附加启动参数"
-                className="w-full h-8 px-2.5 rounded bg-[#1e1f22] border border-[#393b40] text-xs font-mono text-white outline-none"
+                className="w-full h-8 px-2.5 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
               />
             </div>
 
@@ -270,7 +377,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                 value={readyPattern}
                 onChange={(e) => setReadyPattern(e.target.value)}
                 placeholder="如 Started .*Application"
-                className="w-full h-8 px-2.5 rounded bg-[#1e1f22] border border-[#393b40] text-xs font-mono text-white outline-none"
+                className="w-full h-8 px-2.5 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
               />
             </div>
           </div>

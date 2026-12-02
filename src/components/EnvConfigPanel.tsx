@@ -241,13 +241,23 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
                 value={service.javaRuntimeId || 'auto'}
                 onChange={(e) =>
                   void onUpdateService(service.id, {
-                    javaRuntimeId: e.target.value === 'auto' ? undefined : e.target.value,
+                    javaRuntimeId: (e.target.value === 'auto'
+                      ? null
+                      : e.target.value) as unknown as string | undefined,
                   })
                 }
                 className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-xs text-white outline-none focus:border-[#3574f0]"
               >
                 <option value="auto">自动匹配项目需求</option>
                 <option value="system">使用系统默认 PATH</option>
+                {service.javaRuntimeId &&
+                  service.javaRuntimeId !== 'auto' &&
+                  service.javaRuntimeId !== 'system' &&
+                  !javaRuntimes.some((r) => r.id === service.javaRuntimeId) && (
+                    <option value={service.javaRuntimeId}>
+                      已绑定（未在列表中）· {service.javaRuntimeId}
+                    </option>
+                  )}
                 {javaRuntimes.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.name} · {r.homeDir}
@@ -257,19 +267,30 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
             </div>
           )}
 
-          {service.type === 'spring' && (
+          {(service.type === 'spring' || service.type === 'custom') && (
             <div>
               <label className="block text-[11px] text-[#8d94a3] mb-1">Maven 版本（可选）</label>
               <select
                 value={service.mavenRuntimeId || 'auto'}
                 onChange={(e) =>
                   void onUpdateService(service.id, {
-                    mavenRuntimeId: e.target.value === 'auto' ? undefined : e.target.value,
+                    mavenRuntimeId: (e.target.value === 'auto'
+                      ? null
+                      : e.target.value) as unknown as string | undefined,
                   })
                 }
                 className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-xs text-white outline-none focus:border-[#3574f0]"
               >
                 <option value="auto">自动匹配</option>
+                <option value="system">使用系统默认 PATH</option>
+                {service.mavenRuntimeId &&
+                  service.mavenRuntimeId !== 'auto' &&
+                  service.mavenRuntimeId !== 'system' &&
+                  !mavenRuntimes.some((r) => r.id === service.mavenRuntimeId) && (
+                    <option value={service.mavenRuntimeId}>
+                      已绑定（未在列表中）· {service.mavenRuntimeId}
+                    </option>
+                  )}
                 {mavenRuntimes.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.name} · {r.homeDir}
@@ -286,13 +307,23 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
                 value={service.nodeRuntimeId || 'auto'}
                 onChange={(e) =>
                   void onUpdateService(service.id, {
-                    nodeRuntimeId: e.target.value === 'auto' ? undefined : e.target.value,
+                    nodeRuntimeId: (e.target.value === 'auto'
+                      ? null
+                      : e.target.value) as unknown as string | undefined,
                   })
                 }
                 className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-xs text-white outline-none focus:border-[#3574f0]"
               >
                 <option value="auto">自动匹配项目需求</option>
                 <option value="system">使用系统默认 PATH</option>
+                {service.nodeRuntimeId &&
+                  service.nodeRuntimeId !== 'auto' &&
+                  service.nodeRuntimeId !== 'system' &&
+                  !nodeRuntimes.some((r) => r.id === service.nodeRuntimeId) && (
+                    <option value={service.nodeRuntimeId}>
+                      已绑定（未在列表中）· {service.nodeRuntimeId}
+                    </option>
+                  )}
                 {nodeRuntimes.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.name} · {r.homeDir}

@@ -481,6 +481,22 @@ app.put('/api/services/:id', async (req, res) => {
         id: existing.id,
         updatedAt: Date.now(),
       };
+      // Normalize explicit null clears (e.g. switching runtime back to "auto") to undefined
+      const nullableKeys: Array<keyof ServiceConfig> = [
+        'javaRuntimeId',
+        'nodeRuntimeId',
+        'mavenRuntimeId',
+        'activePresetId',
+        'args',
+        'jvmArgs',
+        'readyPattern',
+        'category',
+      ];
+      for (const k of nullableKeys) {
+        if ((next as unknown as Record<string, unknown>)[k] === null) {
+          delete (next as unknown as Record<string, unknown>)[k];
+        }
+      }
       draft.services[idx] = next;
       return next;
     });
