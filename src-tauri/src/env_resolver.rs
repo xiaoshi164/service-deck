@@ -228,14 +228,17 @@ pub fn resolve_service_execution(
 
     let mut order: Vec<String> = Vec::new();
     let mut merged: HashMap<String, ResolvedEnvEntry> = HashMap::new();
+    let mut real_values: HashMap<String, String> = HashMap::new();
     let mut loaded_files: Vec<LoadedEnvFileInfo> = Vec::new();
 
-    fn insert_var(
+    fn insert_var_inner(
         order: &mut Vec<String>,
         merged: &mut HashMap<String, ResolvedEnvEntry>,
+        real_values: &mut HashMap<String, String>,
         key: &str,
         value: String,
         source: String,
+        is_secret: bool,
     ) {
         let trimmed = key.trim();
         if trimmed.is_empty() {
@@ -244,14 +247,33 @@ pub fn resolve_service_execution(
         if !merged.contains_key(trimmed) {
             order.push(trimmed.to_string());
         }
+        real_values.insert(trimmed.to_string(), value.clone());
         merged.insert(
             trimmed.to_string(),
             ResolvedEnvEntry {
                 key: trimmed.to_string(),
-                value,
+                value: if is_secret {
+                    crate::secrets::SECRET_MASK.to_string()
+                } else {
+                    value
+                },
                 source,
+                secret: if is_secret { Some(true) } else { None },
             },
         );
+    }
+
+    macro_rules! insert_plain {
+        ($k:expr, $v:expr, $src:expr) => {
+            insert_var_inner(&mut order, &mut merged, &mut real_values, $k, $v, $src, false)
+        };
+    }
+
+    macro_rules! insert_item {
+        ($item:expr, $src:expr) => {{
+            let (val, is_sec) = crate::secrets::resolve_var_value($item);
+            insert_var_inner(&mut order, &mut merged, &mut real_values, &$item.key, val, $src, is_sec);
+        }};
     }
 
     // 0. Per-group shared env vars (inherited automatically by every service in the group)
@@ -261,13 +283,7 @@ pub fn resolve_service_execution(
                 if v.enabled == Some(false) {
                     continue;
                 }
-                insert_var(
-                    &mut order,
-                    &mut merged,
-                    &v.key,
-                    v.value.clone(),
-                    format!("分组变量: {}", grp.name),
-                );
+                insert_item!(v, format!("分组变量: {}", grp.name));
             }
         }
     }
@@ -279,13 +295,7 @@ pub fn resolve_service_execution(
                 if v.enabled == Some(false) {
                     continue;
                 }
-                insert_var(
-                    &mut order,
-                    &mut merged,
-                    &v.key,
-                    v.value.clone(),
-                    format!("全局组: {}", group.name),
-                );
+                insert_item!(v, format!("全局组: {}", group.name));
             }
         }
     }
@@ -295,13 +305,7 @@ pub fn resolve_service_execution(
         if v.enabled == Some(false) {
             continue;
         }
-        insert_var(
-            &mut order,
-            &mut merged,
-            &v.key,
-            v.value.clone(),
-            "服务基础配置".into(),
-        );
+        insert_item!(v, "服务基础配置".into());
     }
 
     // 3. Preset env groups
@@ -313,13 +317,7 @@ pub fn resolve_service_execution(
                         if v.enabled == Some(false) {
                             continue;
                         }
-                        insert_var(
-                            &mut order,
-                            &mut merged,
-                            &v.key,
-                            v.value.clone(),
-                            format!("环境[{}] · 全局组: {}", p.name, group.name),
-                        );
+                        insert_item!(v, format!("环境[{}] · 全局组: {}", p.name, group.name));
                     }
                 }
             }
@@ -334,7 +332,7 @@ pub fn resolve_service_execution(
                 let (info, vars) = read_env_file_safe(&service.cwd, ef_t);
                 loaded_files.push(info);
                 for (k, val) in vars {
-                    insert_var(&mut order, &mut merged, &k, val, format!("文件: {}", ef_t));
+                    insert_plain!(&k, val, format!("文件: {}", ef_t));
                 }
             }
         }
@@ -344,13 +342,7 @@ pub fn resolve_service_execution(
                 if v.enabled == Some(false) {
                     continue;
                 }
-                insert_var(
-                    &mut order,
-                    &mut merged,
-                    &v.key,
-                    v.value.clone(),
-                    format!("环境覆盖: {}", p.name),
-                );
+                insert_item!(v, format!("环境覆盖: {}", p.name));
             }
         }
     }
@@ -365,55 +357,33 @@ pub fn resolve_service_execution(
 
     if let Some(port) = effective_port {
         if service.r#type == ServiceType::Node && !merged.contains_key("PORT") {
-            insert_var(&mut order, &mut merged, "PORT", port.to_string(), "端口配置".into());
+            insert_plain!("PORT", port.to_string(), "端口配置".into());
         }
     }
 
     if service.r#type == ServiceType::Spring {
-        insert_var(
-            &mut order,
-            &mut merged,
+        insert_plain!(
             "SPRING_OUTPUT_ANSI_ENABLED",
             "ALWAYS".into(),
-            "内置日志彩色支持".into(),
+            "内置日志彩色支持".into()
         );
         if let Some(ref sp) = spring_profile {
-            insert_var(
-                &mut order,
-                &mut merged,
+            insert_plain!(
                 "SPRING_PROFILES_ACTIVE",
                 sp.clone(),
-                format!("Spring Profile ({})", sp),
+                format!("Spring Profile ({})", sp)
             );
         }
         if let Some(port) = effective_port {
-            insert_var(
-                &mut order,
-                &mut merged,
-                "SERVER_PORT",
-                port.to_string(),
-                "端口配置".into(),
-            );
+            insert_plain!("SERVER_PORT", port.to_string(), "端口配置".into());
         }
     } else if !merged.contains_key("FORCE_COLOR") {
-        insert_var(
-            &mut order,
-            &mut merged,
-            "FORCE_COLOR",
-            "1".into(),
-            "内置日志彩色支持".into(),
-        );
+        insert_plain!("FORCE_COLOR", "1".into(), "内置日志彩色支持".into());
     }
 
     if let Some(ref p) = preset {
         if !merged.contains_key("APP_ENV") {
-            insert_var(
-                &mut order,
-                &mut merged,
-                "APP_ENV",
-                p.name.clone(),
-                format!("预设环境: {}", p.name),
-            );
+            insert_plain!("APP_ENV", p.name.clone(), format!("预设环境: {}", p.name));
         }
     }
 
@@ -441,12 +411,10 @@ pub fn resolve_service_execution(
                 service.java_runtime_id.as_deref(),
                 req_major,
             ) {
-                insert_var(
-                    &mut order,
-                    &mut merged,
+                insert_plain!(
                     "JAVA_HOME",
                     java_rt.home_dir.clone(),
-                    format!("运行环境: {}", java_rt.name),
+                    format!("运行环境: {}", java_rt.name)
                 );
                 path_prefixes.push(
                     PathBuf::from(&java_rt.home_dir)
@@ -467,12 +435,10 @@ pub fn resolve_service_execution(
                 service.maven_runtime_id.as_deref(),
                 None,
             ) {
-                insert_var(
-                    &mut order,
-                    &mut merged,
+                insert_plain!(
                     "MAVEN_HOME",
                     mvn_rt.home_dir.clone(),
-                    format!("运行环境: {}", mvn_rt.name),
+                    format!("运行环境: {}", mvn_rt.name)
                 );
                 path_prefixes.push(
                     PathBuf::from(&mvn_rt.home_dir)
@@ -493,12 +459,10 @@ pub fn resolve_service_execution(
                 service.gradle_runtime_id.as_deref(),
                 None,
             ) {
-                insert_var(
-                    &mut order,
-                    &mut merged,
+                insert_plain!(
                     "GRADLE_HOME",
                     gradle_rt.home_dir.clone(),
-                    format!("运行环境: {}", gradle_rt.name),
+                    format!("运行环境: {}", gradle_rt.name)
                 );
                 path_prefixes.push(
                     PathBuf::from(&gradle_rt.home_dir)
@@ -717,7 +681,11 @@ pub fn resolve_service_execution(
 
     let mut spawn_env: HashMap<String, String> = std::env::vars().collect();
     for entry in &env_entries {
-        set_env_ci(&mut spawn_env, &entry.key, entry.value.clone());
+        let actual_val = real_values
+            .get(&entry.key)
+            .cloned()
+            .unwrap_or_else(|| entry.value.clone());
+        set_env_ci(&mut spawn_env, &entry.key, actual_val);
     }
 
     if !path_prefixes.is_empty() {

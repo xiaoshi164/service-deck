@@ -5,6 +5,7 @@ import {
   FileCode2,
   FolderOpen,
   HardDrive,
+  Lock,
   Play,
   Plus,
   RefreshCw,
@@ -21,6 +22,7 @@ import type {
   ServiceConfig,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { EnvVarRow } from './EnvVarRow';
 
 interface EnvConfigPanelProps {
   service: ServiceConfig;
@@ -722,39 +724,20 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
               </div>
               <div className="space-y-1">
                 {(currentPreset.vars || []).map((item, idx) => (
-                  <div key={idx} className="flex items-center gap-1.5">
-                    <input
-                      value={item.key}
-                      onChange={(e) => {
-                        const next = [...(currentPreset.vars || [])];
-                        next[idx] = { ...item, key: e.target.value };
-                        patchPreset({ vars: next });
-                      }}
-                      placeholder="KEY"
-                      className="w-2/5 h-7 px-2 rounded bg-[#1e1f22] border border-[#393b40] text-xs font-mono text-[#7ec787] outline-none"
-                    />
-                    <span className="text-[#6f737a]">=</span>
-                    <input
-                      value={item.value}
-                      onChange={(e) => {
-                        const next = [...(currentPreset.vars || [])];
-                        next[idx] = { ...item, value: e.target.value };
-                        patchPreset({ vars: next });
-                      }}
-                      placeholder="VALUE"
-                      className="flex-1 h-7 px-2 rounded bg-[#1e1f22] border border-[#393b40] text-xs font-mono text-white outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = (currentPreset.vars || []).filter((_, i) => i !== idx);
-                        patchPreset({ vars: next });
-                      }}
-                      className="p-1 text-[#8a8e98] hover:text-[#f75464] cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                  <EnvVarRow
+                    key={idx}
+                    item={item}
+                    keyColorClass="text-[#7ec787]"
+                    onChange={(nextItem) => {
+                      const next = [...(currentPreset.vars || [])];
+                      next[idx] = nextItem;
+                      patchPreset({ vars: next });
+                    }}
+                    onDelete={() => {
+                      const next = (currentPreset.vars || []).filter((_, i) => i !== idx);
+                      patchPreset({ vars: next });
+                    }}
+                  />
                 ))}
               </div>
             </div>
@@ -779,41 +762,21 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
               </div>
               <div className="space-y-1">
                 {baseVars.map((item, idx) => (
-                  <div key={idx} className="flex items-center gap-1.5">
-                    <input
-                      value={item.key}
-                      onChange={(e) => {
-                        const next = [...baseVars];
-                        next[idx] = { ...item, key: e.target.value };
-                        setBaseVars(next);
-                        setDirty(true);
-                      }}
-                      placeholder="KEY"
-                      className="w-2/5 h-7 px-2 rounded bg-[#1e1f22] border border-[#393b40] text-xs font-mono text-[#56a8f5] outline-none"
-                    />
-                    <span className="text-[#6f737a]">=</span>
-                    <input
-                      value={item.value}
-                      onChange={(e) => {
-                        const next = [...baseVars];
-                        next[idx] = { ...item, value: e.target.value };
-                        setBaseVars(next);
-                        setDirty(true);
-                      }}
-                      placeholder="VALUE"
-                      className="flex-1 h-7 px-2 rounded bg-[#1e1f22] border border-[#393b40] text-xs font-mono text-white outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setBaseVars((prev) => prev.filter((_, i) => i !== idx));
-                        setDirty(true);
-                      }}
-                      className="p-1 text-[#8a8e98] hover:text-[#f75464] cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                  <EnvVarRow
+                    key={idx}
+                    item={item}
+                    keyColorClass="text-[#56a8f5]"
+                    onChange={(nextItem) => {
+                      const next = [...baseVars];
+                      next[idx] = nextItem;
+                      setBaseVars(next);
+                      setDirty(true);
+                    }}
+                    onDelete={() => {
+                      setBaseVars((prev) => prev.filter((_, i) => i !== idx));
+                      setDirty(true);
+                    }}
+                  />
                 ))}
               </div>
             </div>
@@ -866,8 +829,14 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
                       >
                         <span className="font-mono text-[#56a8f5] shrink-0">{ev.key}</span>
                         <span className="text-[#6f737a]">=</span>
-                        <span className="font-mono text-[#dfe1e5] truncate flex-1" title={ev.value}>
-                          {ev.value}
+                        <span
+                          className={`font-mono truncate flex-1 flex items-center gap-1 ${
+                            ev.secret ? 'text-[#f0c674]' : 'text-[#dfe1e5]'
+                          }`}
+                          title={ev.secret ? '已加密保护（存于系统凭据管理器）' : ev.value}
+                        >
+                          {ev.secret && <Lock className="w-3 h-3 shrink-0" />}
+                          {ev.secret ? '••••••••' : ev.value}
                         </span>
                         <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#2b2d30] text-[#8a8e98] shrink-0">
                           {ev.source}

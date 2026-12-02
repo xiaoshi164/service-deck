@@ -5,6 +5,7 @@ import type {
   LaunchOption,
   LogEntry,
   McpCallRecord,
+  McpClientStatus,
   McpConfig,
   PortInfo,
   ResolvedEnvPreview,
@@ -299,6 +300,31 @@ export const api = {
     request<{ config: McpConfig }>('/api/mcp/config', {
       method: 'PUT',
       body: JSON.stringify(patch),
+    }),
+
+  listMcpClients: () =>
+    request<{ clients: McpClientStatus[]; exePath?: string | null }>('/api/mcp/clients'),
+
+  installMcpClient: (clientId: McpClientStatus['id'], transport: 'http' | 'stdio' = 'http') =>
+    request<{ ok: boolean; client: McpClientStatus; message: string }>('/api/mcp/install-client', {
+      method: 'POST',
+      body: JSON.stringify({ clientId, transport }),
+    }),
+
+  uninstallMcpClient: (clientId: McpClientStatus['id']) =>
+    request<{ ok: boolean; client: McpClientStatus; message?: string }>(
+      '/api/mcp/uninstall-client',
+      {
+        method: 'POST',
+        body: JSON.stringify({ clientId }),
+      }
+    ),
+
+  // Secrets (OS Credential Manager)
+  revealSecret: (secretRef: string) =>
+    request<{ value: string }>('/api/secrets/reveal', {
+      method: 'POST',
+      body: JSON.stringify({ secretRef }),
     }),
 
   // Online Updater

@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { ArrowDown, ArrowUp, Folder, Plus, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Folder, GitBranch, Plus, Trash2, X } from 'lucide-react';
 import type {
   EnvVarItem,
   ServiceConfig,
   ServiceGroup,
   ServiceGroupItem,
 } from '../../shared/types';
+import { EnvVarRow } from './EnvVarRow';
 
 const GROUP_COLORS = ['#3574F0', '#57965C', '#C77DBB', '#E5C07B', '#2AACB8', '#F75464'];
 
@@ -145,8 +146,8 @@ export const GroupEditorModal: React.FC<GroupEditorModalProps> = ({
                 onChange={(e) => setLaunchMode(e.target.value as 'sequential' | 'parallel')}
                 className="w-full h-8 px-2 rounded bg-[#1e1f22] border border-[#393b40] text-xs text-white outline-none"
               >
-                <option value="sequential">按顺序依次启动（可等待前一个就绪）</option>
-                <option value="parallel">并行同时启动</option>
+                <option value="sequential">按顺序/依赖启动（支持 TCP 端口就绪等待）</option>
+                <option value="parallel">无依赖时并行同时启动</option>
               </select>
             </div>
 
@@ -196,38 +197,19 @@ export const GroupEditorModal: React.FC<GroupEditorModalProps> = ({
                 暂未设置分组变量（如 MYSQL_HOST、REDIS_HOST、NACOS_ADDR 等可按分组统一配置）
               </div>
             ) : (
-              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+              <div className="space-y-1.5 max-h-44 overflow-y-auto">
                 {vars.map((item, idx) => (
-                  <div key={idx} className="flex items-center gap-1.5">
-                    <input
-                      value={item.key}
-                      onChange={(e) => {
-                        const next = [...vars];
-                        next[idx] = { ...item, key: e.target.value };
-                        setVars(next);
-                      }}
-                      placeholder="KEY (如 MYSQL_HOST)"
-                      className="w-2/5 h-7 px-2 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs font-mono text-[#7ec787] outline-none"
-                    />
-                    <span className="text-[#6f737a]">=</span>
-                    <input
-                      value={item.value}
-                      onChange={(e) => {
-                        const next = [...vars];
-                        next[idx] = { ...item, value: e.target.value };
-                        setVars(next);
-                      }}
-                      placeholder="VALUE"
-                      className="flex-1 h-7 px-2 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setVars((prev) => prev.filter((_, i) => i !== idx))}
-                      className="p-1 text-[#8a8e98] hover:text-[#f75464] cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                  <EnvVarRow
+                    key={idx}
+                    item={item}
+                    keyPlaceholder="KEY (如 DB_PASSWORD)"
+                    onChange={(nextItem) => {
+                      const next = [...vars];
+                      next[idx] = nextItem;
+                      setVars(next);
+                    }}
+                    onDelete={() => setVars((prev) => prev.filter((_, i) => i !== idx))}
+                  />
                 ))}
               </div>
             )}
@@ -259,20 +241,41 @@ export const GroupEditorModal: React.FC<GroupEditorModalProps> = ({
               </div>
             )}
 
-            <div className="max-h-44 overflow-y-auto space-y-1.5">
+            <div className="max-h-56 overflow-y-auto space-y-2">
               {items.map((item, idx) => {
                 const svc = serviceMap.get(item.serviceId);
+                const otherMembers = items.filter((m) => m.serviceId !== item.serviceId);
+                const deps = item.dependsOn || [];
+                const toggleDep = (depId: string) => {
+                  const next = [...items];
+                  const curDeps = item.dependsOn || [];
+                  next[idx] = {
+                    ...item,
+                    dependsOn: curDeps.includes(depId)
+                      ? curDeps.filter((id) => id !== depId)
+                      : [...curDeps, depId],
+                  };
+                  setItems(next);
+                };
                 return (
                   <div
                     key={item.serviceId}
-                    className="flex items-center gap-2 px-2.5 py-1.5 rounded bg-[#1e1f22] border border-[#393b40] text-xs"
+                    className="px-2.5 py-2 rounded-lg bg-[#1e1f22] border border-[#393b40] text-xs space-y-1.5"
                   >
-                    <span className="w-5 text-center text-[#8a8e98] font-mono">{idx + 1}.</span>
-                    <span className="flex-1 font-medium text-[#dfe1e5] truncate">
-                      {svc?.name || item.serviceId}
-                    </span>
-                    {launchMode === 'sequential' && (
-                      <label className="flex items-center gap-1 text-[11px] text-[#9da0a8] cursor-pointer">
+                    <div className="flex items-center gap-2">
+                      <span className="w-5 text-center text-[#8a8e98] font-mono">{idx + 1}.</span>
+                      <span className="flex-1 font-medium text-[#dfe1e5] truncate">
+                        {svc?.name || item.serviceId}
+                        {svc?.port && (
+                          <span className="ml-1.5 text-[10.5px] font-mono text-[#7c8393]">
+                            :{svc.port}
+                          </span>
+                        )}
+                      </span>
+                      <label
+                        className="flex items-center gap-1 text-[11px] text-[#9da0a8] cursor-pointer"
+                        title="等待该服务的 TCP 端口连通或就绪日志后再继续下一步"
+                      >
                         <input
                           type="checkbox"
                           checked={!!item.waitForReady}
@@ -283,32 +286,68 @@ export const GroupEditorModal: React.FC<GroupEditorModalProps> = ({
                           }}
                           className="accent-[#3574f0]"
                         />
-                        等待就绪
+                        等待端口就绪
                       </label>
+                      <button
+                        type="button"
+                        onClick={() => moveItem(idx, -1)}
+                        disabled={idx === 0}
+                        className="p-1 text-[#8a8e98] hover:text-white disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => moveItem(idx, 1)}
+                        disabled={idx === items.length - 1}
+                        className="p-1 text-[#8a8e98] hover:text-white disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setItems((prev) =>
+                            prev
+                              .filter((_, i) => i !== idx)
+                              .map((m) => ({
+                                ...m,
+                                dependsOn: (m.dependsOn || []).filter((id) => id !== item.serviceId),
+                              }))
+                          )
+                        }
+                        className="p-1 text-[#8a8e98] hover:text-[#f75464] cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {otherMembers.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 pl-6">
+                        <span className="text-[10.5px] text-[#7c8393] inline-flex items-center gap-1 mr-0.5">
+                          <GitBranch className="w-3 h-3 text-[#56a8f5]" />
+                          前置依赖:
+                        </span>
+                        {otherMembers.map((m) => {
+                          const depSvc = serviceMap.get(m.serviceId);
+                          const active = deps.includes(m.serviceId);
+                          return (
+                            <button
+                              key={m.serviceId}
+                              type="button"
+                              onClick={() => toggleDep(m.serviceId)}
+                              className={`px-1.5 py-[1px] rounded text-[10.5px] border cursor-pointer transition-colors ${
+                                active
+                                  ? 'bg-[#3574f0]/25 border-[#3574f0]/60 text-[#70b8ff] font-medium'
+                                  : 'bg-[#16181d] border-white/[0.08] text-[#7c8393] hover:text-white'
+                              }`}
+                            >
+                              {active ? '✓ ' : '+ '}
+                              {depSvc?.name || m.serviceId}
+                            </button>
+                          );
+                        })}
+                      </div>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => moveItem(idx, -1)}
-                      disabled={idx === 0}
-                      className="p-1 text-[#8a8e98] hover:text-white disabled:opacity-30 cursor-pointer"
-                    >
-                      <ArrowUp className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => moveItem(idx, 1)}
-                      disabled={idx === items.length - 1}
-                      className="p-1 text-[#8a8e98] hover:text-white disabled:opacity-30 cursor-pointer"
-                    >
-                      <ArrowDown className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setItems((prev) => prev.filter((_, i) => i !== idx))}
-                      className="p-1 text-[#8a8e98] hover:text-[#f75464] cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
                   </div>
                 );
               })}

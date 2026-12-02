@@ -106,11 +106,18 @@ pub struct RuntimeDownloadTask {
 #[serde(rename_all = "camelCase")]
 pub struct EnvVarItem {
     pub key: String,
+    #[serde(default)]
     pub value: String,
     #[serde(default = "default_true_opt")]
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_secret: Option<bool>,
 }
 
 fn default_true_opt() -> Option<bool> {
@@ -212,6 +219,8 @@ pub struct ServiceGroupItem {
     pub delay_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait_for_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -402,6 +411,22 @@ pub struct ResolvedEnvEntry {
     pub key: String,
     pub value: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<bool>,
+}
+
+impl EnvVarItem {
+    pub fn plain(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            value: value.into(),
+            enabled: Some(true),
+            comment: None,
+            secret: None,
+            secret_ref: None,
+            has_secret: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -15,8 +15,79 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify, RwLock};
+
+async fn probe_tcp_port(port: u16) -> bool {
+    let timeout = std::time::Duration::from_millis(250);
+    if matches!(
+        tokio::time::timeout(timeout, TcpStream::connect(("127.0.0.1", port))).await,
+        Ok(Ok(_))
+    ) {
+        return true;
+    }
+    matches!(
+        tokio::time::timeout(timeout, TcpStream::connect(("::1", port))).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Remove self-dependencies, unknown IDs, and any cycle edges so DAG orchestration can never deadlock.
+fn sanitize_group_dependencies(
+    items: &[crate::models::ServiceGroupItem],
+) -> HashMap<String, Vec<String>> {
+    let member_ids: HashSet<&str> = items.iter().map(|it| it.service_id.as_str()).collect();
+    let mut deps_map: HashMap<String, Vec<String>> = HashMap::new();
+    for it in items {
+        let mut clean = Vec::new();
+        for dep in &it.depends_on {
+            if dep != &it.service_id
+                && member_ids.contains(dep.as_str())
+                && !clean.contains(dep)
+            {
+                clean.push(dep.clone());
+            }
+        }
+        deps_map.insert(it.service_id.clone(), clean);
+    }
+
+    // Break cycles greedily using DFS color marking
+    let mut state: HashMap<String, u8> = HashMap::new(); // 0=unvisited, 1=visiting, 2=done
+    fn dfs(
+        node: &str,
+        deps_map: &mut HashMap<String, Vec<String>>,
+        state: &mut HashMap<String, u8>,
+    ) {
+        state.insert(node.to_string(), 1);
+        let neighbors = deps_map.get(node).cloned().unwrap_or_default();
+        let mut kept = Vec::with_capacity(neighbors.len());
+        for nb in neighbors {
+            match state.get(&nb).copied().unwrap_or(0) {
+                1 => {
+                    // Back-edge (cycle): drop to guarantee acyclic execution
+                }
+                0 => {
+                    kept.push(nb.clone());
+                    dfs(&nb, deps_map, state);
+                }
+                _ => {
+                    kept.push(nb);
+                }
+            }
+        }
+        deps_map.insert(node.to_string(), kept);
+        state.insert(node.to_string(), 2);
+    }
+
+    let keys: Vec<String> = items.iter().map(|it| it.service_id.clone()).collect();
+    for k in keys {
+        if state.get(&k).copied().unwrap_or(0) == 0 {
+            dfs(&k, &mut deps_map, &mut state);
+        }
+    }
+    deps_map
+}
 
 const MAX_LOG_LINES: usize = 10_000;
 
@@ -645,24 +716,113 @@ impl ProcessManager {
         let pm_fb = Arc::clone(self);
         let sid_fb = service.id.clone();
         let notify_fb = Arc::clone(&ready_notify);
+        let target_port = resolved.preview.port;
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-            let same_run = pm_fb
-                .procs
-                .read()
-                .await
-                .get(&sid_fb)
-                .map(|p| p.run_token == run_token)
-                .unwrap_or(false);
-            if same_run {
-                let mut rts = pm_fb.runtimes.write().await;
-                if let Some(cur) = rts.get_mut(&sid_fb) {
-                    if cur.status == ServiceRuntimeStatus::Starting {
-                        cur.status = ServiceRuntimeStatus::Running;
-                        pm_fb.broadcast(&WsServerMessage::Status {
-                            runtime: cur.clone(),
-                        });
-                        notify_fb.notify_waiters();
+            if let Some(port) = target_port {
+                // Real TCP port readiness probe: wait until the port actively accepts connections
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                let max_wait_ms: u64 = 55_000;
+                let started_probe = std::time::Instant::now();
+                loop {
+                    let same_and_starting = {
+                        let same_run = pm_fb
+                            .procs
+                            .read()
+                            .await
+                            .get(&sid_fb)
+                            .map(|p| p.run_token == run_token && !p.stopping)
+                            .unwrap_or(false);
+                        if !same_run {
+                            false
+                        } else {
+                            pm_fb
+                                .runtimes
+                                .read()
+                                .await
+                                .get(&sid_fb)
+                                .map(|rt| rt.status == ServiceRuntimeStatus::Starting)
+                                .unwrap_or(false)
+                        }
+                    };
+                    if !same_and_starting {
+                        break;
+                    }
+
+                    if probe_tcp_port(port).await {
+                        let transitioned = {
+                            let mut rts = pm_fb.runtimes.write().await;
+                            if let Some(cur) = rts.get_mut(&sid_fb) {
+                                if cur.status == ServiceRuntimeStatus::Starting {
+                                    cur.status = ServiceRuntimeStatus::Running;
+                                    if cur.detected_port.is_none() {
+                                        cur.detected_port = Some(port);
+                                    }
+                                    let url = format!("http://127.0.0.1:{}", port);
+                                    if !cur.detected_urls.contains(&url) {
+                                        cur.detected_urls.push(url);
+                                    }
+                                    pm_fb.broadcast(&WsServerMessage::Status {
+                                        runtime: cur.clone(),
+                                    });
+                                    notify_fb.notify_waiters();
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        if transitioned {
+                            pm_fb
+                                .push_log(
+                                    &sid_fb,
+                                    format!("\x1b[32m✓ TCP 端口 :{} 探活已连通，服务就绪\x1b[0m", port),
+                                    "system",
+                                    None,
+                                    Some(run_token),
+                                )
+                                .await;
+                        }
+                        break;
+                    }
+
+                    if started_probe.elapsed().as_millis() as u64 >= max_wait_ms {
+                        let mut rts = pm_fb.runtimes.write().await;
+                        if let Some(cur) = rts.get_mut(&sid_fb) {
+                            if cur.status == ServiceRuntimeStatus::Starting {
+                                cur.status = ServiceRuntimeStatus::Running;
+                                pm_fb.broadcast(&WsServerMessage::Status {
+                                    runtime: cur.clone(),
+                                });
+                                notify_fb.notify_waiters();
+                            }
+                        }
+                        break;
+                    }
+
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                }
+            } else {
+                // Non-network service fallback (no port configured)
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                let same_run = pm_fb
+                    .procs
+                    .read()
+                    .await
+                    .get(&sid_fb)
+                    .map(|p| p.run_token == run_token)
+                    .unwrap_or(false);
+                if same_run {
+                    let mut rts = pm_fb.runtimes.write().await;
+                    if let Some(cur) = rts.get_mut(&sid_fb) {
+                        if cur.status == ServiceRuntimeStatus::Starting {
+                            cur.status = ServiceRuntimeStatus::Running;
+                            pm_fb.broadcast(&WsServerMessage::Status {
+                                runtime: cur.clone(),
+                            });
+                            notify_fb.notify_waiters();
+                        }
                     }
                 }
             }
@@ -1054,6 +1214,139 @@ impl ProcessManager {
             .map(|s| (s.id.clone(), s.clone()))
             .collect();
 
+        let deps_map = sanitize_group_dependencies(&group.items);
+        let has_explicit_deps = deps_map.values().any(|v| !v.is_empty());
+
+        if has_explicit_deps {
+            // Dependency-graph (DAG) orchestration: independent nodes launch in parallel,
+            // downstream nodes wait until every declared upstream service is ready (TCP port / readyPattern).
+            let mut depended_by_someone: HashSet<String> = HashSet::new();
+            for deps in deps_map.values() {
+                for d in deps {
+                    depended_by_someone.insert(d.clone());
+                }
+            }
+
+            let mut tx_map: HashMap<String, watch::Sender<bool>> = HashMap::new();
+            let mut rx_map: HashMap<String, watch::Receiver<bool>> = HashMap::new();
+            for item in &group.items {
+                let (tx, rx) = watch::channel(false);
+                tx_map.insert(item.service_id.clone(), tx);
+                rx_map.insert(item.service_id.clone(), rx);
+            }
+
+            let mut handles = Vec::new();
+            for item in group.items {
+                let Some(svc) = service_map.get(&item.service_id).cloned() else {
+                    if let Some(tx) = tx_map.remove(&item.service_id) {
+                        let _ = tx.send(true);
+                    }
+                    continue;
+                };
+                let pm = Arc::clone(self);
+                let cfg = config.clone();
+                let pname = if item.preset_id.is_some() {
+                    None
+                } else {
+                    target_preset.clone()
+                };
+                let my_deps = deps_map.get(&item.service_id).cloned().unwrap_or_default();
+                let dep_receivers: Vec<(String, String, watch::Receiver<bool>)> = my_deps
+                    .iter()
+                    .filter_map(|dep_id| {
+                        rx_map.get(dep_id).map(|rx| {
+                            let dep_name = service_map
+                                .get(dep_id)
+                                .map(|s| {
+                                    if let Some(p) = s.port {
+                                        format!("{} (:{} )", s.name, p).replace(" )", ")")
+                                    } else {
+                                        s.name.clone()
+                                    }
+                                })
+                                .unwrap_or_else(|| dep_id.clone());
+                            (dep_id.clone(), dep_name, rx.clone())
+                        })
+                    })
+                    .collect();
+                let my_tx = tx_map.remove(&item.service_id);
+                let must_wait_ready = depended_by_someone.contains(&item.service_id)
+                    || item.wait_for_ready == Some(true);
+
+                handles.push(tokio::spawn(async move {
+                    if !dep_receivers.is_empty() {
+                        let dep_names: Vec<String> =
+                            dep_receivers.iter().map(|(_, n, _)| n.clone()).collect();
+                        pm.push_log(
+                            &svc.id,
+                            format!(
+                                "\x1b[36m⏳ 编排依赖：等待上游服务 [{}] 就绪...\x1b[0m",
+                                dep_names.join("、")
+                            ),
+                            "system",
+                            None,
+                            None,
+                        )
+                        .await;
+                        for (dep_id, dep_name, mut rx) in dep_receivers {
+                            while !*rx.borrow() {
+                                if rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                            let dep_ok = pm
+                                .runtimes
+                                .read()
+                                .await
+                                .get(&dep_id)
+                                .map(|rt| rt.status == ServiceRuntimeStatus::Running)
+                                .unwrap_or(false);
+                            if !dep_ok {
+                                pm.push_log(
+                                    &svc.id,
+                                    format!(
+                                        "\x1b[33m⚠ 上游依赖 [{}] 未处于运行就绪状态，继续尝试启动\x1b[0m",
+                                        dep_name
+                                    ),
+                                    "system",
+                                    None,
+                                    None,
+                                )
+                                .await;
+                            }
+                        }
+                        pm.push_log(
+                            &svc.id,
+                            "\x1b[32m✓ 上游依赖已满足，开始启动当前服务\x1b[0m".into(),
+                            "system",
+                            None,
+                            None,
+                        )
+                        .await;
+                    }
+
+                    let _ = pm
+                        .start_service(svc.clone(), cfg, item.preset_id, pname, false)
+                        .await;
+                    if must_wait_ready {
+                        pm.wait_for_ready(&svc.id, 60_000).await;
+                    }
+                    if let Some(ms) = item.delay_ms {
+                        if ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                        }
+                    }
+                    if let Some(tx) = my_tx {
+                        let _ = tx.send(true);
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+            return;
+        }
+
         if group.launch_mode == "parallel" {
             let mut handles = Vec::new();
             for item in group.items {
@@ -1091,7 +1384,7 @@ impl ProcessManager {
                 .start_service(svc.clone(), config.clone(), item.preset_id, pname, false)
                 .await;
             if item.wait_for_ready == Some(true) {
-                self.wait_for_ready(&svc.id, 30_000).await;
+                self.wait_for_ready(&svc.id, 60_000).await;
             }
             if let Some(ms) = item.delay_ms {
                 if ms > 0 {

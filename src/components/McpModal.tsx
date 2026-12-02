@@ -10,10 +10,12 @@ import {
   RefreshCw,
   Shield,
   ShieldCheck,
+  Sparkles,
   Terminal,
+  Trash2,
   X,
 } from 'lucide-react';
-import type { McpCallRecord, McpConfig } from '../../shared/types';
+import type { McpCallRecord, McpClientStatus, McpConfig } from '../../shared/types';
 import { api } from '../lib/api';
 
 interface McpModalProps {
@@ -81,6 +83,21 @@ export const McpModal: React.FC<McpModalProps> = ({
   const [testing, setTesting] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [clients, setClients] = useState<McpClientStatus[]>([]);
+  const [exePath, setExePath] = useState<string | null>(null);
+  const [installTransport, setInstallTransport] = useState<'http' | 'stdio'>('http');
+  const [busyClientId, setBusyClientId] = useState<string | null>(null);
+  const [clientMsg, setClientMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const loadClients = async () => {
+    try {
+      const res = await api.listMcpClients();
+      setClients(res.clients || []);
+      if (res.exePath) setExePath(res.exePath);
+    } catch {
+      // ignore
+    }
+  };
 
   const loadStatus = async () => {
     try {
@@ -96,9 +113,38 @@ export const McpModal: React.FC<McpModalProps> = ({
 
   useEffect(() => {
     void loadStatus();
+    void loadClients();
     const timer = setInterval(() => void loadStatus(), 3000);
     return () => clearInterval(timer);
   }, []);
+
+  const handleInstallClient = async (clientId: McpClientStatus['id']) => {
+    setBusyClientId(clientId);
+    setClientMsg(null);
+    try {
+      const res = await api.installMcpClient(clientId, installTransport);
+      setClients((prev) => prev.map((c) => (c.id === clientId ? res.client : c)));
+      setClientMsg({ ok: true, text: res.message });
+    } catch (err: unknown) {
+      setClientMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyClientId(null);
+    }
+  };
+
+  const handleUninstallClient = async (clientId: McpClientStatus['id']) => {
+    setBusyClientId(clientId);
+    setClientMsg(null);
+    try {
+      const res = await api.uninstallMcpClient(clientId);
+      setClients((prev) => prev.map((c) => (c.id === clientId ? res.client : c)));
+      setClientMsg({ ok: true, text: res.message || '已移除配置' });
+    } catch (err: unknown) {
+      setClientMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyClientId(null);
+    }
+  };
 
   const saveConfig = async (next: McpConfig) => {
     setSaveError(null);
@@ -200,7 +246,7 @@ export const McpModal: React.FC<McpModalProps> = ({
         {
           mcpServers: {
             servicedeck: {
-              command: 'D:\\\\path\\\\to\\\\ServiceDeck-Tauri-Portable.exe',
+              command: exePath || 'D:\\path\\to\\ServiceDeck-Tauri-Portable.exe',
               args: ['--mcp'],
             },
           },
@@ -398,6 +444,110 @@ export const McpModal: React.FC<McpModalProps> = ({
                 }`}
               >
                 {testResult.text}
+              </div>
+            )}
+          </div>
+
+          {/* One-Click AI Client Auto-Install */}
+          <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-[#56a8f5]" />
+                <span className="text-xs font-semibold text-white">
+                  一键写入 AI 编程助手配置
+                </span>
+              </div>
+              <div className="flex items-center gap-1 bg-[#141518] p-0.5 rounded-lg border border-white/[0.07]">
+                <button
+                  type="button"
+                  onClick={() => setInstallTransport('http')}
+                  className={`px-2 py-0.5 rounded text-[11px] cursor-pointer ${
+                    installTransport === 'http'
+                      ? 'bg-[#3574f0]/30 text-white font-medium'
+                      : 'text-[#8d94a3] hover:text-white'
+                  }`}
+                >
+                  HTTP 直连
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInstallTransport('stdio')}
+                  className={`px-2 py-0.5 rounded text-[11px] cursor-pointer ${
+                    installTransport === 'stdio'
+                      ? 'bg-[#3574f0]/30 text-white font-medium'
+                      : 'text-[#8d94a3] hover:text-white'
+                  }`}
+                >
+                  Stdio 桥接 (自动寻址)
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {clients.map((c) => {
+                const isBusy = busyClientId === c.id;
+                return (
+                  <div
+                    key={c.id}
+                    className={`p-2.5 rounded-lg border flex items-center justify-between gap-2 ${
+                      c.installed
+                        ? 'bg-[#4ade80]/8 border-[#4ade80]/30'
+                        : 'bg-[#141518] border-white/[0.07]'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold text-white">{c.name}</span>
+                        {c.installed ? (
+                          <span className="px-1.5 py-[0.5px] rounded-full bg-[#4ade80]/18 text-[#4ade80] text-[10px] font-medium">
+                            已配置{c.transport ? ` · ${c.transport.toUpperCase()}` : ''}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-[#7c8393]">未配置</span>
+                        )}
+                      </div>
+                      <div
+                        className="text-[10px] font-mono text-[#7c8393] truncate mt-0.5"
+                        title={c.configPath}
+                      >
+                        {c.configPath || c.description}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleInstallClient(c.id)}
+                        className="px-2.5 h-6 rounded-md bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-45 text-white text-[11px] font-medium cursor-pointer"
+                      >
+                        {isBusy ? '写入中...' : c.installed ? '更新' : '一键写入'}
+                      </button>
+                      {c.installed && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleUninstallClient(c.id)}
+                          title="从该客户端移除 ServiceDeck MCP"
+                          className="p-1 h-6 rounded-md bg-[#472128]/70 hover:bg-[#5e2a34] text-[#ff8b96] cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {clientMsg && (
+              <div
+                className={`px-2.5 py-1.5 rounded-lg text-[11.5px] border ${
+                  clientMsg.ok
+                    ? 'bg-[#4ade80]/12 border-[#4ade80]/35 text-[#4ade80]'
+                    : 'bg-[#f75464]/15 border-[#f75464]/40 text-[#ff8b96]'
+                }`}
+              >
+                {clientMsg.text}
               </div>
             )}
           </div>

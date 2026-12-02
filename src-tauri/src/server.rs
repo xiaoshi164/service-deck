@@ -1,6 +1,7 @@
 use crate::env_resolver::resolve_service_execution;
 use crate::mcp::{
-    get_mcp_status, mcp_delete_handler, mcp_get_handler, mcp_post_handler, update_mcp_config,
+    get_mcp_status, install_mcp_client, list_mcp_clients, mcp_delete_handler, mcp_get_handler,
+    mcp_post_handler, uninstall_mcp_client, update_mcp_config,
 };
 use crate::models::{
     now_ms, AppConfig, ConfigLoadWarning, EnvGroup, McpCallRecord, RuntimeDownloadTask,
@@ -146,17 +147,20 @@ impl AppState {
         let mut candidate = self.config.read().await.clone();
         let out = mutate(&mut candidate)?;
 
-        let to_save = candidate.clone();
-        tokio::task::spawn_blocking(move || save_config(&to_save))
-            .await
-            .map_err(|e| CommitError::SaveFailed(format!("保存配置任务异常: {}", e)))?
-            .map_err(|e| CommitError::SaveFailed(format!("保存配置失败: {}", e)))?;
+        let sealed_and_saved = tokio::task::spawn_blocking(move || -> Result<AppConfig, String> {
+            crate::secrets::seal_config_secrets(&mut candidate)?;
+            save_config(&candidate)?;
+            Ok(candidate)
+        })
+        .await
+        .map_err(|e| CommitError::SaveFailed(format!("保存配置任务异常: {}", e)))?
+        .map_err(|e| CommitError::SaveFailed(format!("保存配置失败: {}", e)))?;
 
-        *self.config.write().await = candidate.clone();
+        *self.config.write().await = sealed_and_saved.clone();
         self.broadcast(&WsServerMessage::ConfigUpdated {
-            config: candidate.clone(),
+            config: sealed_and_saved.clone(),
         });
-        Ok((candidate, out))
+        Ok((sealed_and_saved, out))
     }
 }
 
@@ -403,6 +407,10 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         )
         .route("/api/mcp/status", get(get_mcp_status))
         .route("/api/mcp/config", put(update_mcp_config))
+        .route("/api/mcp/clients", get(list_mcp_clients))
+        .route("/api/mcp/install-client", post(install_mcp_client))
+        .route("/api/mcp/uninstall-client", post(uninstall_mcp_client))
+        .route("/api/secrets/reveal", post(reveal_secret))
         .route("/api/health", get(health))
         .route("/api/bootstrap", get(bootstrap))
         .route(
@@ -746,12 +754,19 @@ async fn create_service(State(state): State<Arc<AppState>>, Json(body): Json<Val
     };
     match state
         .commit_config(|cfg| {
-            cfg.services.push(svc.clone());
-            Ok(svc)
+            let created_id = svc.id.clone();
+            cfg.services.push(svc);
+            Ok(created_id)
         })
         .await
     {
-        Ok((_, created)) => Json(created).into_response(),
+        Ok((cfg, created_id)) => {
+            if let Some(sealed) = cfg.services.into_iter().find(|s| s.id == created_id) {
+                Json(sealed).into_response()
+            } else {
+                err_json(StatusCode::INTERNAL_SERVER_ERROR, "创建服务后未找到记录")
+            }
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -808,12 +823,19 @@ async fn update_service(
             }
             let merged = serde_json::from_value::<ServiceConfig>(base_val)
                 .map_err(|_| CommitError::BadRequest("服务配置格式无效".into()))?;
-            *svc = merged.clone();
-            Ok(merged)
+            let updated_id = merged.id.clone();
+            *svc = merged;
+            Ok(updated_id)
         })
         .await
     {
-        Ok((_, updated)) => Json(updated).into_response(),
+        Ok((cfg, updated_id)) => {
+            if let Some(sealed) = cfg.services.into_iter().find(|s| s.id == updated_id) {
+                Json(sealed).into_response()
+            } else {
+                err_json(StatusCode::NOT_FOUND, "未找到对应服务")
+            }
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -1245,12 +1267,19 @@ async fn create_group(State(state): State<Arc<AppState>>, Json(body): Json<Value
     };
     match state
         .commit_config(|cfg| {
-            cfg.groups.push(grp.clone());
-            Ok(grp)
+            let gid = grp.id.clone();
+            cfg.groups.push(grp);
+            Ok(gid)
         })
         .await
     {
-        Ok((_, g)) => Json(g).into_response(),
+        Ok((cfg, gid)) => {
+            if let Some(sealed) = cfg.groups.into_iter().find(|g| g.id == gid) {
+                Json(sealed).into_response()
+            } else {
+                err_json(StatusCode::INTERNAL_SERVER_ERROR, "创建编排组后未找到记录")
+            }
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -1276,12 +1305,19 @@ async fn update_group(
             }
             let merged = serde_json::from_value::<ServiceGroup>(base)
                 .map_err(|_| CommitError::BadRequest("编排组格式无效".into()))?;
-            *g = merged.clone();
-            Ok(merged)
+            let gid = merged.id.clone();
+            *g = merged;
+            Ok(gid)
         })
         .await
     {
-        Ok((_, g)) => Json(g).into_response(),
+        Ok((cfg, gid)) => {
+            if let Some(sealed) = cfg.groups.into_iter().find(|g| g.id == gid) {
+                Json(sealed).into_response()
+            } else {
+                err_json(StatusCode::NOT_FOUND, "未找到编排组")
+            }
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -1861,4 +1897,52 @@ async fn open_update_folder(State(state): State<Arc<AppState>>) -> Response {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevealSecretReq {
+    secret_ref: String,
+}
+
+fn config_owns_secret_ref(cfg: &AppConfig, secret_ref: &str) -> bool {
+    let matches_vars = |vars: &[crate::models::EnvVarItem]| {
+        vars.iter()
+            .any(|v| v.secret == Some(true) && v.secret_ref.as_deref() == Some(secret_ref))
+    };
+    if cfg.services.iter().any(|s| {
+        matches_vars(&s.vars)
+            || s.presets
+                .iter()
+                .any(|p| p.vars.as_deref().map(matches_vars).unwrap_or(false))
+    }) {
+        return true;
+    }
+    if cfg.groups.iter().any(|g| matches_vars(&g.vars)) {
+        return true;
+    }
+    cfg.env_groups.iter().any(|g| matches_vars(&g.vars))
+}
+
+async fn reveal_secret(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RevealSecretReq>,
+) -> Response {
+    let secret_ref = body.secret_ref.trim().to_string();
+    if secret_ref.is_empty() || !secret_ref.starts_with("sd-sec-") {
+        return err_json(StatusCode::BAD_REQUEST, "无效的密钥引用 ID");
+    }
+    let allowed = {
+        let cfg = state.config.read().await;
+        config_owns_secret_ref(&cfg, &secret_ref)
+    };
+    if !allowed {
+        return err_json(StatusCode::NOT_FOUND, "未找到对应的密钥项");
+    }
+    let val = tokio::task::spawn_blocking(move || crate::secrets::get_secret(&secret_ref))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    Json(json!({ "value": val })).into_response()
 }

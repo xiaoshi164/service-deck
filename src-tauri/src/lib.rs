@@ -5,6 +5,7 @@ mod port_manager;
 mod process_manager;
 mod runtime_manager;
 mod scanner;
+mod secrets;
 mod server;
 pub mod storage;
 mod updater;

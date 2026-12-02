@@ -894,3 +894,366 @@ pub async fn update_mcp_config(
         Err(e) => e.into_response(),
     }
 }
+
+/* ============================================================================
+   One-Click MCP Client Auto-Configuration (Cursor / Claude Code / Codex / Windsurf)
+   ============================================================================ */
+
+struct McpClientSpec {
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    rel_path: &'static [&'static str],
+    is_toml: bool,
+}
+
+const MCP_CLIENT_SPECS: &[McpClientSpec] = &[
+    McpClientSpec {
+        id: "cursor",
+        name: "Cursor",
+        description: "全局 MCP 配置 (~/.cursor/mcp.json)",
+        rel_path: &[".cursor", "mcp.json"],
+        is_toml: false,
+    },
+    McpClientSpec {
+        id: "claude",
+        name: "Claude Code",
+        description: "用户级 MCP 配置 (~/.claude.json)",
+        rel_path: &[".claude.json"],
+        is_toml: false,
+    },
+    McpClientSpec {
+        id: "codex",
+        name: "Codex CLI",
+        description: "TOML 配置文件 (~/.codex/config.toml)",
+        rel_path: &[".codex", "config.toml"],
+        is_toml: true,
+    },
+    McpClientSpec {
+        id: "windsurf",
+        name: "Windsurf",
+        description: "MCP 配置文件 (~/.codeium/windsurf/mcp_config.json)",
+        rel_path: &[".codeium", "windsurf", "mcp_config.json"],
+        is_toml: false,
+    },
+];
+
+fn resolve_client_path(spec: &McpClientSpec) -> Option<std::path::PathBuf> {
+    let mut p = dirs::home_dir()?;
+    for seg in spec.rel_path {
+        p.push(seg);
+    }
+    Some(p)
+}
+
+fn inspect_codex_toml(content: &str) -> (bool, Option<&'static str>) {
+    let mut in_block = false;
+    let mut found = false;
+    let mut transport: Option<&'static str> = None;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            if line == "[mcp_servers.servicedeck]" || line.starts_with("[mcp_servers.servicedeck.")
+            {
+                in_block = true;
+                found = true;
+            } else {
+                in_block = false;
+            }
+            continue;
+        }
+        if in_block {
+            if line.starts_with("command") {
+                transport = Some("stdio");
+            } else if line.starts_with("url") && transport.is_none() {
+                transport = Some("http");
+            }
+        }
+    }
+    (found, transport)
+}
+
+fn remove_codex_toml_block(content: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed == "[mcp_servers.servicedeck]"
+                || trimmed.starts_with("[mcp_servers.servicedeck.")
+            {
+                skipping = true;
+                continue;
+            } else {
+                skipping = false;
+            }
+        }
+        if !skipping {
+            out.push(raw_line);
+        }
+    }
+    let joined = out.join("\n");
+    joined.trim_end().to_string()
+}
+
+fn escape_toml_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn inspect_client(spec: &McpClientSpec) -> Value {
+    let path_opt = resolve_client_path(spec);
+    let Some(path) = path_opt else {
+        return json!({
+            "id": spec.id,
+            "name": spec.name,
+            "description": spec.description,
+            "configPath": "",
+            "dirExists": false,
+            "fileExists": false,
+            "installed": false,
+            "transport": Value::Null,
+        });
+    };
+    let dir_exists = path.parent().map(|d| d.exists()).unwrap_or(false);
+    let file_exists = path.exists();
+    let mut installed = false;
+    let mut transport: Option<&str> = None;
+
+    if file_exists {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if spec.is_toml {
+                let (f, t) = inspect_codex_toml(&content);
+                installed = f;
+                transport = t;
+            } else if let Ok(v) = serde_json::from_str::<Value>(&content) {
+                if let Some(entry) = v
+                    .get("mcpServers")
+                    .and_then(|m| m.as_object())
+                    .and_then(|m| m.get("servicedeck"))
+                {
+                    installed = true;
+                    if entry.get("command").is_some() {
+                        transport = Some("stdio");
+                    } else if entry.get("url").is_some() {
+                        transport = Some("http");
+                    }
+                }
+            }
+        }
+    }
+
+    json!({
+        "id": spec.id,
+        "name": spec.name,
+        "description": spec.description,
+        "configPath": path.to_string_lossy().to_string(),
+        "dirExists": dir_exists,
+        "fileExists": file_exists,
+        "installed": installed,
+        "transport": transport,
+    })
+}
+
+pub async fn list_mcp_clients() -> impl IntoResponse {
+    let clients: Vec<Value> = MCP_CLIENT_SPECS.iter().map(inspect_client).collect();
+    let exe_path = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    Json(json!({
+        "clients": clients,
+        "exePath": exe_path,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallMcpClientReq {
+    pub client_id: String,
+    pub transport: Option<String>,
+}
+
+pub async fn install_mcp_client(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<InstallMcpClientReq>,
+) -> Response {
+    let Some(spec) = MCP_CLIENT_SPECS.iter().find(|s| s.id == body.client_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("不支持的客户端: {}", body.client_id) })),
+        )
+            .into_response();
+    };
+    let Some(path) = resolve_client_path(spec) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "无法定位用户主目录" })),
+        )
+            .into_response();
+    };
+
+    let transport = match body.transport.as_deref() {
+        Some("stdio") => "stdio",
+        _ => "http",
+    };
+    let port = state.server_port.load(Ordering::Relaxed);
+    let endpoint = format!("http://127.0.0.1:{}/mcp", port);
+    let token = state.auth_token.clone();
+    let exe_path = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "ServiceDeck.exe".into());
+
+    let res: Result<(), String> = if spec.is_toml {
+        let existing = if path.exists() {
+            std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?
+        } else {
+            String::new()
+        };
+        let cleaned = remove_codex_toml_block(&existing);
+        let block = if transport == "stdio" {
+            format!(
+                "[mcp_servers.servicedeck]\ncommand = \"{}\"\nargs = [\"--mcp\"]\n",
+                escape_toml_str(&exe_path)
+            )
+        } else {
+            format!(
+                "[mcp_servers.servicedeck]\nurl = \"{}\"\nhttp_headers = {{ Authorization = \"Bearer {}\" }}\n",
+                escape_toml_str(&endpoint),
+                escape_toml_str(&token)
+            )
+        };
+        let next_content = if cleaned.is_empty() {
+            block
+        } else {
+            format!("{}\n\n{}", cleaned, block)
+        };
+        crate::storage::atomic_write_file(&path, &next_content)
+    } else {
+        let mut root: Value = if path.exists() {
+            let raw =
+                std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?;
+            if raw.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&raw).map_err(|e| {
+                    format!(
+                        "目标文件 {} 不是合法 JSON（为保护原配置已取消写入）: {}",
+                        path.display(),
+                        e
+                    )
+                })?
+            }
+        } else {
+            json!({})
+        };
+
+        let Some(root_obj) = root.as_object_mut() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "目标 JSON 根节点不是对象，已取消写入" })),
+            )
+                .into_response();
+        };
+        if !root_obj.contains_key("mcpServers") || !root_obj["mcpServers"].is_object() {
+            root_obj.insert("mcpServers".into(), json!({}));
+        }
+        let server_entry = if transport == "stdio" {
+            json!({
+                "command": exe_path,
+                "args": ["--mcp"],
+            })
+        } else if spec.id == "claude" {
+            json!({
+                "type": "http",
+                "url": endpoint,
+                "headers": {
+                    "Authorization": format!("Bearer {}", token),
+                },
+            })
+        } else {
+            json!({
+                "url": endpoint,
+                "headers": {
+                    "Authorization": format!("Bearer {}", token),
+                },
+            })
+        };
+        if let Some(servers) = root_obj.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+            servers.insert("servicedeck".into(), server_entry);
+        }
+        let pretty = serde_json::to_string_pretty(&root)
+            .map_err(|e| format!("序列化 JSON 失败: {}", e))?;
+        crate::storage::atomic_write_file(&path, &format!("{}\n", pretty))
+    };
+
+    match res {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "client": inspect_client(spec),
+            "message": format!("已将 ServiceDeck MCP ({}) 写入 {}", transport.to_uppercase(), path.display()),
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallMcpClientReq {
+    pub client_id: String,
+}
+
+pub async fn uninstall_mcp_client(Json(body): Json<UninstallMcpClientReq>) -> Response {
+    let Some(spec) = MCP_CLIENT_SPECS.iter().find(|s| s.id == body.client_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("不支持的客户端: {}", body.client_id) })),
+        )
+            .into_response();
+    };
+    let Some(path) = resolve_client_path(spec) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "无法定位用户主目录" })),
+        )
+            .into_response();
+    };
+    if !path.exists() {
+        return Json(json!({ "ok": true, "client": inspect_client(spec) })).into_response();
+    }
+
+    let res: Result<(), String> = if spec.is_toml {
+        let existing =
+            std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?;
+        let cleaned = remove_codex_toml_block(&existing);
+        let next = if cleaned.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", cleaned)
+        };
+        crate::storage::atomic_write_file(&path, &next)
+    } else {
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?;
+        let mut root: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("解析 JSON 失败: {}", e))?;
+        if let Some(servers) = root
+            .get_mut("mcpServers")
+            .and_then(|v| v.as_object_mut())
+        {
+            servers.remove("servicedeck");
+        }
+        let pretty = serde_json::to_string_pretty(&root)
+            .map_err(|e| format!("序列化 JSON 失败: {}", e))?;
+        crate::storage::atomic_write_file(&path, &format!("{}\n", pretty))
+    };
+
+    match res {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "client": inspect_client(spec),
+            "message": format!("已从 {} 移除 ServiceDeck MCP 配置", spec.name),
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}

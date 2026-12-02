@@ -80,10 +80,10 @@ pub fn create_empty_config() -> AppConfig {
                 description: Some("本地开发常用的数据库与缓存连接配置".into()),
                 color: Some("#3574F0".into()),
                 vars: vec![
-                    EnvVarItem { key: "MYSQL_HOST".into(), value: "127.0.0.1".into(), enabled: Some(true), comment: None },
-                    EnvVarItem { key: "MYSQL_PORT".into(), value: "3306".into(), enabled: Some(true), comment: None },
-                    EnvVarItem { key: "REDIS_HOST".into(), value: "127.0.0.1".into(), enabled: Some(true), comment: None },
-                    EnvVarItem { key: "REDIS_PORT".into(), value: "6379".into(), enabled: Some(true), comment: None },
+                    EnvVarItem::plain("MYSQL_HOST", "127.0.0.1"),
+                    EnvVarItem::plain("MYSQL_PORT", "3306"),
+                    EnvVarItem::plain("REDIS_HOST", "127.0.0.1"),
+                    EnvVarItem::plain("REDIS_PORT", "6379"),
                 ],
             },
             EnvGroup {
@@ -92,8 +92,8 @@ pub fn create_empty_config() -> AppConfig {
                 description: Some("联调测试环境公共地址配置".into()),
                 color: Some("#E5C07B".into()),
                 vars: vec![
-                    EnvVarItem { key: "GATEWAY_URL".into(), value: "https://test-api.internal.local".into(), enabled: Some(true), comment: None },
-                    EnvVarItem { key: "LOG_LEVEL".into(), value: "DEBUG".into(), enabled: Some(true), comment: None },
+                    EnvVarItem::plain("GATEWAY_URL", "https://test-api.internal.local"),
+                    EnvVarItem::plain("LOG_LEVEL", "DEBUG"),
                 ],
             },
         ],
@@ -453,12 +453,7 @@ setInterval(() => {
                 ".env.production".into(),
             ],
             env_group_ids: vec!["env-grp-local-db".into()],
-            vars: vec![EnvVarItem {
-                key: "SERVICE_LABEL".into(),
-                value: "order-service".into(),
-                enabled: Some(true),
-                comment: None,
-            }],
+            vars: vec![EnvVarItem::plain("SERVICE_LABEL", "order-service")],
             presets: vec![
                 EnvPreset {
                     id: "preset-order-dev".into(),
@@ -470,7 +465,7 @@ setInterval(() => {
                     jvm_args: None,
                     extra_args: None,
                     port: Some(18080),
-                    vars: Some(vec![EnvVarItem { key: "LOG_LEVEL".into(), value: "DEBUG".into(), enabled: Some(true), comment: None }]),
+                    vars: Some(vec![EnvVarItem::plain("LOG_LEVEL", "DEBUG")]),
                 },
                 EnvPreset {
                     id: "preset-order-test".into(),
@@ -482,7 +477,7 @@ setInterval(() => {
                     jvm_args: None,
                     extra_args: None,
                     port: Some(18081),
-                    vars: Some(vec![EnvVarItem { key: "LOG_LEVEL".into(), value: "INFO".into(), enabled: Some(true), comment: None }]),
+                    vars: Some(vec![EnvVarItem::plain("LOG_LEVEL", "INFO")]),
                 },
                 EnvPreset {
                     id: "preset-order-prod".into(),
@@ -494,7 +489,7 @@ setInterval(() => {
                     jvm_args: None,
                     extra_args: None,
                     port: Some(18082),
-                    vars: Some(vec![EnvVarItem { key: "LOG_LEVEL".into(), value: "WARN".into(), enabled: Some(true), comment: None }]),
+                    vars: Some(vec![EnvVarItem::plain("LOG_LEVEL", "WARN")]),
                 },
             ],
             active_preset_id: Some("preset-order-dev".into()),
@@ -524,12 +519,7 @@ setInterval(() => {
             spring_config_files: vec!["application.yml".into(), "application-dev.yml".into(), "application-test.yml".into()],
             discovered_env_files: vec![],
             env_group_ids: vec!["env-grp-local-db".into()],
-            vars: vec![EnvVarItem {
-                key: "SERVICE_LABEL".into(),
-                value: "auth-center".into(),
-                enabled: Some(true),
-                comment: None,
-            }],
+            vars: vec![EnvVarItem::plain("SERVICE_LABEL", "auth-center")],
             presets: vec![
                 EnvPreset {
                     id: "preset-auth-dev".into(),
@@ -541,7 +531,7 @@ setInterval(() => {
                     jvm_args: None,
                     extra_args: None,
                     port: Some(18090),
-                    vars: Some(vec![EnvVarItem { key: "JWT_EXPIRE_HOURS".into(), value: "72".into(), enabled: Some(true), comment: None }]),
+                    vars: Some(vec![EnvVarItem::plain("JWT_EXPIRE_HOURS", "72")]),
                 },
                 EnvPreset {
                     id: "preset-auth-test".into(),
@@ -553,7 +543,7 @@ setInterval(() => {
                     jvm_args: None,
                     extra_args: None,
                     port: Some(18091),
-                    vars: Some(vec![EnvVarItem { key: "JWT_EXPIRE_HOURS".into(), value: "12".into(), enabled: Some(true), comment: None }]),
+                    vars: Some(vec![EnvVarItem::plain("JWT_EXPIRE_HOURS", "12")]),
                 },
             ],
             active_preset_id: Some("preset-auth-dev".into()),
@@ -647,9 +637,9 @@ setInterval(() => {
             default_preset_name: Some("dev".into()),
             launch_mode: "sequential".into(),
             items: vec![
-                ServiceGroupItem { service_id: "demo-spring-auth".into(), preset_id: None, delay_ms: Some(300), wait_for_ready: Some(true) },
-                ServiceGroupItem { service_id: "demo-spring-order".into(), preset_id: None, delay_ms: Some(300), wait_for_ready: Some(true) },
-                ServiceGroupItem { service_id: "demo-node-web".into(), preset_id: None, delay_ms: Some(200), wait_for_ready: Some(false) },
+                ServiceGroupItem { service_id: "demo-spring-auth".into(), preset_id: None, delay_ms: Some(300), wait_for_ready: Some(true), depends_on: Vec::new() },
+                ServiceGroupItem { service_id: "demo-spring-order".into(), preset_id: None, delay_ms: Some(300), wait_for_ready: Some(true), depends_on: vec!["demo-spring-auth".into()] },
+                ServiceGroupItem { service_id: "demo-node-web".into(), preset_id: None, delay_ms: Some(200), wait_for_ready: Some(false), depends_on: vec!["demo-spring-order".into()] },
             ],
             vars: Vec::new(),
         });

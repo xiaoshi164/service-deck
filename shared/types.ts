@@ -51,6 +51,9 @@ export interface EnvVarItem {
   value: string;
   enabled?: boolean;
   comment?: string;
+  secret?: boolean;
+  secretRef?: string;
+  hasSecret?: boolean;
 }
 
 export interface EnvGroup {
@@ -106,6 +109,7 @@ export interface ServiceGroupItem {
   presetId?: string;
   delayMs?: number;
   waitForReady?: boolean;
+  dependsOn?: string[];
 }
 
 export interface ServiceGroup {
@@ -191,6 +195,18 @@ export interface ResolvedEnvEntry {
   key: string;
   value: string;
   source: string;
+  secret?: boolean;
+}
+
+export interface McpClientStatus {
+  id: 'cursor' | 'claude' | 'codex' | 'windsurf';
+  name: string;
+  description: string;
+  configPath: string;
+  dirExists: boolean;
+  fileExists: boolean;
+  installed: boolean;
+  transport?: 'http' | 'stdio' | null;
 }
 
 export interface LoadedEnvFileInfo {
