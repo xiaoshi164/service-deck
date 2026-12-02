@@ -471,6 +471,70 @@ pub struct ScannedServiceCandidate {
     pub already_exists: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAssetInfo {
+    pub name: String,
+    pub size: u64,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_name: String,
+    pub release_notes: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    pub release_url: String,
+    pub install_kind: String,
+    pub can_self_update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_exe_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub portable_asset: Option<UpdateAssetInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup_asset: Option<UpdateAssetInfo>,
+    pub checked_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadTask {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_name: Option<String>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<String>,
+    pub message: String,
+}
+
+impl Default for UpdateDownloadTask {
+    fn default() -> Self {
+        Self {
+            status: "idle".into(),
+            variant: None,
+            version: None,
+            asset_name: None,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            percent: 0,
+            saved_path: None,
+            message: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsServerMessage {
@@ -494,6 +558,9 @@ pub enum WsServerMessage {
     },
     RuntimeDownload {
         task: RuntimeDownloadTask,
+    },
+    AppUpdate {
+        task: UpdateDownloadTask,
     },
 }
 

@@ -1,0 +1,438 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowDownToLine,
+  CheckCircle2,
+  ExternalLink,
+  FolderOpen,
+  Loader2,
+  RefreshCw,
+  Rocket,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import type { UpdateCheckResult, UpdateDownloadTask } from '../../shared/types';
+import { api } from '../lib/api';
+
+interface UpdateModalProps {
+  currentVersion: string;
+  checkResult: UpdateCheckResult | null;
+  task: UpdateDownloadTask;
+  onCheckResult: (res: UpdateCheckResult) => void;
+  onTaskUpdate: (task: UpdateDownloadTask) => void;
+  onClose: () => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatDate(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+export const UpdateModal: React.FC<UpdateModalProps> = ({
+  currentVersion,
+  checkResult,
+  task,
+  onCheckResult,
+  onTaskUpdate,
+  onClose,
+}) => {
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [variant, setVariant] = useState<'portable' | 'setup'>(
+    checkResult?.installKind === 'installed' && checkResult.setupAsset ? 'setup' : 'portable'
+  );
+  const [useMirror, setUseMirror] = useState(true);
+  const [applying, setApplying] = useState(false);
+
+  const runCheck = async (force = false) => {
+    setChecking(true);
+    setError(null);
+    try {
+      const res = await api.checkForUpdates(force);
+      onCheckResult(res);
+      if (res.installKind === 'installed' && res.setupAsset) {
+        setVariant('setup');
+      } else if (res.portableAsset) {
+        setVariant('portable');
+      } else if (res.setupAsset) {
+        setVariant('setup');
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!checkResult) {
+      void runCheck(false);
+    }
+  }, []);
+
+  // Poll status while downloading as backup to WebSocket
+  useEffect(() => {
+    if (task.status !== 'downloading') return;
+    const t = setInterval(() => {
+      void api
+        .getUpdateStatus()
+        .then((s) => onTaskUpdate(s.task))
+        .catch(() => {});
+    }, 1000);
+    return () => clearInterval(t);
+  }, [task.status, onTaskUpdate]);
+
+  const handleDownload = async () => {
+    setError(null);
+    try {
+      const next = await api.downloadUpdate({ variant, useMirror });
+      onTaskUpdate(next);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleApply = async () => {
+    const isPortableSelfReplace =
+      checkResult?.canSelfUpdate && (task.variant || variant) === 'portable';
+    const confirmMsg = isPortableSelfReplace
+      ? '将自动停止当前运行中的服务、替换为最新版程序并自动重启 ServiceDeck，是否立即继续？'
+      : checkResult?.canSelfUpdate
+        ? '将退出当前 ServiceDeck 并自动启动新版安装程序，是否立即继续？'
+        : '将直接启动已下载的最新版本程序，是否继续？';
+    if (!window.confirm(confirmMsg)) return;
+
+    setApplying(true);
+    setError(null);
+    try {
+      await api.applyUpdate();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+      setApplying(false);
+    }
+  };
+
+  const handleOpenFolder = async () => {
+    try {
+      await api.openUpdateFolder();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const isBusy = task.status === 'downloading' || task.status === 'applying' || applying;
+  const isReady = task.status === 'ready' && !!task.savedPath;
+  const selectedAsset =
+    variant === 'setup' ? checkResult?.setupAsset : checkResult?.portableAsset;
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
+      <div className="w-full max-w-xl max-h-[88vh] popover-surface rounded-xl overflow-hidden flex flex-col">
+        {/* Header */}
+        <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#21242c]">
+          <div className="flex items-center gap-2.5">
+            <Sparkles className="w-4 h-4 text-[#56a8f5]" />
+            <div>
+              <h2 className="text-sm font-semibold text-white">检查更新 / 在线升级</h2>
+              <p className="text-[11px] text-[#8d94a3]">
+                直接从软件内拉取最新版本并校验完整性，无需手动打开 GitHub
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded-md hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-3.5 min-h-0">
+          {/* Version Summary Card */}
+          <div className="p-3.5 rounded-xl bg-[#181a1f] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-[#8d94a3]">当前版本：</span>
+                <span className="font-mono font-semibold text-white">
+                  v{checkResult?.currentVersion || currentVersion}
+                </span>
+                {checkResult?.installKind && (
+                  <span className="px-1.5 py-[1px] rounded bg-white/[0.06] text-[10px] text-[#9aa0ae]">
+                    {checkResult.installKind === 'portable'
+                      ? '便携版'
+                      : checkResult.installKind === 'installed'
+                        ? '安装版'
+                        : '开发模式'}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-[#8d94a3]">最新版本：</span>
+                {checking ? (
+                  <span className="inline-flex items-center gap-1 text-[#70b8ff]">
+                    <Loader2 className="w-3 h-3 animate-spin" /> 正在检查...
+                  </span>
+                ) : checkResult ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="font-mono font-semibold text-[#4ade80]">
+                      v{checkResult.latestVersion}
+                    </span>
+                    {checkResult.hasUpdate ? (
+                      <span className="px-1.5 py-[1px] rounded-full bg-[#3574f0]/25 border border-[#3574f0]/50 text-[#70b8ff] text-[10px] font-medium">
+                        有新版本可用
+                      </span>
+                    ) : (
+                      <span className="px-1.5 py-[1px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/35 text-[#4ade80] text-[10px] font-medium inline-flex items-center gap-0.5">
+                        <CheckCircle2 className="w-3 h-3" /> 已是最新
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span className="text-[#7c8393]">尚未获取</span>
+                )}
+              </div>
+              {checkResult?.publishedAt && (
+                <div className="text-[11px] text-[#666c7a]">
+                  发布时间：{formatDate(checkResult.publishedAt)}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={checking || isBusy}
+                onClick={() => void runCheck(true)}
+                className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-45 border border-white/[0.08] text-xs text-[#e6e8ee] flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-[#56a8f5] ${checking ? 'animate-spin' : ''}`} />
+                重新检查
+              </button>
+              {checkResult?.releaseUrl && (
+                <a
+                  href={checkResult.releaseUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#9aa0ae] hover:text-white flex items-center gap-1"
+                >
+                  Release
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+            </div>
+          </div>
+
+          {error && (
+            <div className="px-3 py-2 rounded-lg bg-[#f75464]/15 border border-[#f75464]/45 text-xs text-[#ff8b96]">
+              {error}
+            </div>
+          )}
+
+          {/* Package Variant Selector */}
+          {checkResult && (checkResult.portableAsset || checkResult.setupAsset) && (
+            <div className="p-3.5 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-white">选择更新包类型</span>
+                <label className="flex items-center gap-1.5 text-[11px] text-[#9aa0ae] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={useMirror}
+                    disabled={isBusy}
+                    onChange={(e) => setUseMirror(e.target.checked)}
+                    className="accent-[#3574f0]"
+                  />
+                  优先使用国内加速节点（失败自动回退 GitHub 直连）
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {checkResult.portableAsset && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setVariant('portable')}
+                    className={`p-2.5 rounded-lg border text-left cursor-pointer transition-colors ${
+                      variant === 'portable'
+                        ? 'bg-[#3574f0]/18 border-[#3574f0]/60'
+                        : 'bg-[#141518] border-white/[0.07] hover:border-white/[0.16]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs font-medium text-white">
+                      <span>便携单文件版 (Portable)</span>
+                      <span className="text-[10.5px] font-mono text-[#8d94a3]">
+                        {formatBytes(checkResult.portableAsset.size)}
+                      </span>
+                    </div>
+                    <div className="text-[10.5px] text-[#8d94a3] mt-0.5 truncate font-mono">
+                      {checkResult.portableAsset.name}
+                    </div>
+                    <div className="text-[10.5px] text-[#4ade80] mt-1">
+                      支持原地自动替换并重启，免安装
+                    </div>
+                  </button>
+                )}
+
+                {checkResult.setupAsset && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setVariant('setup')}
+                    className={`p-2.5 rounded-lg border text-left cursor-pointer transition-colors ${
+                      variant === 'setup'
+                        ? 'bg-[#3574f0]/18 border-[#3574f0]/60'
+                        : 'bg-[#141518] border-white/[0.07] hover:border-white/[0.16]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs font-medium text-white">
+                      <span>标准安装版 (Setup)</span>
+                      <span className="text-[10.5px] font-mono text-[#8d94a3]">
+                        {formatBytes(checkResult.setupAsset.size)}
+                      </span>
+                    </div>
+                    <div className="text-[10.5px] text-[#8d94a3] mt-0.5 truncate font-mono">
+                      {checkResult.setupAsset.name}
+                    </div>
+                    <div className="text-[10.5px] text-[#70b8ff] mt-1">
+                      下载完成后自动退出并拉起安装向导
+                    </div>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Download Progress / Ready State */}
+          {task.status !== 'idle' && (
+            <div className="p-3.5 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span
+                  className={
+                    task.status === 'error'
+                      ? 'text-[#ff8b96]'
+                      : task.status === 'ready'
+                        ? 'text-[#4ade80]'
+                        : 'text-[#70b8ff]'
+                  }
+                >
+                  {task.message}
+                </span>
+                {task.totalBytes > 0 && (
+                  <span className="font-mono text-[11px] text-[#9aa0ae] shrink-0">
+                    {formatBytes(task.downloadedBytes)} / {formatBytes(task.totalBytes)} (
+                    {task.percent}%)
+                  </span>
+                )}
+              </div>
+
+              {(task.status === 'downloading' || task.status === 'ready') && (
+                <div className="h-2 rounded-full bg-white/[0.08] overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-200 ${
+                      task.status === 'ready'
+                        ? 'bg-[#4ade80]'
+                        : 'bg-gradient-to-r from-[#3574f0] to-[#38bdf8]'
+                    }`}
+                    style={{ width: `${Math.max(3, task.percent)}%` }}
+                  />
+                </div>
+              )}
+
+              {task.savedPath && (
+                <div className="text-[10.5px] font-mono text-[#7c8393] break-all">
+                  已保存至：{task.savedPath}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Release Notes */}
+          {checkResult?.releaseNotes && (
+            <div className="p-3.5 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-1.5">
+              <div className="text-xs font-semibold text-white">
+                更新内容 ({checkResult.releaseName})
+              </div>
+              <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[11.5px] text-[#b7bcc8] leading-relaxed m-0">
+                {checkResult.releaseNotes}
+              </pre>
+            </div>
+          )}
+        </div>
+
+        {/* Footer Actions */}
+        <div className="px-4 py-3 border-t border-white/[0.08] bg-[#1e2027] flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 text-[11px] text-[#8d94a3]">
+            <ShieldCheck className="w-3.5 h-3.5 text-[#4ade80]" />
+            下载后自动校验 PE 文件头与官方字节大小
+          </span>
+
+          <div className="flex items-center gap-2">
+            {isReady && (
+              <button
+                type="button"
+                onClick={() => void handleOpenFolder()}
+                className="px-2.5 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#e6e8ee] flex items-center gap-1 cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-[#f0c674]" />
+                打开目录
+              </button>
+            )}
+
+            {isReady ? (
+              <button
+                type="button"
+                disabled={applying || task.status === 'applying'}
+                onClick={() => void handleApply()}
+                className="px-3.5 h-8 rounded-lg bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] disabled:opacity-45 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
+              >
+                {applying || task.status === 'applying' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Rocket className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {checkResult?.canSelfUpdate
+                    ? (task.variant || variant) === 'setup'
+                      ? '运行安装程序并退出'
+                      : '立即更新并重启'
+                    : '直接运行新版'}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!selectedAsset || isBusy || checking}
+                onClick={() => void handleDownload()}
+                className="px-3.5 h-8 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-45 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
+              >
+                {task.status === 'downloading' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ArrowDownToLine className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {task.status === 'downloading'
+                    ? `下载中 ${task.percent}%`
+                    : checkResult?.hasUpdate
+                      ? `立即下载 v${checkResult.latestVersion}`
+                      : checkResult
+                        ? `重新下载 v${checkResult.latestVersion}`
+                        : '立即下载'}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

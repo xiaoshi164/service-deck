@@ -4,7 +4,12 @@ use crate::mcp::{
 };
 use crate::models::{
     now_ms, AppConfig, ConfigLoadWarning, EnvGroup, McpCallRecord, RuntimeDownloadTask,
-    RuntimeKind, ServiceConfig, ServiceGroup, ServiceType, WsServerMessage,
+    RuntimeKind, ServiceConfig, ServiceGroup, ServiceType, UpdateCheckResult, UpdateDownloadTask,
+    WsServerMessage,
+};
+use crate::updater::{
+    apply_downloaded_update, check_for_updates, current_version, open_updates_folder,
+    start_update_download,
 };
 use crate::port_manager::{kill_process_tree, list_listening_ports};
 use crate::process_manager::ProcessManager;
@@ -78,6 +83,9 @@ pub struct AppState {
     pub mcp_calls: RwLock<VecDeque<McpCallRecord>>,
     pub next_mcp_call_id: AtomicU64,
     pub server_port: AtomicU16,
+    pub update_check: RwLock<Option<UpdateCheckResult>>,
+    pub update_task: RwLock<UpdateDownloadTask>,
+    pub app_handle: RwLock<Option<tauri::AppHandle>>,
 }
 
 impl AppState {
@@ -100,7 +108,14 @@ impl AppState {
             mcp_calls: RwLock::new(VecDeque::new()),
             next_mcp_call_id: AtomicU64::new(1),
             server_port: AtomicU16::new(19527),
+            update_check: RwLock::new(None),
+            update_task: RwLock::new(UpdateDownloadTask::default()),
+            app_handle: RwLock::new(None),
         })
+    }
+
+    pub async fn set_app_handle(&self, handle: tauri::AppHandle) {
+        *self.app_handle.write().await = Some(handle);
     }
 
     pub fn broadcast(&self, msg: &WsServerMessage) {
@@ -437,6 +452,12 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         // Ports
         .route("/api/ports", get(list_ports))
         .route("/api/ports/kill", post(kill_port))
+        // Online Updater
+        .route("/api/update/status", get(get_update_status))
+        .route("/api/update/check", get(check_update))
+        .route("/api/update/download", post(download_update))
+        .route("/api/update/apply", post(apply_update))
+        .route("/api/update/open-folder", post(open_update_folder))
         // Static frontend fallback
         .fallback(serve_static)
         .layer(middleware::from_fn_with_state(
@@ -460,7 +481,7 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         endpoint: format!("http://127.0.0.1:{}/mcp", actual_port),
         started_at: now_ms(),
         engine: "rust-tauri".into(),
-        version: "2.2.0".into(),
+        version: current_version().into(),
     };
     if let Err(e) = write_instance_info(&instance_info) {
         eprintln!("[ServiceDeck] failed to write instance.json: {}", e);
@@ -523,7 +544,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "pid": std::process::id(),
         "port": state.server_port.load(Ordering::Relaxed),
         "engine": "rust-tauri",
-        "version": "2.2.0"
+        "version": current_version()
     }))
 }
 
@@ -1672,6 +1693,66 @@ struct KillPortReq {
 
 async fn kill_port(Json(body): Json<KillPortReq>) -> Response {
     match kill_process_tree(body.pid).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct CheckUpdateQuery {
+    force: Option<bool>,
+}
+
+async fn get_update_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let check = state.update_check.read().await.clone();
+    let task = state.update_task.read().await.clone();
+    Json(json!({
+        "currentVersion": current_version(),
+        "check": check,
+        "task": task,
+    }))
+}
+
+async fn check_update(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CheckUpdateQuery>,
+) -> Response {
+    match check_for_updates(&state, q.force.unwrap_or(false)).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DownloadUpdateReq {
+    variant: Option<String>,
+    use_mirror: Option<bool>,
+}
+
+async fn download_update(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<DownloadUpdateReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let variant = req.variant.unwrap_or_else(|| "portable".into());
+    let use_mirror = req.use_mirror.unwrap_or(true);
+    match start_update_download(state, variant, use_mirror).await {
+        Ok(task) => Json(task).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn apply_update(State(state): State<Arc<AppState>>) -> Response {
+    match apply_downloaded_update(state).await {
+        Ok(mode) => Json(json!({ "ok": true, "mode": mode })).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn open_update_folder(State(state): State<Arc<AppState>>) -> Response {
+    let saved = state.update_task.read().await.saved_path.clone();
+    match open_updates_folder(saved.as_deref()) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     }

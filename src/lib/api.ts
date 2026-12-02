@@ -16,6 +16,8 @@ import type {
   ServiceConfig,
   ServiceGroup,
   ServiceRuntime,
+  UpdateCheckResult,
+  UpdateDownloadTask,
 } from '../../shared/types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -267,5 +269,32 @@ export const api = {
     request<{ config: McpConfig }>('/api/mcp/config', {
       method: 'PUT',
       body: JSON.stringify(patch),
+    }),
+
+  // Online Updater
+  getUpdateStatus: () =>
+    request<{
+      currentVersion: string;
+      check: UpdateCheckResult | null;
+      task: UpdateDownloadTask;
+    }>('/api/update/status'),
+
+  checkForUpdates: (force = false) =>
+    request<UpdateCheckResult>(`/api/update/check${force ? '?force=true' : ''}`),
+
+  downloadUpdate: (payload?: { variant?: 'portable' | 'setup'; useMirror?: boolean }) =>
+    request<UpdateDownloadTask>('/api/update/download', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+
+  applyUpdate: () =>
+    request<{ ok: boolean; mode: string }>('/api/update/apply', {
+      method: 'POST',
+    }),
+
+  openUpdateFolder: () =>
+    request<{ ok: boolean }>('/api/update/open-folder', {
+      method: 'POST',
     }),
 };

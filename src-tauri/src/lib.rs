@@ -7,6 +7,7 @@ mod runtime_manager;
 mod scanner;
 mod server;
 pub mod storage;
+mod updater;
 
 use server::{start_axum_server, AppState};
 use std::sync::Arc;
@@ -26,8 +27,10 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .setup(move |app| {
+            let app_handle = app.handle().clone();
             let (app_state, port) = tauri::async_runtime::block_on(async {
                 let state = AppState::new();
+                state.set_app_handle(app_handle).await;
                 let port = start_axum_server(Arc::clone(&state), preferred_port)
                     .await
                     .expect("Failed to start ServiceDeck Rust backend server");

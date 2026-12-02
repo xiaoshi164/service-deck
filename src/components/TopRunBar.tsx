@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownToLine,
   Check,
   ChevronDown,
   Coffee,
@@ -38,6 +39,7 @@ interface TopRunBarProps {
   selectedGroupPresetName: string;
   conflictPortCount: number;
   downloadingRuntimeCount: number;
+  updateAvailableVersion?: string | null;
   onSelectTarget: (t: ActiveTarget) => void;
   onSelectServicePreset: (serviceId: string, presetId: string) => void;
   onSelectGroupPresetName: (presetName: string) => void;
@@ -49,6 +51,7 @@ interface TopRunBarProps {
   onOpenRuntimes: () => void;
   onOpenPortManager: () => void;
   onOpenMcp: () => void;
+  onOpenUpdate: () => void;
   onOpenNewService: () => void;
   onOpenNewGroup: () => void;
   onOpenPalette: () => void;
@@ -77,6 +80,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   selectedGroupPresetName,
   conflictPortCount,
   downloadingRuntimeCount,
+  updateAvailableVersion,
   onSelectTarget,
   onSelectServicePreset,
   onSelectGroupPresetName,
@@ -88,6 +92,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   onOpenRuntimes,
   onOpenPortManager,
   onOpenMcp,
+  onOpenUpdate,
   onOpenNewService,
   onOpenNewGroup,
   onOpenPalette,
@@ -661,6 +666,26 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
               config.mcp?.enabled !== false ? 'bg-[#4ade80]' : 'bg-[#555b68]'
             }`}
           />
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenUpdate}
+          title={
+            updateAvailableVersion
+              ? `发现新版本 v${updateAvailableVersion}，点击在线更新`
+              : '检查在线更新'
+          }
+          className={`h-7 px-2 rounded-lg border text-xs flex items-center gap-1 cursor-pointer transition-colors ${
+            updateAvailableVersion
+              ? 'bg-[#3574f0]/20 hover:bg-[#3574f0]/30 border-[#3574f0]/50 text-[#70b8ff] font-medium'
+              : 'bg-[#282c35] hover:bg-[#323744] border-white/[0.08] text-[#9aa0ae] hover:text-white'
+          }`}
+        >
+          <ArrowDownToLine className="w-3.5 h-3.5" />
+          {updateAvailableVersion && (
+            <span className="text-[11px] font-mono">v{updateAvailableVersion}</span>
+          )}
         </button>
 
         <button

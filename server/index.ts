@@ -27,6 +27,7 @@ import { resolveServiceExecution } from './envResolver.js';
 import { openNativeFolderDialog, scanWorkspaceDirectory } from './scanner.js';
 import { killProcessTree, listListeningPorts } from './portManager.js';
 import { createMcpController } from './mcp.js';
+import { createUpdaterController, getAppVersion } from './updater.js';
 import {
   DEFAULT_RUNTIME_STORAGE_DIR,
   RUNTIME_CATALOG,
@@ -310,6 +311,54 @@ const mcpController = createMcpController({
   getAuthToken: () => authToken,
 });
 
+const updater = createUpdaterController({
+  onTaskChange: (task) => broadcast({ type: 'app_update', task }),
+});
+
+// --- Online Updater ---
+app.get('/api/update/status', (_req, res) => {
+  res.json(updater.getStatus());
+});
+
+app.get('/api/update/check', async (req, res) => {
+  try {
+    const force = req.query.force === 'true' || req.query.force === '1';
+    const result = await updater.checkForUpdates(force);
+    res.json(result);
+  } catch (err: unknown) {
+    res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.post('/api/update/download', async (req, res) => {
+  const variant = req.body?.variant === 'setup' ? 'setup' : 'portable';
+  const useMirror = req.body?.useMirror !== false;
+  try {
+    const task = await updater.startDownload(variant, useMirror);
+    res.json(task);
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.post('/api/update/apply', (_req, res) => {
+  try {
+    const out = updater.applyUpdate();
+    res.json(out);
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.post('/api/update/open-folder', (_req, res) => {
+  try {
+    updater.openUpdatesFolder();
+    res.json({ ok: true });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 app.post('/mcp', (req, res) => void mcpController.handlePost(req, res));
 app.get('/mcp', (_req, res) => {
   res.setHeader('Allow', 'POST, DELETE');
@@ -329,7 +378,7 @@ app.get('/api/health', (_req, res) => {
     pid: process.pid,
     port: activeListenPort,
     engine: 'node',
-    version: '2.2.0',
+    version: getAppVersion(),
   });
 });
 
@@ -1117,7 +1166,7 @@ export function startServiceDeckServer(listenPort = PORT): Promise<StartedServer
         endpoint: `http://127.0.0.1:${actualPort}/mcp`,
         startedAt: Date.now(),
         engine: 'node',
-        version: '2.2.0',
+        version: getAppVersion(),
       });
       console.log(`ServiceDeck server listening on http://127.0.0.1:${actualPort}`);
       resolve({

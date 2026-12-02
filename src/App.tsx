@@ -34,6 +34,8 @@ import type {
   ServiceConfig,
   ServiceGroup,
   ServiceRuntime,
+  UpdateCheckResult,
+  UpdateDownloadTask,
   WsServerMessage,
 } from '../shared/types';
 import { api } from './lib/api';
@@ -49,6 +51,7 @@ import { PortManagerDrawer } from './components/PortManagerDrawer';
 import { CommandPalette } from './components/CommandPalette';
 import { RuntimeManagerModal } from './components/RuntimeManagerModal';
 import { McpModal } from './components/McpModal';
+import { UpdateModal } from './components/UpdateModal';
 
 function formatUptime(startedAt?: number, nowMs = Date.now()): string {
   if (!startedAt) return '';
@@ -103,6 +106,16 @@ export function App() {
   }>({ open: false });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState('2.3.0');
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [updateTask, setUpdateTask] = useState<UpdateDownloadTask>({
+    status: 'idle',
+    downloadedBytes: 0,
+    totalBytes: 0,
+    percent: 0,
+    message: '',
+  });
 
   const showToast = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -188,6 +201,24 @@ export function App() {
     void loadBootstrap();
     void loadRuntimes();
     void api.listPorts().then((r) => setPorts(r.ports)).catch(() => {});
+    void api
+      .getUpdateStatus()
+      .then((s) => {
+        setAppVersion(s.currentVersion);
+        if (s.check) setUpdateCheck(s.check);
+        if (s.task) setUpdateTask(s.task);
+      })
+      .catch(() => {});
+    const updateTimer = setTimeout(() => {
+      void api
+        .checkForUpdates(false)
+        .then((res) => {
+          setAppVersion(res.currentVersion);
+          setUpdateCheck(res);
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => clearTimeout(updateTimer);
   }, [loadBootstrap, loadRuntimes]);
 
   // Live uptime tick every second when any service is running
@@ -239,6 +270,13 @@ export function App() {
               showToast(msg.task.message);
             } else if (msg.task.status === 'error') {
               showToast(`环境下载失败: ${msg.task.message}`);
+            }
+          } else if (msg.type === 'app_update') {
+            setUpdateTask(msg.task);
+            if (msg.task.status === 'ready') {
+              showToast(msg.task.message);
+            } else if (msg.task.status === 'error') {
+              showToast(msg.task.message, true);
             }
           }
         } catch {
@@ -544,6 +582,7 @@ export function App() {
         selectedGroupPresetName={selectedGroupPresetName}
         conflictPortCount={conflictByServiceId.size}
         downloadingRuntimeCount={downloadingRuntimeCount}
+        updateAvailableVersion={updateCheck?.hasUpdate ? updateCheck.latestVersion : null}
         onSelectTarget={(t) => {
           setTarget(t);
           setActiveTab('console');
@@ -566,6 +605,7 @@ export function App() {
         }}
         onOpenPortManager={() => setPortDrawer({ open: true })}
         onOpenMcp={() => setMcpModalOpen(true)}
+        onOpenUpdate={() => setUpdateModalOpen(true)}
         onOpenNewService={() => setServiceModal({ open: true, editing: null })}
         onOpenNewGroup={() => setGroupModal({ open: true, editing: null })}
         onOpenPalette={() => setPaletteOpen(true)}
@@ -1161,6 +1201,20 @@ export function App() {
           <span className="hidden lg:inline">
             <span className="kbd-cap">Ctrl+F</span> 搜日志
           </span>
+          <button
+            type="button"
+            onClick={() => setUpdateModalOpen(true)}
+            title="点击检查或下载最新版本"
+            className={`font-mono text-[10.5px] px-1.5 py-[1px] rounded cursor-pointer transition-colors ${
+              updateCheck?.hasUpdate
+                ? 'bg-[#3574f0]/25 text-[#70b8ff] hover:bg-[#3574f0]/35 font-medium'
+                : 'text-[#8d94a3] hover:text-white hover:bg-white/[0.06]'
+            }`}
+          >
+            {updateCheck?.hasUpdate
+              ? `↑ v${updateCheck.latestVersion} 可更新`
+              : `v${appVersion} · 检查更新`}
+          </button>
         </div>
       </footer>
 
@@ -1306,6 +1360,17 @@ export function App() {
         <McpModal
           onClose={() => setMcpModalOpen(false)}
           onConfigChanged={(mcp) => setConfig((prev) => ({ ...prev, mcp }))}
+        />
+      )}
+
+      {updateModalOpen && (
+        <UpdateModal
+          currentVersion={appVersion}
+          checkResult={updateCheck}
+          task={updateTask}
+          onCheckResult={setUpdateCheck}
+          onTaskUpdate={setUpdateTask}
+          onClose={() => setUpdateModalOpen(false)}
         />
       )}
 

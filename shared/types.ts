@@ -240,10 +240,45 @@ export interface ScannedServiceCandidate {
   alreadyExists?: boolean;
 }
 
+export interface UpdateAssetInfo {
+  name: string;
+  size: number;
+  downloadUrl: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt?: string;
+  releaseUrl: string;
+  installKind: 'portable' | 'installed' | 'dev';
+  canSelfUpdate: boolean;
+  currentExePath?: string;
+  portableAsset?: UpdateAssetInfo;
+  setupAsset?: UpdateAssetInfo;
+  checkedAt: number;
+}
+
+export interface UpdateDownloadTask {
+  status: 'idle' | 'downloading' | 'ready' | 'applying' | 'error';
+  variant?: 'portable' | 'setup';
+  version?: string;
+  assetName?: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  savedPath?: string;
+  message: string;
+}
+
 export type WsServerMessage =
   | { type: 'snapshot'; runtimes: Record<string, ServiceRuntime> }
   | { type: 'status'; runtime: ServiceRuntime }
   | { type: 'logs'; serviceId: string; entries: LogEntry[] }
   | { type: 'logs_cleared'; serviceId: string }
   | { type: 'config_updated'; config: AppConfig }
-  | { type: 'runtime_download'; task: RuntimeDownloadTask };
+  | { type: 'runtime_download'; task: RuntimeDownloadTask }
+  | { type: 'app_update'; task: UpdateDownloadTask };

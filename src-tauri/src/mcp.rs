@@ -738,7 +738,7 @@ pub async fn mcp_post_handler(
                     },
                     "serverInfo": {
                         "name": "servicedeck",
-                        "version": "2.2.0"
+                        "version": env!("CARGO_PKG_VERSION")
                     },
                     "instructions": "ServiceDeck manages local microservices, Spring Boot/Node apps, environment presets, ports, runtimes, and real-time logs. Use `list_services` to discover services, `get_logs` to inspect live logs or ERROR stack traces, and `start_service`/`restart_service` when full-control mode is enabled."
                 }
