@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ChevronDown,
   ChevronUp,
   Clock,
   Copy,
+  Crosshair,
   Download,
   Filter,
   Hash,
   Minus,
+  Network,
   Plus,
   Regex,
   Search,
@@ -21,6 +24,7 @@ import {
 } from 'lucide-react';
 import type { LogEntry, LogLevel, ServiceConfig } from '../../shared/types';
 import { AnsiLine } from '../lib/ansi';
+import type { ErrorDiagnosis } from '../lib/errorDiagnosis';
 
 const SERVICE_TAG_COLORS = [
   '#56a8f5',
@@ -57,6 +61,9 @@ interface LogConsoleProps {
   exportFileName: string;
   fontSize?: number;
   onChangeFontSize?: (next: number) => void;
+  diagnosis?: ErrorDiagnosis | null;
+  diagnosisKey?: string;
+  onOpenPortConflict?: (port: number) => void;
 }
 
 export const LogConsole: React.FC<LogConsoleProps> = ({
@@ -71,6 +78,9 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   exportFileName,
   fontSize: controlledFontSize,
   onChangeFontSize,
+  diagnosis = null,
+  diagnosisKey = '',
+  onOpenPortConflict,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [useRegex, setUseRegex] = useState(false);
@@ -101,6 +111,9 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   const [activeMatchCursor, setActiveMatchCursor] = useState(0);
   const [copiedAll, setCopiedAll] = useState(false);
   const [copiedRowId, setCopiedRowId] = useState<number | null>(null);
+  const [copiedDiagnosis, setCopiedDiagnosis] = useState(false);
+  const [dismissedDiagnosisKey, setDismissedDiagnosisKey] = useState<string>('');
+  const [highlightedEntryId, setHighlightedEntryId] = useState<number | null>(null);
   const [stdinValue, setStdinValue] = useState('');
 
   // Virtual scroll & bulletproof auto-scroll state
@@ -456,8 +469,12 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     const svcConfig = serviceNameMap.get(entry.serviceId);
     const svcColor = serviceColorMap.get(entry.serviceId) || '#56a8f5';
 
+    const isPinnedHighlight = highlightedEntryId === entry.id;
     let rowTint = 'border-l-2 border-l-transparent hover:bg-white/[0.03]';
-    if (isActiveMatch) {
+    if (isPinnedHighlight) {
+      rowTint =
+        'border-l-2 border-l-[#f75464] bg-[#f75464]/24 ring-1 ring-inset ring-[#f75464]/55';
+    } else if (isActiveMatch) {
       rowTint = 'border-l-2 border-l-[#e5a00d] bg-[#e5a00d]/[0.14]';
     } else if (entry.level === 'ERROR') {
       rowTint = 'border-l-2 border-l-[#f75464] bg-[#f75464]/[0.07] hover:bg-[#f75464]/[0.12]';
@@ -486,6 +503,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
       <div
         key={entry.id}
         data-row-idx={rowIdx}
+        data-entry-id={entry.id}
         style={{
           ...fixedStyle,
           fontSize: `${fontSize}px`,
@@ -548,6 +566,52 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   // Soft-wrap sliced window
   const wrapHiddenCount = Math.max(0, filteredEntries.length - wrapVisibleLimit);
   const wrapSliceStart = wrapHiddenCount;
+
+  const jumpToEntryId = useCallback(
+    (entryId: number) => {
+      if (!entryId) return;
+      setAutoScrollState(false);
+      setHighlightedEntryId(entryId);
+      setTimeout(() => {
+        setHighlightedEntryId((cur) => (cur === entryId ? null : cur));
+      }, 4000);
+
+      let targetIdx = filteredEntries.findIndex((e) => e.id === entryId);
+      if (targetIdx === -1) {
+        setLevelFilter('ALL');
+        setSearchQuery('');
+        setFilterOnlyMatches(false);
+        setHiddenServiceIds(new Set());
+        targetIdx = entries.findIndex((e) => e.id === entryId);
+      }
+
+      if (softWrap && targetIdx !== -1 && entries.length - targetIdx > wrapVisibleLimit) {
+        setWrapVisibleLimit(entries.length - targetIdx + 50);
+      }
+
+      requestAnimationFrame(() => {
+        setTimeout(() => {
+          const el = containerRef.current;
+          if (!el) return;
+          if (!softWrap && targetIdx >= 0) {
+            isProgrammaticScrollRef.current = true;
+            el.scrollTop = Math.max(0, targetIdx * rowHeight - el.clientHeight / 3);
+            lastScrollTopRef.current = el.scrollTop;
+            setScrollTop(el.scrollTop);
+            setTimeout(() => {
+              isProgrammaticScrollRef.current = false;
+            }, 60);
+          } else {
+            const rowEl = el.querySelector(`[data-entry-id="${entryId}"]`) as HTMLElement | null;
+            rowEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          }
+        }, 40);
+      });
+    },
+    [entries, filteredEntries, rowHeight, setAutoScrollState, softWrap, wrapVisibleLimit]
+  );
+
+  const showDiagnosis = Boolean(diagnosis && dismissedDiagnosisKey !== diagnosisKey);
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-[#141518]">
@@ -819,6 +883,87 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
               </button>
             );
           })}
+        </div>
+      )}
+
+      {/* Pinned Root-Cause Error Diagnosis Card */}
+      {showDiagnosis && diagnosis && (
+        <div className="shrink-0 px-3.5 py-2.5 bg-[#f75464]/10 border-b border-[#f75464]/35 flex flex-col gap-1.5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <AlertTriangle className="w-4 h-4 text-[#ff8b96] shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="px-1.5 py-[1px] rounded bg-[#f75464]/25 border border-[#f75464]/45 text-[#ff8b96] text-[10px] font-semibold shrink-0">
+                    {diagnosis.badge}
+                  </span>
+                  <span className="text-xs font-semibold text-white break-all">
+                    {diagnosis.headline}
+                  </span>
+                </div>
+                {diagnosis.detail && diagnosis.detail !== diagnosis.headline && (
+                  <div className="text-[11px] font-mono text-[#ffbec4] break-all line-clamp-2">
+                    {diagnosis.detail}
+                  </div>
+                )}
+                {diagnosis.stackFrame && (
+                  <div className="text-[11px] font-mono text-[#c8cdd8] truncate">
+                    {diagnosis.stackFrame}
+                  </div>
+                )}
+                {diagnosis.suggestion && (
+                  <div className="text-[11px] text-[#f0c674]">{diagnosis.suggestion}</div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {diagnosis.conflictPort && onOpenPortConflict && (
+                <button
+                  type="button"
+                  onClick={() => onOpenPortConflict(diagnosis.conflictPort!)}
+                  className="px-2.5 h-6 rounded-md bg-[#f0c674]/20 hover:bg-[#f0c674]/30 border border-[#f0c674]/45 text-[#f0c674] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                >
+                  <Network className="w-3 h-3" />
+                  释放 :{diagnosis.conflictPort} 端口
+                </button>
+              )}
+              {diagnosis.entryId > 0 && (
+                <button
+                  type="button"
+                  onClick={() => jumpToEntryId(diagnosis.entryId)}
+                  className="px-2 h-6 rounded-md bg-[#282c35] hover:bg-[#323744] border border-white/[0.1] text-[#e6e8ee] text-[11px] flex items-center gap-1 cursor-pointer"
+                >
+                  <Crosshair className="w-3 h-3 text-[#56a8f5]" />
+                  定位日志行
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(diagnosis.copyText);
+                  setCopiedDiagnosis(true);
+                  setTimeout(() => setCopiedDiagnosis(false), 1600);
+                }}
+                className="px-2 h-6 rounded-md bg-[#3574f0] hover:bg-[#4682f5] text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+              >
+                {copiedDiagnosis ? (
+                  <Check className="w-3 h-3" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+                {copiedDiagnosis ? '已复制' : '复制诊断给 AI'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedDiagnosisKey(diagnosisKey)}
+                title="收起本次诊断"
+                className="p-1 rounded hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

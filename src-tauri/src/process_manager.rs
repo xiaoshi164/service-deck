@@ -428,6 +428,11 @@ impl ProcessManager {
                         };
                         if matched_ready || port.is_some() {
                             rt.status = ServiceRuntimeStatus::Running;
+                            let ready_now = now_ms();
+                            rt.ready_at = Some(ready_now);
+                            if let Some(sa) = rt.started_at {
+                                rt.startup_duration_ms = Some(ready_now.saturating_sub(sa));
+                            }
                             became_ready = true;
                             dirty = true;
                         }
@@ -492,11 +497,20 @@ impl ProcessManager {
             .map(|d| d.len() as u64)
             .unwrap_or(0);
 
+        let prev_startup_duration_ms = {
+            let rts = self.runtimes.read().await;
+            rts.get(&service.id)
+                .and_then(|old| old.startup_duration_ms.or(old.prev_startup_duration_ms))
+        };
+
         let rt = ServiceRuntime {
             service_id: service.id.clone(),
             status: ServiceRuntimeStatus::Starting,
             pid: None,
             started_at: Some(now_ms()),
+            ready_at: None,
+            startup_duration_ms: None,
+            prev_startup_duration_ms,
             stopped_at: None,
             exit_code: None,
             active_preset_id: resolved.preset.as_ref().map(|p| p.id.clone()),
@@ -749,11 +763,15 @@ impl ProcessManager {
                     }
 
                     if probe_tcp_port(port).await {
-                        let transitioned = {
+                        let transitioned_ms: Option<u64> = {
                             let mut rts = pm_fb.runtimes.write().await;
                             if let Some(cur) = rts.get_mut(&sid_fb) {
                                 if cur.status == ServiceRuntimeStatus::Starting {
                                     cur.status = ServiceRuntimeStatus::Running;
+                                    let ready_now = now_ms();
+                                    cur.ready_at = Some(ready_now);
+                                    let dur = cur.started_at.map(|sa| ready_now.saturating_sub(sa));
+                                    cur.startup_duration_ms = dur;
                                     if cur.detected_port.is_none() {
                                         cur.detected_port = Some(port);
                                     }
@@ -765,19 +783,23 @@ impl ProcessManager {
                                         runtime: cur.clone(),
                                     });
                                     notify_fb.notify_waiters();
-                                    true
+                                    Some(dur.unwrap_or(0))
                                 } else {
-                                    false
+                                    None
                                 }
                             } else {
-                                false
+                                None
                             }
                         };
-                        if transitioned {
+                        if let Some(dur_ms) = transitioned_ms {
                             pm_fb
                                 .push_log(
                                     &sid_fb,
-                                    format!("\x1b[32m✓ TCP 端口 :{} 探活已连通，服务就绪\x1b[0m", port),
+                                    format!(
+                                        "\x1b[32m✓ TCP 端口 :{} 探活已连通，服务就绪（启动耗时 {:.1}s）\x1b[0m",
+                                        port,
+                                        dur_ms as f64 / 1000.0
+                                    ),
                                     "system",
                                     None,
                                     Some(run_token),
@@ -792,6 +814,11 @@ impl ProcessManager {
                         if let Some(cur) = rts.get_mut(&sid_fb) {
                             if cur.status == ServiceRuntimeStatus::Starting {
                                 cur.status = ServiceRuntimeStatus::Running;
+                                let ready_now = now_ms();
+                                cur.ready_at = Some(ready_now);
+                                if let Some(sa) = cur.started_at {
+                                    cur.startup_duration_ms = Some(ready_now.saturating_sub(sa));
+                                }
                                 pm_fb.broadcast(&WsServerMessage::Status {
                                     runtime: cur.clone(),
                                 });
@@ -818,6 +845,11 @@ impl ProcessManager {
                     if let Some(cur) = rts.get_mut(&sid_fb) {
                         if cur.status == ServiceRuntimeStatus::Starting {
                             cur.status = ServiceRuntimeStatus::Running;
+                            let ready_now = now_ms();
+                            cur.ready_at = Some(ready_now);
+                            if let Some(sa) = cur.started_at {
+                                cur.startup_duration_ms = Some(ready_now.saturating_sub(sa));
+                            }
                             pm_fb.broadcast(&WsServerMessage::Status {
                                 runtime: cur.clone(),
                             });

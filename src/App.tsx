@@ -21,6 +21,7 @@ import {
   Terminal,
   Wifi,
   WifiOff,
+  Zap,
 } from 'lucide-react';
 import type {
   AppConfig,
@@ -39,6 +40,7 @@ import type {
   WsServerMessage,
 } from '../shared/types';
 import { api } from './lib/api';
+import { diagnoseLatestFailure, formatStartupDuration } from './lib/errorDiagnosis';
 import {
   applyTheme,
   applyTypography,
@@ -840,6 +842,40 @@ export function App() {
                           {formatUptime(activeRuntime.startedAt, nowTick)}
                         </span>
                       )}
+                      {activeRuntime.startupDurationMs !== undefined &&
+                        (() => {
+                          const label = formatStartupDuration(activeRuntime.startupDurationMs);
+                          if (!label) return null;
+                          const prev = activeRuntime.prevStartupDurationMs;
+                          const diffMs =
+                            prev !== undefined ? activeRuntime.startupDurationMs - prev : null;
+                          const diffSec =
+                            diffMs !== null && Math.abs(diffMs) >= 100
+                              ? `${diffMs < 0 ? '-' : '+'}${(Math.abs(diffMs) / 1000).toFixed(1)}s`
+                              : null;
+                          return (
+                            <span
+                              title={
+                                prev !== undefined
+                                  ? `本次启动耗时 ${label}（上次 ${formatStartupDuration(prev)}）`
+                                  : `本次启动到就绪耗时 ${label}`
+                              }
+                              className="px-1.5 py-0.5 rounded bg-[#4ade80]/12 border border-[#4ade80]/28 text-[#4ade80] inline-flex items-center gap-1"
+                            >
+                              <Zap className="w-3 h-3" />
+                              <span>{label}</span>
+                              {diffSec && (
+                                <span
+                                  className={
+                                    diffMs! < 0 ? 'text-[#4ade80]' : 'text-[#f0c674]'
+                                  }
+                                >
+                                  ({diffSec})
+                                </span>
+                              )}
+                            </span>
+                          );
+                        })()}
                       {activeRuntime.memoryMb !== undefined && (
                         <span className="px-1.5 py-0.5 rounded bg-white/[0.04]">
                           {activeRuntime.memoryMb} MB
@@ -1014,6 +1050,19 @@ export function App() {
                     fontSize={typography.logFontSize}
                     onChangeFontSize={(next) =>
                       setTypography((prev) => ({ ...prev, logFontSize: next }))
+                    }
+                    diagnosis={diagnoseLatestFailure(
+                      displayedLogs,
+                      activeService,
+                      activeRuntime
+                    )}
+                    diagnosisKey={`${activeService.id}:${activeRuntime?.stoppedAt || 0}`}
+                    onOpenPortConflict={(port) =>
+                      setSettingsModal({
+                        open: true,
+                        tab: 'ports',
+                        filterPort: port,
+                      })
                     }
                   />
                 ) : (

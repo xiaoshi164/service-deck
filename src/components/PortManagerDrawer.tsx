@@ -21,7 +21,7 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
   const [ports, setPorts] = useState<PortInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState(initialFilterPort ? String(initialFilterPort) : '');
-  const [onlyMatched, setOnlyMatched] = useState(false);
+  const [onlyMatched, setOnlyMatched] = useState(!initialFilterPort);
   const [killingPid, setKillingPid] = useState<number | null>(null);
   const [error, setError] = useState('');
 

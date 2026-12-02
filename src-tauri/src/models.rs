@@ -348,6 +348,12 @@ pub struct ServiceRuntime {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev_startup_duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
@@ -377,6 +383,9 @@ impl ServiceRuntime {
             status: ServiceRuntimeStatus::Stopped,
             pid: None,
             started_at: None,
+            ready_at: None,
+            startup_duration_ms: None,
+            prev_startup_duration_ms: None,
             stopped_at: None,
             exit_code: None,
             active_preset_id: None,

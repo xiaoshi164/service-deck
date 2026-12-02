@@ -165,6 +165,9 @@ export interface ServiceRuntime {
   status: ServiceRuntimeStatus;
   pid?: number;
   startedAt?: number;
+  readyAt?: number;
+  startupDurationMs?: number;
+  prevStartupDurationMs?: number;
   stoppedAt?: number;
   exitCode?: number | null;
   activePresetId?: string;
