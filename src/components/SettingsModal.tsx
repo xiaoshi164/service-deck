@@ -605,14 +605,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 catalog={runtimeCatalog}
                 storageDir={runtimeStorageDir}
                 downloadTasks={runtimeDownloads}
-                services={services}
                 initialTab={initialRuntimeTab}
                 initialFilterKind={initialRuntimeKind}
-                initialServiceId={initialRuntimeServiceId}
                 onClose={onClose}
                 onRefresh={onRefreshRuntimes}
-                onBindToService={onBindRuntimeToService}
-                onUnbindFromService={onUnbindRuntimeFromService}
               />
             )}
 
