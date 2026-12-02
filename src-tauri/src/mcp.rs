@@ -1103,88 +1103,86 @@ pub async fn install_mcp_client(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| "ServiceDeck.exe".into());
 
-    let res: Result<(), String> = if spec.is_toml {
-        let existing = if path.exists() {
-            std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?
-        } else {
-            String::new()
-        };
-        let cleaned = remove_codex_toml_block(&existing);
-        let block = if transport == "stdio" {
-            format!(
-                "[mcp_servers.servicedeck]\ncommand = \"{}\"\nargs = [\"--mcp\"]\n",
-                escape_toml_str(&exe_path)
-            )
-        } else {
-            format!(
-                "[mcp_servers.servicedeck]\nurl = \"{}\"\nhttp_headers = {{ Authorization = \"Bearer {}\" }}\n",
-                escape_toml_str(&endpoint),
-                escape_toml_str(&token)
-            )
-        };
-        let next_content = if cleaned.is_empty() {
-            block
-        } else {
-            format!("{}\n\n{}", cleaned, block)
-        };
-        crate::storage::atomic_write_file(&path, &next_content)
-    } else {
-        let mut root: Value = if path.exists() {
-            let raw =
-                std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?;
-            if raw.trim().is_empty() {
-                json!({})
+    let res: Result<(), String> = (|| {
+        if spec.is_toml {
+            let existing = if path.exists() {
+                std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?
             } else {
-                serde_json::from_str(&raw).map_err(|e| {
-                    format!(
-                        "目标文件 {} 不是合法 JSON（为保护原配置已取消写入）: {}",
-                        path.display(),
-                        e
-                    )
-                })?
-            }
+                String::new()
+            };
+            let cleaned = remove_codex_toml_block(&existing);
+            let block = if transport == "stdio" {
+                format!(
+                    "[mcp_servers.servicedeck]\ncommand = \"{}\"\nargs = [\"--mcp\"]\n",
+                    escape_toml_str(&exe_path)
+                )
+            } else {
+                format!(
+                    "[mcp_servers.servicedeck]\nurl = \"{}\"\nhttp_headers = {{ Authorization = \"Bearer {}\" }}\n",
+                    escape_toml_str(&endpoint),
+                    escape_toml_str(&token)
+                )
+            };
+            let next_content = if cleaned.is_empty() {
+                block
+            } else {
+                format!("{}\n\n{}", cleaned, block)
+            };
+            crate::storage::atomic_write_file(&path, &next_content)
         } else {
-            json!({})
-        };
+            let mut root: Value = if path.exists() {
+                let raw =
+                    std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?;
+                if raw.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str(&raw).map_err(|e| {
+                        format!(
+                            "目标文件 {} 不是合法 JSON（为保护原配置已取消写入）: {}",
+                            path.display(),
+                            e
+                        )
+                    })?
+                }
+            } else {
+                json!({})
+            };
 
-        let Some(root_obj) = root.as_object_mut() else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "目标 JSON 根节点不是对象，已取消写入" })),
-            )
-                .into_response();
-        };
-        if !root_obj.contains_key("mcpServers") || !root_obj["mcpServers"].is_object() {
-            root_obj.insert("mcpServers".into(), json!({}));
+            let Some(root_obj) = root.as_object_mut() else {
+                return Err("目标 JSON 根节点不是对象，已取消写入".into());
+            };
+            if !root_obj.contains_key("mcpServers") || !root_obj["mcpServers"].is_object() {
+                root_obj.insert("mcpServers".into(), json!({}));
+            }
+            let server_entry = if transport == "stdio" {
+                json!({
+                    "command": exe_path,
+                    "args": ["--mcp"],
+                })
+            } else if spec.id == "claude" {
+                json!({
+                    "type": "http",
+                    "url": endpoint,
+                    "headers": {
+                        "Authorization": format!("Bearer {}", token),
+                    },
+                })
+            } else {
+                json!({
+                    "url": endpoint,
+                    "headers": {
+                        "Authorization": format!("Bearer {}", token),
+                    },
+                })
+            };
+            if let Some(servers) = root_obj.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+                servers.insert("servicedeck".into(), server_entry);
+            }
+            let pretty = serde_json::to_string_pretty(&root)
+                .map_err(|e| format!("序列化 JSON 失败: {}", e))?;
+            crate::storage::atomic_write_file(&path, &format!("{}\n", pretty))
         }
-        let server_entry = if transport == "stdio" {
-            json!({
-                "command": exe_path,
-                "args": ["--mcp"],
-            })
-        } else if spec.id == "claude" {
-            json!({
-                "type": "http",
-                "url": endpoint,
-                "headers": {
-                    "Authorization": format!("Bearer {}", token),
-                },
-            })
-        } else {
-            json!({
-                "url": endpoint,
-                "headers": {
-                    "Authorization": format!("Bearer {}", token),
-                },
-            })
-        };
-        if let Some(servers) = root_obj.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
-            servers.insert("servicedeck".into(), server_entry);
-        }
-        let pretty = serde_json::to_string_pretty(&root)
-            .map_err(|e| format!("序列化 JSON 失败: {}", e))?;
-        crate::storage::atomic_write_file(&path, &format!("{}\n", pretty))
-    };
+    })();
 
     match res {
         Ok(()) => Json(json!({
@@ -1222,30 +1220,32 @@ pub async fn uninstall_mcp_client(Json(body): Json<UninstallMcpClientReq>) -> Re
         return Json(json!({ "ok": true, "client": inspect_client(spec) })).into_response();
     }
 
-    let res: Result<(), String> = if spec.is_toml {
-        let existing =
-            std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?;
-        let cleaned = remove_codex_toml_block(&existing);
-        let next = if cleaned.is_empty() {
-            String::new()
+    let res: Result<(), String> = (|| {
+        if spec.is_toml {
+            let existing =
+                std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?;
+            let cleaned = remove_codex_toml_block(&existing);
+            let next = if cleaned.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", cleaned)
+            };
+            crate::storage::atomic_write_file(&path, &next)
         } else {
-            format!("{}\n", cleaned)
-        };
-        crate::storage::atomic_write_file(&path, &next)
-    } else {
-        let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?;
-        let mut root: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("解析 JSON 失败: {}", e))?;
-        if let Some(servers) = root
-            .get_mut("mcpServers")
-            .and_then(|v| v.as_object_mut())
-        {
-            servers.remove("servicedeck");
+            let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?;
+            let mut root: Value =
+                serde_json::from_str(&raw).map_err(|e| format!("解析 JSON 失败: {}", e))?;
+            if let Some(servers) = root
+                .get_mut("mcpServers")
+                .and_then(|v| v.as_object_mut())
+            {
+                servers.remove("servicedeck");
+            }
+            let pretty = serde_json::to_string_pretty(&root)
+                .map_err(|e| format!("序列化 JSON 失败: {}", e))?;
+            crate::storage::atomic_write_file(&path, &format!("{}\n", pretty))
         }
-        let pretty = serde_json::to_string_pretty(&root)
-            .map_err(|e| format!("序列化 JSON 失败: {}", e))?;
-        crate::storage::atomic_write_file(&path, &format!("{}\n", pretty))
-    };
+    })();
 
     match res {
         Ok(()) => Json(json!({
