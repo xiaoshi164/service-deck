@@ -78,13 +78,11 @@ export const WorkspaceScannerModal: React.FC<WorkspaceScannerModalProps> = ({
           cmd = pm === 'npm' ? `npm run ${customScript}` : `${pm} ${customScript}`;
         }
 
-        // Auto-build environment presets from discovered Spring profiles or .env.* files
+        // Auto-build environment presets ONLY from actually discovered Spring profiles or .env.* files
         const presets = [];
-        if (c.type === 'spring') {
-          const profileNames =
-            c.springProfiles.length > 0 ? c.springProfiles : ['dev', 'test', 'prod'];
-          for (let i = 0; i < profileNames.length; i++) {
-            const prof = profileNames[i];
+        if (c.type === 'spring' && c.springProfiles.length > 0) {
+          for (let i = 0; i < c.springProfiles.length; i++) {
+            const prof = c.springProfiles[i];
             presets.push({
               id: `preset-${now}-${i}`,
               name: prof,
@@ -93,28 +91,20 @@ export const WorkspaceScannerModal: React.FC<WorkspaceScannerModalProps> = ({
               port: c.port,
             });
           }
-        } else if (c.type === 'node') {
-          if (c.envFiles.length > 0) {
-            c.envFiles.forEach((ef, i) => {
-              const cleanName = ef === '.env' ? 'default' : ef.replace(/^\.env\./, '');
-              presets.push({
-                id: `preset-${now}-${i}`,
-                name: cleanName,
-                color: COLORS[i % COLORS.length],
-                envFiles: ef === '.env' ? ['.env'] : ['.env', ef].filter((x) => c.envFiles.includes(x)),
-                port: c.port,
-              });
+        } else if (c.type === 'node' && c.envFiles.length > 0) {
+          c.envFiles.forEach((ef, i) => {
+            const cleanName = ef === '.env' ? 'default' : ef.replace(/^\.env\./, '');
+            presets.push({
+              id: `preset-${now}-${i}`,
+              name: cleanName,
+              color: COLORS[i % COLORS.length],
+              envFiles:
+                ef === '.env'
+                  ? ['.env']
+                  : ['.env', ef].filter((x) => c.envFiles.includes(x)),
+              port: c.port,
             });
-          } else {
-            ['dev', 'test', 'prod'].forEach((n, i) => {
-              presets.push({
-                id: `preset-${now}-${i}`,
-                name: n,
-                color: COLORS[i % COLORS.length],
-                port: c.port,
-              });
-            });
-          }
+          });
         }
 
         return {

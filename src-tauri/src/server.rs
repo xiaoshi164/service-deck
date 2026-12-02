@@ -17,7 +17,9 @@ use crate::runtime_manager::{
     detect_project_runtime_requirement, discover_all_runtimes, download_and_install_runtime,
     inspect_runtime_directory, runtime_catalog,
 };
-use crate::scanner::{inspect_project_launch_options, scan_workspace_directory};
+use crate::scanner::{
+    inspect_project_environments, inspect_project_launch_options, scan_workspace_directory,
+};
 use tauri::Manager;
 use crate::storage::{
     backup_corrupted_config_and_reset, default_runtime_storage_dir, ensure_demo_services_installed,
@@ -1405,10 +1407,24 @@ async fn inspect_launch_options_handler(Json(body): Json<Value>) -> impl IntoRes
         .unwrap_or("")
         .trim()
         .to_string();
-    let options = tokio::task::spawn_blocking(move || inspect_project_launch_options(&dir))
-        .await
-        .unwrap_or_default();
-    Json(json!({ "options": options }))
+    let command = body
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (options, spring_profiles, env_files, port) = tokio::task::spawn_blocking(move || {
+        let opts = inspect_project_launch_options(&dir);
+        let (sp, ef, p) = inspect_project_environments(&dir, command.as_deref());
+        (opts, sp, ef, p)
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new(), None));
+    Json(json!({
+        "options": options,
+        "springProfiles": spring_profiles,
+        "envFiles": env_files,
+        "port": port,
+    }))
 }
 
 async fn get_window_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {

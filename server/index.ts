@@ -25,6 +25,7 @@ import {
 import { ProcessManager } from './processManager.js';
 import { resolveServiceExecution } from './envResolver.js';
 import {
+  inspectProjectEnvironments,
   inspectProjectLaunchOptions,
   openNativeFolderDialog,
   scanWorkspaceDirectory,
@@ -925,8 +926,10 @@ app.post('/api/system/pick-folder', async (_req, res) => {
 
 app.post('/api/system/inspect-launch-options', (req, res) => {
   const dir = String(req.body?.path || '').trim();
+  const command = typeof req.body?.command === 'string' ? req.body.command.trim() : undefined;
   const options = inspectProjectLaunchOptions(dir);
-  res.json({ options });
+  const { springProfiles, envFiles, port } = inspectProjectEnvironments(dir, command);
+  res.json({ options, springProfiles, envFiles, port });
 });
 
 app.get('/api/window/state', (_req, res) => {

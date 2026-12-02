@@ -200,10 +200,15 @@ export const api = {
       method: 'POST',
     }),
 
-  inspectLaunchOptions: (path: string) =>
-    request<{ options: LaunchOption[] }>('/api/system/inspect-launch-options', {
+  inspectLaunchOptions: (path: string, command?: string) =>
+    request<{
+      options: LaunchOption[];
+      springProfiles: string[];
+      envFiles: string[];
+      port?: number;
+    }>('/api/system/inspect-launch-options', {
       method: 'POST',
-      body: JSON.stringify({ path }),
+      body: JSON.stringify({ path, command }),
     }),
 
   // Desktop frameless window controls

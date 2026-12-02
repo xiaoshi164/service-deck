@@ -240,12 +240,20 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   }, [activeService, activeRuntime, activePreset, activeGroup, runtimes]);
 
   const availableGroupPresetNames = useMemo(() => {
-    const names = new Set<string>(config.globalPresetNames || ['dev', 'test', 'prod']);
-    for (const s of config.services) {
+    const names = new Set<string>();
+    const targetServices = activeGroup
+      ? config.services.filter((s) => activeGroup.items.some((it) => it.serviceId === s.id))
+      : config.services;
+    for (const s of targetServices) {
       for (const p of s.presets) names.add(p.name);
     }
     return Array.from(names);
-  }, [config]);
+  }, [config.services, activeGroup]);
+
+  const showEnvSelector = Boolean(
+    (activeService && activeService.presets.length > 0) ||
+      (activeGroup && availableGroupPresetNames.length > 0)
+  );
 
   const filteredGroups = useMemo(() => {
     const q = targetSearch.trim().toLowerCase();
@@ -409,8 +417,8 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           )}
         </div>
 
-        {/* Custom Environment Preset Selector */}
-        {(activeService || activeGroup) && (
+        {/* Custom Environment Preset Selector (only shown when real presets exist) */}
+        {showEnvSelector && (
           <div ref={envRef} className="relative">
             <button
               type="button"

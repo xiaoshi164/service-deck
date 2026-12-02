@@ -53,6 +53,7 @@ fn scan_spring_resources(project_dir: &Path) -> (Vec<String>, Vec<String>, Optio
         return (profiles, config_files, port);
     };
     let re = Regex::new(r"^(application|bootstrap)(?:-([a-zA-Z0-9_.-]+))?\.(ya?ml|properties)$").unwrap();
+    let on_profile_re = Regex::new(r"(?m)^\s*on-profile\s*:\s*([a-zA-Z0-9_., -]+)$").unwrap();
 
     for entry in rd.flatten() {
         let fname = entry.file_name().to_string_lossy().to_string();
@@ -64,14 +65,78 @@ fn scan_spring_resources(project_dir: &Path) -> (Vec<String>, Vec<String>, Optio
                     profiles.push(p);
                 }
             }
-            if port.is_none() {
-                if let Ok(text) = fs::read_to_string(entry.path()) {
+            if let Ok(text) = fs::read_to_string(entry.path()) {
+                if port.is_none() {
                     port = extract_port_from_config(&text);
+                }
+                if fname.ends_with(".yml") || fname.ends_with(".yaml") {
+                    for pc in on_profile_re.captures_iter(&text) {
+                        for part in pc[1].split(',') {
+                            let cleaned = part.trim().trim_matches(['"', '\'']);
+                            if !cleaned.is_empty()
+                                && !cleaned.contains('!')
+                                && !cleaned.contains('&')
+                                && !cleaned.contains('|')
+                                && seen_profiles.insert(cleaned.to_string())
+                            {
+                                profiles.push(cleaned.to_string());
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+    profiles.sort();
     (profiles, config_files, port)
+}
+
+pub fn inspect_project_environments(
+    dir_str: &str,
+    command: Option<&str>,
+) -> (Vec<String>, Vec<String>, Option<u16>) {
+    let dir = Path::new(dir_str);
+    if dir_str.trim().is_empty() || !dir.exists() || !dir.is_dir() {
+        return (Vec::new(), Vec::new(), None);
+    }
+
+    // Check if command targets a specific Gradle (:submod:bootRun) or Maven (-pl submod) submodule
+    let mut target_dir = dir.to_path_buf();
+    if let Some(cmd) = command {
+        if let Ok(re) = Regex::new(r"(?:^|\s):([A-Za-z0-9_.:-]+):[A-Za-z0-9_-]+") {
+            if let Some(caps) = re.captures(cmd) {
+                let mod_rel = caps[1].replace(':', std::path::MAIN_SEPARATOR_STR);
+                let cand = dir.join(&mod_rel);
+                if cand.exists() && cand.is_dir() {
+                    target_dir = cand;
+                }
+            }
+        } else if let Ok(re) = Regex::new(r"(?:^|\s)-pl\s+([A-Za-z0-9_./\\-]+)") {
+            if let Some(caps) = re.captures(cmd) {
+                let cand = dir.join(caps[1].trim());
+                if cand.exists() && cand.is_dir() {
+                    target_dir = cand;
+                }
+            }
+        }
+    }
+
+    let (mut spring_profiles, _, mut port) = scan_spring_resources(&target_dir);
+    if spring_profiles.is_empty() && target_dir != dir {
+        let (root_profiles, _, root_port) = scan_spring_resources(dir);
+        spring_profiles = root_profiles;
+        if port.is_none() {
+            port = root_port;
+        }
+    }
+    let env_files = scan_env_files(&target_dir);
+    let env_files = if env_files.is_empty() && target_dir != dir {
+        scan_env_files(dir)
+    } else {
+        env_files
+    };
+
+    (spring_profiles, env_files, port)
 }
 
 fn scan_env_files(dir: &Path) -> Vec<String> {

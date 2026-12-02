@@ -67,6 +67,8 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
   const [saving, setSaving] = useState(false);
   const [newPresetName, setNewPresetName] = useState('');
   const [addingPreset, setAddingPreset] = useState(false);
+  const [detectingEnvs, setDetectingEnvs] = useState(false);
+  const [detectEnvMsg, setDetectEnvMsg] = useState<string | null>(null);
 
   useEffect(() => {
     setPresets(service.presets || []);
@@ -140,6 +142,57 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
       setSelectedPresetId(next[0]?.id || '');
     }
     setDirty(true);
+  };
+
+  const handleDetectProjectEnvs = async () => {
+    setDetectingEnvs(true);
+    setDetectEnvMsg(null);
+    try {
+      const res = await api.inspectLaunchOptions(service.cwd, service.command);
+      const existingNames = new Set(presets.map((p) => p.name.toLowerCase()));
+      const added: EnvPreset[] = [];
+      if (service.type === 'spring') {
+        for (const prof of res.springProfiles || []) {
+          if (existingNames.has(prof.toLowerCase())) continue;
+          existingNames.add(prof.toLowerCase());
+          added.push({
+            id: `preset-${Date.now()}-${added.length}-${Math.random().toString(36).slice(2, 5)}`,
+            name: prof,
+            color: PRESET_COLORS[(presets.length + added.length) % PRESET_COLORS.length],
+            springProfile: prof,
+            envFiles: [],
+            vars: [],
+          });
+        }
+      } else if (service.type === 'node') {
+        for (const ef of res.envFiles || []) {
+          const cleanName = ef === '.env' ? 'default' : ef.replace(/^\.env\./, '');
+          if (existingNames.has(cleanName.toLowerCase())) continue;
+          existingNames.add(cleanName.toLowerCase());
+          added.push({
+            id: `preset-${Date.now()}-${added.length}-${Math.random().toString(36).slice(2, 5)}`,
+            name: cleanName,
+            color: PRESET_COLORS[(presets.length + added.length) % PRESET_COLORS.length],
+            envFiles:
+              ef === '.env' ? ['.env'] : ['.env', ef].filter((x) => (res.envFiles || []).includes(x)),
+            vars: [],
+          });
+        }
+      }
+      if (added.length > 0) {
+        const next = [...presets, ...added];
+        setPresets(next);
+        if (!selectedPresetId) setSelectedPresetId(added[0].id);
+        setDirty(true);
+        setDetectEnvMsg(`已从项目识别到 ${added.length} 个新环境：${added.map((a) => a.name).join('、')}（点击「保存配置」生效）`);
+      } else {
+        setDetectEnvMsg('未在项目目录中发现新的环境配置文件');
+      }
+    } catch {
+      setDetectEnvMsg('扫描项目环境失败');
+    } finally {
+      setDetectingEnvs(false);
+    }
   };
 
   const togglePresetEnvFile = (file: string) => {
@@ -513,21 +566,41 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
               </button>
             </div>
           ) : (
-            <button
-              type="button"
-              onClick={() => setAddingPreset(true)}
-              className="flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-dashed border-[#4e5157] hover:border-[#3574f0] text-xs text-[#9da0a8] hover:text-white cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              新增环境预设
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setAddingPreset(true)}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-dashed border-[#4e5157] hover:border-[#3574f0] text-xs text-[#9da0a8] hover:text-white cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                新增环境预设
+              </button>
+              <button
+                type="button"
+                disabled={detectingEnvs}
+                onClick={() => void handleDetectProjectEnvs()}
+                title="扫描当前项目中的 application-*.yml / .env.* 真实配置文件"
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#1e1f22] hover:bg-[#282c35] border border-[#393b40] text-xs text-[#9da0a8] hover:text-white cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 text-[#56a8f5] ${detectingEnvs ? 'animate-spin' : ''}`} />
+                识别项目环境
+              </button>
+            </div>
           )}
         </div>
+        {presets.length === 0 && (
+          <div className="text-[11px] text-[#7c8393]">
+            当前项目未配置多环境预设（启动时使用项目默认配置）；如需按环境区分参数，可点击「识别项目环境」或「新增环境预设」。
+          </div>
+        )}
+        {detectEnvMsg && (
+          <div className="text-[11px] text-[#70b8ff]">{detectEnvMsg}</div>
+        )}
       </div>
 
-      {/* Current Preset Editor */}
-      {currentPreset && (
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+      {/* Preset Editor (left, when selected) + Base Vars & Live Preview (right, always visible) */}
+      <div className={`grid grid-cols-1 gap-4 ${currentPreset ? 'xl:grid-cols-2' : ''}`}>
+        {currentPreset && (
           <div className="bg-[#26282c] border border-[#393b40] rounded-lg p-3.5 space-y-3">
             <div className="text-xs font-semibold text-[#eef0f4] flex items-center gap-1.5">
               <span
@@ -686,6 +759,7 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
               </div>
             </div>
           </div>
+        )}
 
           {/* Right Column: Service Base Vars + Live Resolved Preview */}
           <div className="space-y-4">
@@ -805,8 +879,7 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
               )}
             </div>
           </div>
-        </div>
-      )}
+      </div>
     </div>
   );
 };

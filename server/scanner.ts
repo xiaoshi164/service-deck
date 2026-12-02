@@ -58,14 +58,24 @@ function scanSpringResources(projectDir: string): {
       if (m[2]) {
         profiles.add(m[2]);
       }
-      if (!port) {
-        try {
-          const text = fs.readFileSync(path.join(resourcesDir, file), 'utf-8');
+      try {
+        const text = fs.readFileSync(path.join(resourcesDir, file), 'utf-8');
+        if (!port) {
           const foundPort = extractPortFromYmlOrProps(text);
           if (foundPort) port = foundPort;
-        } catch {
-          // ignore
         }
+        if (file.endsWith('.yml') || file.endsWith('.yaml')) {
+          for (const pm of text.matchAll(/^\s*on-profile\s*:\s*([a-zA-Z0-9_., -]+)$/gm)) {
+            for (const part of pm[1].split(',')) {
+              const cleaned = part.trim().replace(/^['"]|['"]$/g, '');
+              if (cleaned && !/[!&|]/.test(cleaned)) {
+                profiles.add(cleaned);
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore
       }
     }
   } catch {
@@ -73,10 +83,48 @@ function scanSpringResources(projectDir: string): {
   }
 
   return {
-    profiles: Array.from(profiles),
+    profiles: Array.from(profiles).sort(),
     configFiles,
     port,
   };
+}
+
+export function inspectProjectEnvironments(
+  dirStr: string,
+  command?: string
+): { springProfiles: string[]; envFiles: string[]; port?: number } {
+  if (!dirStr?.trim() || !fs.existsSync(dirStr)) {
+    return { springProfiles: [], envFiles: [] };
+  }
+
+  let targetDir = dirStr;
+  if (command) {
+    const gradleMod = command.match(/(?:^|\s):([A-Za-z0-9_.:-]+):[A-Za-z0-9_-]+/);
+    const mavenMod = command.match(/(?:^|\s)-pl\s+([A-Za-z0-9_./\\-]+)/);
+    const modRel = gradleMod
+      ? gradleMod[1].replace(/:/g, path.sep)
+      : mavenMod
+        ? mavenMod[1].trim()
+        : '';
+    if (modRel) {
+      const cand = path.join(dirStr, modRel);
+      if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) {
+        targetDir = cand;
+      }
+    }
+  }
+
+  let { profiles: springProfiles, port } = scanSpringResources(targetDir);
+  if (springProfiles.length === 0 && targetDir !== dirStr) {
+    const rootRes = scanSpringResources(dirStr);
+    springProfiles = rootRes.profiles;
+    if (!port) port = rootRes.port;
+  }
+  let envFiles = scanEnvFiles(targetDir);
+  if (envFiles.length === 0 && targetDir !== dirStr) {
+    envFiles = scanEnvFiles(dirStr);
+  }
+  return { springProfiles, envFiles, port };
 }
 
 function scanEnvFiles(dir: string): string[] {

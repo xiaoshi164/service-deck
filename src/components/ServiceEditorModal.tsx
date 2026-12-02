@@ -81,23 +81,30 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const [nodeRuntimeId, setNodeRuntimeId] = useState<string>(initial?.nodeRuntimeId || 'auto');
   const [selectedGroupId, setSelectedGroupId] = useState<string>(defaultGroupId || '');
   const [launchOptions, setLaunchOptions] = useState<LaunchOption[]>([]);
+  const [detectedProfiles, setDetectedProfiles] = useState<string[]>([]);
+  const [detectedEnvFiles, setDetectedEnvFiles] = useState<string[]>([]);
   const [scanningLaunchOpts, setScanningLaunchOpts] = useState(false);
-  const [autoCreatePresets, setAutoCreatePresets] = useState(!initial);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const loadLaunchOptions = async (dirPath: string) => {
+  const loadLaunchOptions = async (dirPath: string, cmdText?: string) => {
     const trimmed = dirPath.trim();
     if (!trimmed) {
       setLaunchOptions([]);
+      setDetectedProfiles([]);
+      setDetectedEnvFiles([]);
       return;
     }
     setScanningLaunchOpts(true);
     try {
-      const res = await api.inspectLaunchOptions(trimmed);
+      const res = await api.inspectLaunchOptions(trimmed, cmdText);
       setLaunchOptions(res.options || []);
+      setDetectedProfiles(res.springProfiles || []);
+      setDetectedEnvFiles(res.envFiles || []);
     } catch {
       setLaunchOptions([]);
+      setDetectedProfiles([]);
+      setDetectedEnvFiles([]);
     } finally {
       setScanningLaunchOpts(false);
     }
@@ -107,13 +114,15 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     const trimmed = cwd.trim();
     if (!trimmed) {
       setLaunchOptions([]);
+      setDetectedProfiles([]);
+      setDetectedEnvFiles([]);
       return;
     }
     const timer = setTimeout(() => {
-      void loadLaunchOptions(trimmed);
+      void loadLaunchOptions(trimmed, command);
     }, 260);
     return () => clearTimeout(timer);
-  }, [cwd]);
+  }, [cwd, command]);
 
   const javaRuntimes = installedRuntimes.filter((r) => r.kind === 'java');
   const mavenRuntimes = installedRuntimes.filter((r) => r.kind === 'maven');
@@ -222,35 +231,35 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
           : null) as unknown as string | undefined,
       };
 
-      if (!initial && autoCreatePresets) {
+      if (!initial) {
         const basePort = port ? Number(port) : undefined;
-        payload.presets = [
-          {
-            id: `preset-${Date.now()}-dev`,
-            name: 'dev',
-            color: '#57965C',
-            springProfile: type === 'spring' ? 'dev' : undefined,
-            envFiles: type === 'node' ? ['.env.development'] : [],
+        const presetColors = ['#57965C', '#E5C07B', '#F75464', '#3574F0', '#C77DBB', '#2AACB8'];
+        if (type === 'spring' && detectedProfiles.length > 0) {
+          payload.presets = detectedProfiles.map((prof, i) => ({
+            id: `preset-${Date.now()}-${i}`,
+            name: prof,
+            color: presetColors[i % presetColors.length],
+            springProfile: prof,
             port: basePort,
-          },
-          {
-            id: `preset-${Date.now()}-test`,
-            name: 'test',
-            color: '#E5C07B',
-            springProfile: type === 'spring' ? 'test' : undefined,
-            envFiles: type === 'node' ? ['.env.test'] : [],
+          }));
+          payload.activePresetId = payload.presets[0].id;
+        } else if (type === 'node' && detectedEnvFiles.length > 0) {
+          payload.presets = detectedEnvFiles.map((ef, i) => ({
+            id: `preset-${Date.now()}-${i}`,
+            name: ef === '.env' ? 'default' : ef.replace(/^\.env\./, ''),
+            color: presetColors[i % presetColors.length],
+            envFiles:
+              ef === '.env'
+                ? ['.env']
+                : ['.env', ef].filter((x) => detectedEnvFiles.includes(x)),
             port: basePort,
-          },
-          {
-            id: `preset-${Date.now()}-prod`,
-            name: 'prod',
-            color: '#F75464',
-            springProfile: type === 'spring' ? 'prod' : undefined,
-            envFiles: type === 'node' ? ['.env.production'] : [],
-            port: basePort,
-          },
-        ];
-        payload.activePresetId = payload.presets[0].id;
+          }));
+          payload.activePresetId = payload.presets[0].id;
+          payload.discoveredEnvFiles = detectedEnvFiles;
+        } else {
+          payload.presets = [];
+          payload.activePresetId = undefined;
+        }
       }
 
       await onSave(payload, initial?.id, !initial ? selectedGroupId || null : undefined);
@@ -504,7 +513,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                         </span>
                         <button
                           type="button"
-                          onClick={() => void loadLaunchOptions(cwd)}
+                          onClick={() => void loadLaunchOptions(cwd, command)}
                           disabled={scanningLaunchOpts}
                           className="text-[10.5px] text-[#56a8f5] hover:underline flex items-center gap-0.5 cursor-pointer"
                         >
@@ -723,17 +732,15 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
             </div>
           </div>
 
-          {!initial && (
-            <label className="flex items-center gap-2 text-xs text-[#c8cbd2] cursor-pointer pt-1">
-              <input
-                type="checkbox"
-                checked={autoCreatePresets}
-                onChange={(e) => setAutoCreatePresets(e.target.checked)}
-                className="accent-[#3574f0]"
-              />
-              自动生成 dev / test / prod 三套预设环境（后续可在「环境与配置」标签页自由调整）
-            </label>
-          )}
+          {!initial &&
+            ((type === 'spring' && detectedProfiles.length > 0) ||
+              (type === 'node' && detectedEnvFiles.length > 0)) && (
+              <div className="px-3 py-2 rounded-lg bg-[#212328] border border-[#393b40] text-[11px] text-[#9da0a8]">
+                {type === 'spring'
+                  ? `已从项目配置自动识别到 ${detectedProfiles.length} 个环境：${detectedProfiles.join('、')}（创建时自动生成）`
+                  : `已从项目目录自动识别到 ${detectedEnvFiles.length} 个环境文件：${detectedEnvFiles.join('、')}（创建时自动生成）`}
+              </div>
+            )}
 
           {error && (
             <div className="p-2 rounded bg-[#f75464]/15 border border-[#f75464]/50 text-xs text-[#ff8b96]">
