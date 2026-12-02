@@ -40,6 +40,14 @@ interface EnvConfigPanelProps {
 
 const PRESET_COLORS = ['#57965C', '#E5C07B', '#F75464', '#3574F0', '#C77DBB', '#2AACB8'];
 
+function detectSpringToolFromCmd(cmd: string): 'maven' | 'gradle' | 'jar' | 'custom' {
+  const c = cmd.toLowerCase();
+  if (c.includes('mvn') || c.includes('mvnw')) return 'maven';
+  if (c.includes('gradle') || c.includes('gradlew')) return 'gradle';
+  if (c.includes('-jar')) return 'jar';
+  return 'custom';
+}
+
 export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
   service,
   envGroups,
@@ -178,9 +186,31 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
   const mavenRuntimes = installedRuntimes.filter((r) => r.kind === 'maven');
   const gradleRuntimes = installedRuntimes.filter((r) => r.kind === 'gradle');
 
+  const detectedSpringTool = detectSpringToolFromCmd(service.command);
+  const effectiveSpringTool =
+    detectedSpringTool !== 'custom' ? detectedSpringTool : service.springBuildTool || 'custom';
+  const showMavenSelector =
+    (service.type === 'spring' &&
+      (effectiveSpringTool === 'maven' || effectiveSpringTool === 'custom')) ||
+    service.type === 'custom' ||
+    Boolean(service.mavenRuntimeId);
+  const showGradleSelector =
+    (service.type === 'spring' &&
+      (effectiveSpringTool === 'gradle' || effectiveSpringTool === 'custom')) ||
+    service.type === 'custom' ||
+    Boolean(service.gradleRuntimeId);
+  const cmdLower = service.command.toLowerCase();
+  const usesGradlew = cmdLower.includes('gradlew');
+  const usesMvnw = cmdLower.includes('mvnw');
+  const visibleSelectorCount =
+    (service.type === 'spring' || service.type === 'custom' ? 1 : 0) +
+    (showMavenSelector ? 1 : 0) +
+    (showGradleSelector ? 1 : 0) +
+    (service.type === 'node' || service.type === 'custom' ? 1 : 0);
+
   return (
     <div className="h-full overflow-y-auto p-4 space-y-4 bg-[#181a1f]">
-      {/* Runtime Binding Card (JDK / Node / Maven) */}
+      {/* Runtime Binding Card (JDK / Node / Maven / Gradle) */}
       <div className="bg-[#21242c] border border-white/[0.08] rounded-xl p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -234,7 +264,11 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+        <div
+          className={`grid grid-cols-1 gap-2.5 ${
+            visibleSelectorCount >= 3 ? 'md:grid-cols-3' : visibleSelectorCount === 2 ? 'md:grid-cols-2' : ''
+          }`}
+        >
           {(service.type === 'spring' || service.type === 'custom') && (
             <div>
               <label className="block text-[11px] text-[#8d94a3] mb-1">Java / JDK 版本</label>
@@ -268,7 +302,7 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
             </div>
           )}
 
-          {(service.type === 'spring' || service.type === 'custom') && (
+          {showMavenSelector && (
             <div>
               <label className="block text-[11px] text-[#8d94a3] mb-1">Maven 版本（可选）</label>
               <select
@@ -282,7 +316,9 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
                 }
                 className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-xs text-white outline-none focus:border-[#3574f0]"
               >
-                <option value="auto">自动匹配</option>
+                <option value="auto">
+                  {usesMvnw ? '自动匹配（沿用项目 mvnw）' : '自动匹配'}
+                </option>
                 <option value="system">使用系统默认 PATH</option>
                 {service.mavenRuntimeId &&
                   service.mavenRuntimeId !== 'auto' &&
@@ -301,7 +337,7 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
             </div>
           )}
 
-          {(service.type === 'spring' || service.type === 'custom') && (
+          {showGradleSelector && (
             <div>
               <label className="block text-[11px] text-[#8d94a3] mb-1">Gradle 版本（可选）</label>
               <select
@@ -315,7 +351,9 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
                 }
                 className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-xs text-white outline-none focus:border-[#3574f0]"
               >
-                <option value="auto">自动匹配（自带 gradlew 优先）</option>
+                <option value="auto">
+                  {usesGradlew ? '自动匹配（沿用项目 gradlew）' : '自动匹配'}
+                </option>
                 <option value="system">使用系统默认 PATH</option>
                 {service.gradleRuntimeId &&
                   service.gradleRuntimeId !== 'auto' &&
@@ -367,6 +405,14 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
             </div>
           )}
         </div>
+
+        {service.type === 'spring' && (usesGradlew || usesMvnw) && (
+          <p className="text-[11px] text-[#8d94a3]">
+            {usesGradlew
+              ? '当前命令使用 gradlew Wrapper：「自动匹配」沿用项目 Wrapper；选定本地 Gradle 版本后，启动时会自动改用所选 Gradle 替代 Wrapper。'
+              : '当前命令使用 mvnw Wrapper：「自动匹配」沿用项目 Wrapper；选定本地 Maven 版本后，启动时会自动改用所选 Maven 替代 Wrapper。'}
+          </p>
+        )}
       </div>
 
       {/* Top Bar: Presets Selector Cards */}

@@ -86,6 +86,31 @@ fn detect_spring_tool(command: &str) -> &'static str {
     }
 }
 
+fn resolve_effective_spring_tool<'a>(command: &str, configured: Option<&'a str>) -> &'a str {
+    let from_cmd = detect_spring_tool(command);
+    if from_cmd != "custom" {
+        return from_cmd;
+    }
+    configured.unwrap_or("custom")
+}
+
+fn replace_leading_wrapper(command: &str, prefixes: &[&str], replacement_exe: &str) -> String {
+    let trimmed = command.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for p in prefixes {
+        if lower == *p {
+            return format!("\"{}\"", replacement_exe);
+        }
+        if lower.starts_with(p) {
+            let rest = &trimmed[p.len()..];
+            if rest.starts_with(char::is_whitespace) {
+                return format!("\"{}\"{}", replacement_exe, rest);
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 pub struct ExecutionResolution {
     pub preview: ResolvedEnvPreview,
     pub spawn_env: HashMap<String, String>,
@@ -299,37 +324,45 @@ pub fn resolve_service_execution(
     // Runtime resolution & PATH/JAVA_HOME injection (resolved before command build so Gradle/Java can use it)
     let mut resolved_runtimes = ResolvedRuntimes::default();
     let mut path_prefixes: Vec<String> = Vec::new();
+    let effective_spring_tool =
+        resolve_effective_spring_tool(&service.command, service.spring_build_tool.as_deref());
+    let cmd_lower = service.command.to_lowercase();
 
-    if service.r#type == ServiceType::Spring || service.java_runtime_id.is_some() {
-        let req_major = service
-            .required_runtime
-            .as_ref()
-            .filter(|r| r.kind == RuntimeKind::Java)
-            .and_then(|r| r.major);
-        if let Some(java_rt) = match_best_runtime(
-            all_runtimes,
-            RuntimeKind::Java,
-            service.java_runtime_id.as_deref(),
-            req_major,
-        ) {
-            insert_var(
-                &mut order,
-                &mut merged,
-                "JAVA_HOME",
-                java_rt.home_dir.clone(),
-                format!("运行环境: {}", java_rt.name),
-            );
-            path_prefixes.push(
-                PathBuf::from(&java_rt.home_dir)
-                    .join("bin")
-                    .to_string_lossy()
-                    .to_string(),
-            );
-            resolved_runtimes.java = Some(java_rt);
+    if service.r#type == ServiceType::Spring
+        || service.java_runtime_id.is_some()
+        || service.maven_runtime_id.is_some()
+        || service.gradle_runtime_id.is_some()
+    {
+        if service.r#type == ServiceType::Spring || service.java_runtime_id.is_some() {
+            let req_major = service
+                .required_runtime
+                .as_ref()
+                .filter(|r| r.kind == RuntimeKind::Java)
+                .and_then(|r| r.major);
+            if let Some(java_rt) = match_best_runtime(
+                all_runtimes,
+                RuntimeKind::Java,
+                service.java_runtime_id.as_deref(),
+                req_major,
+            ) {
+                insert_var(
+                    &mut order,
+                    &mut merged,
+                    "JAVA_HOME",
+                    java_rt.home_dir.clone(),
+                    format!("运行环境: {}", java_rt.name),
+                );
+                path_prefixes.push(
+                    PathBuf::from(&java_rt.home_dir)
+                        .join("bin")
+                        .to_string_lossy()
+                        .to_string(),
+                );
+                resolved_runtimes.java = Some(java_rt);
+            }
         }
 
-        let needs_maven = service.spring_build_tool.as_deref() == Some("maven")
-            || service.command.to_lowercase().contains("mvn")
+        let needs_maven = (effective_spring_tool == "maven" && !cmd_lower.contains("mvnw"))
             || service.maven_runtime_id.is_some();
         if needs_maven {
             if let Some(mvn_rt) = match_best_runtime(
@@ -355,10 +388,7 @@ pub fn resolve_service_execution(
             }
         }
 
-        let cmd_lower = service.command.to_lowercase();
-        let needs_gradle = (service.spring_build_tool.as_deref() == Some("gradle")
-            && !cmd_lower.contains("gradlew"))
-            || (cmd_lower.contains("gradle") && !cmd_lower.contains("gradlew"))
+        let needs_gradle = (effective_spring_tool == "gradle" && !cmd_lower.contains("gradlew"))
             || service.gradle_runtime_id.is_some();
         if needs_gradle {
             if let Some(gradle_rt) = match_best_runtime(
@@ -403,7 +433,45 @@ pub fn resolve_service_execution(
     }
 
     // Build command
-    let mut parts: Vec<String> = vec![service.command.trim().to_string()];
+    let explicit_maven = service
+        .maven_runtime_id
+        .as_deref()
+        .map(|id| !id.is_empty() && id != "auto" && id != "system")
+        .unwrap_or(false);
+    let explicit_gradle = service
+        .gradle_runtime_id
+        .as_deref()
+        .map(|id| !id.is_empty() && id != "auto" && id != "system")
+        .unwrap_or(false);
+
+    let mut base_command = service.command.trim().to_string();
+    if explicit_maven {
+        if let Some(ref mvn_rt) = resolved_runtimes.maven {
+            base_command = replace_leading_wrapper(
+                &base_command,
+                &[".\\mvnw.cmd", "./mvnw.cmd", "mvnw.cmd", ".\\mvnw", "./mvnw", "mvnw"],
+                &mvn_rt.executable_path,
+            );
+        }
+    }
+    if explicit_gradle {
+        if let Some(ref gradle_rt) = resolved_runtimes.gradle {
+            base_command = replace_leading_wrapper(
+                &base_command,
+                &[
+                    ".\\gradlew.bat",
+                    "./gradlew.bat",
+                    "gradlew.bat",
+                    ".\\gradlew",
+                    "./gradlew",
+                    "gradlew",
+                ],
+                &gradle_rt.executable_path,
+            );
+        }
+    }
+
+    let mut parts: Vec<String> = vec![base_command];
     if let Some(ref a) = service.args {
         if !a.trim().is_empty() {
             parts.push(a.trim().to_string());
@@ -430,10 +498,8 @@ pub fn resolve_service_execution(
         .filter(|s| !s.is_empty());
 
     if service.r#type == ServiceType::Spring {
-        let tool = service
-            .spring_build_tool
-            .as_deref()
-            .unwrap_or_else(|| detect_spring_tool(&service.command));
+        // Always prioritize actual command syntax to avoid mismatched Maven/Gradle flags
+        let tool = resolve_effective_spring_tool(&service.command, service.spring_build_tool.as_deref());
         match tool {
             "jar" => {
                 let full_cmd = parts.join(" ");
@@ -470,6 +536,11 @@ pub fn resolve_service_execution(
                         parts.push(format!("-Dspring-boot.run.profiles={}", sp));
                     }
                 }
+                if let Some(port) = effective_port {
+                    if !joined.contains("spring-boot.run.arguments") && !joined.contains("server.port") {
+                        parts.push(format!("\"-Dspring-boot.run.arguments=--server.port={}\"", port));
+                    }
+                }
                 if let Some(ea) = extra_args {
                     parts.push(ea.to_string());
                 }
@@ -496,8 +567,19 @@ pub fn resolve_service_execution(
                         parts.push("-Porg.gradle.java.installations.auto-detect=false".into());
                     }
                 }
+                let mut boot_args = Vec::new();
                 if let Some(ref sp) = spring_profile {
-                    parts.push(format!("--args=\"--spring.profiles.active={}\"", sp));
+                    if !joined.contains("spring.profiles.active") {
+                        boot_args.push(format!("--spring.profiles.active={}", sp));
+                    }
+                }
+                if let Some(port) = effective_port {
+                    if !joined.contains("server.port") {
+                        boot_args.push(format!("--server.port={}", port));
+                    }
+                }
+                if !boot_args.is_empty() && !joined.contains("--args=") {
+                    parts.push(format!("--args=\"{}\"", boot_args.join(" ")));
                 }
                 if let Some(ea) = extra_args {
                     parts.push(ea.to_string());

@@ -3,6 +3,34 @@ import { Coffee, Cpu, FolderOpen, HardDrive, Hexagon, X } from 'lucide-react';
 import type { RuntimeInstall, ServiceConfig, ServiceType } from '../../shared/types';
 import { api } from '../lib/api';
 
+type SpringBuildTool = 'maven' | 'gradle' | 'jar' | 'custom';
+
+const DEFAULT_SPRING_COMMANDS: Record<SpringBuildTool, string> = {
+  maven: 'mvn spring-boot:run',
+  gradle: '.\\gradlew.bat bootRun',
+  jar: 'java -jar target/app.jar',
+  custom: '',
+};
+
+const KNOWN_DEFAULT_SPRING_COMMANDS = new Set([
+  '',
+  'mvn spring-boot:run',
+  '.\\mvnw.cmd spring-boot:run',
+  './mvnw spring-boot:run',
+  'gradle bootRun',
+  '.\\gradlew.bat bootRun',
+  './gradlew bootRun',
+  'java -jar target/app.jar',
+]);
+
+function detectSpringToolFromCmd(cmd: string): SpringBuildTool {
+  const c = cmd.toLowerCase();
+  if (c.includes('mvn') || c.includes('mvnw')) return 'maven';
+  if (c.includes('gradle') || c.includes('gradlew')) return 'gradle';
+  if (c.includes('-jar')) return 'jar';
+  return 'custom';
+}
+
 interface ServiceEditorModalProps {
   initial?: ServiceConfig | null;
   installedRuntimes?: RuntimeInstall[];
@@ -16,15 +44,21 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   onClose,
   onSave,
 }) => {
+  const initialSpringTool: SpringBuildTool = (() => {
+    if (initial?.command) {
+      const detected = detectSpringToolFromCmd(initial.command);
+      if (detected !== 'custom') return detected;
+    }
+    return initial?.springBuildTool || 'maven';
+  })();
+
   const [name, setName] = useState(initial?.name || '');
   const [type, setType] = useState<ServiceType>(initial?.type || 'spring');
   const [cwd, setCwd] = useState(initial?.cwd || '');
-  const [command, setCommand] = useState(initial?.command || 'mvn spring-boot:run');
+  const [command, setCommand] = useState(initial?.command || DEFAULT_SPRING_COMMANDS.maven);
   const [args, setArgs] = useState(initial?.args || '');
   const [port, setPort] = useState(initial?.port ? String(initial.port) : '');
-  const [springBuildTool, setSpringBuildTool] = useState<
-    'maven' | 'gradle' | 'jar' | 'custom'
-  >(initial?.springBuildTool || 'maven');
+  const [springBuildTool, setSpringBuildTool] = useState<SpringBuildTool>(initialSpringTool);
   const [jvmArgs, setJvmArgs] = useState(initial?.jvmArgs || '');
   const [readyPattern, setReadyPattern] = useState(initial?.readyPattern || '');
   const [javaRuntimeId, setJavaRuntimeId] = useState<string>(initial?.javaRuntimeId || 'auto');
@@ -40,11 +74,25 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const gradleRuntimes = installedRuntimes.filter((r) => r.kind === 'gradle');
   const nodeRuntimes = installedRuntimes.filter((r) => r.kind === 'node');
 
+  const cmdLower = command.toLowerCase();
+  const usesGradlew = cmdLower.includes('gradlew');
+  const usesMvnw = cmdLower.includes('mvnw');
+
+  const showMavenSelector =
+    (type === 'spring' && (springBuildTool === 'maven' || springBuildTool === 'custom')) ||
+    type === 'custom' ||
+    mavenRuntimeId !== 'auto';
+  const showGradleSelector =
+    (type === 'spring' && (springBuildTool === 'gradle' || springBuildTool === 'custom')) ||
+    type === 'custom' ||
+    gradleRuntimeId !== 'auto';
+
   const handleTypeChange = (next: ServiceType) => {
     setType(next);
     if (!initial) {
       if (next === 'spring') {
-        setCommand('mvn spring-boot:run');
+        setSpringBuildTool('maven');
+        setCommand(DEFAULT_SPRING_COMMANDS.maven);
         setPort('8080');
       } else if (next === 'node') {
         setCommand('npm run dev');
@@ -52,6 +100,24 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
       } else {
         setCommand('');
         setPort('');
+      }
+    }
+  };
+
+  const handleSpringToolChange = (next: SpringBuildTool) => {
+    setSpringBuildTool(next);
+    const trimmed = command.trim();
+    if (KNOWN_DEFAULT_SPRING_COMMANDS.has(trimmed) && DEFAULT_SPRING_COMMANDS[next]) {
+      setCommand(DEFAULT_SPRING_COMMANDS[next]);
+    }
+  };
+
+  const handleCommandChange = (val: string) => {
+    setCommand(val);
+    if (type === 'spring') {
+      const detected = detectSpringToolFromCmd(val);
+      if (detected !== 'custom' && detected !== springBuildTool) {
+        setSpringBuildTool(detected);
       }
     }
   };
@@ -238,14 +304,98 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
               </div>
             </div>
 
+            {type === 'spring' && (
+              <>
+                <div className="col-span-2 sm:col-span-1">
+                  <label className="block text-xs text-[#9da0a8] mb-1">构建 / 运行方式</label>
+                  <select
+                    value={springBuildTool}
+                    onChange={(e) =>
+                      handleSpringToolChange(e.target.value as SpringBuildTool)
+                    }
+                    className="w-full h-8 px-2 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs text-white outline-none"
+                  >
+                    <option value="maven">Maven (spring-boot:run)</option>
+                    <option value="gradle">Gradle (bootRun)</option>
+                    <option value="jar">可执行 JAR (java -jar)</option>
+                    <option value="custom">自定义命令</option>
+                  </select>
+                </div>
+                <div className="col-span-2 sm:col-span-1">
+                  <label className="block text-xs text-[#9da0a8] mb-1">基础 JVM 参数 (VM Options)</label>
+                  <input
+                    value={jvmArgs}
+                    onChange={(e) => setJvmArgs(e.target.value)}
+                    placeholder="-Xms256m -Xmx1024m"
+                    className="w-full h-8 px-2.5 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
+                  />
+                </div>
+              </>
+            )}
+
             <div className="col-span-2">
-              <label className="block text-xs text-[#9da0a8] mb-1">启动命令 *</label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="text-xs text-[#9da0a8]">启动命令 *</label>
+                {type === 'spring' && (
+                  <div className="flex items-center gap-1">
+                    {springBuildTool === 'maven' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleCommandChange('mvn spring-boot:run')}
+                          className="px-1.5 py-0.5 rounded bg-[#1e1f22] hover:bg-[#313338] border border-[#393b40] text-[10px] font-mono text-[#c8cbd2] cursor-pointer"
+                        >
+                          mvn
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCommandChange('.\\mvnw.cmd spring-boot:run')}
+                          className="px-1.5 py-0.5 rounded bg-[#1e1f22] hover:bg-[#313338] border border-[#393b40] text-[10px] font-mono text-[#c8cbd2] cursor-pointer"
+                        >
+                          mvnw Wrapper
+                        </button>
+                      </>
+                    )}
+                    {springBuildTool === 'gradle' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleCommandChange('.\\gradlew.bat bootRun')}
+                          className="px-1.5 py-0.5 rounded bg-[#1e1f22] hover:bg-[#313338] border border-[#393b40] text-[10px] font-mono text-[#c8cbd2] cursor-pointer"
+                        >
+                          gradlew Wrapper
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCommandChange('gradle bootRun')}
+                          className="px-1.5 py-0.5 rounded bg-[#1e1f22] hover:bg-[#313338] border border-[#393b40] text-[10px] font-mono text-[#c8cbd2] cursor-pointer"
+                        >
+                          gradle
+                        </button>
+                      </>
+                    )}
+                    {springBuildTool === 'jar' && (
+                      <button
+                        type="button"
+                        onClick={() => handleCommandChange('java -jar target/app.jar')}
+                        className="px-1.5 py-0.5 rounded bg-[#1e1f22] hover:bg-[#313338] border border-[#393b40] text-[10px] font-mono text-[#c8cbd2] cursor-pointer"
+                      >
+                        java -jar
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
               <input
                 value={command}
-                onChange={(e) => setCommand(e.target.value)}
+                onChange={(e) => handleCommandChange(e.target.value)}
                 placeholder={
                   type === 'spring'
-                    ? 'mvn spring-boot:run 或 java -jar target/app.jar'
+                    ? springBuildTool === 'gradle'
+                      ? '.\\gradlew.bat bootRun 或 gradle bootRun'
+                      : springBuildTool === 'jar'
+                        ? 'java -jar target/app.jar'
+                        : 'mvn spring-boot:run 或 .\\mvnw.cmd spring-boot:run'
                     : type === 'node'
                       ? 'pnpm dev 或 npm run dev'
                       : 'python app.py'
@@ -262,7 +412,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {(type === 'spring' || type === 'custom') && (
-                  <div>
+                  <div className={!showMavenSelector && !showGradleSelector && type === 'spring' ? 'sm:col-span-2' : ''}>
                     <label className="block text-[11px] text-[#9da0a8] mb-1">Java / JDK 版本</label>
                     <select
                       value={javaRuntimeId}
@@ -285,7 +435,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   </div>
                 )}
 
-                {(type === 'spring' || type === 'custom') && (
+                {showMavenSelector && (
                   <div>
                     <label className="block text-[11px] text-[#9da0a8] mb-1">Maven 版本（可选）</label>
                     <select
@@ -293,7 +443,9 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                       onChange={(e) => setMavenRuntimeId(e.target.value)}
                       className="w-full h-8 px-2 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs text-white outline-none"
                     >
-                      <option value="auto">自动匹配</option>
+                      <option value="auto">
+                        {usesMvnw ? '自动匹配（沿用项目 mvnw）' : '自动匹配'}
+                      </option>
                       <option value="system">使用系统默认 PATH</option>
                       {mavenRuntimeId !== 'auto' &&
                         mavenRuntimeId !== 'system' &&
@@ -309,7 +461,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   </div>
                 )}
 
-                {(type === 'spring' || type === 'custom') && (
+                {showGradleSelector && (
                   <div>
                     <label className="block text-[11px] text-[#9da0a8] mb-1">Gradle 版本（可选）</label>
                     <select
@@ -317,7 +469,9 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                       onChange={(e) => setGradleRuntimeId(e.target.value)}
                       className="w-full h-8 px-2 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs text-white outline-none"
                     >
-                      <option value="auto">自动匹配（自带 gradlew 优先）</option>
+                      <option value="auto">
+                        {usesGradlew ? '自动匹配（沿用项目 gradlew）' : '自动匹配'}
+                      </option>
                       <option value="system">使用系统默认 PATH</option>
                       {gradleRuntimeId !== 'auto' &&
                         gradleRuntimeId !== 'system' &&
@@ -357,38 +511,15 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   </div>
                 )}
               </div>
-            </div>
 
-            {type === 'spring' && (
-              <>
-                <div>
-                  <label className="block text-xs text-[#9da0a8] mb-1">构建 / 运行方式</label>
-                  <select
-                    value={springBuildTool}
-                    onChange={(e) =>
-                      setSpringBuildTool(
-                        e.target.value as 'maven' | 'gradle' | 'jar' | 'custom'
-                      )
-                    }
-                    className="w-full h-8 px-2 rounded bg-[#1e1f22] border border-[#393b40] text-xs text-white outline-none"
-                  >
-                    <option value="maven">Maven (spring-boot:run)</option>
-                    <option value="gradle">Gradle (bootRun)</option>
-                    <option value="jar">可执行 JAR (java -jar)</option>
-                    <option value="custom">自定义命令</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs text-[#9da0a8] mb-1">基础 JVM 参数 (VM Options)</label>
-                  <input
-                    value={jvmArgs}
-                    onChange={(e) => setJvmArgs(e.target.value)}
-                    placeholder="-Xms256m -Xmx1024m"
-                    className="w-full h-8 px-2.5 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
-                  />
-                </div>
-              </>
-            )}
+              {type === 'spring' && (usesGradlew || usesMvnw) && (
+                <p className="text-[11px] text-[#8d94a3] leading-relaxed">
+                  {usesGradlew
+                    ? '提示：当前命令使用 gradlew Wrapper，「自动匹配」将沿用项目自带 Wrapper；指定具体 Gradle 版本后，启动时会自动改用所选本地 Gradle。'
+                    : '提示：当前命令使用 mvnw Wrapper，「自动匹配」将沿用项目自带 Wrapper；指定具体 Maven 版本后，启动时会自动改用所选本地 Maven。'}
+                </p>
+              )}
+            </div>
 
             <div className="col-span-2 sm:col-span-1">
               <label className="block text-xs text-[#9da0a8] mb-1">附加参数 (可选)</label>

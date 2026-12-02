@@ -193,23 +193,33 @@ export function resolveServiceExecution(
   } = {};
   const pathPrefixes: string[] = [];
 
-  if (service.type === 'spring' || service.javaRuntimeId || service.gradleRuntimeId) {
-    const javaRt = matchBestRuntime(
-      allRuntimes,
-      'java',
-      service.javaRuntimeId,
-      service.requiredRuntime?.kind === 'java' ? service.requiredRuntime.major : undefined
-    );
-    if (javaRt) {
-      resolvedRuntimes.java = javaRt;
-      setVar('JAVA_HOME', javaRt.homeDir, `运行环境: ${javaRt.name}`);
-      pathPrefixes.push(path.join(javaRt.homeDir, 'bin'));
+  const detectedTool = detectSpringTool(service.command);
+  const effectiveSpringTool =
+    detectedTool !== 'custom' ? detectedTool : service.springBuildTool || 'custom';
+  const cmdLower = service.command.toLowerCase();
+
+  if (
+    service.type === 'spring' ||
+    service.javaRuntimeId ||
+    service.mavenRuntimeId ||
+    service.gradleRuntimeId
+  ) {
+    if (service.type === 'spring' || service.javaRuntimeId) {
+      const javaRt = matchBestRuntime(
+        allRuntimes,
+        'java',
+        service.javaRuntimeId,
+        service.requiredRuntime?.kind === 'java' ? service.requiredRuntime.major : undefined
+      );
+      if (javaRt) {
+        resolvedRuntimes.java = javaRt;
+        setVar('JAVA_HOME', javaRt.homeDir, `运行环境: ${javaRt.name}`);
+        pathPrefixes.push(path.join(javaRt.homeDir, 'bin'));
+      }
     }
 
-    const cmdLower = service.command.toLowerCase();
     const needsMaven =
-      service.springBuildTool === 'maven' ||
-      cmdLower.includes('mvn') ||
+      (effectiveSpringTool === 'maven' && !cmdLower.includes('mvnw')) ||
       !!service.mavenRuntimeId;
     if (needsMaven) {
       const mvnRt = matchBestRuntime(allRuntimes, 'maven', service.mavenRuntimeId);
@@ -221,8 +231,7 @@ export function resolveServiceExecution(
     }
 
     const needsGradle =
-      (service.springBuildTool === 'gradle' && !cmdLower.includes('gradlew')) ||
-      (cmdLower.includes('gradle') && !cmdLower.includes('gradlew')) ||
+      (effectiveSpringTool === 'gradle' && !cmdLower.includes('gradlew')) ||
       !!service.gradleRuntimeId;
     if (needsGradle) {
       const gradleRt = matchBestRuntime(allRuntimes, 'gradle', service.gradleRuntimeId);
@@ -247,8 +256,35 @@ export function resolveServiceExecution(
     }
   }
 
-  // Build final command string
-  const parts: string[] = [service.command.trim()];
+  // Build final command string (replace wrapper when user explicitly binds a local Maven/Gradle version)
+  const explicitMaven = Boolean(
+    service.mavenRuntimeId &&
+      service.mavenRuntimeId !== 'auto' &&
+      service.mavenRuntimeId !== 'system'
+  );
+  const explicitGradle = Boolean(
+    service.gradleRuntimeId &&
+      service.gradleRuntimeId !== 'auto' &&
+      service.gradleRuntimeId !== 'system'
+  );
+
+  let baseCommand = service.command.trim();
+  if (explicitMaven && resolvedRuntimes.maven) {
+    baseCommand = replaceLeadingWrapper(
+      baseCommand,
+      ['.\\mvnw.cmd', './mvnw.cmd', 'mvnw.cmd', '.\\mvnw', './mvnw', 'mvnw'],
+      resolvedRuntimes.maven.executablePath
+    );
+  }
+  if (explicitGradle && resolvedRuntimes.gradle) {
+    baseCommand = replaceLeadingWrapper(
+      baseCommand,
+      ['.\\gradlew.bat', './gradlew.bat', 'gradlew.bat', '.\\gradlew', './gradlew', 'gradlew'],
+      resolvedRuntimes.gradle.executablePath
+    );
+  }
+
+  const parts: string[] = [baseCommand];
   if (service.args?.trim()) {
     parts.push(service.args.trim());
   }
@@ -258,7 +294,9 @@ export function resolveServiceExecution(
     .join(' ');
 
   if (service.type === 'spring') {
-    const tool = service.springBuildTool || detectSpringTool(service.command);
+    // Prioritize actual command syntax to prevent Maven/Gradle flag mismatch
+    const detected = detectSpringTool(service.command);
+    const tool = detected !== 'custom' ? detected : service.springBuildTool || 'custom';
     if (tool === 'jar') {
       // Inject JVM args before -jar if present
       const fullCmd = parts.join(' ');
@@ -282,11 +320,19 @@ export function resolveServiceExecution(
       parts.push([rebuilt, ...springArgs].filter(Boolean).join(' '));
     } else if (tool === 'maven') {
       const jvmWithEncoding = `-Dfile.encoding=UTF-8 ${combinedJvmArgs}`.trim();
-      if (jvmWithEncoding && !parts.join(' ').includes('spring-boot.run.jvmArguments')) {
+      const joined = parts.join(' ');
+      if (jvmWithEncoding && !joined.includes('spring-boot.run.jvmArguments')) {
         parts.push(`"-Dspring-boot.run.jvmArguments=${jvmWithEncoding}"`);
       }
-      if (springProfile && !parts.join(' ').includes('spring-boot.run.profiles')) {
+      if (springProfile && !joined.includes('spring-boot.run.profiles')) {
         parts.push(`-Dspring-boot.run.profiles=${springProfile}`);
+      }
+      if (
+        effectivePort &&
+        !joined.includes('spring-boot.run.arguments') &&
+        !joined.includes('server.port')
+      ) {
+        parts.push(`"-Dspring-boot.run.arguments=--server.port=${effectivePort}"`);
       }
       if (preset?.extraArgs?.trim()) {
         parts.push(preset.extraArgs.trim());
@@ -309,8 +355,15 @@ export function resolveServiceExecution(
           parts.push('-Porg.gradle.java.installations.auto-detect=false');
         }
       }
-      if (springProfile) {
-        parts.push(`--args="--spring.profiles.active=${springProfile}"`);
+      const bootArgs: string[] = [];
+      if (springProfile && !joined.includes('spring.profiles.active')) {
+        bootArgs.push(`--spring.profiles.active=${springProfile}`);
+      }
+      if (effectivePort && !joined.includes('server.port')) {
+        bootArgs.push(`--server.port=${effectivePort}`);
+      }
+      if (bootArgs.length > 0 && !joined.includes('--args=')) {
+        parts.push(`--args="${bootArgs.join(' ')}"`);
       }
       if (preset?.extraArgs?.trim()) {
         parts.push(preset.extraArgs.trim());
@@ -374,4 +427,19 @@ function detectSpringTool(command: string): 'maven' | 'gradle' | 'jar' | 'custom
   if (c.includes('gradle') || c.includes('gradlew')) return 'gradle';
   if (c.includes('-jar')) return 'jar';
   return 'custom';
+}
+
+function replaceLeadingWrapper(command: string, prefixes: string[], replacementExe: string): string {
+  const trimmed = command.trim();
+  const lower = trimmed.toLowerCase();
+  for (const p of prefixes) {
+    if (lower === p) return `"${replacementExe}"`;
+    if (lower.startsWith(p)) {
+      const rest = trimmed.slice(p.length);
+      if (/^\s/.test(rest)) {
+        return `"${replacementExe}"${rest}`;
+      }
+    }
+  }
+  return trimmed;
 }
