@@ -323,6 +323,34 @@ async function probeMavenExecutable(exePath: string): Promise<{ version: string;
   }
 }
 
+function normalizeDirForId(dir: string): string {
+  const raw = path.resolve(dir).replace(/\//g, '\\').toLowerCase();
+  const trimmed = raw.replace(/\\+$/, '');
+  return trimmed.endsWith(':') ? `${trimmed}\\` : trimmed;
+}
+
+function fnv1a64(bytes: Uint8Array, offset: bigint): bigint {
+  let h = offset;
+  const prime = 0x00000100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (const b of bytes) {
+    h ^= BigInt(b);
+    h = (h * prime) & mask;
+  }
+  return h;
+}
+
+export function makeRuntimeId(kind: RuntimeKind, dir: string): string {
+  const norm = normalizeDirForId(dir);
+  const bytes = Buffer.from(norm, 'utf-8');
+  const h1 = fnv1a64(bytes, 0xcbf29ce484222325n);
+  const rev = Uint8Array.from(bytes).reverse();
+  const h2 = fnv1a64(rev, 0x84222325cbf29ce4n);
+  const part1 = h1.toString(16).padStart(16, '0');
+  const part2 = ((h2 >> 32n) & 0xffffffffn).toString(16).padStart(8, '0');
+  return `rt-${kind}-${part1}${part2}`;
+}
+
 export async function inspectRuntimeDirectory(
   inputDir: string,
   preferredKind?: RuntimeKind,
@@ -349,7 +377,7 @@ export async function inspectRuntimeDirectory(
         const info = await probeJavaExecutable(javaExe);
         if (info) {
           return {
-            id: `rt-java-${Buffer.from(dir.toLowerCase()).toString('base64url').slice(0, 14)}`,
+            id: makeRuntimeId('java', dir),
             kind: 'java',
             name: `JDK ${info.major} (${info.version})`,
             version: info.version,
@@ -369,13 +397,14 @@ export async function inspectRuntimeDirectory(
       if (nodeExe) {
         const info = await probeNodeExecutable(nodeExe);
         if (info) {
+          const nodeHome = path.dirname(nodeExe);
           return {
-            id: `rt-node-${Buffer.from(dir.toLowerCase()).toString('base64url').slice(0, 14)}`,
+            id: makeRuntimeId('node', nodeHome),
             kind: 'node',
             name: `Node.js v${info.version}`,
             version: info.version,
             major: info.major,
-            homeDir: path.dirname(nodeExe),
+            homeDir: nodeHome,
             executablePath: nodeExe,
             source,
           };
@@ -387,7 +416,7 @@ export async function inspectRuntimeDirectory(
         const info = await probeMavenExecutable(mvnCmd);
         const version = info?.version || '3.x';
         return {
-          id: `rt-maven-${Buffer.from(dir.toLowerCase()).toString('base64url').slice(0, 14)}`,
+          id: makeRuntimeId('maven', dir),
           kind: 'maven',
           name: `Maven ${version}`,
           version,
@@ -534,11 +563,15 @@ function mergeCustomAndDetected(
 ): RuntimeInstall[] {
   const byKey = new Map<string, RuntimeInstall>();
   for (const r of detected) {
-    byKey.set(`${r.kind}::${path.resolve(r.homeDir).toLowerCase()}`, r);
+    byKey.set(`${r.kind}::${normalizeDirForId(r.homeDir)}`, r);
   }
   for (const c of custom) {
     if (fs.existsSync(c.homeDir)) {
-      byKey.set(`${c.kind}::${path.resolve(c.homeDir).toLowerCase()}`, c);
+      const normalized: RuntimeInstall = {
+        ...c,
+        id: makeRuntimeId(c.kind, c.homeDir),
+      };
+      byKey.set(`${c.kind}::${normalizeDirForId(c.homeDir)}`, normalized);
     }
   }
   return Array.from(byKey.values()).sort((a, b) => {

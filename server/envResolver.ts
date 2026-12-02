@@ -184,71 +184,7 @@ export function resolveServiceExecution(
     setVar('APP_ENV', preset.name, `预设环境: ${preset.name}`);
   }
 
-  // Build final command string
-  const parts: string[] = [service.command.trim()];
-  if (service.args?.trim()) {
-    parts.push(service.args.trim());
-  }
-
-  const combinedJvmArgs = [service.jvmArgs?.trim(), preset?.jvmArgs?.trim()]
-    .filter(Boolean)
-    .join(' ');
-
-  if (service.type === 'spring') {
-    const tool = service.springBuildTool || detectSpringTool(service.command);
-    if (tool === 'jar') {
-      // Inject JVM args before -jar if present
-      const fullCmd = parts.join(' ');
-      const jvmWithEncoding = `-Dfile.encoding=UTF-8 ${combinedJvmArgs}`.trim();
-      const jarIdx = fullCmd.indexOf(' -jar ');
-      let rebuilt = fullCmd;
-      if (jarIdx !== -1 && jvmWithEncoding) {
-        rebuilt = `${fullCmd.slice(0, jarIdx)} ${jvmWithEncoding}${fullCmd.slice(jarIdx)}`;
-      }
-      const springArgs: string[] = [];
-      if (springProfile && !rebuilt.includes('spring.profiles.active')) {
-        springArgs.push(`--spring.profiles.active=${springProfile}`);
-      }
-      if (effectivePort && !rebuilt.includes('server.port')) {
-        springArgs.push(`--server.port=${effectivePort}`);
-      }
-      if (preset?.extraArgs?.trim()) {
-        springArgs.push(preset.extraArgs.trim());
-      }
-      parts.length = 0;
-      parts.push([rebuilt, ...springArgs].filter(Boolean).join(' '));
-    } else if (tool === 'maven') {
-      const jvmWithEncoding = `-Dfile.encoding=UTF-8 ${combinedJvmArgs}`.trim();
-      if (jvmWithEncoding && !parts.join(' ').includes('spring-boot.run.jvmArguments')) {
-        parts.push(`"-Dspring-boot.run.jvmArguments=${jvmWithEncoding}"`);
-      }
-      if (springProfile && !parts.join(' ').includes('spring-boot.run.profiles')) {
-        parts.push(`-Dspring-boot.run.profiles=${springProfile}`);
-      }
-      if (preset?.extraArgs?.trim()) {
-        parts.push(preset.extraArgs.trim());
-      }
-    } else if (tool === 'gradle') {
-      if (springProfile) {
-        parts.push(`--args="--spring.profiles.active=${springProfile}"`);
-      }
-      if (preset?.extraArgs?.trim()) {
-        parts.push(preset.extraArgs.trim());
-      }
-    } else {
-      if (preset?.extraArgs?.trim()) {
-        parts.push(preset.extraArgs.trim());
-      }
-    }
-  } else {
-    if (preset?.extraArgs?.trim()) {
-      parts.push(preset.extraArgs.trim());
-    }
-  }
-
-  const finalCommand = parts.join(' ').trim();
-
-  // Resolve bound / auto-matched runtimes (JDK / Node / Maven)
+  // Resolve bound / auto-matched runtimes (JDK / Node / Maven) before building command
   const resolvedRuntimes: {
     java?: RuntimeInstall;
     node?: RuntimeInstall;
@@ -296,18 +232,101 @@ export function resolveServiceExecution(
     }
   }
 
+  // Build final command string
+  const parts: string[] = [service.command.trim()];
+  if (service.args?.trim()) {
+    parts.push(service.args.trim());
+  }
+
+  const combinedJvmArgs = [service.jvmArgs?.trim(), preset?.jvmArgs?.trim()]
+    .filter(Boolean)
+    .join(' ');
+
+  if (service.type === 'spring') {
+    const tool = service.springBuildTool || detectSpringTool(service.command);
+    if (tool === 'jar') {
+      // Inject JVM args before -jar if present
+      const fullCmd = parts.join(' ');
+      const jvmWithEncoding = `-Dfile.encoding=UTF-8 ${combinedJvmArgs}`.trim();
+      const jarIdx = fullCmd.indexOf(' -jar ');
+      let rebuilt = fullCmd;
+      if (jarIdx !== -1 && jvmWithEncoding) {
+        rebuilt = `${fullCmd.slice(0, jarIdx)} ${jvmWithEncoding}${fullCmd.slice(jarIdx)}`;
+      }
+      const springArgs: string[] = [];
+      if (springProfile && !rebuilt.includes('spring.profiles.active')) {
+        springArgs.push(`--spring.profiles.active=${springProfile}`);
+      }
+      if (effectivePort && !rebuilt.includes('server.port')) {
+        springArgs.push(`--server.port=${effectivePort}`);
+      }
+      if (preset?.extraArgs?.trim()) {
+        springArgs.push(preset.extraArgs.trim());
+      }
+      parts.length = 0;
+      parts.push([rebuilt, ...springArgs].filter(Boolean).join(' '));
+    } else if (tool === 'maven') {
+      const jvmWithEncoding = `-Dfile.encoding=UTF-8 ${combinedJvmArgs}`.trim();
+      if (jvmWithEncoding && !parts.join(' ').includes('spring-boot.run.jvmArguments')) {
+        parts.push(`"-Dspring-boot.run.jvmArguments=${jvmWithEncoding}"`);
+      }
+      if (springProfile && !parts.join(' ').includes('spring-boot.run.profiles')) {
+        parts.push(`-Dspring-boot.run.profiles=${springProfile}`);
+      }
+      if (preset?.extraArgs?.trim()) {
+        parts.push(preset.extraArgs.trim());
+      }
+    } else if (tool === 'gradle') {
+      const joined = parts.join(' ');
+      if (resolvedRuntimes.java) {
+        if (!joined.includes('org.gradle.java.home')) {
+          parts.push(`"-Dorg.gradle.java.home=${resolvedRuntimes.java.homeDir}"`);
+        }
+        if (!joined.includes('org.gradle.java.installations.paths')) {
+          parts.push(`"-Porg.gradle.java.installations.paths=${resolvedRuntimes.java.homeDir}"`);
+        }
+      }
+      if (springProfile) {
+        parts.push(`--args="--spring.profiles.active=${springProfile}"`);
+      }
+      if (preset?.extraArgs?.trim()) {
+        parts.push(preset.extraArgs.trim());
+      }
+    } else {
+      if (preset?.extraArgs?.trim()) {
+        parts.push(preset.extraArgs.trim());
+      }
+    }
+  } else {
+    if (preset?.extraArgs?.trim()) {
+      parts.push(preset.extraArgs.trim());
+    }
+  }
+
+  const finalCommand = parts.join(' ').trim();
+
   const envEntries = Array.from(mergedMap.values());
+
+  const setEnvCaseInsensitive = (envObj: NodeJS.ProcessEnv, key: string, value: string) => {
+    const lower = key.toLowerCase();
+    for (const existingKey of Object.keys(envObj)) {
+      if (existingKey.toLowerCase() === lower) {
+        delete envObj[existingKey];
+      }
+    }
+    envObj[key] = value;
+  };
 
   const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
   for (const entry of envEntries) {
-    spawnEnv[entry.key] = entry.value;
+    setEnvCaseInsensitive(spawnEnv, entry.key, entry.value);
   }
 
   if (pathPrefixes.length > 0) {
-    const currentPath = spawnEnv.PATH || spawnEnv.Path || '';
+    const existingPathKey = Object.keys(spawnEnv).find((k) => k.toLowerCase() === 'path');
+    const currentPath = (existingPathKey ? spawnEnv[existingPathKey] : '') || '';
     const newPath = [...pathPrefixes, currentPath].filter(Boolean).join(path.delimiter);
-    spawnEnv.PATH = newPath;
-    spawnEnv.Path = newPath;
+    setEnvCaseInsensitive(spawnEnv, 'PATH', newPath);
   }
 
   return {

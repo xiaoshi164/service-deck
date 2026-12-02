@@ -4,8 +4,6 @@ use crate::models::{
 };
 use crate::port_manager::hide_window;
 use crate::storage::default_runtime_storage_dir;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use futures_util::StreamExt;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -361,11 +359,32 @@ async fn probe_maven(exe: &Path) -> Option<(String, u32)> {
     Some((ver, major))
 }
 
+fn normalize_dir_for_id(dir: &Path) -> String {
+    let raw = dir.to_string_lossy().replace('/', "\\").to_lowercase();
+    let trimmed = raw.trim_end_matches('\\');
+    if trimmed.ends_with(':') {
+        format!("{}\\", trimmed)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn fnv1a64(bytes: &[u8], offset: u64) -> u64 {
+    let mut h = offset;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x00000100000001b3);
+    }
+    h
+}
+
 fn make_runtime_id(kind: RuntimeKind, dir: &Path) -> String {
-    let norm = dir.to_string_lossy().to_lowercase();
-    let encoded = URL_SAFE_NO_PAD.encode(norm.as_bytes());
-    let short = &encoded[..encoded.len().min(14)];
-    format!("rt-{}-{}", kind.as_str(), short)
+    let norm = normalize_dir_for_id(dir);
+    let bytes = norm.as_bytes();
+    let h1 = fnv1a64(bytes, 0xcbf29ce484222325);
+    let rev: Vec<u8> = bytes.iter().rev().copied().collect();
+    let h2 = fnv1a64(&rev, 0x84222325cbf29ce4);
+    format!("rt-{}-{:016x}{:08x}", kind.as_str(), h1, (h2 >> 32) as u32)
 }
 
 pub async fn inspect_runtime_directory(
@@ -602,12 +621,15 @@ pub async fn discover_all_runtimes(config: &AppConfig) -> Vec<RuntimeInstall> {
     let mut by_key: HashMap<(RuntimeKind, String), RuntimeInstall> = HashMap::new();
     for h in handles {
         if let Ok(Some(rt)) = h.await {
-            by_key.insert((rt.kind, rt.home_dir.to_lowercase()), rt);
+            by_key.insert((rt.kind, normalize_dir_for_id(Path::new(&rt.home_dir))), rt);
         }
     }
     for c in &config.custom_runtimes {
-        if Path::new(&c.home_dir).exists() {
-            by_key.insert((c.kind, c.home_dir.to_lowercase()), c.clone());
+        let p = Path::new(&c.home_dir);
+        if p.exists() {
+            let mut normalized = c.clone();
+            normalized.id = make_runtime_id(c.kind, p);
+            by_key.insert((c.kind, normalize_dir_for_id(p)), normalized);
         }
     }
 

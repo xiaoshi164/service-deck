@@ -296,6 +296,83 @@ pub fn resolve_service_execution(
         }
     }
 
+    // Runtime resolution & PATH/JAVA_HOME injection (resolved before command build so Gradle/Java can use it)
+    let mut resolved_runtimes = ResolvedRuntimes::default();
+    let mut path_prefixes: Vec<String> = Vec::new();
+
+    if service.r#type == ServiceType::Spring || service.java_runtime_id.is_some() {
+        let req_major = service
+            .required_runtime
+            .as_ref()
+            .filter(|r| r.kind == RuntimeKind::Java)
+            .and_then(|r| r.major);
+        if let Some(java_rt) = match_best_runtime(
+            all_runtimes,
+            RuntimeKind::Java,
+            service.java_runtime_id.as_deref(),
+            req_major,
+        ) {
+            insert_var(
+                &mut order,
+                &mut merged,
+                "JAVA_HOME",
+                java_rt.home_dir.clone(),
+                format!("运行环境: {}", java_rt.name),
+            );
+            path_prefixes.push(
+                PathBuf::from(&java_rt.home_dir)
+                    .join("bin")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+            resolved_runtimes.java = Some(java_rt);
+        }
+
+        let needs_maven = service.spring_build_tool.as_deref() == Some("maven")
+            || service.command.to_lowercase().contains("mvn")
+            || service.maven_runtime_id.is_some();
+        if needs_maven {
+            if let Some(mvn_rt) = match_best_runtime(
+                all_runtimes,
+                RuntimeKind::Maven,
+                service.maven_runtime_id.as_deref(),
+                None,
+            ) {
+                insert_var(
+                    &mut order,
+                    &mut merged,
+                    "MAVEN_HOME",
+                    mvn_rt.home_dir.clone(),
+                    format!("运行环境: {}", mvn_rt.name),
+                );
+                path_prefixes.push(
+                    PathBuf::from(&mvn_rt.home_dir)
+                        .join("bin")
+                        .to_string_lossy()
+                        .to_string(),
+                );
+                resolved_runtimes.maven = Some(mvn_rt);
+            }
+        }
+    }
+
+    if service.r#type == ServiceType::Node || service.node_runtime_id.is_some() {
+        let req_major = service
+            .required_runtime
+            .as_ref()
+            .filter(|r| r.kind == RuntimeKind::Node)
+            .and_then(|r| r.major);
+        if let Some(node_rt) = match_best_runtime(
+            all_runtimes,
+            RuntimeKind::Node,
+            service.node_runtime_id.as_deref(),
+            req_major,
+        ) {
+            path_prefixes.push(node_rt.home_dir.clone());
+            resolved_runtimes.node = Some(node_rt);
+        }
+    }
+
     // Build command
     let mut parts: Vec<String> = vec![service.command.trim().to_string()];
     if let Some(ref a) = service.args {
@@ -369,6 +446,18 @@ pub fn resolve_service_execution(
                 }
             }
             "gradle" => {
+                let joined = parts.join(" ");
+                if let Some(ref java_rt) = resolved_runtimes.java {
+                    if !joined.contains("org.gradle.java.home") {
+                        parts.push(format!("\"-Dorg.gradle.java.home={}\"", java_rt.home_dir));
+                    }
+                    if !joined.contains("org.gradle.java.installations.paths") {
+                        parts.push(format!(
+                            "\"-Porg.gradle.java.installations.paths={}\"",
+                            java_rt.home_dir
+                        ));
+                    }
+                }
                 if let Some(ref sp) = spring_profile {
                     parts.push(format!("--args=\"--spring.profiles.active={}\"", sp));
                 }
@@ -388,96 +477,40 @@ pub fn resolve_service_execution(
 
     let final_command = parts.join(" ").trim().to_string();
 
-    // Runtime resolution & PATH/JAVA_HOME injection
-    let mut resolved_runtimes = ResolvedRuntimes::default();
-    let mut path_prefixes: Vec<String> = Vec::new();
-
-    if service.r#type == ServiceType::Spring || service.java_runtime_id.is_some() {
-        let req_major = service
-            .required_runtime
-            .as_ref()
-            .filter(|r| r.kind == RuntimeKind::Java)
-            .and_then(|r| r.major);
-        if let Some(java_rt) = match_best_runtime(
-            all_runtimes,
-            RuntimeKind::Java,
-            service.java_runtime_id.as_deref(),
-            req_major,
-        ) {
-            insert_var(
-                &mut order,
-                &mut merged,
-                "JAVA_HOME",
-                java_rt.home_dir.clone(),
-                format!("运行环境: {}", java_rt.name),
-            );
-            path_prefixes.push(PathBuf::from(&java_rt.home_dir).join("bin").to_string_lossy().to_string());
-            resolved_runtimes.java = Some(java_rt);
-        }
-
-        let needs_maven = service.spring_build_tool.as_deref() == Some("maven")
-            || service.command.to_lowercase().contains("mvn")
-            || service.maven_runtime_id.is_some();
-        if needs_maven {
-            if let Some(mvn_rt) = match_best_runtime(
-                all_runtimes,
-                RuntimeKind::Maven,
-                service.maven_runtime_id.as_deref(),
-                None,
-            ) {
-                insert_var(
-                    &mut order,
-                    &mut merged,
-                    "MAVEN_HOME",
-                    mvn_rt.home_dir.clone(),
-                    format!("运行环境: {}", mvn_rt.name),
-                );
-                path_prefixes.push(PathBuf::from(&mvn_rt.home_dir).join("bin").to_string_lossy().to_string());
-                resolved_runtimes.maven = Some(mvn_rt);
-            }
-        }
-    }
-
-    if service.r#type == ServiceType::Node || service.node_runtime_id.is_some() {
-        let req_major = service
-            .required_runtime
-            .as_ref()
-            .filter(|r| r.kind == RuntimeKind::Node)
-            .and_then(|r| r.major);
-        if let Some(node_rt) = match_best_runtime(
-            all_runtimes,
-            RuntimeKind::Node,
-            service.node_runtime_id.as_deref(),
-            req_major,
-        ) {
-            path_prefixes.push(node_rt.home_dir.clone());
-            resolved_runtimes.node = Some(node_rt);
-        }
-    }
-
     let env_entries: Vec<ResolvedEnvEntry> = order
         .into_iter()
         .filter_map(|k| merged.remove(&k))
         .collect();
 
+    fn set_env_ci(map: &mut HashMap<String, String>, key: &str, value: String) {
+        let stale_keys: Vec<String> = map
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(key))
+            .cloned()
+            .collect();
+        for sk in stale_keys {
+            map.remove(&sk);
+        }
+        map.insert(key.to_string(), value);
+    }
+
     let mut spawn_env: HashMap<String, String> = std::env::vars().collect();
     for entry in &env_entries {
-        spawn_env.insert(entry.key.clone(), entry.value.clone());
+        set_env_ci(&mut spawn_env, &entry.key, entry.value.clone());
     }
 
     if !path_prefixes.is_empty() {
         let current_path = spawn_env
-            .get("PATH")
-            .or_else(|| spawn_env.get("Path"))
-            .cloned()
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone())
             .unwrap_or_default();
         let mut combined = path_prefixes;
         if !current_path.is_empty() {
             combined.push(current_path);
         }
         let new_path = combined.join(";");
-        spawn_env.insert("PATH".into(), new_path.clone());
-        spawn_env.insert("Path".into(), new_path);
+        set_env_ci(&mut spawn_env, "PATH", new_path);
     }
 
     ExecutionResolution {
