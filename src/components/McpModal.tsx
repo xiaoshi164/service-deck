@@ -4,6 +4,8 @@ import {
   Check,
   Copy,
   Eye,
+  EyeOff,
+  KeyRound,
   Plug,
   RefreshCw,
   Shield,
@@ -21,7 +23,7 @@ interface McpModalProps {
 
 const TOOL_GROUPS = [
   {
-    title: '只读查询工具（只读模式可用）',
+    title: '只读查询工具（默认只读模式可用）',
     badge: 'READ',
     color: 'text-[#4ade80] bg-[#4ade80]/12 border-[#4ade80]/30',
     tools: [
@@ -34,7 +36,7 @@ const TOOL_GROUPS = [
     ],
   },
   {
-    title: '控制与写操作工具（需开启「完整控制模式」）',
+    title: '控制与写操作工具（需显式开启「完整控制模式」）',
     badge: 'WRITE',
     color: 'text-[#56a8f5] bg-[#3574f0]/15 border-[#3574f0]/35',
     tools: [
@@ -53,13 +55,26 @@ function fmtTime(ms: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
+function maskToken(token: string): string {
+  if (!token) return '（未加载）';
+  if (token.length <= 12) return '••••••••';
+  return `${token.slice(0, 6)}••••••••••••••••${token.slice(-6)}`;
+}
+
 export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) => {
-  const [mcpConfig, setMcpConfig] = useState<McpConfig>({ enabled: true, mode: 'full' });
+  const [mcpConfig, setMcpConfig] = useState<McpConfig>({
+    enabled: true,
+    mode: 'readonly',
+    modeConfirmedByUser: false,
+  });
   const [endpoint, setEndpoint] = useState('http://127.0.0.1:19527/mcp');
+  const [authToken, setAuthToken] = useState('');
+  const [revealToken, setRevealToken] = useState(false);
   const [recentCalls, setRecentCalls] = useState<McpCallRecord[]>([]);
   const [snippetTab, setSnippetTab] = useState<'http' | 'claude' | 'codex' | 'stdio'>('http');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const loadStatus = async () => {
@@ -67,6 +82,7 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
       const res = await api.getMcpStatus();
       setMcpConfig(res.config);
       setEndpoint(res.endpoint);
+      if (res.authToken) setAuthToken(res.authToken);
       setRecentCalls(res.recentCalls);
     } catch {
       // ignore
@@ -80,10 +96,15 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
   }, []);
 
   const saveConfig = async (next: McpConfig) => {
-    setMcpConfig(next);
-    const res = await api.updateMcpConfig(next);
-    setMcpConfig(res.config);
-    onConfigChanged?.(res.config);
+    setSaveError(null);
+    const payload: McpConfig = { ...next, modeConfirmedByUser: true };
+    try {
+      const res = await api.updateMcpConfig(payload);
+      setMcpConfig(res.config);
+      onConfigChanged?.(res.config);
+    } catch (err: unknown) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const copyText = async (key: string, text: string) => {
@@ -96,9 +117,12 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
     setTesting(true);
     setTestResult(null);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+
       const initRes = await fetch('/mcp', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 1,
@@ -117,14 +141,14 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
       }
       const listRes = await fetch('/mcp', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
       });
       const listData = await listRes.json();
       const count = listData?.result?.tools?.length ?? 0;
       setTestResult({
         ok: true,
-        text: `MCP 协议握手成功 (${initData.result?.serverInfo?.name} v${initData.result?.serverInfo?.version})，已注册 ${count} 个工具！`,
+        text: `MCP 鉴权与握手成功 (${initData.result?.serverInfo?.name} v${initData.result?.serverInfo?.version})，已注册 ${count} 个工具！`,
       });
     } catch (err: unknown) {
       setTestResult({ ok: false, text: err instanceof Error ? err.message : String(err) });
@@ -133,7 +157,12 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
     }
   };
 
-  const snippets: Record<'http' | 'claude' | 'codex' | 'stdio', { label: string; code: string }> = {
+  const tokenForDisplay = revealToken && authToken ? authToken : '<YOUR_LOCAL_AUTH_TOKEN>';
+  const tokenForCopy = authToken || '<YOUR_LOCAL_AUTH_TOKEN>';
+
+  const buildSnippets = (
+    tok: string
+  ): Record<'http' | 'claude' | 'codex' | 'stdio', { label: string; code: string; note?: string }> => ({
     http: {
       label: 'Cursor / Antigravity / 通用 HTTP',
       code: JSON.stringify(
@@ -141,6 +170,9 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
           mcpServers: {
             servicedeck: {
               url: endpoint,
+              headers: {
+                Authorization: `Bearer ${tok}`,
+              },
             },
           },
         },
@@ -150,14 +182,15 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
     },
     claude: {
       label: 'Claude Code CLI',
-      code: `claude mcp add --transport http servicedeck ${endpoint}`,
+      code: `claude mcp add --transport http servicedeck ${endpoint} --header "Authorization: Bearer ${tok}"`,
     },
     codex: {
       label: 'Codex CLI (config.toml)',
-      code: `[mcp_servers.servicedeck]\nurl = "${endpoint}"`,
+      code: `[mcp_servers.servicedeck]\nurl = "${endpoint}"\nhttp_headers = { Authorization = "Bearer ${tok}" }`,
     },
     stdio: {
-      label: 'Stdio 桥接模式 (旧客户端兼容)',
+      label: 'Stdio 桥接模式 (推荐 · 自动发现端口与令牌)',
+      note: 'Stdio 桥接会自动读取本机 instance.json 与 auth.token，即使默认端口 19527 被占用或重启换端口也可自动发现重连。',
       code: JSON.stringify(
         {
           mcpServers: {
@@ -171,7 +204,10 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
         2
       ),
     },
-  };
+  });
+
+  const displaySnippets = buildSnippets(tokenForDisplay);
+  const copySnippets = buildSnippets(tokenForCopy);
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
@@ -194,7 +230,7 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
                 </span>
               </h2>
               <p className="text-[11px] text-[#8d94a3]">
-                仅监听本机回环地址 127.0.0.1 · 兼容 Streamable HTTP 与 --mcp Stdio 桥接
+                仅监听本机回环 127.0.0.1 · 已启用同源校验与本地 Bearer Token 鉴权 · 默认只读
               </p>
             </div>
           </div>
@@ -208,13 +244,19 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4 min-h-0">
+          {saveError && (
+            <div className="px-3 py-2 rounded-lg bg-[#f75464]/15 border border-[#f75464]/40 text-xs text-[#ff8b96]">
+              保存 MCP 设置失败：{saveError}
+            </div>
+          )}
+
           {/* Enable + Permission Mode Controls */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
             <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] flex items-center justify-between">
               <div>
                 <div className="text-xs font-semibold text-white">MCP 服务开关</div>
                 <div className="text-[11px] text-[#7c8393] mt-0.5">
-                  {mcpConfig.enabled ? '允许本机 AI 工具接入' : '已拒绝外部 MCP 请求'}
+                  {mcpConfig.enabled ? '允许本机授权 AI 工具接入' : '已拒绝外部 MCP 请求'}
                 </div>
               </div>
               <button
@@ -243,10 +285,10 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
             >
               <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
                 <Eye className="w-3.5 h-3.5 text-[#4ade80]" />
-                只读模式 (Read-Only)
+                只读模式（默认安全）
               </div>
               <div className="text-[11px] text-[#8d94a3] mt-0.5">
-                AI 只能查服务状态、读日志和端口，不能启停服务
+                AI 只能查服务状态、读日志和端口，不能启停服务或清端口
               </div>
             </button>
 
@@ -264,13 +306,13 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
                 完整控制模式 (Full)
               </div>
               <div className="text-[11px] text-[#8d94a3] mt-0.5">
-                允许 AI 改完代码后自动重启服务、读日志并清端口
+                显式授权后，允许 AI 自动启停/重启服务、清日志与释放端口
               </div>
             </button>
           </div>
 
-          {/* Endpoint + Test */}
-          <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2">
+          {/* Endpoint + Auth Token + Test */}
+          <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-white">MCP 接入地址 (Streamable HTTP)</span>
               <div className="flex items-center gap-1.5">
@@ -300,6 +342,41 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
             <div className="px-3 py-2 rounded-lg bg-[#141518] border border-white/[0.07] font-mono text-xs text-[#70b8ff]">
               {endpoint}
             </div>
+
+            {/* Local Bearer Token Row */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/[0.06]">
+              <div className="flex items-center gap-2 min-w-0">
+                <KeyRound className="w-3.5 h-3.5 text-[#f0c674] shrink-0" />
+                <span className="text-[11px] text-[#9aa0ae] shrink-0">本机鉴权 Token：</span>
+                <span className="font-mono text-[11px] text-[#e6e8ee] truncate">
+                  {revealToken ? authToken || '（未加载）' : maskToken(authToken)}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setRevealToken((v) => !v)}
+                  className="px-2 h-6 rounded-md bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[11px] text-[#d5d8e0] flex items-center gap-1 cursor-pointer"
+                >
+                  {revealToken ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                  {revealToken ? '隐藏' : '显示'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!authToken}
+                  onClick={() => void copyText('token', authToken)}
+                  className="px-2 h-6 rounded-md bg-[#282c35] hover:bg-[#323744] disabled:opacity-40 border border-white/[0.08] text-[11px] text-[#d5d8e0] flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedKey === 'token' ? (
+                    <Check className="w-3 h-3 text-[#4ade80]" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  复制 Token
+                </button>
+              </div>
+            </div>
+
             {testResult && (
               <div
                 className={`px-2.5 py-1.5 rounded-lg text-xs border ${
@@ -328,13 +405,13 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
                         : 'text-[#8d94a3] hover:bg-white/[0.05] hover:text-white'
                     }`}
                   >
-                    {snippets[k].label}
+                    {displaySnippets[k].label}
                   </button>
                 ))}
               </div>
               <button
                 type="button"
-                onClick={() => void copyText('snippet', snippets[snippetTab].code)}
+                onClick={() => void copyText('snippet', copySnippets[snippetTab].code)}
                 className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#e6e8ee] flex items-center gap-1 cursor-pointer"
               >
                 {copiedKey === 'snippet' ? (
@@ -342,11 +419,14 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
-                复制配置
+                复制配置（含真实 Token）
               </button>
             </div>
+            {displaySnippets[snippetTab].note && (
+              <div className="text-[11px] text-[#9aa0ae]">{displaySnippets[snippetTab].note}</div>
+            )}
             <pre className="p-3 rounded-lg bg-[#141518] border border-white/[0.07] font-mono text-[11.5px] text-[#d5d8e0] overflow-x-auto m-0">
-              {snippets[snippetTab].code}
+              {displaySnippets[snippetTab].code}
             </pre>
           </div>
 
@@ -392,7 +472,7 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
             </div>
             {recentCalls.length === 0 ? (
               <div className="py-4 text-center text-xs text-[#666c7a]">
-                暂无 AI 调用记录 — 连接客户端后，每次工具调用都会实时显示在这里
+                暂无 AI 调用记录 — 连接客户端后，每次工具调用都会实时显示在这里（敏感字段已自动脱敏）
               </div>
             ) : (
               <div className="max-h-40 overflow-y-auto divide-y divide-white/[0.05] rounded-lg border border-white/[0.07]">
@@ -418,7 +498,7 @@ export const McpModal: React.FC<McpModalProps> = ({ onClose, onConfigChanged }) 
         <div className="px-4 py-2.5 border-t border-white/[0.07] bg-[#1e2027] flex items-center justify-between text-[11px] text-[#8d94a3]">
           <span className="inline-flex items-center gap-1.5">
             <Shield className="w-3.5 h-3.5 text-[#4ade80]" />
-            提示：只需保持 ServiceDeck 在桌面或系统托盘运行，AI 即可随时读写日志
+            凭据仅保存在本机数据目录 auth.token 中，请勿泄露给不可信网页或外部脚本
           </span>
           <button
             type="button"

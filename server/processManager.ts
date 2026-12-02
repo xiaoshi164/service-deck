@@ -10,7 +10,13 @@ import type {
   ServiceRuntime,
 } from '../shared/types.js';
 import { resolveServiceExecution } from './envResolver.js';
-import { getProcessMemoryMap, killProcessTree } from './portManager.js';
+import {
+  getAlivePids,
+  getProcessMemoryMap,
+  listDescendantPids,
+  terminateProcessTreeVerified,
+  type TerminateTreeResult,
+} from './portManager.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
 
 const MAX_LOG_LINES = 10000;
@@ -41,13 +47,11 @@ export function stripAnsi(text: string): string {
 
 function detectLogLevel(plain: string, stream: 'stdout' | 'stderr' | 'system'): LogLevel {
   if (stream === 'system') return 'SYSTEM';
-  // Explicit level markers (Spring Boot, Logback, Log4j, Vite, Node, Python)
   if (
     /\b(ERROR|FATAL|SEVERE|CRITICAL)\b/.test(plain) ||
     /Exception:|Error:|Caused by:|\tat [a-zA-Z0-9_.$]+\(/.test(plain) ||
     (stream === 'stderr' && !/\b(INFO|WARN|WARNING|DEBUG|TRACE)\b/.test(plain) && plain.trim().length > 0)
   ) {
-    // Some tools like Vite/Maven write progress to stderr; only mark ERROR if it looks like error or stderr without benign keywords
     if (stream === 'stderr' && /Downloading|Downloaded|Progress|ExperimentalWarning|DeprecationWarning/i.test(plain)) {
       return /Warning/i.test(plain) ? 'WARN' : 'INFO';
     }
@@ -88,10 +92,21 @@ function extractUrlsAndPort(plain: string): { urls: string[]; port?: number } {
 }
 
 interface ManagedProcess {
+  runToken: number;
   child: ChildProcess;
+  rootExited: boolean;
+  trackedPids: Set<number>;
   stdoutRemainder: string;
   stderrRemainder: string;
   readyResolvers: Array<() => void>;
+  inFlightStop?: Promise<ServiceRuntime>;
+}
+
+export interface ProcessManagerOptions {
+  onStatusChange: (runtime: ServiceRuntime) => void;
+  onLogsBatch: (serviceId: string, entries: LogEntry[]) => void;
+  onLogsCleared: (serviceId: string) => void;
+  terminator?: (seedPids: number[]) => Promise<TerminateTreeResult>;
 }
 
 export class ProcessManager {
@@ -102,21 +117,19 @@ export class ProcessManager {
   private flushTimer: NodeJS.Timeout | null = null;
   private statsTimer: NodeJS.Timeout | null = null;
   private nextLogId = 1;
+  private nextRunToken = 1;
 
   private onStatusChange: (runtime: ServiceRuntime) => void;
   private onLogsBatch: (serviceId: string, entries: LogEntry[]) => void;
   private onLogsCleared: (serviceId: string) => void;
+  private terminator: (seedPids: number[]) => Promise<TerminateTreeResult>;
 
-  constructor(callbacks: {
-    onStatusChange: (runtime: ServiceRuntime) => void;
-    onLogsBatch: (serviceId: string, entries: LogEntry[]) => void;
-    onLogsCleared: (serviceId: string) => void;
-  }) {
+  constructor(callbacks: ProcessManagerOptions) {
     this.onStatusChange = callbacks.onStatusChange;
     this.onLogsBatch = callbacks.onLogsBatch;
     this.onLogsCleared = callbacks.onLogsCleared;
+    this.terminator = callbacks.terminator || ((pids) => terminateProcessTreeVerified(pids));
 
-    // Poll memory usage every 3.5s for running processes
     this.statsTimer = setInterval(() => {
       void this.pollMemoryStats();
     }, 3500);
@@ -194,8 +207,15 @@ export class ProcessManager {
     serviceId: string,
     raw: string,
     stream: 'stdout' | 'stderr' | 'system',
-    service?: ServiceConfig
+    service?: ServiceConfig,
+    runToken?: number
   ): void {
+    // Ignore stale output from an already replaced run
+    if (runToken !== undefined) {
+      const cur = this.processes.get(serviceId);
+      if (!cur || cur.runToken !== runToken) return;
+    }
+
     const plain = stripAnsi(raw);
     const level = detectLogLevel(plain, stream);
     const entry: LogEntry = {
@@ -243,7 +263,6 @@ export class ProcessManager {
           }
         }
 
-        // Check ready pattern
         if (rt.status === 'starting') {
           const readyRe = service?.readyPattern
             ? safeRegExp(service.readyPattern)
@@ -265,7 +284,6 @@ export class ProcessManager {
       }
     }
 
-    // Queue batched WebSocket broadcast
     let q = this.pendingBroadcast.get(serviceId);
     if (!q) {
       q = [];
@@ -293,6 +311,7 @@ export class ProcessManager {
     options?: { presetId?: string; presetName?: string; clearPreviousLogs?: boolean }
   ): Promise<ServiceRuntime> {
     if (this.processes.has(service.id)) {
+      // Must confirm old instance stopped before launching a new one
       await this.stopService(service.id);
     }
 
@@ -328,6 +347,7 @@ export class ProcessManager {
       logCount: this.logs.get(service.id)?.length || 0,
       memoryMb: undefined,
       resolvedCommand: preview.command,
+      lastError: undefined,
     };
     this.runtimes.set(service.id, rt);
     this.onStatusChange({ ...rt });
@@ -341,18 +361,8 @@ export class ProcessManager {
       'system',
       service
     );
-    this.pushLog(
-      service.id,
-      `\x1b[2m  工作目录: ${service.cwd}\x1b[0m`,
-      'system',
-      service
-    );
-    this.pushLog(
-      service.id,
-      `\x1b[2m  执行命令: ${preview.command}\x1b[0m`,
-      'system',
-      service
-    );
+    this.pushLog(service.id, `\x1b[2m  工作目录: ${service.cwd}\x1b[0m`, 'system', service);
+    this.pushLog(service.id, `\x1b[2m  执行命令: ${preview.command}\x1b[0m`, 'system', service);
     if (preview.loadedFiles.length > 0) {
       const loadedDesc = preview.loadedFiles
         .map((f) => `${f.path}(${f.exists ? `${f.count}项` : '未找到'})`)
@@ -384,21 +394,40 @@ export class ProcessManager {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    const runToken = this.nextRunToken++;
+    const trackedPids = new Set<number>();
+    if (child.pid) trackedPids.add(child.pid);
+
     rt.pid = child.pid;
     this.onStatusChange({ ...rt });
 
     const managed: ManagedProcess = {
+      runToken,
       child,
+      rootExited: false,
+      trackedPids,
       stdoutRemainder: '',
       stderrRemainder: '',
       readyResolvers: [],
     };
     this.processes.set(service.id, managed);
 
-    // Fallback: mark running after 2.5s if process is still alive and didn't match readyPattern
+    // Proactively snapshot descendant PIDs shortly after launch so even if cmd.exe exits early, children stay tracked
+    if (child.pid) {
+      const rootPid = child.pid;
+      setTimeout(() => {
+        if (this.processes.get(service.id)?.runToken !== runToken) return;
+        void listDescendantPids([rootPid]).then((desc) => {
+          const cur = this.processes.get(service.id);
+          if (!cur || cur.runToken !== runToken) return;
+          for (const p of desc) cur.trackedPids.add(p);
+        });
+      }, 600);
+    }
+
     const readyFallbackTimer = setTimeout(() => {
       const currentRt = this.runtimes.get(service.id);
-      if (this.processes.get(service.id) === managed && currentRt?.status === 'starting') {
+      if (this.processes.get(service.id)?.runToken === runToken && currentRt?.status === 'starting') {
         currentRt.status = 'running';
         this.onStatusChange({ ...currentRt });
         const resolvers = managed.readyResolvers.splice(0);
@@ -407,13 +436,14 @@ export class ProcessManager {
     }, 2500);
 
     const handleChunk = (chunk: Buffer, stream: 'stdout' | 'stderr') => {
+      if (this.processes.get(service.id)?.runToken !== runToken) return;
       const text = decodeBuffer(chunk).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       const key = stream === 'stdout' ? 'stdoutRemainder' : 'stderrRemainder';
       const combined = managed[key] + text;
       const lines = combined.split('\n');
       managed[key] = lines.pop() ?? '';
       for (const line of lines) {
-        this.pushLog(service.id, line, stream, service);
+        this.pushLog(service.id, line, stream, service, runToken);
       }
     };
 
@@ -422,10 +452,13 @@ export class ProcessManager {
 
     child.on('error', (err) => {
       clearTimeout(readyFallbackTimer);
-      this.pushLog(service.id, `\x1b[31m✖ 进程启动失败: ${err.message}\x1b[0m`, 'system', service);
+      if (this.processes.get(service.id)?.runToken !== runToken) return;
+      managed.rootExited = true;
+      this.pushLog(service.id, `\x1b[31m✖ 进程启动失败: ${err.message}\x1b[0m`, 'system', service, runToken);
       const currentRt = this.runtimes.get(service.id);
       if (currentRt) {
         currentRt.status = 'error';
+        currentRt.lastError = err.message;
         currentRt.stoppedAt = Date.now();
         this.onStatusChange({ ...currentRt });
       }
@@ -435,36 +468,70 @@ export class ProcessManager {
 
     child.on('close', (code, signal) => {
       clearTimeout(readyFallbackTimer);
+      managed.rootExited = true;
+      if (this.processes.get(service.id)?.runToken !== runToken) {
+        // Stale exit callback from an older instance; do NOT overwrite the newer instance!
+        managed.readyResolvers.splice(0).forEach((fn) => fn());
+        return;
+      }
+
       if (managed.stdoutRemainder) {
-        this.pushLog(service.id, managed.stdoutRemainder, 'stdout', service);
+        this.pushLog(service.id, managed.stdoutRemainder, 'stdout', service, runToken);
         managed.stdoutRemainder = '';
       }
       if (managed.stderrRemainder) {
-        this.pushLog(service.id, managed.stderrRemainder, 'stderr', service);
+        this.pushLog(service.id, managed.stderrRemainder, 'stderr', service, runToken);
         managed.stderrRemainder = '';
       }
 
-      const wasManaged = this.processes.get(service.id) === managed;
-      if (wasManaged) {
+      // If stopService() is actively managing termination, let stopService() verify descendants & finalize status!
+      if (managed.inFlightStop) {
+        managed.readyResolvers.splice(0).forEach((fn) => fn());
+        return;
+      }
+
+      // Natural exit: verify whether any child descendants are still alive before clearing tracking!
+      void (async () => {
+        const surviving = await getAlivePids(Array.from(managed.trackedPids));
+        if (this.processes.get(service.id)?.runToken !== runToken) return;
+        if (managed.inFlightStop) return;
+
+        if (surviving.length > 0) {
+          managed.trackedPids = new Set(surviving);
+          const currentRt = this.runtimes.get(service.id);
+          if (currentRt) {
+            currentRt.pid = surviving[0];
+            currentRt.status = 'running';
+            this.onStatusChange({ ...currentRt });
+          }
+          this.pushLog(
+            service.id,
+            `\x1b[33m⚠ 外层启动进程已退出，但托管子进程仍在运行 (PID: ${surviving.join(', ')})，继续跟踪中\x1b[0m`,
+            'system',
+            service,
+            runToken
+          );
+          return;
+        }
+
         this.processes.delete(service.id);
-      }
-      managed.readyResolvers.splice(0).forEach((fn) => fn());
+        managed.readyResolvers.splice(0).forEach((fn) => fn());
 
-      const currentRt = this.runtimes.get(service.id);
-      if (currentRt && wasManaged) {
-        const wasStopping = currentRt.status === 'stopping';
-        currentRt.exitCode = code;
-        currentRt.stoppedAt = Date.now();
-        currentRt.memoryMb = undefined;
-        currentRt.status = wasStopping || code === 0 || code === null ? 'stopped' : 'error';
-        this.onStatusChange({ ...currentRt });
-      }
+        const currentRt = this.runtimes.get(service.id);
+        if (currentRt) {
+          currentRt.exitCode = code;
+          currentRt.stoppedAt = Date.now();
+          currentRt.memoryMb = undefined;
+          currentRt.status = code === 0 || code === null ? 'stopped' : 'error';
+          this.onStatusChange({ ...currentRt });
+        }
 
-      const exitText =
-        code === 0
-          ? `\x1b[32m■ 进程已正常退出 (exit code: 0)\x1b[0m`
-          : `\x1b[33m■ 进程已终止 (exit code: ${code ?? 'null'}${signal ? `, signal: ${signal}` : ''})\x1b[0m`;
-      this.pushLog(service.id, exitText, 'system', service);
+        const exitText =
+          code === 0
+            ? `\x1b[32m■ 进程已正常退出 (exit code: 0)\x1b[0m`
+            : `\x1b[33m■ 进程已终止 (exit code: ${code ?? 'null'}${signal ? `, signal: ${signal}` : ''})\x1b[0m`;
+        this.pushLog(service.id, exitText, 'system', service);
+      })();
     });
 
     return { ...rt };
@@ -472,51 +539,95 @@ export class ProcessManager {
 
   public async stopService(serviceId: string): Promise<ServiceRuntime> {
     const managed = this.processes.get(serviceId);
-    const rt = this.getRuntime(serviceId);
     if (!managed) {
+      const rt = this.getRuntime(serviceId);
       rt.status = 'stopped';
+      rt.lastError = undefined;
       this.runtimes.set(serviceId, rt);
       this.onStatusChange({ ...rt });
       return rt;
     }
 
-    const liveRt = this.runtimes.get(serviceId)!;
-    liveRt.status = 'stopping';
-    this.onStatusChange({ ...liveRt });
-    this.pushLog(serviceId, '\x1b[33m■ 正在停止服务及其子进程树...\x1b[0m', 'system');
+    // Deduplicate concurrent stop calls on the same run
+    if (managed.inFlightStop) {
+      return managed.inFlightStop;
+    }
 
-    const pid = managed.child.pid;
-    if (pid) {
-      try {
-        await killProcessTree(pid);
-      } catch {
-        managed.child.kill('SIGTERM');
+    const stopPromise = this.performStop(serviceId, managed).finally(() => {
+      if (managed.inFlightStop === stopPromise) {
+        managed.inFlightStop = undefined;
       }
-    } else {
-      managed.child.kill('SIGTERM');
-    }
-
-    // Wait briefly for close event
-    await new Promise<void>((resolve) => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        resolve();
-      };
-      managed.child.once('close', finish);
-      setTimeout(finish, 1800);
     });
+    managed.inFlightStop = stopPromise;
+    return stopPromise;
+  }
 
-    if (this.processes.get(serviceId) === managed) {
-      this.processes.delete(serviceId);
-      liveRt.status = 'stopped';
-      liveRt.stoppedAt = Date.now();
-      liveRt.memoryMb = undefined;
-      this.onStatusChange({ ...liveRt });
+  private async performStop(serviceId: string, managed: ManagedProcess): Promise<ServiceRuntime> {
+    const runToken = managed.runToken;
+    const liveRt = this.runtimes.get(serviceId) || this.getRuntime(serviceId);
+    this.runtimes.set(serviceId, liveRt);
+    liveRt.status = 'stopping';
+    liveRt.lastError = undefined;
+    this.onStatusChange({ ...liveRt });
+
+    this.pushLog(serviceId, '\x1b[33m■ 正在停止服务及其全部子进程树...\x1b[0m', 'system');
+
+    // Expand full descendant tree BEFORE killing so orphaned children cannot escape tracking
+    const seedPids = Array.from(managed.trackedPids);
+    if (managed.child.pid && !seedPids.includes(managed.child.pid)) {
+      seedPids.push(managed.child.pid);
+    }
+    const expanded = await listDescendantPids(seedPids);
+    for (const p of expanded) managed.trackedPids.add(p);
+
+    const termRes = await this.terminator(Array.from(managed.trackedPids));
+
+    // Also wait briefly for Node ChildProcess 'close' event if root hadn't closed yet
+    if (termRes.ok && !managed.rootExited) {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve();
+        };
+        managed.child.once('close', finish);
+        setTimeout(finish, 800);
+      });
     }
 
-    return this.getRuntime(serviceId);
+    // Re-check whether this run is still current
+    if (this.processes.get(serviceId)?.runToken !== runToken) {
+      return this.getRuntime(serviceId);
+    }
+
+    if (!termRes.ok || termRes.survivingPids.length > 0) {
+      // Keep tracking surviving PIDs so user can retry stop! Do NOT falsely report stopped!
+      const surviving = termRes.survivingPids.length > 0
+        ? termRes.survivingPids
+        : Array.from(managed.trackedPids);
+      managed.trackedPids = new Set(surviving);
+      const errMsg =
+        termRes.error || `停止超时：仍有进程存活 (PID: ${surviving.join(', ')})，请重试停止`;
+
+      liveRt.status = 'running';
+      liveRt.pid = surviving[0];
+      liveRt.lastError = errMsg;
+      this.onStatusChange({ ...liveRt });
+      this.pushLog(serviceId, `\x1b[31m✖ 停止服务失败: ${errMsg}\x1b[0m`, 'system');
+      throw new Error(errMsg);
+    }
+
+    // All tracked processes confirmed dead -> safely clear tracking & broadcast stopped
+    this.processes.delete(serviceId);
+    managed.readyResolvers.splice(0).forEach((fn) => fn());
+    liveRt.status = 'stopped';
+    liveRt.stoppedAt = Date.now();
+    liveRt.memoryMb = undefined;
+    liveRt.lastError = undefined;
+    this.onStatusChange({ ...liveRt });
+    this.pushLog(serviceId, '\x1b[32m■ 服务及全部子进程已确认退出\x1b[0m', 'system');
+    return { ...liveRt };
   }
 
   public async restartService(
@@ -524,6 +635,7 @@ export class ProcessManager {
     config: AppConfig,
     options?: { presetId?: string; presetName?: string }
   ): Promise<ServiceRuntime> {
+    // Only start a new instance if old instance is confirmed stopped!
     await this.stopService(service.id);
     return this.startService(service, config, options);
   }
@@ -538,7 +650,7 @@ export class ProcessManager {
     return true;
   }
 
-  private waitForServiceReady(serviceId: string, timeoutMs = 25000): Promise<void> {
+  public waitForServiceReady(serviceId: string, timeoutMs = 25000): Promise<void> {
     const rt = this.runtimes.get(serviceId);
     if (!rt || rt.status === 'running' || rt.status === 'stopped' || rt.status === 'error') {
       return Promise.resolve();
@@ -580,7 +692,6 @@ export class ProcessManager {
       return;
     }
 
-    // Sequential orchestration
     for (const item of group.items) {
       const svc = serviceMap.get(item.serviceId);
       if (!svc) continue;
@@ -599,12 +710,28 @@ export class ProcessManager {
 
   public async stopGroup(group: ServiceGroup): Promise<void> {
     const reversed = [...group.items].reverse();
-    await Promise.all(reversed.map((item) => this.stopService(item.serviceId)));
+    const failures: string[] = [];
+    for (const item of reversed) {
+      try {
+        await this.stopService(item.serviceId);
+      } catch (err: unknown) {
+        failures.push(`${item.serviceId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (failures.length > 0) {
+      throw new Error(`编排组停止部分失败: ${failures.join('; ')}`);
+    }
   }
 
   public async stopAll(): Promise<void> {
     const ids = Array.from(this.processes.keys());
-    await Promise.all(ids.map((id) => this.stopService(id)));
+    const results = await Promise.allSettled(ids.map((id) => this.stopService(id)));
+    const errors = results
+      .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+    if (errors.length > 0) {
+      console.error('stopAll failures:', errors.join('; '));
+    }
   }
 
   public dispose(): void {

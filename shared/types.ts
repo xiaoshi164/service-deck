@@ -119,6 +119,14 @@ export interface ServiceGroup {
 export interface McpConfig {
   enabled: boolean;
   mode: 'readonly' | 'full';
+  modeConfirmedByUser?: boolean;
+}
+
+export interface ConfigLoadWarning {
+  kind: 'parse_error' | 'read_error';
+  path: string;
+  message: string;
+  recoveryHint: string;
 }
 
 export interface McpCallRecord {
@@ -161,6 +169,7 @@ export interface ServiceRuntime {
   logCount: number;
   memoryMb?: number;
   resolvedCommand?: string;
+  lastError?: string;
 }
 
 export type LogLevel = 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | 'PLAIN' | 'SYSTEM';

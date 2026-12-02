@@ -25,6 +25,81 @@ async function getProcessNameMap(): Promise<Map<number, string>> {
   return map;
 }
 
+export async function getAlivePids(pids: number[]): Promise<number[]> {
+  const unique = Array.from(new Set(pids.filter((p) => Number.isFinite(p) && p > 0)));
+  if (unique.length === 0) return [];
+  try {
+    const { stdout } = await execFileAsync('tasklist', ['/FO', 'CSV', '/NH'], {
+      timeout: 8000,
+      windowsHide: true,
+    });
+    const runningSet = new Set<number>();
+    for (const line of stdout.split(/\r?\n/)) {
+      const m = line.trim().match(/^"[^"]+","(\d+)"/);
+      if (m) runningSet.add(Number(m[1]));
+    }
+    return unique.filter((p) => runningSet.has(p));
+  } catch {
+    // Fallback to process.kill(pid, 0) probe
+    return unique.filter((p) => {
+      try {
+        process.kill(p, 0);
+        return true;
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        return code === 'EPERM';
+      }
+    });
+  }
+}
+
+export async function listDescendantPids(rootPids: number[]): Promise<number[]> {
+  const roots = Array.from(new Set(rootPids.filter((p) => Number.isFinite(p) && p > 0)));
+  if (roots.length === 0) return [];
+
+  try {
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId),$($_.ParentProcessId)" }',
+      ],
+      { timeout: 8000, windowsHide: true }
+    );
+
+    const childrenByParent = new Map<number, number[]>();
+    for (const line of stdout.split(/\r?\n/)) {
+      const parts = line.trim().split(',');
+      if (parts.length !== 2) continue;
+      const pid = Number(parts[0]);
+      const ppid = Number(parts[1]);
+      if (!Number.isFinite(pid) || !Number.isFinite(ppid) || pid <= 0) continue;
+      const list = childrenByParent.get(ppid) || [];
+      list.push(pid);
+      childrenByParent.set(ppid, list);
+    }
+
+    const visited = new Set<number>();
+    const postOrder: number[] = [];
+
+    const dfs = (pid: number) => {
+      if (visited.has(pid)) return;
+      visited.add(pid);
+      const children = childrenByParent.get(pid) || [];
+      for (const child of children) {
+        dfs(child);
+      }
+      postOrder.push(pid);
+    };
+
+    for (const r of roots) dfs(r);
+    return postOrder;
+  } catch {
+    return roots;
+  }
+}
+
 export async function listListeningPorts(services: ServiceConfig[]): Promise<PortInfo[]> {
   const [netstatRes, procMap] = await Promise.all([
     execFileAsync('netstat', ['-ano', '-p', 'TCP'], {
@@ -90,21 +165,128 @@ export async function listListeningPorts(services: ServiceConfig[]): Promise<Por
   return results;
 }
 
+function isProcessGoneMessage(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('not found') ||
+    lower.includes('no running instance') ||
+    msg.includes('找不到') ||
+    msg.includes('没有找到')
+  );
+}
+
+async function runTaskkill(pid: number, tree: boolean): Promise<string | null> {
+  try {
+    const args = tree ? ['/PID', String(pid), '/T', '/F'] : ['/PID', String(pid), '/F'];
+    await execFileAsync('taskkill', args, {
+      timeout: 8000,
+      windowsHide: true,
+    });
+    return null;
+  } catch (err: unknown) {
+    const stderr = (err as { stderr?: string })?.stderr || '';
+    const stdout = (err as { stdout?: string })?.stdout || '';
+    const msg = `${stderr} ${stdout} ${err instanceof Error ? err.message : String(err)}`.trim();
+    if (isProcessGoneMessage(msg)) return null;
+    return msg;
+  }
+}
+
+async function runStopProcessFallback(pids: number[]): Promise<string | null> {
+  if (pids.length === 0) return null;
+  try {
+    await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        `Stop-Process -Id ${pids.join(',')} -Force -ErrorAction Stop`,
+      ],
+      { timeout: 8000, windowsHide: true }
+    );
+    return null;
+  } catch (err: unknown) {
+    const stderr = (err as { stderr?: string })?.stderr || '';
+    const msg = `${stderr} ${err instanceof Error ? err.message : String(err)}`.trim();
+    if (isProcessGoneMessage(msg) || msg.includes('Cannot find a process')) return null;
+    return msg;
+  }
+}
+
+export interface TerminateTreeResult {
+  ok: boolean;
+  trackedPids: number[];
+  survivingPids: number[];
+  error?: string;
+}
+
+export async function terminateProcessTreeVerified(
+  seedPids: number[],
+  timeoutMs = Number(process.env.SERVICEDECK_STOP_TIMEOUT_MS || 5000)
+): Promise<TerminateTreeResult> {
+  const expanded = await listDescendantPids(seedPids);
+  const allPids = Array.from(new Set([...expanded, ...seedPids])).filter(
+    (p) => Number.isFinite(p) && p > 0
+  );
+  if (allPids.length === 0) {
+    return { ok: true, trackedPids: [], survivingPids: [] };
+  }
+
+  const errors: string[] = [];
+
+  // 1. Try taskkill /T /F on each seed root first
+  for (const pid of seedPids) {
+    if (!Number.isFinite(pid) || pid <= 0) continue;
+    const err = await runTaskkill(pid, true);
+    if (err) errors.push(`taskkill(${pid}): ${err}`);
+  }
+
+  // 2. Check for any surviving descendants and terminate leaves-first
+  let surviving = await getAlivePids(allPids);
+  if (surviving.length > 0) {
+    for (const pid of surviving) {
+      const err = await runTaskkill(pid, false);
+      if (err) errors.push(`taskkill(${pid}): ${err}`);
+    }
+    surviving = await getAlivePids(allPids);
+  }
+
+  // 3. Fallback to PowerShell Stop-Process if still alive
+  if (surviving.length > 0) {
+    const fbErr = await runStopProcessFallback(surviving);
+    if (fbErr) errors.push(`Stop-Process: ${fbErr}`);
+  }
+
+  // 4. Poll until all tracked PIDs actually exit or timeout expires
+  const deadline = Date.now() + Math.max(300, timeoutMs);
+  while (true) {
+    surviving = await getAlivePids(allPids);
+    if (surviving.length === 0) {
+      return { ok: true, trackedPids: allPids, survivingPids: [] };
+    }
+    if (Date.now() >= deadline) {
+      const reason =
+        errors.length > 0
+          ? errors[0]
+          : `等待进程退出超时 (${timeoutMs}ms)`;
+      return {
+        ok: false,
+        trackedPids: allPids,
+        survivingPids: surviving,
+        error: `以下进程未能终止 PID=[${surviving.join(', ')}]: ${reason}`,
+      };
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
 export async function killProcessTree(pid: number): Promise<void> {
   if (!Number.isFinite(pid) || pid <= 0) {
     throw new Error('无效的 PID');
   }
-  try {
-    await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-      timeout: 8000,
-      windowsHide: true,
-    });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    // Ignore "not found" error if already exited
-    if (!msg.toLowerCase().includes('not found') && !msg.includes('找不到')) {
-      throw err;
-    }
+  const res = await terminateProcessTreeVerified([pid]);
+  if (!res.ok) {
+    throw new Error(res.error || `无法终止进程树 PID ${pid}`);
   }
 }
 

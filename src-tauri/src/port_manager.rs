@@ -35,6 +35,77 @@ async fn get_process_name_map() -> HashMap<u32, String> {
     map
 }
 
+pub async fn get_alive_pids(pids: &[u32]) -> Vec<u32> {
+    let unique: Vec<u32> = {
+        let mut s = HashSet::new();
+        pids.iter().copied().filter(|p| *p > 0 && s.insert(*p)).collect()
+    };
+    if unique.is_empty() {
+        return Vec::new();
+    }
+    let map = get_process_name_map().await;
+    unique.into_iter().filter(|p| map.contains_key(p)).collect()
+}
+
+pub async fn list_descendant_pids(root_pids: &[u32]) -> Vec<u32> {
+    let roots: Vec<u32> = {
+        let mut s = HashSet::new();
+        root_pids.iter().copied().filter(|p| *p > 0 && s.insert(*p)).collect()
+    };
+    if roots.is_empty() {
+        return Vec::new();
+    }
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-Command",
+        r#"Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId),$($_.ParentProcessId)" }"#,
+    ]);
+    hide_window(&mut cmd);
+
+    let Ok(out) = cmd.output().await else {
+        return roots;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for line in stdout.lines() {
+        let mut parts = line.trim().split(',');
+        let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid)) = (a.parse::<u32>(), b.parse::<u32>()) {
+            if pid > 0 {
+                children_by_parent.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+
+    fn dfs(
+        pid: u32,
+        children_by_parent: &HashMap<u32, Vec<u32>>,
+        visited: &mut HashSet<u32>,
+        post_order: &mut Vec<u32>,
+    ) {
+        if !visited.insert(pid) {
+            return;
+        }
+        if let Some(children) = children_by_parent.get(&pid) {
+            for &c in children {
+                dfs(c, children_by_parent, visited, post_order);
+            }
+        }
+        post_order.push(pid);
+    }
+
+    let mut visited = HashSet::new();
+    let mut post_order = Vec::new();
+    for r in roots {
+        dfs(r, &children_by_parent, &mut visited, &mut post_order);
+    }
+    post_order
+}
+
 pub async fn list_listening_ports(services: &[ServiceConfig]) -> Result<Vec<PortInfo>, String> {
     let mut netstat_cmd = Command::new("netstat");
     netstat_cmd.args(["-ano", "-p", "TCP"]);
@@ -115,22 +186,175 @@ pub async fn list_listening_ports(services: &[ServiceConfig]) -> Result<Vec<Port
     Ok(results)
 }
 
+fn is_process_gone(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    lower.contains("not found")
+        || lower.contains("no running instance")
+        || msg.contains("找不到")
+        || msg.contains("没有找到")
+}
+
+async fn run_taskkill(pid: u32, tree: bool) -> Option<String> {
+    let mut cmd = Command::new("taskkill");
+    let pid_s = pid.to_string();
+    if tree {
+        cmd.args(["/PID", &pid_s, "/T", "/F"]);
+    } else {
+        cmd.args(["/PID", &pid_s, "/F"]);
+    }
+    hide_window(&mut cmd);
+    match cmd.output().await {
+        Ok(out) if out.status.success() => None,
+        Ok(out) => {
+            let err_text = format!(
+                "{} {}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            )
+            .trim()
+            .to_string();
+            if is_process_gone(&err_text) {
+                None
+            } else {
+                Some(err_text)
+            }
+        }
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+async fn run_stop_process_fallback(pids: &[u32]) -> Option<String> {
+    if pids.is_empty() {
+        return None;
+    }
+    let id_list = pids
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-Command",
+        &format!("Stop-Process -Id {} -Force -ErrorAction Stop", id_list),
+    ]);
+    hide_window(&mut cmd);
+    match cmd.output().await {
+        Ok(out) if out.status.success() => None,
+        Ok(out) => {
+            let err_text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if is_process_gone(&err_text) || err_text.contains("Cannot find a process") {
+                None
+            } else {
+                Some(err_text)
+            }
+        }
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+pub struct TerminateTreeResult {
+    pub ok: bool,
+    pub surviving_pids: Vec<u32>,
+    pub error: Option<String>,
+}
+
+pub async fn terminate_process_tree_verified(
+    seed_pids: &[u32],
+    timeout_ms: u64,
+) -> TerminateTreeResult {
+    let expanded = list_descendant_pids(seed_pids).await;
+    let mut all_set = HashSet::new();
+    let mut all_pids = Vec::new();
+    for &p in expanded.iter().chain(seed_pids.iter()) {
+        if p > 0 && all_set.insert(p) {
+            all_pids.push(p);
+        }
+    }
+    if all_pids.is_empty() {
+        return TerminateTreeResult {
+            ok: true,
+            surviving_pids: Vec::new(),
+            error: None,
+        };
+    }
+
+    let mut errors = Vec::new();
+    for &pid in seed_pids {
+        if pid == 0 {
+            continue;
+        }
+        if let Some(e) = run_taskkill(pid, true).await {
+            errors.push(format!("taskkill({}): {}", pid, e));
+        }
+    }
+
+    let mut surviving = get_alive_pids(&all_pids).await;
+    if !surviving.is_empty() {
+        for &pid in &surviving {
+            if let Some(e) = run_taskkill(pid, false).await {
+                errors.push(format!("taskkill({}): {}", pid, e));
+            }
+        }
+        surviving = get_alive_pids(&all_pids).await;
+    }
+
+    if !surviving.is_empty() {
+        if let Some(e) = run_stop_process_fallback(&surviving).await {
+            errors.push(format!("Stop-Process: {}", e));
+        }
+    }
+
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(timeout_ms.max(300));
+    loop {
+        surviving = get_alive_pids(&all_pids).await;
+        if surviving.is_empty() {
+            return TerminateTreeResult {
+                ok: true,
+                surviving_pids: Vec::new(),
+                error: None,
+            };
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let reason = errors
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("等待进程退出超时 ({}ms)", timeout_ms));
+            let pid_list = surviving
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return TerminateTreeResult {
+                ok: false,
+                surviving_pids: surviving,
+                error: Some(format!(
+                    "以下进程未能终止 PID=[{}]: {}",
+                    pid_list, reason
+                )),
+            };
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+}
+
 pub async fn kill_process_tree(pid: u32) -> Result<(), String> {
     if pid == 0 {
         return Err("无效的 PID".into());
     }
-    let mut cmd = Command::new("taskkill");
-    cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
-    hide_window(&mut cmd);
-    let out = cmd.output().await.map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let err_text = String::from_utf8_lossy(&out.stderr);
-        let lower = err_text.to_lowercase();
-        if !lower.contains("not found") && !err_text.contains("找不到") {
-            return Err(err_text.trim().to_string());
-        }
+    let timeout_ms = std::env::var("SERVICEDECK_STOP_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(5000);
+    let res = terminate_process_tree_verified(&[pid], timeout_ms).await;
+    if res.ok {
+        Ok(())
+    } else {
+        Err(res
+            .error
+            .unwrap_or_else(|| format!("无法终止进程树 PID {}", pid)))
     }
-    Ok(())
 }
 
 pub async fn get_process_memory_map(pids: &[u32]) -> HashMap<u32, f64> {

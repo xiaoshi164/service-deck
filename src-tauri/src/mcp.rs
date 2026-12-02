@@ -2,15 +2,16 @@ use crate::env_resolver::resolve_service_execution;
 use crate::models::{now_ms, McpCallRecord, McpConfig, ServiceConfig, ServiceGroup};
 use crate::port_manager::{kill_process_tree, list_listening_ports};
 use crate::runtime_manager::discover_all_runtimes;
-use crate::server::AppState;
+use crate::server::{AppState, CommitError};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const WRITE_TOOLS: &[&str] = &[
     "start_service",
@@ -230,18 +231,63 @@ fn find_group<'a>(groups: &'a [ServiceGroup], query: &str) -> Result<&'a Service
         .ok_or_else(|| format!("未找到匹配的编排组「{}」", q))
 }
 
-fn summarize_args(args: &Value) -> String {
+fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "auth",
+        "apikey",
+        "api_key",
+        "cookie",
+        "bearer",
+        "private_key",
+        "credential",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn redact_text(input: &str, auth_token: &str) -> String {
+    let mut out = if !auth_token.is_empty() {
+        input.replace(auth_token, "[REDACTED]")
+    } else {
+        input.to_string()
+    };
+    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
+    let bearer_re = BEARER_RE.get_or_init(|| Regex::new(r"(?i)bearer\s+[A-Za-z0-9._\-]+").unwrap());
+    out = bearer_re.replace_all(&out, "Bearer [REDACTED]").to_string();
+
+    static COOKIE_RE: OnceLock<Regex> = OnceLock::new();
+    let cookie_re = COOKIE_RE.get_or_init(|| Regex::new(r"(?i)sd_token=[^;\s]+").unwrap());
+    out = cookie_re.replace_all(&out, "sd_token=[REDACTED]").to_string();
+    out
+}
+
+fn summarize_args(args: &Value, auth_token: &str) -> String {
     let Some(obj) = args.as_object() else {
         return String::new();
     };
     obj.iter()
         .take(4)
         .map(|(k, v)| {
-            let val = match v {
+            if is_sensitive_key(k) {
+                return format!("{}=[REDACTED]", k);
+            }
+            let raw = match v {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
-            format!("{}={}", k, val)
+            let cleaned = redact_text(&raw, auth_token);
+            let truncated = if cleaned.chars().count() > 80 {
+                let prefix: String = cleaned.chars().take(80).collect();
+                format!("{}...", prefix)
+            } else {
+                cleaned
+            };
+            format!("{}={}", k, truncated)
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -260,9 +306,9 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
     let cfg = state.config.read().await.clone();
     let mcp_cfg = cfg.mcp.clone().unwrap_or_default();
 
-    if mcp_cfg.mode == "readonly" && WRITE_TOOLS.contains(&name) {
+    if mcp_cfg.mode != "full" && WRITE_TOOLS.contains(&name) {
         return Err(
-            "ServiceDeck MCP 当前处于「只读模式」，不允许执行写操作。请在 ServiceDeck 顶部的 MCP 设置中切换为「完整控制模式」。".into(),
+            "ServiceDeck MCP 当前处于「只读模式」，不允许执行写操作。请在 ServiceDeck 顶部的 MCP 设置中显式切换为「完整控制模式」。".into(),
         );
     }
 
@@ -282,6 +328,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                         "command": s.command,
                         "status": rt.map(|r| &r.status),
                         "pid": rt.and_then(|r| r.pid),
+                        "lastError": rt.and_then(|r| r.last_error.clone()),
                         "activePreset": rt.and_then(|r| r.active_preset_name.clone()).or_else(|| {
                             s.active_preset_id.as_deref().and_then(|pid| s.presets.iter().find(|p| p.id == pid).map(|p| p.name.clone()))
                         }),
@@ -359,8 +406,16 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         }
 
         "get_logs" => {
-            let svc_query = args.get("service").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let grp_query = args.get("group").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let svc_query = args
+                .get("service")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let grp_query = args
+                .get("group")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let level = args
                 .get("level")
                 .and_then(|v| v.as_str())
@@ -508,16 +563,21 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             };
 
             if let Some(ref pid) = preset_id {
-                let mut wcfg = state.config.write().await;
-                if let Some(s) = wcfg.services.iter_mut().find(|s| s.id == svc.id) {
-                    s.active_preset_id = Some(pid.clone());
-                }
-                drop(wcfg);
-                state.persist_and_broadcast().await;
+                let svc_id = svc.id.clone();
+                let pid_clone = pid.clone();
+                state
+                    .commit_config(|wcfg| {
+                        if let Some(s) = wcfg.services.iter_mut().find(|s| s.id == svc_id) {
+                            s.active_preset_id = Some(pid_clone);
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(CommitError::into_message)?;
             }
 
             if name == "restart_service" {
-                let _ = state.pm.stop_service(&svc.id).await;
+                state.pm.stop_service(&svc.id).await?;
             }
 
             let fresh_cfg = state.config.read().await.clone();
@@ -548,7 +608,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         "stop_service" => {
             let query = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
             let svc = find_service(&cfg.services, query)?.clone();
-            let rt = state.pm.stop_service(&svc.id).await;
+            let rt = state.pm.stop_service(&svc.id).await?;
             Ok(serde_json::to_string_pretty(&json!({
                 "service": svc.name,
                 "runtime": rt,
@@ -576,7 +636,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         "stop_group" => {
             let query = args.get("group").and_then(|v| v.as_str()).unwrap_or("");
             let grp = find_group(&cfg.groups, query)?.clone();
-            state.pm.stop_group(&grp).await;
+            state.pm.stop_group(&grp).await?;
             Ok(format!("已停止编排组「{}」内的全部服务。", grp.name))
         }
 
@@ -678,9 +738,9 @@ pub async fn mcp_post_handler(
                     },
                     "serverInfo": {
                         "name": "servicedeck",
-                        "version": "2.1.0"
+                        "version": "2.2.0"
                     },
-                    "instructions": "ServiceDeck manages local microservices, Spring Boot/Node apps, environment presets, ports, runtimes, and real-time logs. Use `list_services` to discover services, `get_logs` to inspect live logs or ERROR stack traces, and `start_service`/`restart_service` to manage services."
+                    "instructions": "ServiceDeck manages local microservices, Spring Boot/Node apps, environment presets, ports, runtimes, and real-time logs. Use `list_services` to discover services, `get_logs` to inspect live logs or ERROR stack traces, and `start_service`/`restart_service` when full-control mode is enabled."
                 }
             })
         }
@@ -706,14 +766,19 @@ pub async fn mcp_post_handler(
             let res = execute_tool(&state, tool_name, &args).await;
             let duration_ms = now_ms().saturating_sub(started);
 
+            let safe_error = res
+                .as_ref()
+                .err()
+                .map(|e| redact_text(e, &state.auth_token));
+
             let record = McpCallRecord {
                 id: state.next_mcp_call_id.fetch_add(1, Ordering::Relaxed),
                 ts: started,
                 tool: tool_name.to_string(),
-                summary: summarize_args(&args),
+                summary: summarize_args(&args, &state.auth_token),
                 ok: res.is_ok(),
                 duration_ms,
-                error: res.as_ref().err().cloned(),
+                error: safe_error,
             };
             {
                 let mut calls = state.mcp_calls.write().await;
@@ -736,7 +801,7 @@ pub async fn mcp_post_handler(
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "content": [{ "type": "text", "text": err_text }],
+                        "content": [{ "type": "text", "text": redact_text(&err_text, &state.auth_token) }],
                         "isError": true
                     }
                 }),
@@ -787,24 +852,45 @@ pub async fn get_mcp_status(State(state): State<Arc<AppState>>) -> impl IntoResp
         "config": cfg,
         "port": port,
         "endpoint": format!("http://127.0.0.1:{}/mcp", port),
+        "authToken": state.auth_token,
         "toolCount": 13,
         "recentCalls": recent_calls,
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMcpConfigReq {
+    pub enabled: Option<bool>,
+    pub mode: Option<String>,
+    pub mode_confirmed_by_user: Option<bool>,
+}
+
 pub async fn update_mcp_config(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<McpConfig>,
-) -> impl IntoResponse {
+    Json(body): Json<UpdateMcpConfigReq>,
+) -> Response {
+    let cur = state.config.read().await.mcp.clone().unwrap_or_default();
+    let next_enabled = body.enabled.unwrap_or(cur.enabled);
+    let requested_mode = body.mode.as_deref().unwrap_or(cur.mode.as_str());
     let normalized = McpConfig {
-        enabled: body.enabled,
-        mode: if body.mode == "readonly" {
-            "readonly".into()
-        } else {
+        enabled: next_enabled,
+        mode: if requested_mode == "full" {
             "full".into()
+        } else {
+            "readonly".into()
         },
+        mode_confirmed_by_user: body.mode_confirmed_by_user.unwrap_or(true),
     };
-    state.config.write().await.mcp = Some(normalized.clone());
-    state.persist_and_broadcast().await;
-    Json(json!({ "config": normalized }))
+    let saved_clone = normalized.clone();
+    match state
+        .commit_config(|cfg| {
+            cfg.mcp = Some(saved_clone);
+            Ok(())
+        })
+        .await
+    {
+        Ok(_) => Json(json!({ "config": normalized })).into_response(),
+        Err(e) => e.into_response(),
+    }
 }

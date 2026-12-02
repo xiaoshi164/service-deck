@@ -1,11 +1,12 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
-import cors from 'cors';
 import { WebSocketServer, WebSocket } from 'ws';
 import type {
   AppConfig,
+  ConfigLoadWarning,
   EnvGroup,
   ServiceConfig,
   ServiceGroup,
@@ -13,9 +14,13 @@ import type {
 } from '../shared/types.js';
 import {
   PROJECT_ROOT,
+  backupCorruptedConfigAndReset,
+  clearInstanceInfoIfOwned,
   ensureDemoServicesInstalled,
-  loadConfig,
-  saveConfig,
+  loadConfigDetailed,
+  loadOrCreateAuthToken,
+  saveConfigSerialized,
+  writeInstanceInfo,
 } from './storage.js';
 import { ProcessManager } from './processManager.js';
 import { resolveServiceExecution } from './envResolver.js';
@@ -33,16 +38,214 @@ import {
   invalidateRuntimeCache,
 } from './runtimeManager.js';
 
-const PORT = Number(process.env.LAUNCHER_PORT || 19527);
+const PORT = Number(process.env.SERVICEDECK_PORT || process.env.LAUNCHER_PORT || 19527);
 const app = express();
 
-app.use(cors());
+class HttpCommitError extends Error {
+  statusCode: number;
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a, 'utf-8');
+  const bb = Buffer.from(b, 'utf-8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function isAllowedHost(hostHeader?: string): boolean {
+  if (!hostHeader) return true;
+  const h = hostHeader.trim().toLowerCase();
+  if (h.startsWith('[')) {
+    return h === '[::1]' || h.startsWith('[::1]:');
+  }
+  const hostname = h.split(':')[0] || '';
+  return hostname === '127.0.0.1' || hostname === 'localhost';
+}
+
+function isAllowedOrigin(origin: string, listenPort: number): boolean {
+  const normalized = origin.trim().replace(/\/+$/, '').toLowerCase();
+  const allowed = new Set([
+    `http://127.0.0.1:${listenPort}`,
+    `http://localhost:${listenPort}`,
+    'http://127.0.0.1:5179',
+    'http://localhost:5179',
+    'tauri://localhost',
+    'http://tauri.localhost',
+  ]);
+  return allowed.has(normalized);
+}
+
+function extractCookieToken(cookieHeader?: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith('sd_token=')) {
+      const val = trimmed.slice('sd_token='.length).trim();
+      if (val) return val;
+    }
+  }
+  return null;
+}
+
+function hasValidAuth(headers: http.IncomingHttpHeaders, expectedToken: string): boolean {
+  const auth = typeof headers.authorization === 'string' ? headers.authorization.trim() : '';
+  if (auth.length > 7 && auth.slice(0, 7).toLowerCase() === 'bearer ') {
+    const tok = auth.slice(7).trim();
+    if (tok && constantTimeEqual(tok, expectedToken)) return true;
+  }
+  const customTok =
+    typeof headers['x-servicedeck-token'] === 'string'
+      ? headers['x-servicedeck-token'].trim()
+      : '';
+  if (customTok && constantTimeEqual(customTok, expectedToken)) return true;
+
+  const cookieTok = extractCookieToken(
+    typeof headers.cookie === 'string' ? headers.cookie : undefined
+  );
+  if (cookieTok && constantTimeEqual(cookieTok, expectedToken)) return true;
+
+  return false;
+}
+
+function applyCorsHeaders(res: express.Response, origin: string) {
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Credentials', 'true');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-ServiceDeck-Token, Mcp-Session-Id'
+  );
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+}
+
+const initialLoad = loadConfigDetailed();
+let config: AppConfig = initialLoad.config;
+let configWarning: ConfigLoadWarning | null = initialLoad.warning;
+const authToken: string = loadOrCreateAuthToken();
+let activeListenPort = PORT;
+
+// Security middleware: loopback Host + strict Origin + local token/cookie auth
+app.use((req, res, next) => {
+  if (!isAllowedHost(req.headers.host)) {
+    res.status(403).json({ error: 'Forbidden: non-loopback Host header rejected' });
+    return;
+  }
+
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  const secFetchSite =
+    typeof req.headers['sec-fetch-site'] === 'string'
+      ? req.headers['sec-fetch-site'].toLowerCase()
+      : undefined;
+
+  if (origin && !isAllowedOrigin(origin, activeListenPort)) {
+    res.status(403).json({ error: 'Forbidden: cross-origin request rejected' });
+    return;
+  }
+
+  if (origin) {
+    applyCorsHeaders(res, origin);
+  }
+
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  const reqPath = req.path;
+  const isHealth = reqPath === '/api/health';
+  const isProtected =
+    (reqPath.startsWith('/api/') && !isHealth) || reqPath === '/mcp' || reqPath === '/ws';
+
+  if (isProtected && secFetchSite === 'cross-site') {
+    res.status(403).json({ error: 'Forbidden: cross-site request rejected' });
+    return;
+  }
+
+  if (isProtected && !hasValidAuth(req.headers, authToken)) {
+    if (reqPath === '/mcp') {
+      res.status(401).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: -32001,
+          message: 'Unauthorized: missing or invalid ServiceDeck local auth token',
+        },
+      });
+    } else {
+      res.status(401).json({
+        error: 'Unauthorized: missing or invalid ServiceDeck local auth token',
+      });
+    }
+    return;
+  }
+
+  if (
+    req.method === 'GET' &&
+    (reqPath === '/' || reqPath === '/index.html') &&
+    !origin &&
+    secFetchSite !== 'cross-site'
+  ) {
+    res.setHeader(
+      'Set-Cookie',
+      `sd_token=${authToken}; HttpOnly; SameSite=Strict; Path=/`
+    );
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+  }
+
+  next();
+});
+
 app.use(express.json({ limit: '4mb' }));
 
-let config: AppConfig = loadConfig();
-
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ noServer: true });
+
+server.on('upgrade', (req, socket, head) => {
+  const urlPath = (req.url || '').split('?')[0];
+  if (urlPath !== '/ws') {
+    socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  if (!isAllowedHost(req.headers.host)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  if (origin && !isAllowedOrigin(origin, activeListenPort)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  const secFetchSite =
+    typeof req.headers['sec-fetch-site'] === 'string'
+      ? req.headers['sec-fetch-site'].toLowerCase()
+      : undefined;
+  if (secFetchSite === 'cross-site') {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  if (!hasValidAuth(req.headers, authToken)) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    wss.emit('connection', ws, req);
+  });
+});
 
 function broadcast(msg: WsServerMessage) {
   const payload = JSON.stringify(msg);
@@ -67,17 +270,44 @@ wss.on('connection', (ws) => {
   ws.send(JSON.stringify(snapshot));
 });
 
-function persistAndBroadcastConfig() {
-  saveConfig(config);
-  broadcast({ type: 'config_updated', config });
+// Serialized commit-after-save transaction queue
+let commitChain: Promise<unknown> = Promise.resolve();
+
+function commitConfig<R>(mutate: (draft: AppConfig) => R): Promise<R> {
+  const task = commitChain.then(async () => {
+    if (configWarning !== null) {
+      throw new HttpCommitError(
+        409,
+        '配置文件存在读取或解析异常，已禁止覆盖写入以防丢失原数据。请手动修复 config.json 后重启，或点击顶部「备份损坏文件并重置」。'
+      );
+    }
+    const candidate = structuredClone(config);
+    const result = mutate(candidate);
+    try {
+      await saveConfigSerialized(candidate);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new HttpCommitError(500, `保存配置失败: ${msg}`);
+    }
+    config = candidate;
+    broadcast({ type: 'config_updated', config });
+    return result;
+  });
+  commitChain = task.catch(() => {});
+  return task;
 }
 
-let activeListenPort = PORT;
+function sendCommitError(res: express.Response, err: unknown) {
+  const status = err instanceof HttpCommitError ? err.statusCode : 500;
+  res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+}
+
 const mcpController = createMcpController({
   getConfig: () => config,
-  persistConfig: persistAndBroadcastConfig,
+  commitConfig,
   pm,
   getPort: () => activeListenPort,
+  getAuthToken: () => authToken,
 });
 
 app.post('/mcp', (req, res) => void mcpController.handlePost(req, res));
@@ -89,29 +319,65 @@ app.delete('/mcp', (_req, res) => {
   res.status(200).end();
 });
 app.get('/api/mcp/status', (req, res) => mcpController.getStatus(req, res));
-app.put('/api/mcp/config', (req, res) => mcpController.updateConfig(req, res));
+app.put('/api/mcp/config', (req, res) => void mcpController.updateConfig(req, res));
 
 // --- Health & Bootstrap ---
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, port: PORT, version: '1.0.0' });
+  res.json({
+    ok: true,
+    app: 'servicedeck',
+    pid: process.pid,
+    port: activeListenPort,
+    engine: 'node',
+    version: '2.2.0',
+  });
 });
 
 app.get('/api/bootstrap', (_req, res) => {
   res.json({
     config,
     runtimes: pm.getAllRuntimes(config.services),
+    configWarning,
   });
 });
 
+app.post('/api/config/reset-after-backup', async (_req, res) => {
+  const task = commitChain.then(() => {
+    const { config: fresh, backupPath } = backupCorruptedConfigAndReset();
+    config = fresh;
+    configWarning = null;
+    broadcast({ type: 'config_updated', config });
+    return { fresh, backupPath };
+  });
+  commitChain = task.catch(() => {});
+  try {
+    const { fresh, backupPath } = await task;
+    res.json({
+      config: fresh,
+      runtimes: pm.getAllRuntimes(fresh.services),
+      backupPath,
+      configWarning: null,
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 // --- Demo Setup ---
-app.post('/api/demo/install', (_req, res) => {
-  config = ensureDemoServicesInstalled(config);
-  broadcast({ type: 'config_updated', config });
-  res.json({ config, runtimes: pm.getAllRuntimes(config.services) });
+app.post('/api/demo/install', async (_req, res) => {
+  try {
+    await commitConfig((draft) => {
+      const updated = ensureDemoServicesInstalled(draft);
+      Object.assign(draft, updated);
+    });
+    res.json({ config, runtimes: pm.getAllRuntimes(config.services) });
+  } catch (err) {
+    sendCommitError(res, err);
+  }
 });
 
 // --- Services CRUD ---
-app.post('/api/services', (req, res) => {
+app.post('/api/services', async (req, res) => {
   const body = req.body as Partial<ServiceConfig>;
   if (!body.name || !body.cwd || !body.command) {
     res.status(400).json({ error: '服务名称、工作目录和启动命令不能为空' });
@@ -137,86 +403,114 @@ app.post('/api/services', (req, res) => {
     activePresetId: body.activePresetId || body.presets?.[0]?.id,
     readyPattern: body.readyPattern?.trim() || undefined,
     requiredRuntime:
-      body.requiredRuntime || detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom'),
+      body.requiredRuntime ||
+      detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom'),
     javaRuntimeId: body.javaRuntimeId,
     nodeRuntimeId: body.nodeRuntimeId,
     mavenRuntimeId: body.mavenRuntimeId,
     createdAt: now,
     updatedAt: now,
   };
-  config.services.push(svc);
-  persistAndBroadcastConfig();
-  res.json(svc);
+  try {
+    await commitConfig((draft) => {
+      draft.services.push(svc);
+    });
+    res.json(svc);
+  } catch (err) {
+    sendCommitError(res, err);
+  }
 });
 
-app.post('/api/services/batch-import', (req, res) => {
+app.post('/api/services/batch-import', async (req, res) => {
   const items = (req.body?.services || []) as Partial<ServiceConfig>[];
   const now = Date.now();
-  const created: ServiceConfig[] = [];
-  for (const body of items) {
-    if (!body.name || !body.cwd || !body.command) continue;
-    const svc: ServiceConfig = {
-      id: `svc-${now}-${Math.random().toString(36).slice(2, 8)}`,
-      name: body.name.trim(),
-      type: body.type || 'custom',
-      category: body.category?.trim() || undefined,
-      cwd: body.cwd.trim(),
-      command: body.command.trim(),
-      args: body.args?.trim() || undefined,
-      port: body.port ? Number(body.port) : undefined,
-      springBuildTool: body.springBuildTool,
-      jvmArgs: body.jvmArgs?.trim() || undefined,
-      springConfigFiles: body.springConfigFiles || [],
-      discoveredEnvFiles: body.discoveredEnvFiles || [],
-      envGroupIds: body.envGroupIds || [],
-      vars: body.vars || [],
-      presets: body.presets || [],
-      activePresetId: body.activePresetId || body.presets?.[0]?.id,
-      readyPattern: body.readyPattern?.trim() || undefined,
-      requiredRuntime:
-        body.requiredRuntime || detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom'),
-      javaRuntimeId: body.javaRuntimeId,
-      nodeRuntimeId: body.nodeRuntimeId,
-      mavenRuntimeId: body.mavenRuntimeId,
-      createdAt: now,
-      updatedAt: now,
-    };
-    config.services.push(svc);
-    created.push(svc);
+  try {
+    const created = await commitConfig((draft) => {
+      const list: ServiceConfig[] = [];
+      for (const body of items) {
+        if (!body.name || !body.cwd || !body.command) continue;
+        const svc: ServiceConfig = {
+          id: `svc-${now}-${Math.random().toString(36).slice(2, 8)}`,
+          name: body.name.trim(),
+          type: body.type || 'custom',
+          category: body.category?.trim() || undefined,
+          cwd: body.cwd.trim(),
+          command: body.command.trim(),
+          args: body.args?.trim() || undefined,
+          port: body.port ? Number(body.port) : undefined,
+          springBuildTool: body.springBuildTool,
+          jvmArgs: body.jvmArgs?.trim() || undefined,
+          springConfigFiles: body.springConfigFiles || [],
+          discoveredEnvFiles: body.discoveredEnvFiles || [],
+          envGroupIds: body.envGroupIds || [],
+          vars: body.vars || [],
+          presets: body.presets || [],
+          activePresetId: body.activePresetId || body.presets?.[0]?.id,
+          readyPattern: body.readyPattern?.trim() || undefined,
+          requiredRuntime:
+            body.requiredRuntime ||
+            detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom'),
+          javaRuntimeId: body.javaRuntimeId,
+          nodeRuntimeId: body.nodeRuntimeId,
+          mavenRuntimeId: body.mavenRuntimeId,
+          createdAt: now,
+          updatedAt: now,
+        };
+        draft.services.push(svc);
+        list.push(svc);
+      }
+      return list;
+    });
+    res.json({ created, config });
+  } catch (err) {
+    sendCommitError(res, err);
   }
-  persistAndBroadcastConfig();
-  res.json({ created, config });
 });
 
-app.put('/api/services/:id', (req, res) => {
-  const idx = config.services.findIndex((s) => s.id === req.params.id);
-  if (idx === -1) {
-    res.status(404).json({ error: '未找到对应服务' });
-    return;
-  }
-  const existing = config.services[idx];
+app.put('/api/services/:id', async (req, res) => {
+  const id = req.params.id;
   const patch = req.body as Partial<ServiceConfig>;
-  const updated: ServiceConfig = {
-    ...existing,
-    ...patch,
-    id: existing.id,
-    updatedAt: Date.now(),
-  };
-  config.services[idx] = updated;
-  persistAndBroadcastConfig();
-  res.json(updated);
+  try {
+    const updated = await commitConfig((draft) => {
+      const idx = draft.services.findIndex((s) => s.id === id);
+      if (idx === -1) throw new HttpCommitError(404, '未找到对应服务');
+      const existing = draft.services[idx];
+      const next: ServiceConfig = {
+        ...existing,
+        ...patch,
+        id: existing.id,
+        updatedAt: Date.now(),
+      };
+      draft.services[idx] = next;
+      return next;
+    });
+    res.json(updated);
+  } catch (err) {
+    sendCommitError(res, err);
+  }
 });
 
 app.delete('/api/services/:id', async (req, res) => {
   const id = req.params.id;
-  await pm.stopService(id);
-  config.services = config.services.filter((s) => s.id !== id);
-  // Also remove from groups
-  for (const g of config.groups) {
-    g.items = g.items.filter((it) => it.serviceId !== id);
+  try {
+    await pm.stopService(id);
+  } catch (err: unknown) {
+    res.status(500).json({
+      error: `停止服务失败，已取消删除: ${err instanceof Error ? err.message : String(err)}`,
+    });
+    return;
   }
-  persistAndBroadcastConfig();
-  res.json({ ok: true });
+  try {
+    await commitConfig((draft) => {
+      draft.services = draft.services.filter((s) => s.id !== id);
+      for (const g of draft.groups) {
+        g.items = g.items.filter((it) => it.serviceId !== id);
+      }
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    sendCommitError(res, err);
+  }
 });
 
 // --- Env Preview ---
@@ -233,39 +527,51 @@ app.post('/api/services/:id/preview-env', async (req, res) => {
 });
 
 app.post('/api/services/:id/detect-runtime', async (req, res) => {
-  const idx = config.services.findIndex((s) => s.id === req.params.id);
-  if (idx === -1) {
-    res.status(404).json({ error: '未找到服务' });
-    return;
+  const id = req.params.id;
+  try {
+    const out = await commitConfig((draft) => {
+      const idx = draft.services.findIndex((s) => s.id === id);
+      if (idx === -1) throw new HttpCommitError(404, '未找到服务');
+      const svc = draft.services[idx];
+      const reqInfo = detectProjectRuntimeRequirement(svc.cwd, svc.type);
+      draft.services[idx] = { ...svc, requiredRuntime: reqInfo, updatedAt: Date.now() };
+      return { service: draft.services[idx], requiredRuntime: reqInfo };
+    });
+    res.json(out);
+  } catch (err) {
+    sendCommitError(res, err);
   }
-  const svc = config.services[idx];
-  const reqInfo = detectProjectRuntimeRequirement(svc.cwd, svc.type);
-  config.services[idx] = { ...svc, requiredRuntime: reqInfo, updatedAt: Date.now() };
-  persistAndBroadcastConfig();
-  res.json({ service: config.services[idx], requiredRuntime: reqInfo });
 });
 
 // --- Service Runtime Actions ---
 app.post('/api/services/:id/start', async (req, res) => {
-  const svc = config.services.find((s) => s.id === req.params.id);
+  const id = req.params.id;
+  const svc = config.services.find((s) => s.id === id);
   if (!svc) {
     res.status(404).json({ error: '未找到服务' });
     return;
   }
   try {
     const { presetId, presetName, clearPreviousLogs } = req.body || {};
-    if (presetId && svc.presets.some((p) => p.id === presetId)) {
-      svc.activePresetId = presetId;
-      persistAndBroadcastConfig();
+    if (
+      presetId &&
+      svc.presets.some((p) => p.id === presetId) &&
+      svc.activePresetId !== presetId
+    ) {
+      await commitConfig((draft) => {
+        const s = draft.services.find((item) => item.id === id);
+        if (s) s.activePresetId = presetId;
+      });
     }
-    const rt = await pm.startService(svc, config, {
+    const freshSvc = config.services.find((s) => s.id === id) || svc;
+    const rt = await pm.startService(freshSvc, config, {
       presetId,
       presetName,
       clearPreviousLogs,
     });
     res.json(rt);
   } catch (err: unknown) {
-    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    sendCommitError(res, err);
   }
 });
 
@@ -279,21 +585,29 @@ app.post('/api/services/:id/stop', async (req, res) => {
 });
 
 app.post('/api/services/:id/restart', async (req, res) => {
-  const svc = config.services.find((s) => s.id === req.params.id);
+  const id = req.params.id;
+  const svc = config.services.find((s) => s.id === id);
   if (!svc) {
     res.status(404).json({ error: '未找到服务' });
     return;
   }
   try {
     const { presetId, presetName } = req.body || {};
-    if (presetId && svc.presets.some((p) => p.id === presetId)) {
-      svc.activePresetId = presetId;
-      persistAndBroadcastConfig();
+    if (
+      presetId &&
+      svc.presets.some((p) => p.id === presetId) &&
+      svc.activePresetId !== presetId
+    ) {
+      await commitConfig((draft) => {
+        const s = draft.services.find((item) => item.id === id);
+        if (s) s.activePresetId = presetId;
+      });
     }
-    const rt = await pm.restartService(svc, config, { presetId, presetName });
+    const freshSvc = config.services.find((s) => s.id === id) || svc;
+    const rt = await pm.restartService(freshSvc, config, { presetId, presetName });
     res.json(rt);
   } catch (err: unknown) {
-    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    sendCommitError(res, err);
   }
 });
 
@@ -334,32 +648,31 @@ app.post('/api/services/batch-action', async (req, res) => {
     presetName?: string;
   };
   const serviceMap = new Map(config.services.map((s) => [s.id, s]));
-  try {
-    if (action === 'stop') {
-      await Promise.all(serviceIds.map((id) => pm.stopService(id)));
-    } else if (action === 'start') {
-      await Promise.all(
-        serviceIds.map(async (id) => {
-          const svc = serviceMap.get(id);
-          if (svc) await pm.startService(svc, config, { presetName });
-        })
-      );
-    } else if (action === 'restart') {
-      await Promise.all(
-        serviceIds.map(async (id) => {
-          const svc = serviceMap.get(id);
-          if (svc) await pm.restartService(svc, config, { presetName });
-        })
-      );
+  const errors: string[] = [];
+  for (const id of serviceIds || []) {
+    try {
+      if (action === 'stop') {
+        await pm.stopService(id);
+      } else if (action === 'start') {
+        const svc = serviceMap.get(id);
+        if (svc) await pm.startService(svc, config, { presetName });
+      } else if (action === 'restart') {
+        const svc = serviceMap.get(id);
+        if (svc) await pm.restartService(svc, config, { presetName });
+      }
+    } catch (err: unknown) {
+      errors.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
     }
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
+  if (errors.length > 0) {
+    res.status(500).json({ error: errors.join('; ') });
+    return;
+  }
+  res.json({ ok: true });
 });
 
 // --- Env Groups CRUD ---
-app.post('/api/env-groups', (req, res) => {
+app.post('/api/env-groups', async (req, res) => {
   const body = req.body as Partial<EnvGroup>;
   if (!body.name?.trim()) {
     res.status(400).json({ error: '环境变量组名称不能为空' });
@@ -372,37 +685,51 @@ app.post('/api/env-groups', (req, res) => {
     color: body.color || '#3574F0',
     vars: body.vars || [],
   };
-  config.envGroups.push(group);
-  persistAndBroadcastConfig();
-  res.json(group);
-});
-
-app.put('/api/env-groups/:id', (req, res) => {
-  const idx = config.envGroups.findIndex((g) => g.id === req.params.id);
-  if (idx === -1) {
-    res.status(404).json({ error: '未找到环境变量组' });
-    return;
+  try {
+    await commitConfig((draft) => {
+      draft.envGroups.push(group);
+    });
+    res.json(group);
+  } catch (err) {
+    sendCommitError(res, err);
   }
-  config.envGroups[idx] = { ...config.envGroups[idx], ...req.body, id: req.params.id };
-  persistAndBroadcastConfig();
-  res.json(config.envGroups[idx]);
 });
 
-app.delete('/api/env-groups/:id', (req, res) => {
+app.put('/api/env-groups/:id', async (req, res) => {
   const id = req.params.id;
-  config.envGroups = config.envGroups.filter((g) => g.id !== id);
-  for (const s of config.services) {
-    s.envGroupIds = s.envGroupIds.filter((gid) => gid !== id);
-    for (const p of s.presets) {
-      if (p.envGroupIds) p.envGroupIds = p.envGroupIds.filter((gid) => gid !== id);
-    }
+  try {
+    const updated = await commitConfig((draft) => {
+      const idx = draft.envGroups.findIndex((g) => g.id === id);
+      if (idx === -1) throw new HttpCommitError(404, '未找到环境变量组');
+      draft.envGroups[idx] = { ...draft.envGroups[idx], ...req.body, id };
+      return draft.envGroups[idx];
+    });
+    res.json(updated);
+  } catch (err) {
+    sendCommitError(res, err);
   }
-  persistAndBroadcastConfig();
-  res.json({ ok: true });
+});
+
+app.delete('/api/env-groups/:id', async (req, res) => {
+  const id = req.params.id;
+  try {
+    await commitConfig((draft) => {
+      draft.envGroups = draft.envGroups.filter((g) => g.id !== id);
+      for (const s of draft.services) {
+        s.envGroupIds = s.envGroupIds.filter((gid) => gid !== id);
+        for (const p of s.presets) {
+          if (p.envGroupIds) p.envGroupIds = p.envGroupIds.filter((gid) => gid !== id);
+        }
+      }
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    sendCommitError(res, err);
+  }
 });
 
 // --- Service Orchestration Groups CRUD & Run ---
-app.post('/api/groups', (req, res) => {
+app.post('/api/groups', async (req, res) => {
   const body = req.body as Partial<ServiceGroup>;
   if (!body.name?.trim()) {
     res.status(400).json({ error: '编排组名称不能为空' });
@@ -417,26 +744,41 @@ app.post('/api/groups', (req, res) => {
     launchMode: body.launchMode || 'sequential',
     items: body.items || [],
   };
-  config.groups.push(group);
-  persistAndBroadcastConfig();
-  res.json(group);
-});
-
-app.put('/api/groups/:id', (req, res) => {
-  const idx = config.groups.findIndex((g) => g.id === req.params.id);
-  if (idx === -1) {
-    res.status(404).json({ error: '未找到编排组' });
-    return;
+  try {
+    await commitConfig((draft) => {
+      draft.groups.push(group);
+    });
+    res.json(group);
+  } catch (err) {
+    sendCommitError(res, err);
   }
-  config.groups[idx] = { ...config.groups[idx], ...req.body, id: req.params.id };
-  persistAndBroadcastConfig();
-  res.json(config.groups[idx]);
 });
 
-app.delete('/api/groups/:id', (req, res) => {
-  config.groups = config.groups.filter((g) => g.id !== req.params.id);
-  persistAndBroadcastConfig();
-  res.json({ ok: true });
+app.put('/api/groups/:id', async (req, res) => {
+  const id = req.params.id;
+  try {
+    const updated = await commitConfig((draft) => {
+      const idx = draft.groups.findIndex((g) => g.id === id);
+      if (idx === -1) throw new HttpCommitError(404, '未找到编排组');
+      draft.groups[idx] = { ...draft.groups[idx], ...req.body, id };
+      return draft.groups[idx];
+    });
+    res.json(updated);
+  } catch (err) {
+    sendCommitError(res, err);
+  }
+});
+
+app.delete('/api/groups/:id', async (req, res) => {
+  const id = req.params.id;
+  try {
+    await commitConfig((draft) => {
+      draft.groups = draft.groups.filter((g) => g.id !== id);
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    sendCommitError(res, err);
+  }
 });
 
 app.post('/api/groups/:id/start', (req, res) => {
@@ -446,7 +788,6 @@ app.post('/api/groups/:id/start', (req, res) => {
     return;
   }
   const presetName = req.body?.presetName as string | undefined;
-  // Fire asynchronously so UI sees sequential progress live via WebSocket!
   void pm.startGroup(group, config, presetName);
   res.json({ ok: true });
 });
@@ -457,8 +798,12 @@ app.post('/api/groups/:id/stop', async (req, res) => {
     res.status(404).json({ error: '未找到编排组' });
     return;
   }
-  await pm.stopGroup(group);
-  res.json({ ok: true });
+  try {
+    await pm.stopGroup(group);
+    res.json({ ok: true });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 app.post('/api/groups/:id/restart', async (req, res) => {
@@ -468,13 +813,18 @@ app.post('/api/groups/:id/restart', async (req, res) => {
     return;
   }
   const presetName = req.body?.presetName as string | undefined;
-  await pm.stopGroup(group);
+  try {
+    await pm.stopGroup(group);
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
   void pm.startGroup(group, config, presetName);
   res.json({ ok: true });
 });
 
 // --- Workspace Auto-Scanner & Folder Picker ---
-app.post('/api/scan', (req, res) => {
+app.post('/api/scan', async (req, res) => {
   const dir = String(req.body?.path || '').trim();
   if (!dir) {
     res.status(400).json({ error: '请输入要扫描的目录路径' });
@@ -483,12 +833,16 @@ app.post('/api/scan', (req, res) => {
   try {
     const candidates = scanWorkspaceDirectory(dir, config.services);
     if (!config.recentScanPaths.includes(dir)) {
-      config.recentScanPaths = [dir, ...config.recentScanPaths].slice(0, 8);
-      persistAndBroadcastConfig();
+      await commitConfig((draft) => {
+        if (!draft.recentScanPaths.includes(dir)) {
+          draft.recentScanPaths = [dir, ...draft.recentScanPaths].slice(0, 8);
+        }
+      });
     }
     res.json({ candidates });
   } catch (err: unknown) {
-    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    const status = err instanceof HttpCommitError ? err.statusCode : 400;
+    res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
@@ -523,12 +877,17 @@ app.put('/api/runtimes/storage-dir', async (req, res) => {
     return;
   }
   const resolved = path.resolve(dir);
-  fs.mkdirSync(resolved, { recursive: true });
-  config.runtimeStorageDir = resolved;
-  invalidateRuntimeCache();
-  persistAndBroadcastConfig();
-  const installed = await discoverAllRuntimes(config, true);
-  res.json({ storageDir: resolved, installed });
+  try {
+    fs.mkdirSync(resolved, { recursive: true });
+    await commitConfig((draft) => {
+      draft.runtimeStorageDir = resolved;
+    });
+    invalidateRuntimeCache();
+    const installed = await discoverAllRuntimes(config, true);
+    res.json({ storageDir: resolved, installed });
+  } catch (err) {
+    sendCommitError(res, err);
+  }
 });
 
 app.post('/api/runtimes/add-dir', async (req, res) => {
@@ -546,25 +905,30 @@ app.post('/api/runtimes/add-dir', async (req, res) => {
     });
     return;
   }
-  config.customRuntimes = [
-    ...(config.customRuntimes || []).filter(
-      (r) => !(r.kind === found.kind && r.homeDir.toLowerCase() === found.homeDir.toLowerCase())
-    ),
-    found,
-  ];
-  if (bindServiceId) {
-    const sIdx = config.services.findIndex((s) => s.id === bindServiceId);
-    if (sIdx !== -1) {
-      if (found.kind === 'java') config.services[sIdx].javaRuntimeId = found.id;
-      else if (found.kind === 'node') config.services[sIdx].nodeRuntimeId = found.id;
-      else if (found.kind === 'maven') config.services[sIdx].mavenRuntimeId = found.id;
-      config.services[sIdx].updatedAt = Date.now();
-    }
+  try {
+    await commitConfig((draft) => {
+      draft.customRuntimes = [
+        ...(draft.customRuntimes || []).filter(
+          (r) => !(r.kind === found.kind && r.homeDir.toLowerCase() === found.homeDir.toLowerCase())
+        ),
+        found,
+      ];
+      if (bindServiceId) {
+        const sIdx = draft.services.findIndex((s) => s.id === bindServiceId);
+        if (sIdx !== -1) {
+          if (found.kind === 'java') draft.services[sIdx].javaRuntimeId = found.id;
+          else if (found.kind === 'node') draft.services[sIdx].nodeRuntimeId = found.id;
+          else if (found.kind === 'maven') draft.services[sIdx].mavenRuntimeId = found.id;
+          draft.services[sIdx].updatedAt = Date.now();
+        }
+      }
+    });
+    invalidateRuntimeCache();
+    const installed = await discoverAllRuntimes(config, true);
+    res.json({ added: found, installed });
+  } catch (err) {
+    sendCommitError(res, err);
   }
-  invalidateRuntimeCache();
-  persistAndBroadcastConfig();
-  const installed = await discoverAllRuntimes(config, true);
-  res.json({ added: found, installed });
 });
 
 app.delete('/api/runtimes/:id', async (req, res) => {
@@ -589,7 +953,9 @@ app.delete('/api/runtimes/:id', async (req, res) => {
 
       const parent = path.dirname(rtHome);
       const parentRel = path.relative(storageDir, parent);
-      const parentInside = Boolean(parentRel && !parentRel.startsWith('..') && !path.isAbsolute(parentRel));
+      const parentInside = Boolean(
+        parentRel && !parentRel.startsWith('..') && !path.isAbsolute(parentRel)
+      );
       const dirToRemove = parentInside ? parent : rtHome;
 
       try {
@@ -603,19 +969,24 @@ app.delete('/api/runtimes/:id', async (req, res) => {
     }
   }
 
-  config.customRuntimes = (config.customRuntimes || []).filter((r) => r.id !== id);
-  for (const s of config.services) {
-    if (s.javaRuntimeId === id) s.javaRuntimeId = undefined;
-    if (s.nodeRuntimeId === id) s.nodeRuntimeId = undefined;
-    if (s.mavenRuntimeId === id) s.mavenRuntimeId = undefined;
+  try {
+    await commitConfig((draft) => {
+      draft.customRuntimes = (draft.customRuntimes || []).filter((r) => r.id !== id);
+      for (const s of draft.services) {
+        if (s.javaRuntimeId === id) s.javaRuntimeId = undefined;
+        if (s.nodeRuntimeId === id) s.nodeRuntimeId = undefined;
+        if (s.mavenRuntimeId === id) s.mavenRuntimeId = undefined;
+      }
+    });
+    invalidateRuntimeCache();
+    const installed = await discoverAllRuntimes(config, true);
+    res.json({ installed });
+  } catch (err) {
+    sendCommitError(res, err);
   }
-  invalidateRuntimeCache();
-  persistAndBroadcastConfig();
-  const installed = await discoverAllRuntimes(config, true);
-  res.json({ installed });
 });
 
-app.post('/api/runtimes/download', (req, res) => {
+app.post('/api/runtimes/download', async (req, res) => {
   const catalogId = String(req.body?.catalogId || '').trim();
   const targetDir = String(
     req.body?.targetDir || config.runtimeStorageDir || DEFAULT_RUNTIME_STORAGE_DIR
@@ -627,10 +998,15 @@ app.post('/api/runtimes/download', (req, res) => {
     return;
   }
 
-  // Remember user's chosen storage folder
-  if (targetDir && targetDir !== config.runtimeStorageDir) {
-    config.runtimeStorageDir = path.resolve(targetDir);
-    persistAndBroadcastConfig();
+  if (targetDir && path.resolve(targetDir) !== config.runtimeStorageDir) {
+    try {
+      await commitConfig((draft) => {
+        draft.runtimeStorageDir = path.resolve(targetDir);
+      });
+    } catch (err) {
+      sendCommitError(res, err);
+      return;
+    }
   }
 
   void downloadAndInstallRuntime({
@@ -641,22 +1017,26 @@ app.post('/api/runtimes/download', (req, res) => {
       broadcast({ type: 'runtime_download', task });
     },
     onInstalled: (runtime, sid) => {
-      config.customRuntimes = [
-        ...(config.customRuntimes || []).filter(
-          (r) => !(r.kind === runtime.kind && r.homeDir.toLowerCase() === runtime.homeDir.toLowerCase())
-        ),
-        runtime,
-      ];
-      if (sid) {
-        const sIdx = config.services.findIndex((s) => s.id === sid);
-        if (sIdx !== -1) {
-          if (runtime.kind === 'java') config.services[sIdx].javaRuntimeId = runtime.id;
-          else if (runtime.kind === 'node') config.services[sIdx].nodeRuntimeId = runtime.id;
-          else if (runtime.kind === 'maven') config.services[sIdx].mavenRuntimeId = runtime.id;
-          config.services[sIdx].updatedAt = Date.now();
+      void commitConfig((draft) => {
+        draft.customRuntimes = [
+          ...(draft.customRuntimes || []).filter(
+            (r) =>
+              !(r.kind === runtime.kind && r.homeDir.toLowerCase() === runtime.homeDir.toLowerCase())
+          ),
+          runtime,
+        ];
+        if (sid) {
+          const sIdx = draft.services.findIndex((s) => s.id === sid);
+          if (sIdx !== -1) {
+            if (runtime.kind === 'java') draft.services[sIdx].javaRuntimeId = runtime.id;
+            else if (runtime.kind === 'node') draft.services[sIdx].nodeRuntimeId = runtime.id;
+            else if (runtime.kind === 'maven') draft.services[sIdx].mavenRuntimeId = runtime.id;
+            draft.services[sIdx].updatedAt = Date.now();
+          }
         }
-      }
-      persistAndBroadcastConfig();
+      }).catch((err) => {
+        console.error('[ServiceDeck] failed to persist installed runtime:', err);
+      });
     },
   });
 
@@ -694,7 +1074,7 @@ const distDir = process.env.SERVICEDECK_DIST_DIR
 if (fs.existsSync(distDir)) {
   app.use(express.static(distDir));
   app.get('/{*splat}', (req, res, next) => {
-    if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
+    if (req.path.startsWith('/api') || req.path.startsWith('/ws') || req.path === '/mcp') {
       next();
       return;
     }
@@ -704,27 +1084,50 @@ if (fs.existsSync(distDir)) {
 
 export interface StartedServer {
   port: number;
+  authToken: string;
   shutdown: () => Promise<void>;
 }
 
 export function startServiceDeckServer(listenPort = PORT): Promise<StartedServer> {
   return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(listenPort, '127.0.0.1', () => {
-      server.removeListener('error', reject);
+    const onListen = () => {
+      server.removeListener('error', onError);
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
       activeListenPort = actualPort;
+      writeInstanceInfo({
+        pid: process.pid,
+        port: actualPort,
+        endpoint: `http://127.0.0.1:${actualPort}/mcp`,
+        startedAt: Date.now(),
+        engine: 'node',
+        version: '2.2.0',
+      });
       console.log(`ServiceDeck server listening on http://127.0.0.1:${actualPort}`);
       resolve({
         port: actualPort,
+        authToken,
         shutdown: async () => {
           await pm.stopAll();
           pm.dispose();
+          clearInstanceInfoIfOwned(process.pid);
           await new Promise<void>((r) => server.close(() => r()));
         },
       });
-    });
+    };
+
+    const onError = (err: NodeJS.ErrnoException) => {
+      if (err.code === 'EADDRINUSE' && listenPort !== 0) {
+        server.removeListener('error', onError);
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', onListen);
+        return;
+      }
+      reject(err);
+    };
+
+    server.once('error', onError);
+    server.listen(listenPort, '127.0.0.1', onListen);
   });
 }
 

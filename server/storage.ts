@@ -1,12 +1,12 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AppConfig } from '../shared/types.js';
+import type { AppConfig, ConfigLoadWarning, McpConfig } from '../shared/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Resolve project root whether running via tsx (server/) or compiled (dist-server/server/)
 export const PROJECT_ROOT = path.basename(path.dirname(__dirname)) === 'dist-server'
   ? path.resolve(__dirname, '..', '..')
   : path.resolve(__dirname, '..');
@@ -15,11 +15,44 @@ export const DATA_DIR = process.env.SERVICEDECK_DATA_DIR
   ? path.resolve(process.env.SERVICEDECK_DATA_DIR)
   : path.join(PROJECT_ROOT, 'data');
 export const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
+export const AUTH_TOKEN_FILE = path.join(DATA_DIR, 'auth.token');
+export const INSTANCE_FILE = path.join(DATA_DIR, 'instance.json');
 export const DEMO_DIR = process.env.SERVICEDECK_DATA_DIR
   ? path.join(DATA_DIR, 'demo-services')
   : path.join(PROJECT_ROOT, 'demo-services');
 
-function createEmptyConfig(): AppConfig {
+export interface ConfigLoadResult {
+  config: AppConfig;
+  warning: ConfigLoadWarning | null;
+}
+
+export interface InstanceInfo {
+  pid: number;
+  port: number;
+  endpoint: string;
+  startedAt: number;
+  engine: string;
+  version: string;
+}
+
+export function normalizeMcpConfig(raw?: Partial<McpConfig> | null): McpConfig {
+  if (!raw) {
+    return { enabled: true, mode: 'readonly', modeConfirmedByUser: false };
+  }
+  const enabled = raw.enabled ?? true;
+  const confirmed = raw.modeConfirmedByUser === true;
+  // Legacy v2.1.0 configs defaulted to mode="full" without explicit confirmation;
+  // downgrade unconfirmed "full" to "readonly" for safety while keeping explicit user opt-in.
+  const mode: 'readonly' | 'full' =
+    raw.mode === 'full' && confirmed ? 'full' : 'readonly';
+  return {
+    enabled,
+    mode,
+    modeConfirmedByUser: confirmed,
+  };
+}
+
+export function createEmptyConfig(): AppConfig {
   return {
     version: 1,
     services: [],
@@ -52,47 +85,194 @@ function createEmptyConfig(): AppConfig {
     recentScanPaths: [],
     runtimeStorageDir: path.join(DATA_DIR, 'runtimes'),
     customRuntimes: [],
-    mcp: { enabled: true, mode: 'full' },
+    mcp: { enabled: true, mode: 'readonly', modeConfirmedByUser: false },
   };
 }
 
-export function loadConfig(): AppConfig {
+function sleepSync(ms: number): void {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // brief busy-wait only during transient Windows rename lock retry
+  }
+}
+
+export function atomicWriteFileSync(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmpPath, 'wx', 0o600);
+    fs.writeSync(fd, content, 0, 'utf-8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        return;
+      } catch (err: unknown) {
+        lastErr = err;
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') {
+          sleepSync(35);
+          continue;
+        }
+        break;
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+// Serialized write chain for config.json to prevent concurrent write races
+let writeQueue: Promise<void> = Promise.resolve();
+
+export function saveConfigSerialized(config: AppConfig): Promise<void> {
+  const serialized = JSON.stringify(config, null, 2);
+  const task = writeQueue.then(() => {
+    atomicWriteFileSync(CONFIG_FILE, serialized);
+  });
+  // Keep queue alive even if one write fails
+  writeQueue = task.catch(() => {});
+  return task;
+}
+
+export function saveConfig(config: AppConfig): void {
+  atomicWriteFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+}
+
+export function loadConfigDetailed(): ConfigLoadResult {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   if (!fs.existsSync(CONFIG_FILE)) {
     const initial = createEmptyConfig();
     saveConfig(initial);
-    return initial;
+    return { config: initial, warning: null };
   }
+
+  let raw: string;
   try {
-    const raw = fs.readFileSync(CONFIG_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<AppConfig>;
+    raw = fs.readFileSync(CONFIG_FILE, 'utf-8');
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
     return {
-      version: parsed.version ?? 1,
-      services: parsed.services ?? [],
-      envGroups: parsed.envGroups ?? [],
-      groups: parsed.groups ?? [],
-      globalPresetNames: parsed.globalPresetNames ?? ['dev', 'test', 'prod'],
-      recentScanPaths: parsed.recentScanPaths ?? [],
-      runtimeStorageDir: parsed.runtimeStorageDir || path.join(DATA_DIR, 'runtimes'),
-      customRuntimes: parsed.customRuntimes ?? [],
-      mcp: parsed.mcp ?? { enabled: true, mode: 'full' },
+      config: createEmptyConfig(),
+      warning: {
+        kind: 'read_error',
+        path: CONFIG_FILE,
+        message: `无法读取配置文件: ${msg}`,
+        recoveryHint: '已保留原配置文件且未覆盖。请检查文件权限或磁盘状态，修复后重启，或点击「备份并重置」。',
+      },
     };
-  } catch {
-    const fallback = createEmptyConfig();
-    saveConfig(fallback);
-    return fallback;
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<AppConfig>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('配置根节点必须是 JSON 对象');
+    }
+    const config: AppConfig = {
+      version: parsed.version ?? 1,
+      services: Array.isArray(parsed.services) ? parsed.services : [],
+      envGroups: Array.isArray(parsed.envGroups) ? parsed.envGroups : [],
+      groups: Array.isArray(parsed.groups) ? parsed.groups : [],
+      globalPresetNames: Array.isArray(parsed.globalPresetNames)
+        ? parsed.globalPresetNames
+        : ['dev', 'test', 'prod'],
+      recentScanPaths: Array.isArray(parsed.recentScanPaths) ? parsed.recentScanPaths : [],
+      runtimeStorageDir: parsed.runtimeStorageDir || path.join(DATA_DIR, 'runtimes'),
+      customRuntimes: Array.isArray(parsed.customRuntimes) ? parsed.customRuntimes : [],
+      mcp: normalizeMcpConfig(parsed.mcp),
+    };
+    return { config, warning: null };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      config: createEmptyConfig(),
+      warning: {
+        kind: 'parse_error',
+        path: CONFIG_FILE,
+        message: `配置文件 JSON 格式损坏: ${msg}`,
+        recoveryHint: '已原样保留损坏的 config.json 且禁止覆盖写入。请手动修复该文件后重启，或点击「备份损坏文件并重置」。',
+      },
+    };
   }
 }
 
-export function saveConfig(config: AppConfig): void {
+export function backupCorruptedConfigAndReset(): { config: AppConfig; backupPath: string | null } {
+  let backupPath: string | null = null;
+  if (fs.existsSync(CONFIG_FILE)) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    backupPath = path.join(DATA_DIR, `config.corrupted-${stamp}.json`);
+    fs.copyFileSync(CONFIG_FILE, backupPath);
+  }
+  const fresh = createEmptyConfig();
+  saveConfig(fresh);
+  return { config: fresh, backupPath };
+}
+
+export function loadOrCreateAuthToken(): string {
+  const envToken = process.env.SERVICEDECK_TOKEN?.trim();
+  if (envToken && envToken.length >= 16) {
+    return envToken;
+  }
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+  if (fs.existsSync(AUTH_TOKEN_FILE)) {
+    try {
+      const existing = fs.readFileSync(AUTH_TOKEN_FILE, 'utf-8').trim();
+      if (existing.length >= 32) {
+        return existing;
+      }
+    } catch {
+      // regenerate below if unreadable
+    }
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  atomicWriteFileSync(AUTH_TOKEN_FILE, `${token}\n`);
+  return token;
+}
+
+export function writeInstanceInfo(info: InstanceInfo): void {
+  try {
+    atomicWriteFileSync(INSTANCE_FILE, JSON.stringify(info, null, 2));
+  } catch {
+    // non-fatal
+  }
+}
+
+export function clearInstanceInfoIfOwned(pid: number): void {
+  try {
+    if (!fs.existsSync(INSTANCE_FILE)) return;
+    const raw = fs.readFileSync(INSTANCE_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<InstanceInfo>;
+    if (parsed.pid === pid) {
+      fs.unlinkSync(INSTANCE_FILE);
+    }
+  } catch {
+    // ignore
+  }
 }
 
 export function ensureDemoServicesInstalled(config: AppConfig): AppConfig {
   fs.mkdirSync(DEMO_DIR, { recursive: true });
 
-  // Write .env files for demo
   fs.writeFileSync(
     path.join(DEMO_DIR, '.env.development'),
     'VITE_API_BASE=http://127.0.0.1:18080\nVITE_APP_TITLE=ServiceDeck 演示前端 (DEV)\nMOCK_ENABLED=true\n',
@@ -109,7 +289,6 @@ export function ensureDemoServicesInstalled(config: AppConfig): AppConfig {
     'utf-8'
   );
 
-  // Demo 1: Spring Boot style simulator
   const springScript = `
 const http = require('node:http');
 const profile = process.env.SPRING_PROFILES_ACTIVE || process.env.APP_ENV || 'dev';
@@ -198,7 +377,6 @@ process.on('SIGTERM', () => {
 });
 `.trim();
 
-  // Demo 2: Vite / Node Frontend simulator
   const viteScript = `
 const http = require('node:http');
 const port = Number(process.env.PORT || 15173);
@@ -246,9 +424,10 @@ setInterval(() => {
   fs.writeFileSync(path.join(DEMO_DIR, 'demo-vite.cjs'), viteScript, 'utf-8');
 
   const now = Date.now();
-  const hasDemoOrder = config.services.some((s) => s.id === 'demo-spring-order');
-  if (!hasDemoOrder) {
-    config.services.push({
+  const cloned: AppConfig = structuredClone(config);
+
+  if (!cloned.services.some((s) => s.id === 'demo-spring-order')) {
+    cloned.services.push({
       id: 'demo-spring-order',
       name: 'order-service (演示 Spring)',
       type: 'spring',
@@ -296,9 +475,8 @@ setInterval(() => {
     });
   }
 
-  const hasDemoAuth = config.services.some((s) => s.id === 'demo-spring-auth');
-  if (!hasDemoAuth) {
-    config.services.push({
+  if (!cloned.services.some((s) => s.id === 'demo-spring-auth')) {
+    cloned.services.push({
       id: 'demo-spring-auth',
       name: 'auth-center (演示 Spring)',
       type: 'spring',
@@ -338,9 +516,8 @@ setInterval(() => {
     });
   }
 
-  const hasDemoVite = config.services.some((s) => s.id === 'demo-node-web');
-  if (!hasDemoVite) {
-    config.services.push({
+  if (!cloned.services.some((s) => s.id === 'demo-node-web')) {
+    cloned.services.push({
       id: 'demo-node-web',
       name: 'admin-portal (演示前端)',
       type: 'node',
@@ -381,9 +558,8 @@ setInterval(() => {
     });
   }
 
-  const hasDemoGroup = config.groups.some((g) => g.id === 'demo-group-fullstack');
-  if (!hasDemoGroup) {
-    config.groups.push({
+  if (!cloned.groups.some((g) => g.id === 'demo-group-fullstack')) {
+    cloned.groups.push({
       id: 'demo-group-fullstack',
       name: '全栈开发环境 (演示编排组)',
       description: '依次启动认证中心、订单服务与前端管理后台，并支持聚合日志查看',
@@ -398,6 +574,5 @@ setInterval(() => {
     });
   }
 
-  saveConfig(config);
-  return config;
+  return cloned;
 }

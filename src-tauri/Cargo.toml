@@ -1,6 +1,6 @@
 [package]
 name = "service-deck"
-version = "2.1.0"
+version = "2.2.0"
 description = "ServiceDeck - IntelliJ IDEA-style local service launcher powered by Rust & Tauri"
 authors = ["ServiceDeck"]
 edition = "2021"
@@ -30,6 +30,7 @@ rfd = "0.15"
 dirs = "6"
 open = "5"
 base64 = "0.22"
+getrandom = "0.2"
 
 [profile.release]
 panic = "abort"

@@ -236,6 +236,8 @@ pub struct McpConfig {
     pub enabled: bool,
     #[serde(default = "default_mcp_mode")]
     pub mode: String,
+    #[serde(default)]
+    pub mode_confirmed_by_user: bool,
 }
 
 fn default_true() -> bool {
@@ -243,16 +245,26 @@ fn default_true() -> bool {
 }
 
 fn default_mcp_mode() -> String {
-    "full".to_string()
+    "readonly".to_string()
 }
 
 impl Default for McpConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            mode: "full".to_string(),
+            mode: "readonly".to_string(),
+            mode_confirmed_by_user: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigLoadWarning {
+    pub kind: String,
+    pub path: String,
+    pub message: String,
+    pub recovery_hint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,6 +349,8 @@ pub struct ServiceRuntime {
     pub memory_mb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 impl ServiceRuntime {
@@ -357,6 +371,7 @@ impl ServiceRuntime {
             log_count: 0,
             memory_mb: None,
             resolved_command: None,
+            last_error: None,
         }
     }
 }

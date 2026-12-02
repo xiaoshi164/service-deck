@@ -1,5 +1,6 @@
 import type {
   AppConfig,
+  ConfigLoadWarning,
   EnvGroup,
   LogEntry,
   McpCallRecord,
@@ -31,7 +32,21 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   bootstrap: () =>
-    request<{ config: AppConfig; runtimes: Record<string, ServiceRuntime> }>('/api/bootstrap'),
+    request<{
+      config: AppConfig;
+      runtimes: Record<string, ServiceRuntime>;
+      configWarning?: ConfigLoadWarning | null;
+    }>('/api/bootstrap'),
+
+  resetCorruptedConfig: () =>
+    request<{
+      config: AppConfig;
+      runtimes: Record<string, ServiceRuntime>;
+      backupPath: string | null;
+      configWarning: null;
+    }>('/api/config/reset-after-backup', {
+      method: 'POST',
+    }),
 
   installDemo: () =>
     request<{ config: AppConfig; runtimes: Record<string, ServiceRuntime> }>('/api/demo/install', {
@@ -243,6 +258,7 @@ export const api = {
       config: McpConfig;
       port: number;
       endpoint: string;
+      authToken?: string;
       toolCount: number;
       recentCalls: McpCallRecord[];
     }>('/api/mcp/status'),

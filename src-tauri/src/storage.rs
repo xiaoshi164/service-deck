@@ -1,9 +1,27 @@
 use crate::models::{
-    now_ms, AppConfig, EnvGroup, EnvPreset, EnvVarItem, ServiceConfig, ServiceGroup,
-    ServiceGroupItem, ServiceType,
+    now_ms, AppConfig, ConfigLoadWarning, EnvGroup, EnvPreset, EnvVarItem, McpConfig,
+    ServiceConfig, ServiceGroup, ServiceGroupItem, ServiceType,
 };
-use std::fs;
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceInfo {
+    pub pid: u32,
+    pub port: u16,
+    pub endpoint: String,
+    pub started_at: u64,
+    pub engine: String,
+    pub version: String,
+}
+
+pub struct ConfigLoadResult {
+    pub config: AppConfig,
+    pub warning: Option<ConfigLoadWarning>,
+}
 
 pub fn data_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("SERVICEDECK_DATA_DIR") {
@@ -19,12 +37,36 @@ pub fn config_file() -> PathBuf {
     data_dir().join("config.json")
 }
 
+pub fn auth_token_file() -> PathBuf {
+    data_dir().join("auth.token")
+}
+
+pub fn instance_file() -> PathBuf {
+    data_dir().join("instance.json")
+}
+
 pub fn demo_dir() -> PathBuf {
     data_dir().join("demo-services")
 }
 
 pub fn default_runtime_storage_dir() -> PathBuf {
     data_dir().join("runtimes")
+}
+
+pub fn normalize_mcp_config(raw: Option<McpConfig>) -> McpConfig {
+    let Some(cfg) = raw else {
+        return McpConfig::default();
+    };
+    let mode = if cfg.mode == "full" && cfg.mode_confirmed_by_user {
+        "full".to_string()
+    } else {
+        "readonly".to_string()
+    };
+    McpConfig {
+        enabled: cfg.enabled,
+        mode,
+        mode_confirmed_by_user: cfg.mode_confirmed_by_user,
+    }
 }
 
 pub fn create_empty_config() -> AppConfig {
@@ -60,67 +102,229 @@ pub fn create_empty_config() -> AppConfig {
         recent_scan_paths: Vec::new(),
         runtime_storage_dir: Some(default_runtime_storage_dir().to_string_lossy().to_string()),
         custom_runtimes: Vec::new(),
-        mcp: Some(crate::models::McpConfig::default()),
+        mcp: Some(McpConfig::default()),
     }
 }
 
-pub fn load_config() -> AppConfig {
+fn random_hex(byte_len: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; byte_len];
+    getrandom::getrandom(&mut buf).map_err(|e| format!("生成安全随机令牌失败: {}", e))?;
+    Ok(buf.iter().map(|b| format!("{:02x}", b)).collect())
+}
+
+pub fn atomic_write_file(target: &Path, content: &str) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("无效的目标文件路径: {}", target.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败 ({}): {}", parent.display(), e))?;
+
+    let rand_tag = random_hex(4).unwrap_or_else(|_| format!("{}", now_ms()));
+    let tmp_name = format!(
+        "{}.{}.{}.{}.tmp",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json"),
+        std::process::id(),
+        now_ms(),
+        rand_tag
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res: Result<(), String> = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时文件失败: {}", e))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("写入临时文件失败: {}", e))?;
+        f.sync_all()
+            .map_err(|e| format!("刷新临时文件到磁盘失败: {}", e))?;
+        drop(f);
+
+        let mut last_err = String::new();
+        for _ in 0..6 {
+            match fs::rename(&tmp_path, target) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = e.to_string();
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                }
+            }
+        }
+        Err(format!("原子替换文件失败 ({}): {}", target.display(), last_err))
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+pub fn save_config(config: &AppConfig) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(config)
+        .map_err(|e| format!("序列化配置失败: {}", e))?;
+    atomic_write_file(&config_file(), &json)
+}
+
+pub fn load_config_detailed() -> ConfigLoadResult {
     let dir = data_dir();
-    let _ = fs::create_dir_all(&dir);
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return ConfigLoadResult {
+            config: create_empty_config(),
+            warning: Some(ConfigLoadWarning {
+                kind: "read_error".into(),
+                path: config_file().to_string_lossy().to_string(),
+                message: format!("无法创建或访问数据目录: {}", e),
+                recovery_hint: "请检查目录权限或环境变量 SERVICEDECK_DATA_DIR。".into(),
+            }),
+        };
+    }
+
     let file = config_file();
     if !file.exists() {
         let initial = create_empty_config();
-        save_config(&initial);
-        return initial;
+        let warning = save_config(&initial).err().map(|e| ConfigLoadWarning {
+            kind: "read_error".into(),
+            path: file.to_string_lossy().to_string(),
+            message: format!("首次初始化配置文件失败: {}", e),
+            recovery_hint: "请检查数据目录写入权限。".into(),
+        });
+        return ConfigLoadResult {
+            config: initial,
+            warning,
+        };
     }
-    match fs::read_to_string(&file) {
-        Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
-            Ok(mut parsed) => {
-                if parsed.runtime_storage_dir.is_none() {
-                    parsed.runtime_storage_dir =
-                        Some(default_runtime_storage_dir().to_string_lossy().to_string());
-                }
-                parsed
+
+    let raw = match fs::read_to_string(&file) {
+        Ok(s) => s,
+        Err(e) => {
+            return ConfigLoadResult {
+                config: create_empty_config(),
+                warning: Some(ConfigLoadWarning {
+                    kind: "read_error".into(),
+                    path: file.to_string_lossy().to_string(),
+                    message: format!("无法读取配置文件: {}", e),
+                    recovery_hint:
+                        "已保留原配置文件且禁止覆盖。请检查文件权限后重启，或点击「备份并重置」。"
+                            .into(),
+                }),
+            };
+        }
+    };
+
+    match serde_json::from_str::<AppConfig>(&raw) {
+        Ok(mut parsed) => {
+            if parsed.runtime_storage_dir.is_none() {
+                parsed.runtime_storage_dir =
+                    Some(default_runtime_storage_dir().to_string_lossy().to_string());
             }
-            Err(_) => {
-                let fallback = create_empty_config();
-                save_config(&fallback);
-                fallback
+            parsed.mcp = Some(normalize_mcp_config(parsed.mcp));
+            ConfigLoadResult {
+                config: parsed,
+                warning: None,
             }
+        }
+        Err(e) => ConfigLoadResult {
+            config: create_empty_config(),
+            warning: Some(ConfigLoadWarning {
+                kind: "parse_error".into(),
+                path: file.to_string_lossy().to_string(),
+                message: format!("配置文件 JSON 格式损坏: {}", e),
+                recovery_hint:
+                    "已原样保留损坏的 config.json 且禁止覆盖写入。请手动修复后重启，或点击「备份损坏文件并重置」。"
+                        .into(),
+            }),
         },
-        Err(_) => {
-            let fallback = create_empty_config();
-            save_config(&fallback);
-            fallback
+    }
+}
+
+pub fn backup_corrupted_config_and_reset() -> Result<(AppConfig, Option<String>), String> {
+    let file = config_file();
+    let mut backup_path = None;
+    if file.exists() {
+        let bp = data_dir().join(format!("config.corrupted-{}.json", now_ms()));
+        fs::copy(&file, &bp).map_err(|e| format!("备份损坏配置文件失败: {}", e))?;
+        backup_path = Some(bp.to_string_lossy().to_string());
+    }
+    let fresh = create_empty_config();
+    save_config(&fresh)?;
+    Ok((fresh, backup_path))
+}
+
+pub fn load_or_create_auth_token() -> Result<String, String> {
+    if let Ok(env_tok) = std::env::var("SERVICEDECK_TOKEN") {
+        let t = env_tok.trim().to_string();
+        if t.len() >= 16 {
+            return Ok(t);
+        }
+    }
+    let file = auth_token_file();
+    if file.exists() {
+        if let Ok(raw) = fs::read_to_string(&file) {
+            let trimmed = raw.trim().to_string();
+            if trimmed.len() >= 32 {
+                return Ok(trimmed);
+            }
+        }
+    }
+    let token = random_hex(32)?;
+    atomic_write_file(&file, &format!("{}\n", token))?;
+    Ok(token)
+}
+
+pub fn read_auth_token_if_exists() -> Option<String> {
+    if let Ok(env_tok) = std::env::var("SERVICEDECK_TOKEN") {
+        let t = env_tok.trim().to_string();
+        if t.len() >= 16 {
+            return Some(t);
+        }
+    }
+    fs::read_to_string(auth_token_file())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 16)
+}
+
+pub fn write_instance_info(info: &InstanceInfo) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(info).map_err(|e| e.to_string())?;
+    atomic_write_file(&instance_file(), &json)
+}
+
+pub fn read_instance_info() -> Option<InstanceInfo> {
+    let raw = fs::read_to_string(instance_file()).ok()?;
+    serde_json::from_str::<InstanceInfo>(&raw).ok()
+}
+
+pub fn clear_instance_info_if_owned(pid: u32) {
+    if let Some(info) = read_instance_info() {
+        if info.pid == pid {
+            let _ = fs::remove_file(instance_file());
         }
     }
 }
 
-pub fn save_config(config: &AppConfig) {
-    let dir = data_dir();
-    let _ = fs::create_dir_all(&dir);
-    if let Ok(json) = serde_json::to_string_pretty(config) {
-        let _ = fs::write(config_file(), json);
-    }
-}
-
-pub fn ensure_demo_services_installed(config: &mut AppConfig) {
+pub fn ensure_demo_services_installed(config: &mut AppConfig) -> Result<(), String> {
     let ddir = demo_dir();
-    let _ = fs::create_dir_all(&ddir);
+    fs::create_dir_all(&ddir).map_err(|e| format!("创建演示目录失败: {}", e))?;
     let ddir_str = ddir.to_string_lossy().to_string();
 
-    let _ = fs::write(
+    fs::write(
         ddir.join(".env.development"),
         "VITE_API_BASE=http://127.0.0.1:18080\nVITE_APP_TITLE=ServiceDeck 演示前端 (DEV)\nMOCK_ENABLED=true\n",
-    );
-    let _ = fs::write(
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
         ddir.join(".env.test"),
         "VITE_API_BASE=http://127.0.0.1:18081\nVITE_APP_TITLE=ServiceDeck 演示前端 (TEST)\nMOCK_ENABLED=false\n",
-    );
-    let _ = fs::write(
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
         ddir.join(".env.production"),
         "VITE_API_BASE=https://api.example.com\nVITE_APP_TITLE=ServiceDeck 演示前端 (PROD)\nMOCK_ENABLED=false\n",
-    );
+    )
+    .map_err(|e| e.to_string())?;
 
     let spring_script = r#"const http = require('node:http');
 const profile = process.env.SPRING_PROFILES_ACTIVE || process.env.APP_ENV || 'dev';
@@ -221,8 +425,8 @@ setInterval(() => {
 }, 3600);
 "#;
 
-    let _ = fs::write(ddir.join("demo-spring.cjs"), spring_script);
-    let _ = fs::write(ddir.join("demo-vite.cjs"), vite_script);
+    fs::write(ddir.join("demo-spring.cjs"), spring_script).map_err(|e| e.to_string())?;
+    fs::write(ddir.join("demo-vite.cjs"), vite_script).map_err(|e| e.to_string())?;
 
     let now = now_ms();
     if !config.services.iter().any(|s| s.id == "demo-spring-order") {
@@ -447,5 +651,5 @@ setInterval(() => {
         });
     }
 
-    save_config(config);
+    Ok(())
 }

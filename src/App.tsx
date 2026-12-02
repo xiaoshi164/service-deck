@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import type {
   AppConfig,
+  ConfigLoadWarning,
   LogEntry,
   PortInfo,
   RuntimeCatalogItem,
@@ -84,7 +85,9 @@ export function App() {
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState(282);
   const [nowTick, setNowTick] = useState(Date.now());
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
+  const [configWarning, setConfigWarning] = useState<ConfigLoadWarning | null>(null);
+  const [resettingConfig, setResettingConfig] = useState(false);
 
   // Modals & Drawers
   const [serviceModal, setServiceModal] = useState<{ open: boolean; editing?: ServiceConfig | null }>({ open: false });
@@ -101,9 +104,12 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+  const showToast = useCallback((msg: string, isError = false) => {
+    setToast({ msg, isError });
+    setTimeout(
+      () => setToast((cur) => (cur?.msg === msg ? null : cur)),
+      isError ? 5200 : 2800
+    );
   }, []);
 
   // Global Ctrl+K Command Palette shortcut
@@ -120,16 +126,49 @@ export function App() {
 
   // Load initial state
   const loadBootstrap = useCallback(async () => {
-    const data = await api.bootstrap();
-    setConfig(data.config);
-    setRuntimes(data.runtimes);
-    setTarget((prev) => {
-      if (prev) return prev;
-      if (data.config.groups.length > 0) return { kind: 'group', id: data.config.groups[0].id };
-      if (data.config.services.length > 0) return { kind: 'service', id: data.config.services[0].id };
-      return null;
-    });
-  }, []);
+    try {
+      const data = await api.bootstrap();
+      setConfig(data.config);
+      setRuntimes(data.runtimes);
+      setConfigWarning(data.configWarning ?? null);
+      setTarget((prev) => {
+        if (prev) return prev;
+        if (data.config.groups.length > 0) return { kind: 'group', id: data.config.groups[0].id };
+        if (data.config.services.length > 0)
+          return { kind: 'service', id: data.config.services[0].id };
+        return null;
+      });
+    } catch (err: unknown) {
+      showToast(`加载配置失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  }, [showToast]);
+
+  const handleResetCorruptedConfig = async () => {
+    if (
+      !window.confirm(
+        '确定先备份损坏的 config.json，然后重置为全新的空白配置吗？（原损坏文件会被保留备份）'
+      )
+    ) {
+      return;
+    }
+    setResettingConfig(true);
+    try {
+      const res = await api.resetCorruptedConfig();
+      setConfig(res.config);
+      setRuntimes(res.runtimes);
+      setConfigWarning(null);
+      setTarget(null);
+      showToast(
+        res.backupPath
+          ? `已备份原文件至 ${res.backupPath} 并重置配置`
+          : '已重置为空白配置'
+      );
+    } catch (err: unknown) {
+      showToast(`重置失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      setResettingConfig(false);
+    }
+  };
 
   const loadRuntimes = useCallback(async () => {
     try {
@@ -304,7 +343,11 @@ export function App() {
 
   // Actions
   const handleSelectServicePreset = async (serviceId: string, presetId: string) => {
-    await api.updateService(serviceId, { activePresetId: presetId || undefined });
+    try {
+      await api.updateService(serviceId, { activePresetId: presetId || undefined });
+    } catch (err: unknown) {
+      showToast(`切换环境保存失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
   };
 
   const handleStartService = async (serviceId: string, presetId?: string) => {
@@ -314,13 +357,17 @@ export function App() {
       setActiveTab('console');
       void api.listPorts().then((r) => setPorts(r.ports)).catch(() => {});
     } catch (err: unknown) {
-      showToast(`启动失败: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(`启动失败: ${err instanceof Error ? err.message : String(err)}`, true);
     }
   };
 
   const handleStopService = async (serviceId: string) => {
-    await api.stopService(serviceId);
-    setTimeout(() => void api.listPorts().then((r) => setPorts(r.ports)).catch(() => {}), 500);
+    try {
+      await api.stopService(serviceId);
+      setTimeout(() => void api.listPorts().then((r) => setPorts(r.ports)).catch(() => {}), 500);
+    } catch (err: unknown) {
+      showToast(`停止失败（可重试）: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
   };
 
   const handleRestartService = async (serviceId: string, presetId?: string) => {
@@ -328,7 +375,7 @@ export function App() {
       await api.restartService(serviceId, { presetId });
       setActiveTab('console');
     } catch (err: unknown) {
-      showToast(`重启失败: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(`重启失败: ${err instanceof Error ? err.message : String(err)}`, true);
     }
   };
 
@@ -337,7 +384,11 @@ export function App() {
     if (target.kind === 'service') {
       void handleStartService(target.id);
     } else if (activeGroup) {
-      void api.startGroup(activeGroup.id, selectedGroupPresetName || undefined);
+      void api
+        .startGroup(activeGroup.id, selectedGroupPresetName || undefined)
+        .catch((err: unknown) =>
+          showToast(`编排组启动失败: ${err instanceof Error ? err.message : String(err)}`, true)
+        );
       setActiveTab('console');
     }
   };
@@ -347,7 +398,11 @@ export function App() {
     if (target.kind === 'service') {
       void handleRestartService(target.id);
     } else if (activeGroup) {
-      void api.restartGroup(activeGroup.id, selectedGroupPresetName || undefined);
+      void api
+        .restartGroup(activeGroup.id, selectedGroupPresetName || undefined)
+        .catch((err: unknown) =>
+          showToast(`编排组重启失败: ${err instanceof Error ? err.message : String(err)}`, true)
+        );
       setActiveTab('console');
     }
   };
@@ -357,20 +412,28 @@ export function App() {
     if (target.kind === 'service') {
       void handleStopService(target.id);
     } else if (activeGroup) {
-      void api.stopGroup(activeGroup.id);
+      void api
+        .stopGroup(activeGroup.id)
+        .catch((err: unknown) =>
+          showToast(`编排组停止失败: ${err instanceof Error ? err.message : String(err)}`, true)
+        );
     }
   };
 
   const handleInstallDemo = async () => {
-    const res = await api.installDemo();
-    setConfig(res.config);
-    setRuntimes(res.runtimes);
-    if (res.config.groups[0]) {
-      setTarget({ kind: 'group', id: res.config.groups[0].id });
-    } else if (res.config.services[0]) {
-      setTarget({ kind: 'service', id: res.config.services[0].id });
+    try {
+      const res = await api.installDemo();
+      setConfig(res.config);
+      setRuntimes(res.runtimes);
+      if (res.config.groups[0]) {
+        setTarget({ kind: 'group', id: res.config.groups[0].id });
+      } else if (res.config.services[0]) {
+        setTarget({ kind: 'service', id: res.config.services[0].id });
+      }
+      showToast('已加载 3 个演示服务与 1 个全栈编排组，点击顶部 ▶ 即可体验实时彩色日志！');
+    } catch (err: unknown) {
+      showToast(`加载演示服务失败: ${err instanceof Error ? err.message : String(err)}`, true);
     }
-    showToast('已加载 3 个演示服务与 1 个全栈编排组，点击顶部 ▶ 即可体验实时彩色日志！');
   };
 
   const displayedLogs = useMemo(() => {
@@ -451,13 +514,17 @@ export function App() {
   };
 
   const handleDetectRuntimeForService = async (serviceId: string) => {
-    const res = await api.detectServiceRuntime(serviceId);
-    if (res.requiredRuntime) {
-      showToast(
-        `已识别项目需要 ${res.requiredRuntime.kind.toUpperCase()} ${res.requiredRuntime.rawVersion} (${res.requiredRuntime.sourceFile})`
-      );
-    } else {
-      showToast('未检测到显式版本文件，将使用系统默认环境');
+    try {
+      const res = await api.detectServiceRuntime(serviceId);
+      if (res.requiredRuntime) {
+        showToast(
+          `已识别项目需要 ${res.requiredRuntime.kind.toUpperCase()} ${res.requiredRuntime.rawVersion} (${res.requiredRuntime.sourceFile})`
+        );
+      } else {
+        showToast('未检测到显式版本文件，将使用系统默认环境');
+      }
+    } catch (err: unknown) {
+      showToast(`检测运行环境失败: ${err instanceof Error ? err.message : String(err)}`, true);
     }
   };
 
@@ -498,6 +565,41 @@ export function App() {
         onInstallDemo={() => void handleInstallDemo()}
       />
 
+      {/* Corrupted / Unreadable Config Recovery Banner */}
+      {configWarning && (
+        <div className="shrink-0 px-4 py-2.5 bg-[#3a1f24] border-b border-[#f75464]/45 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <AlertTriangle className="w-4 h-4 text-[#ff8b96] shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="font-semibold text-[#ffd6da]">
+                配置文件加载异常（已禁止覆盖原文件）：{configWarning.message}
+              </div>
+              <div className="text-[11px] text-[#f5b4bc] mt-0.5 break-all">
+                路径：<span className="font-mono">{configWarning.path}</span> ·{' '}
+                {configWarning.recoveryHint}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadBootstrap()}
+              className="px-2.5 h-7 rounded-md bg-white/10 hover:bg-white/15 border border-white/15 text-white text-[11px] cursor-pointer"
+            >
+              重新检查
+            </button>
+            <button
+              type="button"
+              disabled={resettingConfig}
+              onClick={() => void handleResetCorruptedConfig()}
+              className="px-3 h-7 rounded-md bg-[#d93f4c] hover:bg-[#eb4f5c] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer"
+            >
+              {resettingConfig ? '备份并重置中...' : '备份损坏文件并重置'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Split Workspace */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         <ServicesSidebar
@@ -515,30 +617,55 @@ export function App() {
           onEditService={(svc) => setServiceModal({ open: true, editing: svc })}
           onDeleteService={(svc) => {
             if (window.confirm(`确定删除服务「${svc.name}」吗？`)) {
-              void api.deleteService(svc.id).then(() => {
-                if (target?.kind === 'service' && target.id === svc.id) setTarget(null);
-              });
+              void api
+                .deleteService(svc.id)
+                .then(() => {
+                  if (target?.kind === 'service' && target.id === svc.id) setTarget(null);
+                })
+                .catch((err: unknown) =>
+                  showToast(`删除服务失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                );
             }
           }}
           onStartGroup={(grp) => {
             setTarget({ kind: 'group', id: grp.id });
-            void api.startGroup(grp.id, grp.defaultPresetName || undefined);
+            void api
+              .startGroup(grp.id, grp.defaultPresetName || undefined)
+              .catch((err: unknown) =>
+                showToast(`启动编排组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+              );
           }}
-          onStopGroup={(grp) => void api.stopGroup(grp.id)}
+          onStopGroup={(grp) =>
+            void api
+              .stopGroup(grp.id)
+              .catch((err: unknown) =>
+                showToast(`停止编排组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+              )
+          }
           onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
           onDeleteGroup={(grp) => {
             if (window.confirm(`确定删除编排组「${grp.name}」吗？`)) {
-              void api.deleteGroup(grp.id).then(() => {
-                if (target?.kind === 'group' && target.id === grp.id) setTarget(null);
-              });
+              void api
+                .deleteGroup(grp.id)
+                .then(() => {
+                  if (target?.kind === 'group' && target.id === grp.id) setTarget(null);
+                })
+                .catch((err: unknown) =>
+                  showToast(`删除编排组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                );
             }
           }}
           onBatchAction={(action, ids) => {
-            void api.batchAction(action, ids).then(() => {
-              showToast(
-                `已执行批量${action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启'} (${ids.length} 个服务)`
+            void api
+              .batchAction(action, ids)
+              .then(() => {
+                showToast(
+                  `已执行批量${action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启'} (${ids.length} 个服务)`
+                );
+              })
+              .catch((err: unknown) =>
+                showToast(`批量操作失败: ${err instanceof Error ? err.message : String(err)}`, true)
               );
-            });
           }}
         />
 
@@ -700,6 +827,17 @@ export function App() {
                       端口 {activeServiceConflict.port} 被 {activeServiceConflict.processName} 占用
                     </button>
                   )}
+
+                  {/* Stop / Runtime Diagnostic Error Pill */}
+                  {activeRuntime?.lastError && (
+                    <span
+                      title={activeRuntime.lastError}
+                      className="px-2 py-0.5 rounded-md bg-[#f75464]/15 border border-[#f75464]/40 text-[#ff8b96] text-[11px] inline-flex items-center gap-1 max-w-[320px] truncate"
+                    >
+                      <AlertTriangle className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{activeRuntime.lastError}</span>
+                    </span>
+                  )}
                 </div>
 
                 {/* Right: Segmented Sub-Tabs & Edit */}
@@ -763,8 +901,16 @@ export function App() {
                     isRunning={activeServiceRunning}
                     runningPresetId={activeRuntime?.activePresetId}
                     onUpdateService={async (id, patch) => {
-                      await api.updateService(id, patch);
-                      showToast('环境配置已保存');
+                      try {
+                        await api.updateService(id, patch);
+                        showToast('环境配置已保存');
+                      } catch (err: unknown) {
+                        showToast(
+                          `保存配置失败: ${err instanceof Error ? err.message : String(err)}`,
+                          true
+                        );
+                        throw err;
+                      }
                     }}
                     onStartWithPreset={(sid, pid) => void handleStartService(sid, pid)}
                     onRestartWithPreset={(sid, pid) => void handleRestartService(sid, pid)}
@@ -834,10 +980,17 @@ export function App() {
                         <button
                           type="button"
                           onClick={() =>
-                            void api.restartGroup(
-                              activeGroup.id,
-                              selectedGroupPresetName || undefined
-                            )
+                            void api
+                              .restartGroup(
+                                activeGroup.id,
+                                selectedGroupPresetName || undefined
+                              )
+                              .catch((err: unknown) =>
+                                showToast(
+                                  `编排组重启失败: ${err instanceof Error ? err.message : String(err)}`,
+                                  true
+                                )
+                              )
                           }
                           className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1 cursor-pointer"
                         >
@@ -847,7 +1000,14 @@ export function App() {
                         <button
                           type="button"
                           disabled={!anyActive}
-                          onClick={() => void api.stopGroup(activeGroup.id)}
+                          onClick={() =>
+                            void api.stopGroup(activeGroup.id).catch((err: unknown) =>
+                              showToast(
+                                `编排组停止失败: ${err instanceof Error ? err.message : String(err)}`,
+                                true
+                              )
+                            )
+                          }
                           className="h-7 px-2.5 rounded-lg bg-[#472128] hover:bg-[#5e2a34] disabled:opacity-30 disabled:cursor-not-allowed border border-[#f75464]/20 text-[#ff8b96] text-xs flex items-center gap-1 cursor-pointer"
                         >
                           <Square className="w-2.5 h-2.5 fill-current" />
@@ -1020,13 +1180,18 @@ export function App() {
           initial={serviceModal.editing}
           onClose={() => setServiceModal({ open: false })}
           onSave={async (payload, existingId) => {
-            if (existingId) {
-              await api.updateService(existingId, payload);
-              showToast('服务配置已更新');
-            } else {
-              const created = await api.createService(payload);
-              setTarget({ kind: 'service', id: created.id });
-              showToast(`已创建服务：${created.name}`);
+            try {
+              if (existingId) {
+                await api.updateService(existingId, payload);
+                showToast('服务配置已更新');
+              } else {
+                const created = await api.createService(payload);
+                setTarget({ kind: 'service', id: created.id });
+                showToast(`已创建服务：${created.name}`);
+              }
+            } catch (err: unknown) {
+              showToast(`保存服务失败: ${err instanceof Error ? err.message : String(err)}`, true);
+              throw err;
             }
           }}
         />
@@ -1038,13 +1203,18 @@ export function App() {
           services={config.services}
           onClose={() => setGroupModal({ open: false })}
           onSave={async (payload, existingId) => {
-            if (existingId) {
-              await api.updateGroup(existingId, payload);
-              showToast('编排组已更新');
-            } else {
-              const created = await api.createGroup(payload);
-              setTarget({ kind: 'group', id: created.id });
-              showToast(`已创建编排组：${created.name}`);
+            try {
+              if (existingId) {
+                await api.updateGroup(existingId, payload);
+                showToast('编排组已更新');
+              } else {
+                const created = await api.createGroup(payload);
+                setTarget({ kind: 'group', id: created.id });
+                showToast(`已创建编排组：${created.name}`);
+              }
+            } catch (err: unknown) {
+              showToast(`保存编排组失败: ${err instanceof Error ? err.message : String(err)}`, true);
+              throw err;
             }
           }}
         />
@@ -1116,8 +1286,14 @@ export function App() {
 
       {/* Subtle Toast Notification */}
       {toast && (
-        <div className="fixed bottom-9 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg popover-surface border-[#3574f0]/60 text-white text-xs">
-          {toast}
+        <div
+          className={`fixed bottom-9 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg popover-surface text-xs max-w-[90vw] ${
+            toast.isError
+              ? 'border-[#f75464]/70 text-[#ffd6da] bg-[#2f1a1f]'
+              : 'border-[#3574f0]/60 text-white'
+          }`}
+        >
+          {toast.msg}
         </div>
       )}
     </div>

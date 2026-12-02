@@ -21,6 +21,45 @@ const WRITE_TOOLS = new Set([
   'kill_port',
 ]);
 
+const SENSITIVE_KEY_PARTS = [
+  'token',
+  'secret',
+  'password',
+  'passwd',
+  'auth',
+  'apikey',
+  'api_key',
+  'cookie',
+  'bearer',
+  'private_key',
+  'credential',
+];
+
+function isSensitiveKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  return SENSITIVE_KEY_PARTS.some((part) => lower.includes(part));
+}
+
+function redactText(input: string, authToken: string): string {
+  let out = authToken ? input.split(authToken).join('[REDACTED]') : input;
+  out = out.replace(/bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
+  out = out.replace(/sd_token=[^;\s]+/gi, 'sd_token=[REDACTED]');
+  return out;
+}
+
+function summarizeArgs(args: Record<string, unknown>, authToken: string): string {
+  return Object.entries(args)
+    .slice(0, 4)
+    .map(([k, v]) => {
+      if (isSensitiveKey(k)) return `${k}=[REDACTED]`;
+      const raw = typeof v === 'string' ? v : JSON.stringify(v);
+      const cleaned = redactText(String(raw ?? ''), authToken);
+      const clipped = cleaned.length > 80 ? `${cleaned.slice(0, 80)}...` : cleaned;
+      return `${k}=${clipped}`;
+    })
+    .join(', ');
+}
+
 export const MCP_TOOL_DEFINITIONS = [
   {
     name: 'list_services',
@@ -176,21 +215,26 @@ function formatTs(ms: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}.${String(d.getMilliseconds()).padStart(3, '0')}`;
 }
 
+function defaultMcpConfig(): McpConfig {
+  return { enabled: true, mode: 'readonly', modeConfirmedByUser: false };
+}
+
 export function createMcpController(deps: {
   getConfig: () => AppConfig;
-  persistConfig: () => void;
+  commitConfig: <R>(mutate: (draft: AppConfig) => R) => Promise<R>;
   pm: ProcessManager;
   getPort: () => number;
+  getAuthToken: () => string;
 }) {
   const recentCalls: McpCallRecord[] = [];
   let nextCallId = 1;
 
   async function executeTool(name: string, args: Record<string, unknown>): Promise<string> {
     const cfg = deps.getConfig();
-    const mcpCfg: McpConfig = cfg.mcp ?? { enabled: true, mode: 'full' };
-    if (mcpCfg.mode === 'readonly' && WRITE_TOOLS.has(name)) {
+    const mcpCfg: McpConfig = cfg.mcp ?? defaultMcpConfig();
+    if (mcpCfg.mode !== 'full' && WRITE_TOOLS.has(name)) {
       throw new Error(
-        'ServiceDeck MCP 当前处于「只读模式」，不允许执行写操作。请在 ServiceDeck 顶部的 MCP 设置中切换为「完整控制模式」。'
+        'ServiceDeck MCP 当前处于「只读模式」，不允许执行写操作。请在 ServiceDeck 顶部的 MCP 设置中显式切换为「完整控制模式」。'
       );
     }
 
@@ -208,6 +252,7 @@ export function createMcpController(deps: {
               command: s.command,
               status: rt?.status ?? 'stopped',
               pid: rt?.pid,
+              lastError: rt?.lastError,
               activePreset:
                 rt?.activePresetName ||
                 s.presets.find((p) => p.id === s.activePresetId)?.name,
@@ -339,14 +384,18 @@ export function createMcpController(deps: {
               (p) => p.id === presetArg || p.name.toLowerCase() === presetArg.toLowerCase()
             )
           : undefined;
-        if (foundPreset) {
-          svc.activePresetId = foundPreset.id;
-          deps.persistConfig();
+        if (foundPreset && svc.activePresetId !== foundPreset.id) {
+          await deps.commitConfig((draft) => {
+            const target = draft.services.find((s) => s.id === svc.id);
+            if (target) target.activePresetId = foundPreset.id;
+          });
         }
         if (name === 'restart_service') {
           await deps.pm.stopService(svc.id);
         }
-        await deps.pm.startService(svc, cfg, {
+        const latestCfg = deps.getConfig();
+        const latestSvc = latestCfg.services.find((s) => s.id === svc.id) || svc;
+        await deps.pm.startService(latestSvc, latestCfg, {
           presetId: foundPreset?.id,
           presetName: !foundPreset && presetArg ? presetArg : undefined,
           clearPreviousLogs: Boolean(args.clearPreviousLogs),
@@ -356,9 +405,9 @@ export function createMcpController(deps: {
         }
         return JSON.stringify(
           {
-            service: svc.name,
-            runtime: deps.pm.getRuntime(svc.id),
-            startupLogs: deps.pm.getLogs(svc.id, 25).map((l) => `[${l.level}] ${l.plain}`),
+            service: latestSvc.name,
+            runtime: deps.pm.getRuntime(latestSvc.id),
+            startupLogs: deps.pm.getLogs(latestSvc.id, 25).map((l) => `[${l.level}] ${l.plain}`),
           },
           null,
           2
@@ -413,7 +462,7 @@ export function createMcpController(deps: {
   return {
     handlePost: async (req: Request, res: Response) => {
       const cfg = deps.getConfig();
-      const mcpCfg: McpConfig = cfg.mcp ?? { enabled: true, mode: 'full' };
+      const mcpCfg: McpConfig = cfg.mcp ?? defaultMcpConfig();
       const body = (req.body || {}) as Record<string, unknown>;
 
       if (!mcpCfg.enabled) {
@@ -435,8 +484,7 @@ export function createMcpController(deps: {
         return;
       }
 
-      const sessionId =
-        (req.headers['mcp-session-id'] as string) || `sd-${Date.now()}`;
+      const sessionId = (req.headers['mcp-session-id'] as string) || `sd-${Date.now()}`;
       res.setHeader('Mcp-Session-Id', sessionId);
 
       if (method === 'initialize') {
@@ -447,7 +495,7 @@ export function createMcpController(deps: {
           result: {
             protocolVersion: String(params.protocolVersion || '2025-03-26'),
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: 'servicedeck', version: '2.1.0' },
+            serverInfo: { name: 'servicedeck', version: '2.2.0' },
           },
         });
         return;
@@ -472,10 +520,8 @@ export function createMcpController(deps: {
         const toolName = String(params.name || '');
         const toolArgs = (params.arguments || {}) as Record<string, unknown>;
         const started = Date.now();
-        const summary = Object.entries(toolArgs)
-          .slice(0, 4)
-          .map(([k, v]) => `${k}=${String(v)}`)
-          .join(', ');
+        const authToken = deps.getAuthToken();
+        const summary = summarizeArgs(toolArgs, authToken);
 
         try {
           const text = await executeTool(toolName, toolArgs);
@@ -494,7 +540,8 @@ export function createMcpController(deps: {
             result: { content: [{ type: 'text', text }], isError: false },
           });
         } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const safeMsg = redactText(rawMsg, authToken);
           recentCalls.unshift({
             id: nextCallId++,
             ts: started,
@@ -502,13 +549,13 @@ export function createMcpController(deps: {
             summary,
             ok: false,
             durationMs: Date.now() - started,
-            error: msg,
+            error: safeMsg,
           });
           if (recentCalls.length > 30) recentCalls.pop();
           res.json({
             jsonrpc: '2.0',
             id,
-            result: { content: [{ type: 'text', text: msg }], isError: true },
+            result: { content: [{ type: 'text', text: safeMsg }], isError: true },
           });
         }
         return;
@@ -523,26 +570,36 @@ export function createMcpController(deps: {
 
     getStatus: (_req: Request, res: Response) => {
       const cfg = deps.getConfig();
-      const mcpCfg: McpConfig = cfg.mcp ?? { enabled: true, mode: 'full' };
+      const mcpCfg: McpConfig = cfg.mcp ?? defaultMcpConfig();
       const port = deps.getPort();
       res.json({
         config: mcpCfg,
         port,
         endpoint: `http://127.0.0.1:${port}/mcp`,
+        authToken: deps.getAuthToken(),
         toolCount: MCP_TOOL_DEFINITIONS.length,
         recentCalls,
       });
     },
 
-    updateConfig: (req: Request, res: Response) => {
-      const cfg = deps.getConfig();
+    updateConfig: async (req: Request, res: Response) => {
       const body = (req.body || {}) as Partial<McpConfig>;
-      cfg.mcp = {
-        enabled: body.enabled ?? true,
-        mode: body.mode === 'readonly' ? 'readonly' : 'full',
-      };
-      deps.persistConfig();
-      res.json({ config: cfg.mcp });
+      try {
+        const nextMcp = await deps.commitConfig((draft) => {
+          const cur = draft.mcp ?? defaultMcpConfig();
+          const updated: McpConfig = {
+            enabled: body.enabled ?? cur.enabled,
+            mode: (body.mode ?? cur.mode) === 'full' ? 'full' : 'readonly',
+            modeConfirmedByUser: body.modeConfirmedByUser ?? true,
+          };
+          draft.mcp = updated;
+          return updated;
+        });
+        res.json({ config: nextMcp });
+      } catch (err: unknown) {
+        const status = (err as { statusCode?: number })?.statusCode || 500;
+        res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+      }
     },
   };
 }

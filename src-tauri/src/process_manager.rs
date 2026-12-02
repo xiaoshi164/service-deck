@@ -3,10 +3,13 @@ use crate::models::{
     now_ms, AppConfig, LogEntry, ServiceConfig, ServiceGroup, ServiceRuntime,
     ServiceRuntimeStatus, WsServerMessage,
 };
-use crate::port_manager::{get_process_memory_map, hide_window, kill_process_tree};
+use crate::port_manager::{
+    get_alive_pids, get_process_memory_map, hide_window, list_descendant_pids,
+    terminate_process_tree_verified,
+};
 use crate::runtime_manager::discover_all_runtimes;
 use regex::Regex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,9 +120,11 @@ fn extract_urls_and_port(plain: &str) -> (Vec<String>, Option<u16>) {
 
 struct ManagedProc {
     run_token: u64,
-    pid: Option<u32>,
+    tracked_pids: HashSet<u32>,
+    stopping: bool,
     stdin_tx: mpsc::UnboundedSender<String>,
     ready_notify: Arc<Notify>,
+    stop_lock: Arc<Mutex<()>>,
 }
 
 pub struct ProcessManager {
@@ -144,7 +149,6 @@ impl ProcessManager {
             ws_tx,
         });
 
-        // 30ms log batch flusher
         let pm_flush = Arc::clone(&pm);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(30));
@@ -165,7 +169,6 @@ impl ProcessManager {
             }
         });
 
-        // Memory usage poller every 3.5s
         let pm_mem = Arc::clone(&pm);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(3500));
@@ -276,7 +279,21 @@ impl ProcessManager {
         raw: String,
         stream: &str,
         ready_pattern: Option<&str>,
+        expected_run_token: Option<u64>,
     ) {
+        if let Some(tok) = expected_run_token {
+            let current_ok = self
+                .procs
+                .read()
+                .await
+                .get(service_id)
+                .map(|p| p.run_token == tok)
+                .unwrap_or(false);
+            if !current_ok {
+                return;
+            }
+        }
+
         let plain = strip_ansi(&raw);
         let level = detect_log_level(&plain, stream);
         let entry = LogEntry {
@@ -377,7 +394,8 @@ impl ProcessManager {
         clear_previous_logs: bool,
     ) -> Result<ServiceRuntime, String> {
         if self.procs.read().await.contains_key(&service.id) {
-            let _ = self.stop_service(&service.id).await;
+            // Confirm old instance stopped before launching a new one
+            self.stop_service(&service.id).await?;
         }
         if clear_previous_logs {
             self.clear_logs(&service.id).await;
@@ -419,6 +437,7 @@ impl ProcessManager {
             log_count: existing_log_count,
             memory_mb: None,
             resolved_command: Some(resolved.preview.command.clone()),
+            last_error: None,
         };
 
         {
@@ -441,6 +460,7 @@ impl ProcessManager {
             format!("\x1b[36m▶ 启动服务 [{}] · {}\x1b[0m", service.name, env_summary),
             "system",
             None,
+            None,
         )
         .await;
         self.push_log(
@@ -448,12 +468,14 @@ impl ProcessManager {
             format!("\x1b[2m  工作目录: {}\x1b[0m", service.cwd),
             "system",
             None,
+            None,
         )
         .await;
         self.push_log(
             &service.id,
             format!("\x1b[2m  执行命令: {}\x1b[0m", resolved.preview.command),
             "system",
+            None,
             None,
         )
         .await;
@@ -477,6 +499,7 @@ impl ProcessManager {
                 format!("\x1b[2m  加载文件: {}\x1b[0m", desc),
                 "system",
                 None,
+                None,
             )
             .await;
         }
@@ -497,6 +520,7 @@ impl ProcessManager {
                     &service.id,
                     format!("\x1b[36m  运行环境: {}\x1b[0m", parts.join("  |  ")),
                     "system",
+                    None,
                     None,
                 )
                 .await;
@@ -528,11 +552,13 @@ impl ProcessManager {
                     format!("\x1b[31m✖ 进程启动失败: {}\x1b[0m", e),
                     "system",
                     None,
+                    None,
                 )
                 .await;
                 let mut rts = self.runtimes.write().await;
                 if let Some(cur) = rts.get_mut(&service.id) {
                     cur.status = ServiceRuntimeStatus::Error;
+                    cur.last_error = Some(e.to_string());
                     cur.stopped_at = Some(now_ms());
                     self.broadcast(&WsServerMessage::Status {
                         runtime: cur.clone(),
@@ -546,6 +572,10 @@ impl ProcessManager {
         let run_token = self.next_run_token.fetch_add(1, Ordering::Relaxed);
         let ready_notify = Arc::new(Notify::new());
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let mut tracked_pids = HashSet::new();
+        if let Some(p) = pid {
+            tracked_pids.insert(p);
+        }
 
         {
             let mut rts = self.runtimes.write().await;
@@ -563,14 +593,33 @@ impl ProcessManager {
                 service.id.clone(),
                 ManagedProc {
                     run_token,
-                    pid,
+                    tracked_pids,
+                    stopping: false,
                     stdin_tx,
                     ready_notify: Arc::clone(&ready_notify),
+                    stop_lock: Arc::new(Mutex::new(())),
                 },
             );
         }
 
-        // Stdin writer task
+        // Snapshot descendant PIDs shortly after launch
+        if let Some(root_pid) = pid {
+            let pm_desc = Arc::clone(self);
+            let sid_desc = service.id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                let desc = list_descendant_pids(&[root_pid]).await;
+                let mut procs = pm_desc.procs.write().await;
+                if let Some(p) = procs.get_mut(&sid_desc) {
+                    if p.run_token == run_token {
+                        for dp in desc {
+                            p.tracked_pids.insert(dp);
+                        }
+                    }
+                }
+            });
+        }
+
         if let Some(mut stdin) = child.stdin.take() {
             tokio::spawn(async move {
                 while let Some(line) = stdin_rx.recv().await {
@@ -587,7 +636,6 @@ impl ProcessManager {
             });
         }
 
-        // Fallback mark running after 2.5s
         let pm_fb = Arc::clone(self);
         let sid_fb = service.id.clone();
         let notify_fb = Arc::clone(&ready_notify);
@@ -614,7 +662,6 @@ impl ProcessManager {
             }
         });
 
-        // Stdout reader
         if let Some(stdout) = child.stdout.take() {
             let pm_out = Arc::clone(self);
             let sid = service.id.clone();
@@ -629,7 +676,7 @@ impl ProcessManager {
                         Ok(_) => {
                             let line = decode_line_bytes(&buf);
                             pm_out
-                                .push_log(&sid, line, "stdout", rpat.as_deref())
+                                .push_log(&sid, line, "stdout", rpat.as_deref(), Some(run_token))
                                 .await;
                         }
                     }
@@ -637,7 +684,6 @@ impl ProcessManager {
             });
         }
 
-        // Stderr reader
         if let Some(stderr) = child.stderr.take() {
             let pm_err = Arc::clone(self);
             let sid = service.id.clone();
@@ -652,7 +698,7 @@ impl ProcessManager {
                         Ok(_) => {
                             let line = decode_line_bytes(&buf);
                             pm_err
-                                .push_log(&sid, line, "stderr", rpat.as_deref())
+                                .push_log(&sid, line, "stderr", rpat.as_deref(), Some(run_token))
                                 .await;
                         }
                     }
@@ -660,7 +706,6 @@ impl ProcessManager {
             });
         }
 
-        // Wait for process exit
         let pm_wait = Arc::clone(self);
         let sid_wait = service.id.clone();
         let notify_wait = Arc::clone(&ready_notify);
@@ -670,25 +715,81 @@ impl ProcessManager {
                 Err(_) => None,
             };
 
-            let was_current = {
-                let mut procs = pm_wait.procs.write().await;
-                if procs.get(&sid_wait).map(|p| p.run_token == run_token).unwrap_or(false) {
-                    procs.remove(&sid_wait);
-                    true
-                } else {
-                    false
+            let (is_current, is_stopping, tracked) = {
+                let procs = pm_wait.procs.read().await;
+                match procs.get(&sid_wait) {
+                    Some(p) if p.run_token == run_token => (
+                        true,
+                        p.stopping,
+                        p.tracked_pids.iter().copied().collect::<Vec<_>>(),
+                    ),
+                    _ => (false, false, Vec::new()),
                 }
             };
             notify_wait.notify_waiters();
 
-            if was_current {
+            // If replaced by a newer run or currently managed by stop_service(), do not overwrite state!
+            if !is_current || is_stopping {
+                return;
+            }
+
+            let surviving = get_alive_pids(&tracked).await;
+            if !surviving.is_empty() {
+                let mut procs = pm_wait.procs.write().await;
+                if let Some(p) = procs.get_mut(&sid_wait) {
+                    if p.run_token == run_token && !p.stopping {
+                        p.tracked_pids = surviving.iter().copied().collect();
+                        drop(procs);
+                        let mut rts = pm_wait.runtimes.write().await;
+                        if let Some(cur) = rts.get_mut(&sid_wait) {
+                            cur.pid = surviving.first().copied();
+                            cur.status = ServiceRuntimeStatus::Running;
+                            pm_wait.broadcast(&WsServerMessage::Status {
+                                runtime: cur.clone(),
+                            });
+                        }
+                        let pids_str = surviving
+                            .iter()
+                            .map(|x| x.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        pm_wait
+                            .push_log(
+                                &sid_wait,
+                                format!(
+                                    "\x1b[33m⚠ 外层启动进程已退出，但托管子进程仍在运行 (PID: {})，继续跟踪中\x1b[0m",
+                                    pids_str
+                                ),
+                                "system",
+                                None,
+                                Some(run_token),
+                            )
+                            .await;
+                        return;
+                    }
+                }
+            }
+
+            {
+                let mut procs = pm_wait.procs.write().await;
+                if procs
+                    .get(&sid_wait)
+                    .map(|p| p.run_token == run_token && !p.stopping)
+                    .unwrap_or(false)
+                {
+                    procs.remove(&sid_wait);
+                } else {
+                    return;
+                }
+            }
+
+            {
                 let mut rts = pm_wait.runtimes.write().await;
                 if let Some(cur) = rts.get_mut(&sid_wait) {
-                    let was_stopping = cur.status == ServiceRuntimeStatus::Stopping;
                     cur.exit_code = exit_code;
                     cur.stopped_at = Some(now_ms());
                     cur.memory_mb = None;
-                    cur.status = if was_stopping || exit_code == Some(0) || exit_code.is_none() {
+                    cur.status = if exit_code == Some(0) || exit_code.is_none() {
                         ServiceRuntimeStatus::Stopped
                     } else {
                         ServiceRuntimeStatus::Error
@@ -704,7 +805,7 @@ impl ProcessManager {
                 Some(c) => format!("\x1b[33m■ 进程已终止 (exit code: {})\x1b[0m", c),
                 None => "\x1b[33m■ 进程已终止\x1b[0m".to_string(),
             };
-            pm_wait.push_log(&sid_wait, exit_msg, "system", None).await;
+            pm_wait.push_log(&sid_wait, exit_msg, "system", None, None).await;
         });
 
         let latest = self
@@ -717,24 +818,54 @@ impl ProcessManager {
         Ok(latest)
     }
 
-    pub async fn stop_service(&self, service_id: &str) -> ServiceRuntime {
-        let pid_opt = self.procs.read().await.get(service_id).and_then(|p| p.pid);
-        if pid_opt.is_none() && !self.procs.read().await.contains_key(service_id) {
-            let mut rts = self.runtimes.write().await;
-            let rt = rts
-                .entry(service_id.to_string())
-                .or_insert_with(|| ServiceRuntime::stopped(service_id.to_string()));
-            rt.status = ServiceRuntimeStatus::Stopped;
-            self.broadcast(&WsServerMessage::Status {
-                runtime: rt.clone(),
-            });
-            return rt.clone();
-        }
+    pub async fn stop_service(&self, service_id: &str) -> Result<ServiceRuntime, String> {
+        let stop_lock = {
+            let procs = self.procs.read().await;
+            match procs.get(service_id) {
+                Some(p) => Arc::clone(&p.stop_lock),
+                None => {
+                    let mut rts = self.runtimes.write().await;
+                    let rt = rts
+                        .entry(service_id.to_string())
+                        .or_insert_with(|| ServiceRuntime::stopped(service_id.to_string()));
+                    rt.status = ServiceRuntimeStatus::Stopped;
+                    rt.last_error = None;
+                    self.broadcast(&WsServerMessage::Status {
+                        runtime: rt.clone(),
+                    });
+                    return Ok(rt.clone());
+                }
+            }
+        };
+
+        // Serialize concurrent stop calls on this service
+        let _guard = stop_lock.lock().await;
+
+        let (run_token, seed_pids) = {
+            let mut procs = self.procs.write().await;
+            match procs.get_mut(service_id) {
+                Some(p) => {
+                    p.stopping = true;
+                    (p.run_token, p.tracked_pids.iter().copied().collect::<Vec<_>>())
+                }
+                None => {
+                    let rt = self
+                        .runtimes
+                        .read()
+                        .await
+                        .get(service_id)
+                        .cloned()
+                        .unwrap_or_else(|| ServiceRuntime::stopped(service_id.to_string()));
+                    return Ok(rt);
+                }
+            }
+        };
 
         {
             let mut rts = self.runtimes.write().await;
             if let Some(rt) = rts.get_mut(service_id) {
                 rt.status = ServiceRuntimeStatus::Stopping;
+                rt.last_error = None;
                 self.broadcast(&WsServerMessage::Status {
                     runtime: rt.clone(),
                 });
@@ -742,36 +873,116 @@ impl ProcessManager {
         }
         self.push_log(
             service_id,
-            "\x1b[33m■ 正在停止服务及其子进程树...\x1b[0m".into(),
+            "\x1b[33m■ 正在停止服务及其全部子进程树...\x1b[0m".into(),
             "system",
+            None,
             None,
         )
         .await;
 
-        if let Some(pid) = pid_opt {
-            let _ = kill_process_tree(pid).await;
-        }
-
-        // Wait briefly for waiter task to observe exit
-        for _ in 0..18 {
-            if !self.procs.read().await.contains_key(service_id) {
-                break;
+        let expanded = list_descendant_pids(&seed_pids).await;
+        {
+            let mut procs = self.procs.write().await;
+            if let Some(p) = procs.get_mut(service_id) {
+                if p.run_token == run_token {
+                    for dp in &expanded {
+                        p.tracked_pids.insert(*dp);
+                    }
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 
-        self.procs.write().await.remove(service_id);
-        let mut rts = self.runtimes.write().await;
-        let rt = rts
-            .entry(service_id.to_string())
-            .or_insert_with(|| ServiceRuntime::stopped(service_id.to_string()));
-        rt.status = ServiceRuntimeStatus::Stopped;
-        rt.stopped_at = Some(now_ms());
-        rt.memory_mb = None;
-        self.broadcast(&WsServerMessage::Status {
-            runtime: rt.clone(),
-        });
-        rt.clone()
+        let all_seeds: Vec<u32> = {
+            let procs = self.procs.read().await;
+            procs
+                .get(service_id)
+                .map(|p| p.tracked_pids.iter().copied().collect())
+                .unwrap_or(expanded)
+        };
+
+        let timeout_ms = std::env::var("SERVICEDECK_STOP_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(5000);
+        let term = terminate_process_tree_verified(&all_seeds, timeout_ms).await;
+
+        if !term.ok || !term.surviving_pids.is_empty() {
+            let surviving = if term.surviving_pids.is_empty() {
+                all_seeds
+            } else {
+                term.surviving_pids
+            };
+            {
+                let mut procs = self.procs.write().await;
+                if let Some(p) = procs.get_mut(service_id) {
+                    if p.run_token == run_token {
+                        p.stopping = false;
+                        p.tracked_pids = surviving.iter().copied().collect();
+                    }
+                }
+            }
+            let err_msg = term.error.unwrap_or_else(|| {
+                format!(
+                    "停止超时：仍有进程存活 PID={:?}，请重试停止",
+                    surviving
+                )
+            });
+            {
+                let mut rts = self.runtimes.write().await;
+                if let Some(rt) = rts.get_mut(service_id) {
+                    rt.status = ServiceRuntimeStatus::Running;
+                    rt.pid = surviving.first().copied();
+                    rt.last_error = Some(err_msg.clone());
+                    self.broadcast(&WsServerMessage::Status {
+                        runtime: rt.clone(),
+                    });
+                }
+            }
+            self.push_log(
+                service_id,
+                format!("\x1b[31m✖ 停止服务失败: {}\x1b[0m", err_msg),
+                "system",
+                None,
+                None,
+            )
+            .await;
+            return Err(err_msg);
+        }
+
+        // Verified dead -> remove tracking & broadcast stopped
+        {
+            let mut procs = self.procs.write().await;
+            if procs
+                .get(service_id)
+                .map(|p| p.run_token == run_token)
+                .unwrap_or(false)
+            {
+                procs.remove(service_id);
+            }
+        }
+        let rt_out = {
+            let mut rts = self.runtimes.write().await;
+            let rt = rts
+                .entry(service_id.to_string())
+                .or_insert_with(|| ServiceRuntime::stopped(service_id.to_string()));
+            rt.status = ServiceRuntimeStatus::Stopped;
+            rt.stopped_at = Some(now_ms());
+            rt.memory_mb = None;
+            rt.last_error = None;
+            self.broadcast(&WsServerMessage::Status {
+                runtime: rt.clone(),
+            });
+            rt.clone()
+        };
+        self.push_log(
+            service_id,
+            "\x1b[32m■ 服务及全部子进程已确认退出\x1b[0m".into(),
+            "system",
+            None,
+            None,
+        )
+        .await;
+        Ok(rt_out)
     }
 
     pub async fn send_input(&self, service_id: &str, input: String) -> bool {
@@ -785,8 +996,14 @@ impl ProcessManager {
             return false;
         };
         if tx.send(input.clone()).is_ok() {
-            self.push_log(service_id, format!("\x1b[35m> {}\x1b[0m", input), "system", None)
-                .await;
+            self.push_log(
+                service_id,
+                format!("\x1b[35m> {}\x1b[0m", input),
+                "system",
+                None,
+                None,
+            )
+            .await;
             true
         } else {
             false
@@ -878,16 +1095,26 @@ impl ProcessManager {
         }
     }
 
-    pub async fn stop_group(&self, group: &ServiceGroup) {
+    pub async fn stop_group(&self, group: &ServiceGroup) -> Result<(), String> {
+        let mut failures = Vec::new();
         for item in group.items.iter().rev() {
-            let _ = self.stop_service(&item.service_id).await;
+            if let Err(e) = self.stop_service(&item.service_id).await {
+                failures.push(format!("{}: {}", item.service_id, e));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("编排组停止部分失败: {}", failures.join("; ")))
         }
     }
 
     pub async fn stop_all(&self) {
         let ids: Vec<String> = self.procs.read().await.keys().cloned().collect();
         for id in ids {
-            let _ = self.stop_service(&id).await;
+            if let Err(e) = self.stop_service(&id).await {
+                eprintln!("[ServiceDeck] stop_all failed for {}: {}", id, e);
+            }
         }
     }
 }

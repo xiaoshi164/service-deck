@@ -1,12 +1,12 @@
 mod env_resolver;
 mod mcp;
-mod models;
+pub mod models;
 mod port_manager;
 mod process_manager;
 mod runtime_manager;
 mod scanner;
 mod server;
-mod storage;
+pub mod storage;
 
 use server::{start_axum_server, AppState};
 use std::sync::Arc;
@@ -18,11 +18,17 @@ use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let preferred_port = std::env::var("SERVICEDECK_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(19527);
+
     let app = tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let (app_state, port) = tauri::async_runtime::block_on(async {
                 let state = AppState::new();
-                let port = start_axum_server(Arc::clone(&state), 19527)
+                let port = start_axum_server(Arc::clone(&state), preferred_port)
                     .await
                     .expect("Failed to start ServiceDeck Rust backend server");
                 (state, port)
@@ -127,6 +133,7 @@ pub fn run() {
                     pm.stop_all().await;
                 });
             }
+            storage::clear_instance_info_if_owned(std::process::id());
         }
     });
 }
