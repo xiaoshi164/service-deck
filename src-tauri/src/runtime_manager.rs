@@ -104,11 +104,37 @@ pub fn runtime_catalog() -> Vec<RuntimeCatalogItem> {
             label: "Apache Maven 3.9.9".into(),
             version: "3.9.9".into(),
             major: 3,
-            description: "绿色免安装 Maven，无全局 mvn 时也可直接运行 Spring Boot 项目".into(),
+            description: "最新稳定版 Maven 3.9.x，适合现代 Spring Boot 3.x / JDK 17–21 项目".into(),
             urls: vec![
                 "https://mirrors.aliyun.com/apache/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.zip".into(),
                 "https://mirrors.tuna.tsinghua.edu.cn/apache/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.zip".into(),
                 "https://archive.apache.org/dist/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "maven-3.8.8".into(),
+            kind: RuntimeKind::Maven,
+            label: "Apache Maven 3.8.8".into(),
+            version: "3.8.8".into(),
+            major: 3,
+            description: "经典 Maven 3.8.x 稳定版，兼容 JDK 8 / 11 / 17 企业项目".into(),
+            urls: vec![
+                "https://mirrors.aliyun.com/apache/maven/maven-3/3.8.8/binaries/apache-maven-3.8.8-bin.zip".into(),
+                "https://mirrors.tuna.tsinghua.edu.cn/apache/maven/maven-3/3.8.8/binaries/apache-maven-3.8.8-bin.zip".into(),
+                "https://archive.apache.org/dist/maven/maven-3/3.8.8/binaries/apache-maven-3.8.8-bin.zip".into(),
+            ],
+        },
+        RuntimeCatalogItem {
+            id: "maven-3.6.3".into(),
+            kind: RuntimeKind::Maven,
+            label: "Apache Maven 3.6.3".into(),
+            version: "3.6.3".into(),
+            major: 3,
+            description: "经典 Maven 3.6.3，适合维护传统 JDK 8 / Spring Boot 2.x 老项目".into(),
+            urls: vec![
+                "https://mirrors.aliyun.com/apache/maven/maven-3/3.6.3/binaries/apache-maven-3.6.3-bin.zip".into(),
+                "https://mirrors.tuna.tsinghua.edu.cn/apache/maven/maven-3/3.6.3/binaries/apache-maven-3.6.3-bin.zip".into(),
+                "https://archive.apache.org/dist/maven/maven-3/3.6.3/binaries/apache-maven-3.6.3-bin.zip".into(),
             ],
         },
         RuntimeCatalogItem {
@@ -957,6 +983,92 @@ pub fn resolve_catalog_item(catalog_id: &str) -> Option<RuntimeCatalogItem> {
     if let Some(found) = runtime_catalog().into_iter().find(|c| c.id == catalog_id) {
         return Some(found);
     }
+
+    // Dynamic JDK (e.g. jdk-25, jdk-24, jdk-23, java-19)
+    if let Some(raw_ver) = catalog_id
+        .strip_prefix("jdk-")
+        .or_else(|| catalog_id.strip_prefix("java-"))
+    {
+        let cleaned = raw_ver.trim().trim_start_matches(['v', 'V']);
+        let major_str = if cleaned.starts_with("1.8") {
+            "8"
+        } else {
+            cleaned.split('.').next().unwrap_or("")
+        };
+        if let Ok(major) = major_str.parse::<u32>() {
+            if (8..=35).contains(&major) {
+                return Some(RuntimeCatalogItem {
+                    id: format!("jdk-{}", major),
+                    kind: RuntimeKind::Java,
+                    label: format!("Eclipse Temurin JDK {}", major),
+                    version: major.to_string(),
+                    major,
+                    description: format!("自定义指定 Eclipse Temurin JDK {} 绿色发行版", major),
+                    urls: vec![
+                        format!("tuna-adoptium://{}", major),
+                        format!(
+                            "https://api.adoptium.net/v3/binary/latest/{}/ga/windows/x64/jdk/hotspot/normal/eclipse",
+                            major
+                        ),
+                    ],
+                });
+            }
+        }
+    }
+
+    // Dynamic Node.js (e.g. node-22.14.0, node-16.20.2, node-23.11.0)
+    if let Some(raw_ver) = catalog_id.strip_prefix("node-") {
+        let ver = raw_ver.trim().trim_start_matches(['v', 'V']);
+        let re = Regex::new(r"^\d+\.\d+\.\d+$").ok()?;
+        if re.is_match(ver) {
+            let major = ver.split('.').next()?.parse::<u32>().ok()?;
+            return Some(RuntimeCatalogItem {
+                id: format!("node-{}", ver),
+                kind: RuntimeKind::Node,
+                label: format!("Node.js v{}", ver),
+                version: ver.to_string(),
+                major,
+                description: format!("自定义指定 Node.js v{} Windows x64 绿色发行版", ver),
+                urls: vec![
+                    format!("https://npmmirror.com/mirrors/node/v{}/node-v{}-win-x64.zip", ver, ver),
+                    format!("https://nodejs.org/dist/v{}/node-v{}-win-x64.zip", ver, ver),
+                ],
+            });
+        }
+    }
+
+    // Dynamic Apache Maven (e.g. maven-3.8.8, maven-3.6.3, maven-3.9.9)
+    if let Some(raw_ver) = catalog_id.strip_prefix("maven-") {
+        let ver = raw_ver.trim().trim_start_matches(['v', 'V']);
+        let re = Regex::new(r"^\d+\.\d+\.\d+$").ok()?;
+        if re.is_match(ver) {
+            let major = ver.split('.').next()?.parse::<u32>().ok()?;
+            return Some(RuntimeCatalogItem {
+                id: format!("maven-{}", ver),
+                kind: RuntimeKind::Maven,
+                label: format!("Apache Maven {}", ver),
+                version: ver.to_string(),
+                major,
+                description: format!("自定义指定 Apache Maven {} 绿色发行版", ver),
+                urls: vec![
+                    format!(
+                        "https://mirrors.aliyun.com/apache/maven/maven-{}/{}/binaries/apache-maven-{}-bin.zip",
+                        major, ver, ver
+                    ),
+                    format!(
+                        "https://mirrors.tuna.tsinghua.edu.cn/apache/maven/maven-{}/{}/binaries/apache-maven-{}-bin.zip",
+                        major, ver, ver
+                    ),
+                    format!(
+                        "https://archive.apache.org/dist/maven/maven-{}/{}/binaries/apache-maven-{}-bin.zip",
+                        major, ver, ver
+                    ),
+                ],
+            });
+        }
+    }
+
+    // Dynamic Gradle (e.g. gradle-8.7, gradle-7.5.1, gradle-9.4.1)
     if let Some(raw_ver) = catalog_id.strip_prefix("gradle-") {
         let ver = raw_ver.trim().trim_start_matches(['v', 'V']);
         let re = Regex::new(r"^\d+\.\d+(?:\.\d+)?$").ok()?;

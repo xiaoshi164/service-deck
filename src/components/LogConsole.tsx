@@ -25,6 +25,7 @@ import {
 import type { LogEntry, LogLevel, ServiceConfig } from '../../shared/types';
 import { AnsiLine } from '../lib/ansi';
 import type { ErrorDiagnosis } from '../lib/errorDiagnosis';
+import { useI18n } from '../lib/i18n';
 
 const SERVICE_TAG_COLORS = [
   '#56a8f5',
@@ -82,6 +83,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   diagnosisKey = '',
   onOpenPortConflict,
 }) => {
+  const { tr } = useI18n();
   const [searchQuery, setSearchQuery] = useState('');
   const [useRegex, setUseRegex] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -636,7 +638,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 setSearchQuery('');
               }
             }}
-            placeholder="搜索日志 (Ctrl+F)..."
+            placeholder={tr('搜索日志 (Ctrl+F)...', 'Search logs (Ctrl+F)...')}
             className="bg-transparent text-xs text-[#dfe1e5] placeholder-[#6f737a] outline-none flex-1 min-w-0"
           />
           {searchQuery && (

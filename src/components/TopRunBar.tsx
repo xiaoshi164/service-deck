@@ -26,6 +26,7 @@ import type {
   ServiceGroup,
   ServiceRuntime,
 } from '../../shared/types';
+import { useI18n } from '../lib/i18n';
 
 export type ActiveTarget =
   | { kind: 'service'; id: string }
@@ -100,6 +101,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   onCloseWindow,
   onStartDragging,
 }) => {
+  const { tr } = useI18n();
   const [targetMenuOpen, setTargetMenuOpen] = useState(false);
   const [envMenuOpen, setEnvMenuOpen] = useState(false);
   const [targetSearch, setTargetSearch] = useState('');
@@ -174,18 +176,18 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
         runningPresetId,
         runningPresetName,
         startLabel: isStarting
-          ? '启动中...'
+          ? tr('启动中...', 'Starting...')
           : isStopping
-            ? '停止中...'
+            ? tr('停止中...', 'Stopping...')
             : isRunning
               ? runningPresetName
-                ? `已启动 (${runningPresetName})`
-                : '已启动'
-              : '启动',
+                ? tr(`已启动 (${runningPresetName})`, `Running (${runningPresetName})`)
+                : tr('已启动', 'Running')
+              : tr('启动', 'Start'),
         restartLabel:
           envChangedWhileRunning && activePreset
-            ? `切到 ${activePreset.name} 重启`
-            : '重启',
+            ? tr(`切到 ${activePreset.name} 重启`, `Restart (${activePreset.name})`)
+            : tr('重启', 'Restart'),
       };
     }
 
@@ -212,15 +214,15 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
         runningPresetName: undefined,
         startLabel:
           startingCount > 0
-            ? '启动中...'
+            ? tr('启动中...', 'Starting...')
             : stoppingCount > 0
-              ? '停止中...'
+              ? tr('停止中...', 'Stopping...')
               : allRunning
-                ? '已全部启动'
+                ? tr('已全部启动', 'All Running')
                 : runningCountGrp > 0
-                  ? `启动剩余 (${total - runningCountGrp})`
-                  : '启动',
-        restartLabel: '重启',
+                  ? tr(`启动剩余 (${total - runningCountGrp})`, `Start Rest (${total - runningCountGrp})`)
+                  : tr('启动', 'Start'),
+        restartLabel: tr('重启', 'Restart'),
       };
     }
 
@@ -282,11 +284,11 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
     >
       {/* Left: Brand & Live Running Pill */}
       <div className="flex items-center gap-2.5 shrink-0">
-        <div className="w-8 h-8 rounded-lg overflow-hidden ring-1 ring-white/15 shadow-md shadow-black/40 bg-[#1a1d26] flex items-center justify-center">
+        <div className="w-8 h-8 shrink-0 flex items-center justify-center">
           <img
             src="/logo.png"
             alt="ServiceDeck"
-            className="w-full h-full object-cover"
+            className="w-full h-full object-contain drop-shadow-sm"
           />
         </div>
         <div className="flex items-center gap-2">
@@ -296,7 +298,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           {runningCount > 0 && (
             <span className="px-2 py-[2px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/35 text-[#4ade80] text-[10.5px] font-medium inline-flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-[#4ade80] animate-pulse-dot" />
-              {runningCount} 运行中
+              {runningCount} {tr('运行中', 'Running')}
             </span>
           )}
         </div>
@@ -606,7 +608,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           className="h-7 px-2.5 rounded-lg bg-[#472128] hover:bg-[#5e2a34] disabled:opacity-30 disabled:cursor-not-allowed text-[#ff8b96] text-xs flex items-center gap-1 border border-[#f75464]/20 cursor-pointer transition-colors"
         >
           <Square className="w-2.5 h-2.5 fill-current" />
-          <span className="hidden lg:inline">停止</span>
+          <span className="hidden lg:inline">{tr('停止', 'Stop')}</span>
         </button>
       </div>
 
@@ -615,11 +617,11 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
         <button
           type="button"
           onClick={onOpenPalette}
-          title="快速切换服务与命令 (Ctrl+K)"
+          title={tr('快速切换服务与命令 (Ctrl+K)', 'Quick Switch Services & Commands (Ctrl+K)')}
           className="hidden 2xl:flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#16181d] hover:bg-[#1e2128] border border-white/[0.08] text-xs text-[#8d94a3] hover:text-white cursor-pointer transition-colors"
         >
           <Search className="w-3.5 h-3.5" />
-          <span>快速切换</span>
+          <span>{tr('快速切换', 'Quick Switch')}</span>
           <span className="kbd-cap">Ctrl+K</span>
         </button>
 
@@ -630,28 +632,28 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
             className="h-7 px-2.5 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer shadow-sm"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            <span>演示示例</span>
+            <span>{tr('演示示例', 'Load Demo')}</span>
           </button>
         )}
 
         <button
           type="button"
           onClick={onOpenScanner}
-          title="扫描本地目录自动发现 Spring Boot / Node.js 启动项"
+          title={tr('扫描本地目录自动发现 Spring Boot / Node.js 启动项', 'Scan folder to auto-discover Spring Boot / Node.js services')}
           className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
         >
           <FolderSearch className="w-3.5 h-3.5 text-[#56a8f5]" />
-          <span className="hidden xl:inline">扫描目录</span>
+          <span className="hidden xl:inline">{tr('扫描目录', 'Scan')}</span>
         </button>
 
         <button
           type="button"
           onClick={onOpenNewService}
-          title="手动新建服务启动项"
+          title={tr('手动新建服务启动项', 'Create new service')}
           className="h-7 px-2.5 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] text-white text-xs font-medium flex items-center gap-1 cursor-pointer shadow-sm shadow-[#3574f0]/25"
         >
           <Plus className="w-3.5 h-3.5" />
-          <span>服务</span>
+          <span>{tr('服务', 'Service')}</span>
         </button>
 
         <button
@@ -659,15 +661,15 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           onClick={onOpenSettings}
           title={
             updateAvailableVersion
-              ? `设置（发现新版本 v${updateAvailableVersion}）`
+              ? tr(`设置（发现新版本 v${updateAvailableVersion}）`, `Settings (Update v${updateAvailableVersion} available)`)
               : conflictPortCount > 0
-                ? `设置（发现 ${conflictPortCount} 个端口冲突）`
-                : '设置（界面主题 / 运行环境 / 端口 / MCP / 检查更新）'
+                ? tr(`设置（发现 ${conflictPortCount} 个端口冲突）`, `Settings (${conflictPortCount} port conflicts)`)
+                : tr('设置（语言 / 界面主题 / 运行环境 / 端口 / MCP / 检查更新）', 'Settings (Language / Themes / Runtimes / Ports / MCP / Updates)')
           }
           className="relative h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
         >
           <Settings className="w-3.5 h-3.5 text-[#9aa0ae]" />
-          <span className="hidden lg:inline">设置</span>
+          <span className="hidden lg:inline">{tr('设置', 'Settings')}</span>
           {hasSettingsNotice && (
             <span
               className={`w-2 h-2 rounded-full ${

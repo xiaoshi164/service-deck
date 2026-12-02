@@ -1,62 +1,131 @@
 <p align="center">
-  <img src="build/icon.png" width="96" height="96" alt="ServiceDeck Logo" />
+  <img src="build/icon.png" width="112" height="112" alt="ServiceDeck Logo" />
 </p>
 
 <h1 align="center">ServiceDeck</h1>
 
 <p align="center">
-  基于 <strong>Rust + Tauri v2 + React</strong> 构建的本地多服务统一启动器与实时日志控制台（单文件仅 ~7 MB，极低内存占用，支持系统托盘）。
+  <strong>Lightweight, Native Local Service Orchestrator & Real-Time Log Console for Java / Spring Boot & Node.js</strong>
+</p>
+
+<p align="center">
+  Built with <strong>Rust + Tauri v2 + React</strong> · ~7 MB Portable Single-EXE · Built-in Runtime Manager · OS Keychain Secrets · One-Click MCP
+</p>
+
+<p align="center">
+  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/xiaoshi164/service-deck/releases/latest">
+    <img src="https://img.shields.io/github/v/release/xiaoshi164/service-deck?style=flat-square&color=5b7cfa&label=Release" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows" alt="Windows" />
+  <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%20v2-orange?style=flat-square&logo=rust" alt="Rust + Tauri v2" />
+  <img src="https://img.shields.io/badge/MCP-Cursor%20%7C%20Claude%20%7C%20Codex%20%7C%20Windsurf-16805c?style=flat-square" alt="MCP Ready" />
+  <img src="https://img.shields.io/badge/UI-English%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-7aa2f7?style=flat-square" alt="Bilingual UI" />
 </p>
 
 ---
 
-## 界面预览
+## Interface Showcase
 
-### 主界面 · 实时彩色日志控制台
-![实时日志控制台](docs/screenshots/console.png)
+### Main Console · Obsidian Dark & Alabaster Light
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/console-dark.png" alt="ServiceDeck Obsidian Dark" />
+      <br />
+      <sub><strong>Obsidian Dark</strong> — Frameless titlebar, custom color groups & real-time ANSI log console</sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/console-light.png" alt="ServiceDeck Alabaster Light" />
+      <br />
+      <sub><strong>Alabaster Light</strong> — Crisp elevated light surfaces with light-tuned ANSI palette</sub>
+    </td>
+  </tr>
+</table>
 
-### 编排组聚合日志 & `Ctrl+K` 命令面板
-![编排组聚合日志与命令面板](docs/screenshots/group-logs.png)
-
-### 环境预设 & 运行环境管理（JDK / Node / Maven）
-![环境配置与运行环境管理](docs/screenshots/env-runtime.png)
+### Settings Center · 6 Designer Themes, Low-DPI Font Scale & Launch Options
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/settings-themes.png" alt="Settings Center & 6 Curated Themes" />
+      <br />
+      <sub><strong>Settings Center</strong> — 6 curated themes, Bilingual UI, Font Scale (90%–150%) & ClearType boost</sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/launch-env.png" alt="Launch Option Cards & Real Environment Detection" />
+      <br />
+      <sub><strong>Smart Launch & Real Env Scanner</strong> — Multi-module Gradle/Maven cards & zero fake profiles</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
-## 核心特性
+## Why ServiceDeck?
 
-- **选择即启动，状态一目了然**：顶部快捷栏直接选择服务或编排组及目标环境（`dev` / `test` / `prod` 等），已启动环境自动置灰提示「✓ 已启动」，切换环境时自动高亮提示一键重启生效。
-- **高性能实时日志控制台**：
-  - 完整 ANSI 256 / TrueColor 彩色渲染，自动兼容 UTF-8 与 Windows GB18030 防中文乱码。
-  - `Ctrl+F` 实时关键字搜索与高亮、正则、区分大小写、**仅看匹配行**过滤。
-  - 日志级别一键筛选（`全部` / `ERROR` / `WARN` / `INFO` / `DEBUG`），侧边栏实时错误/警告角标。
-  - **服务编排组聚合日志**：同一控制台交错查看整组服务日志，彩色 `[服务名]` 标签支持筛选与直达跳转。
-  - 智能自动滚屏、自动换行、时间戳/行号切换、字号调整、复制/导出 `.log`、运行中发送 `stdin`、URL 自动可点击。
-- **智能运行环境管理（JDK / Node.js / Maven）**：
-  - 自动识别项目版本要求（`pom.xml`、`build.gradle(.kts)`、`.java-version`、`.nvmrc`、`package.json`）。
-  - 自动扫描本机 `PATH`、`JAVA_HOME`、`~/.jdks`、`nvm` 等已有环境。
-  - 缺少对应版本时支持 **手动选择本地目录** 或 **指定文件夹一键下载免安装绿色版**（内置国内高速镜像），启动时自动注入 `JAVA_HOME` / `MAVEN_HOME` / `PATH`，互不干扰系统全局环境。
-- **灵活的配置环境体系**：支持多套环境预设、项目内 `.env.*` 与 Spring `application-*.yml` / `.properties` 自动读取、可复用全局环境变量组 + 单服务覆盖，以及最终生效命令与变量来源预览。
-- **工作区自动扫描 & 端口一键释放**：原生目录选择框一键发现 Java / Node 项目，内置本机监听端口冲突检测与 `taskkill /T /F` 进程树清理。
-- **内置 MCP Server（AI 时代联动）**：
-  - 原生提供 Streamable HTTP 端点（`http://127.0.0.1:19527/mcp`）与 `ServiceDeck.exe --mcp` Stdio 桥接模式，Cursor / Claude Code / Codex / Antigravity 可直接接入。
-  - 提供 13 个工具，支持 AI 实时查询服务状态、检索过滤 `ERROR` 日志堆栈、一键重启服务或释放端口；支持 **只读模式 / 完整控制模式** 一键切换与实时调用审计记录。
-- **纯 Rust + Tauri 原生轻量桌面体验**：支持系统托盘、点击日志链接调用默认浏览器打开、退出时自动清理所有子进程树。
+Most local process managers only run shell commands and leave you stranded when **one machine needs JDK 8, 17, and 21 alongside Gradle 7/8/9, Maven 3.6/3.9, and multiple Node.js versions**. ServiceDeck combines **IntelliJ-grade Spring Boot / Node ergonomics** with **native Rust performance (~7 MB)**:
+
+### 1. Built-in Runtime Manager (JDK / Node.js / Maven / Gradle)
+- Auto-detects project requirements from `pom.xml`, `build.gradle(.kts)`, `.java-version`, `.nvmrc`, and `package.json`.
+- Scans system `PATH`, `JAVA_HOME`, `~/.jdks`, `nvm`, and custom local folders.
+- **Universal Version Search & One-Click Download**: search preset catalogs or type **any exact version** of JDK (`8–25`), Node.js (`18.20.8 / 22.14.0`), Maven (`3.6.3 / 3.8.8 / 3.9.9`), or Gradle (`6.x–9.x`) to install portable editions with fast mirrors—automatically isolated per service without polluting global system env vars.
+- **Windows Gradle Battle-Tested**: automatic Pathing JAR classpath shortener eliminates Windows `CreateProcess error=206` ("command line too long") without breaking compiled classes or non-ASCII paths.
+
+### 2. Real TCP Port Readiness & DAG Group Orchestration
+- **Live TCP Readiness Probing**: monitors `127.0.0.1` / `[::1]` until a service's port genuinely accepts connections before marking it `Running`.
+- **DAG Dependency Graph (`dependsOn`)**: declare upstream dependencies per group member (cycle-safe)—independent services start in parallel while downstream services wait automatically for upstream ports to open.
+- **Startup Duration Tracking**: displays exact launch-to-ready time (`⚡ 3.8s`) with live delta vs. your previous run (`-1.2s`).
+
+### 3. Real-Time ANSI Console & Pinned Root-Cause Error Diagnosis
+- Full 256/TrueColor ANSI rendering, UTF-8 + Windows GB18030 auto-decoding, `Ctrl+F` regex/case/match-only search, level filters (`ERROR`/`WARN`/`INFO`/`DEBUG`), and group-wide aggregated logs.
+- **Pinned Failure Root-Cause Card**: when a service crashes, ServiceDeck strips Gradle/npm boilerplate and pins the real root cause at the top—identifying **Port Conflicts** (with one-click port release), **JDK Bytecode Mismatches**, **Spring Boot `APPLICATION FAILED TO START`**, **DB/Redis Auth Errors**, and **deepest `Caused by:` frames**, with one-click **Jump to Line** and **Copy Diagnosis for AI**.
+
+### 4. OS Credential Manager Secrets & Clean Env Profiles
+- Lock any service, preset, or group shared variable (`🔒`) to store its value securely in **Windows Credential Manager**—masked (`••••••••`) in UI/previews and **never written in plaintext to `config.json`**.
+- Real project profile scanner reads actual `application-*.yml` / `on-profile` and `.env.*` files—never fabricates fake `dev/test/prod` presets when your project doesn't have them.
+
+### 5. Native AI / MCP Integration (One-Click Client Setup)
+- Built-in local loopback MCP server (`http://127.0.0.1:19527/mcp`) and `ServiceDeck.exe --mcp` Stdio bridge with Bearer Token authentication, Read-Only / Full Control toggle, and live audit log.
+- **One-Click Auto-Install** into **Cursor**, **Claude Code**, **Codex CLI**, and **Windsurf** with safe incremental JSON/TOML merging.
+
+### 6. Crafted Desktop Experience
+- Frameless native Tauri v2 window with integrated window controls, system tray, and in-app one-click updates.
+- **6 Curated Themes**: *Obsidian Dark*, *Tokyo Night*, *Catppuccin Mocha*, *Alabaster Light*, *Rosé Pine Dawn*, and *Matcha Sage*.
+- **Low-DPI Friendly**: global UI Font Scale (`90%–150%`), persistent console font size, ClearType sharpness boost, and instant **English / 简体中文** language switching.
 
 ---
 
-## 下载与使用
+## Download & Install
 
-前往 [**Releases 页面**](https://github.com/xiaoshi164/service-deck/releases) 下载最新版 Windows 程序：
+Grab the latest Windows build from [**GitHub Releases**](https://github.com/xiaoshi164/service-deck/releases/latest):
 
-- **`ServiceDeck-Tauri-Portable-*.exe`**：单文件绿色免安装版（约 7 MB），双击即用。
-- **`ServiceDeck-Tauri-Setup-*.exe`**：标准 Windows 安装包（约 3 MB），支持创建桌面与开始菜单快捷方式。
+| Package | Description |
+| :--- | :--- |
+| **`ServiceDeck-Tauri-Portable-*.exe`** | Single-file portable binary (~7 MB), double-click and run immediately |
+| **`ServiceDeck-Tauri-Setup-*.exe`** | Standard Windows NSIS installer (~3 MB) with Start Menu & Desktop shortcuts |
 
-> 首次运行内置了演示服务（Spring Boot 风格 + Vite 前端与全栈编排组），点击「一键加载演示服务体验日志」即可立刻体验全部日志与环境切换功能。
+> **Zero System Intrusion**: ServiceDeck never modifies `hosts`, never installs custom root CA certificates, and runs entirely locally without requiring Administrator elevation.
 
-## 本地开发
+---
+
+## Development
 
 ```bash
 npm install
 npm run dev
 ```
+
+Build frontend & verify TypeScript:
+
+```bash
+npm run typecheck && npm run build
+```
+
+---
+
+## License
+
+MIT © ServiceDeck Contributors

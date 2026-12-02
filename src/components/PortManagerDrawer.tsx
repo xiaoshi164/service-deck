@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Network, RefreshCw, Search, Skull, X } from 'lucide-react';
 import type { PortInfo, ServiceConfig } from '../../shared/types';
 import { api } from '../lib/api';
+import { useI18n } from '../lib/i18n';
 
 interface PortManagerDrawerProps {
   services: ServiceConfig[];
@@ -18,6 +19,7 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
   onClose,
   onPortsChanged,
 }) => {
+  const { tr } = useI18n();
   const [ports, setPorts] = useState<PortInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState(initialFilterPort ? String(initialFilterPort) : '');
@@ -85,7 +87,9 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
       <div className="flex items-center justify-between px-4 py-3 border-b border-[#393b40] bg-[#2b2d30]">
         <div className="flex items-center gap-2">
           <Network className="w-4 h-4 text-[#2aacb8]" />
-          <h2 className="text-sm font-semibold text-white">端口占用检测与一键释放</h2>
+          <h2 className="text-sm font-semibold text-white">
+            {tr('端口占用检测与一键释放', 'Listening Ports & Conflict Release')}
+          </h2>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -95,7 +99,7 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
             className="px-2.5 h-7 rounded bg-[#313338] hover:bg-[#393b40] border border-[#43454a] text-xs text-[#dfe1e5] flex items-center gap-1 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            刷新
+            {tr('刷新', 'Refresh')}
           </button>
           {!embedded && (
             <button
@@ -115,7 +119,10 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索端口号、进程名或 PID (如 8080 / java / node)..."
+              placeholder={tr(
+                '搜索端口号、进程名或 PID (如 8080 / java / node)...',
+                'Filter by port, process name, or PID (e.g. 8080 / java / node)...'
+              )}
               className="bg-transparent text-xs text-white placeholder-[#6f737a] outline-none flex-1"
             />
           </div>
@@ -126,7 +133,7 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
               onChange={(e) => setOnlyMatched(e.target.checked)}
               className="accent-[#3574f0]"
             />
-            仅看服务相关端口
+            {tr('仅看服务相关端口', 'Service ports only')}
           </label>
         </div>
 

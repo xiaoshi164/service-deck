@@ -1,6 +1,6 @@
 [package]
 name = "service-deck"
-version = "2.6.0"
+version = "2.7.0"
 description = "ServiceDeck - IntelliJ IDEA-style local service launcher powered by Rust & Tauri"
 authors = ["ServiceDeck"]
 edition = "2021"

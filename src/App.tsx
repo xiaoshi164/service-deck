@@ -41,6 +41,7 @@ import type {
 } from '../shared/types';
 import { api } from './lib/api';
 import { diagnoseLatestFailure, formatStartupDuration } from './lib/errorDiagnosis';
+import { useI18n } from './lib/i18n';
 import {
   applyTheme,
   applyTypography,
@@ -72,6 +73,7 @@ function formatUptime(startedAt?: number, nowMs = Date.now()): string {
 }
 
 export function App() {
+  const { tr } = useI18n();
   const [config, setConfig] = useState<AppConfig>({
     version: 1,
     services: [],
@@ -819,14 +821,14 @@ export function App() {
                     }`}
                   >
                     {activeRuntime?.status === 'running'
-                      ? '运行中'
+                      ? tr('运行中', 'Running')
                       : activeRuntime?.status === 'starting'
-                        ? '启动中...'
+                        ? tr('启动中...', 'Starting...')
                         : activeRuntime?.status === 'stopping'
-                          ? '停止中...'
+                          ? tr('停止中...', 'Stopping...')
                           : activeRuntime?.status === 'error'
-                            ? `异常退出 (${activeRuntime.exitCode ?? '?'})`
-                            : '已停止'}
+                            ? tr(`异常退出 (${activeRuntime.exitCode ?? '?'})`, `Exited (${activeRuntime.exitCode ?? '?'})`)
+                            : tr('已停止', 'Stopped')}
                   </span>
 
                   {/* Runtime Telemetry */}
@@ -1008,7 +1010,7 @@ export function App() {
                       }`}
                     >
                       <Terminal className="w-3.5 h-3.5" />
-                      控制台日志
+                      {tr('控制台日志', 'Console')}
                     </button>
                     <button
                       type="button"
@@ -1020,7 +1022,7 @@ export function App() {
                       }`}
                     >
                       <SlidersHorizontal className="w-3.5 h-3.5" />
-                      环境与配置
+                      {tr('环境与配置', 'Env & Config')}
                     </button>
                   </div>
 

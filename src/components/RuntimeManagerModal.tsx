@@ -10,6 +10,7 @@ import {
   Package,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
   X,
 } from 'lucide-react';
@@ -20,6 +21,7 @@ import type {
   RuntimeKind,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { useI18n } from '../lib/i18n';
 
 interface RuntimeManagerModalProps {
   installed: RuntimeInstall[];
@@ -58,19 +60,29 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
   onClose,
   onRefresh,
 }) => {
+  const { tr } = useI18n();
   const [tab, setTab] = useState<'installed' | 'download'>(initialTab);
   const [kindFilter, setKindFilter] = useState<RuntimeKind | 'all'>(initialFilterKind);
+  const [customKind, setCustomKind] = useState<RuntimeKind>(
+    initialFilterKind === 'all' ? 'java' : initialFilterKind
+  );
   const [dirInput, setDirInput] = useState(storageDir);
   const [savingDir, setSavingDir] = useState(false);
   const [rescanning, setRescanning] = useState(false);
   const [manualDir, setManualDir] = useState('');
   const [addingManual, setAddingManual] = useState(false);
-  const [customGradleVer, setCustomGradleVer] = useState('');
+  const [customVerQuery, setCustomVerQuery] = useState('');
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
     setDirInput(storageDir);
   }, [storageDir]);
+
+  useEffect(() => {
+    if (kindFilter !== 'all') {
+      setCustomKind(kindFilter);
+    }
+  }, [kindFilter]);
 
   const handlePickStorageDir = async () => {
     const res = await api.pickFolder();
@@ -157,19 +169,69 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
     }
   };
 
-  const handleDownloadCustomGradle = async () => {
-    const ver = customGradleVer.trim().replace(/^v/i, '');
-    if (!/^\d+\.\d+(?:\.\d+)?$/.test(ver)) {
-      setMessage({ type: 'err', text: '请输入合法的 Gradle 版本号，例如 8.7、7.5.1 或 9.4.1' });
-      return;
+  const handleDownloadCustomVersion = async () => {
+    const raw = customVerQuery.trim().replace(/^v/i, '');
+    if (!raw) return;
+    let catalogId = '';
+    if (customKind === 'java') {
+      const cleaned = raw.startsWith('1.8') ? '8' : raw.split('.')[0];
+      const major = Number(cleaned);
+      if (!Number.isInteger(major) || major < 8 || major > 35) {
+        setMessage({
+          type: 'err',
+          text: tr(
+            '请输入合法的 JDK 主版本号，例如 8、11、17、21、24 或 25',
+            'Enter a valid JDK major version, e.g. 8, 11, 17, 21, 24, or 25'
+          ),
+        });
+        return;
+      }
+      catalogId = `jdk-${major}`;
+    } else if (customKind === 'node') {
+      if (!/^\d+\.\d+\.\d+$/.test(raw)) {
+        setMessage({
+          type: 'err',
+          text: tr(
+            '请输入完整 Node.js 三段版本号，例如 22.14.0、20.19.0 或 18.20.8',
+            'Enter a full 3-part Node.js version, e.g. 22.14.0, 20.19.0, or 18.20.8'
+          ),
+        });
+        return;
+      }
+      catalogId = `node-${raw}`;
+    } else if (customKind === 'maven') {
+      if (!/^\d+\.\d+\.\d+$/.test(raw)) {
+        setMessage({
+          type: 'err',
+          text: tr(
+            '请输入完整 Maven 三段版本号，例如 3.9.9、3.8.8 或 3.6.3',
+            'Enter a full 3-part Maven version, e.g. 3.9.9, 3.8.8, or 3.6.3'
+          ),
+        });
+        return;
+      }
+      catalogId = `maven-${raw}`;
+    } else {
+      if (!/^\d+\.\d+(?:\.\d+)?$/.test(raw)) {
+        setMessage({
+          type: 'err',
+          text: tr(
+            '请输入合法的 Gradle 版本号，例如 8.7、7.5.1 或 9.4.1',
+            'Enter a valid Gradle version, e.g. 8.7, 7.5.1, or 9.4.1'
+          ),
+        });
+        return;
+      }
+      catalogId = `gradle-${raw}`;
     }
+
     setMessage(null);
     try {
       await api.downloadRuntime({
-        catalogId: `gradle-${ver}`,
+        catalogId,
         targetDir: dirInput.trim() || storageDir,
       });
-      setCustomGradleVer('');
+      setCustomVerQuery('');
     } catch (err: unknown) {
       setMessage({ type: 'err', text: err instanceof Error ? err.message : String(err) });
     }
@@ -178,9 +240,17 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
   const filteredInstalled = installed.filter(
     (r) => kindFilter === 'all' || r.kind === kindFilter
   );
-  const filteredCatalog = catalog.filter(
-    (c) => kindFilter === 'all' || c.kind === kindFilter
-  );
+  const catalogQuery = customVerQuery.trim().toLowerCase();
+  const filteredCatalog = catalog.filter((c) => {
+    if (kindFilter !== 'all' && c.kind !== kindFilter) return false;
+    if (!catalogQuery) return true;
+    return (
+      c.label.toLowerCase().includes(catalogQuery) ||
+      c.version.toLowerCase().includes(catalogQuery) ||
+      c.id.toLowerCase().includes(catalogQuery) ||
+      c.description.toLowerCase().includes(catalogQuery)
+    );
+  });
 
   const taskByCatalogId = new Map<string, RuntimeDownloadTask>();
   for (const t of Object.values(downloadTasks)) {
@@ -451,71 +521,87 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
           ) : (
             /* One-Click Download Catalog */
             <div className="space-y-3">
-              {(kindFilter === 'all' || kindFilter === 'gradle') && (
-                <div className="p-3 rounded-xl bg-[#181a1f] border border-[#38bdf8]/25 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-[#e6e8ee] flex items-center gap-1.5">
-                      <Package className="w-3.5 h-3.5 text-[#38bdf8]" />
-                      下载任意 Gradle 版本（腾讯云镜像优先，支持所有官方历史版本）
-                    </span>
-                  </div>
-                  <div className="flex gap-1.5">
-                    <input
-                      value={customGradleVer}
-                      onChange={(e) => setCustomGradleVer(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') void handleDownloadCustomGradle();
-                      }}
-                      placeholder="输入任意版本号，例如: 8.7 / 7.5.1 / 9.4.1"
-                      className="flex-1 h-7 px-2.5 rounded-lg bg-[#141518] border border-white/[0.08] focus:border-[#38bdf8] text-xs font-mono text-white outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void handleDownloadCustomGradle()}
-                      disabled={!customGradleVer.trim()}
-                      className="px-3 h-7 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-35 text-xs text-white flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      下载该版本
-                    </button>
-                  </div>
-                  {Object.values(downloadTasks)
-                    .filter(
-                      (t) =>
-                        t.kind === 'gradle' &&
-                        !catalog.some((c) => c.id === t.catalogId)
-                    )
-                    .map((t) => {
-                      const busy = t.status === 'downloading' || t.status === 'extracting';
-                      return (
-                        <div key={t.taskId} className="space-y-1 pt-1">
-                          <div className="flex items-center justify-between text-[11px]">
-                            <span
-                              className={
-                                t.status === 'error'
-                                  ? 'text-[#ff8b96]'
-                                  : t.status === 'completed'
-                                    ? 'text-[#4ade80]'
-                                    : 'text-[#70b8ff]'
-                              }
-                            >
-                              {t.label}：{t.message}
-                            </span>
-                            {busy && <span className="font-mono text-[#9aa0ae]">{t.percent}%</span>}
-                          </div>
-                          {busy && (
-                            <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
-                              <div
-                                className="h-full bg-gradient-to-r from-[#3574f0] to-[#4ade80] transition-all duration-200"
-                                style={{ width: `${Math.max(4, t.percent)}%` }}
-                              />
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+              {/* Universal Search & Custom Version Downloader (JDK / Node / Maven / Gradle) */}
+              <div className="p-3 rounded-xl bg-[#181a1f] border border-[#38bdf8]/25 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[#e6e8ee] flex items-center gap-1.5">
+                    <Search className="w-3.5 h-3.5 text-[#38bdf8]" />
+                    {tr(
+                      '搜索或下载任意版本（支持 JDK / Node.js / Maven / Gradle，国内镜像优先）',
+                      'Search or download any version (JDK / Node.js / Maven / Gradle)'
+                    )}
+                  </span>
                 </div>
-              )}
+                <div className="flex gap-1.5">
+                  <select
+                    value={customKind}
+                    onChange={(e) => setCustomKind(e.target.value as RuntimeKind)}
+                    className="h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.1] text-xs text-[#e6e8ee] outline-none cursor-pointer"
+                  >
+                    <option value="java">JDK</option>
+                    <option value="node">Node.js</option>
+                    <option value="maven">Maven</option>
+                    <option value="gradle">Gradle</option>
+                  </select>
+                  <input
+                    value={customVerQuery}
+                    onChange={(e) => setCustomVerQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleDownloadCustomVersion();
+                    }}
+                    placeholder={
+                      customKind === 'java'
+                        ? tr('搜索列表或输入 JDK 主版本，如 21 / 24 / 25', 'Search or enter JDK major, e.g. 21 / 24 / 25')
+                        : customKind === 'node'
+                          ? tr('搜索列表或输入 Node 完整版本，如 22.14.0 / 16.20.2', 'Search or enter Node version, e.g. 22.14.0')
+                          : customKind === 'maven'
+                            ? tr('搜索列表或输入 Maven 完整版本，如 3.9.9 / 3.8.8 / 3.6.3', 'Search or enter Maven version, e.g. 3.8.8')
+                            : tr('搜索列表或输入 Gradle 版本，如 8.7 / 7.5.1 / 9.4.1', 'Search or enter Gradle version, e.g. 8.7 / 7.5.1')
+                    }
+                    className="flex-1 h-7 px-2.5 rounded-lg bg-[#141518] border border-white/[0.08] focus:border-[#38bdf8] text-xs font-mono text-white outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadCustomVersion()}
+                    disabled={!customVerQuery.trim()}
+                    className="px-3 h-7 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-35 text-xs text-white flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {tr('下载指定版本', 'Download Version')}
+                  </button>
+                </div>
+                {Object.values(downloadTasks)
+                  .filter((t) => !catalog.some((c) => c.id === t.catalogId))
+                  .map((t) => {
+                    const busy = t.status === 'downloading' || t.status === 'extracting';
+                    return (
+                      <div key={t.taskId} className="space-y-1 pt-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span
+                            className={
+                              t.status === 'error'
+                                ? 'text-[#ff8b96]'
+                                : t.status === 'completed'
+                                  ? 'text-[#4ade80]'
+                                  : 'text-[#70b8ff]'
+                            }
+                          >
+                            {t.label}：{t.message}
+                          </span>
+                          {busy && <span className="font-mono text-[#9aa0ae]">{t.percent}%</span>}
+                        </div>
+                        {busy && (
+                          <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                            <div
+                              className="h-full bg-gradient-to-r from-[#3574f0] to-[#4ade80] transition-all duration-200"
+                              style={{ width: `${Math.max(4, t.percent)}%` }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
               {filteredCatalog.map((item) => {

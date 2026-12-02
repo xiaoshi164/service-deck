@@ -25,6 +25,7 @@ import type {
   ServiceRuntime,
 } from '../../shared/types';
 import type { ActiveTarget } from './TopRunBar';
+import { useI18n } from '../lib/i18n';
 
 interface ServicesSidebarProps {
   config: AppConfig;
@@ -111,6 +112,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
   onDeleteGroup,
   onBatchAction,
 }) => {
+  const { tr } = useI18n();
   const [filterText, setFilterText] = useState('');
   const [batchMode, setBatchMode] = useState(false);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
@@ -378,17 +380,17 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
       <div className="shrink-0 p-2.5 border-b border-white/[0.06] space-y-2">
         <div className="flex items-center justify-between gap-1 px-0.5">
           <span className="text-[11px] font-semibold tracking-wider text-[#8d94a3] uppercase truncate">
-            Services 服务面板
+            {tr('Services 服务面板', 'Services')}
           </span>
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={onCreateGroup}
-              title="新建自定义分组（支持分组内共享环境变量与一键启停）"
+              title={tr('新建自定义分组（支持分组内共享环境变量与一键启停）', 'Create custom group (shared env vars & dependency launch)')}
               className="px-2 py-0.5 rounded-md text-[11px] bg-[#3574f0]/18 hover:bg-[#3574f0]/32 border border-[#3574f0]/35 text-[#70b8ff] hover:text-white flex items-center gap-1 cursor-pointer transition-colors"
             >
               <FolderPlus className="w-3 h-3" />
-              <span>分组</span>
+              <span>{tr('分组', 'Group')}</span>
             </button>
             <button
               type="button"
@@ -403,7 +405,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
               }`}
             >
               <CheckSquare className="w-3 h-3" />
-              批量
+              {tr('批量', 'Batch')}
             </button>
           </div>
         </div>
@@ -413,7 +415,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
           <input
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
-            placeholder="过滤服务或分组..."
+            placeholder={tr('过滤服务或分组...', 'Filter services or groups...')}
             className="bg-transparent text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none flex-1 min-w-0"
           />
         </div>

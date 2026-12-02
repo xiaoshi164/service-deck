@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   ArrowDownToLine,
   Check,
+  Globe,
   HardDrive,
   Monitor,
   Network,
@@ -30,6 +31,7 @@ import {
   type AppTheme,
   type DisplayTypography,
 } from '../lib/theme';
+import { useI18n } from '../lib/i18n';
 import { RuntimeManagerModal } from './RuntimeManagerModal';
 import { PortManagerDrawer } from './PortManagerDrawer';
 import { McpModal } from './McpModal';
@@ -100,6 +102,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onUpdateTaskChange,
   onClose,
 }) => {
+  const { locale, setLocale, isEn, tr } = useI18n();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
 
   const downloadingCount = Object.values(runtimeDownloads).filter(
@@ -115,13 +118,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }> = [
     {
       id: 'appearance',
-      label: '界面主题',
-      desc: '配色 / 字号缩放 / 清晰度',
+      label: tr('外观与语言', 'Appearance & Language'),
+      desc: tr('语言 / 主题 / 字号 / 清晰度', 'Language / Themes / Fonts'),
       icon: <Palette className="w-4 h-4 text-[#c77dbb]" />,
     },
     {
       id: 'runtimes',
-      label: '运行环境',
+      label: tr('运行环境', 'Runtimes'),
       desc: 'JDK / Node / Maven / Gradle',
       icon: <HardDrive className="w-4 h-4 text-[#4ade80]" />,
       badge:
@@ -131,8 +134,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     },
     {
       id: 'ports',
-      label: '端口占用',
-      desc: '端口监听与冲突释放',
+      label: tr('端口占用', 'Ports'),
+      desc: tr('端口监听与冲突释放', 'Listening ports & conflicts'),
       icon: <Network className="w-4 h-4 text-[#38bdf8]" />,
       badge:
         conflictPortCount > 0 ? (
@@ -143,8 +146,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     },
     {
       id: 'mcp',
-      label: 'MCP 接入',
-      desc: 'AI 助手直连与权限控制',
+      label: tr('MCP 接入', 'MCP Server'),
+      desc: tr('AI 助手直连与一键配置', 'AI clients & one-click setup'),
       icon: <Plug className="w-4 h-4 text-[#56a8f5]" />,
       badge: (
         <span
@@ -154,8 +157,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     },
     {
       id: 'update',
-      label: '检查更新',
-      desc: `当前 v${currentVersion}`,
+      label: tr('检查更新', 'Updates'),
+      desc: tr(`当前 v${currentVersion}`, `Current v${currentVersion}`),
       icon: <ArrowDownToLine className="w-4 h-4 text-[#70b8ff]" />,
       badge: updateCheck?.hasUpdate ? (
         <span className="px-1.5 py-[1px] rounded-full bg-[#3574f0] text-white text-[9.5px] font-mono">
@@ -178,7 +181,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="shrink-0 flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#21242c]">
           <div className="flex items-center gap-2">
             <Settings className="w-4 h-4 text-[#56a8f5]" />
-            <h2 className="text-sm font-semibold text-white">设置中心</h2>
+            <h2 className="text-sm font-semibold text-white">{tr('设置中心', 'Settings')}</h2>
           </div>
           <button
             type="button"
@@ -219,10 +222,57 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="flex-1 min-w-0 min-h-0 overflow-hidden bg-[#181a1f]">
             {activeTab === 'appearance' && (
               <div className="h-full overflow-y-auto p-5 space-y-5">
+                {/* Language Switcher Card */}
+                <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <Globe className="w-4 h-4 text-[#56a8f5] shrink-0" />
+                    <div>
+                      <div className="text-xs font-semibold text-white">
+                        {tr('界面语言 / Language', 'Language / 界面语言')}
+                      </div>
+                      <div className="text-[11px] text-[#8d94a3]">
+                        {tr(
+                          '即时切换界面显示语言并自动保存，无需重启应用',
+                          'Switch display language instantly with automatic persistence'
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 bg-[#16181d] p-1 rounded-lg border border-white/[0.08]">
+                    {(
+                      [
+                        { id: 'zh', label: '简体中文' },
+                        { id: 'en', label: 'English' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = locale === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setLocale(opt.id)}
+                          className={`px-3 h-7 rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-[#3574f0] text-white'
+                              : 'text-[#9aa0ae] hover:text-white hover:bg-white/[0.06]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div>
-                  <h3 className="text-sm font-semibold text-white">界面外观与终端配色</h3>
+                  <h3 className="text-sm font-semibold text-white">
+                    {tr('界面外观与终端配色', 'Themes & Terminal Palette')}
+                  </h3>
                   <p className="text-xs text-[#8d94a3] mt-1">
-                    精选 6 套深色与浅色主题，每套均独立调校主色调、层级阴影与日志终端 ANSI 配色，点击即时生效
+                    {tr(
+                      '精选 6 套深色与浅色主题，每套均独立调校主色调、层级阴影与日志终端 ANSI 配色，点击即时生效',
+                      '6 curated dark and light themes with dedicated accent colors, surface elevation, and tailored ANSI log palettes'
+                    )}
                   </p>
                 </div>
 
@@ -231,7 +281,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   return (
                     <div key={grp} className="space-y-2.5">
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8d94a3]">
-                        {grp === 'dark' ? '深色质感主题' : '浅色 / 护眼主题'}
+                        {grp === 'dark'
+                          ? tr('深色质感主题', 'Dark Themes')
+                          : tr('浅色 / 护眼主题', 'Light & Eye-Care Themes')}
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                         {groupItems.map((opt) => {
@@ -332,12 +384,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                       style={{ backgroundColor: opt.swatchAccent }}
                                     />
                                     <span className="text-xs font-semibold text-white truncate">
-                                      {opt.label}
+                                      {isEn ? opt.labelEn : opt.label}
                                     </span>
                                   </div>
                                   {active ? (
                                     <span className="px-1.5 py-[1px] rounded-full bg-[#3574f0] text-white text-[9.5px] font-medium inline-flex items-center gap-0.5 shrink-0">
-                                      <Check className="w-2.5 h-2.5" /> 使用中
+                                      <Check className="w-2.5 h-2.5" /> {tr('使用中', 'Active')}
                                     </span>
                                   ) : (
                                     <span className="text-[10px] font-mono text-[#7c8393] shrink-0">
@@ -346,7 +398,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                   )}
                                 </div>
                                 <div className="text-[10.5px] text-[#8d94a3] leading-relaxed">
-                                  {opt.description}
+                                  {isEn ? opt.descriptionEn : opt.description}
                                 </div>
                               </div>
                             </button>
@@ -363,10 +415,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div>
                       <h3 className="text-sm font-semibold text-white flex items-center gap-1.5">
                         <Type className="w-4 h-4 text-[#56a8f5]" />
-                        字体大小与屏幕清晰度
+                        {tr('字体大小与屏幕清晰度', 'Font Scale & Screen Clarity')}
                       </h3>
                       <p className="text-xs text-[#8d94a3] mt-1">
-                        针对 1080p / 低分辨率显示器放大界面与日志字体，调整后实时生效并自动保存
+                        {tr(
+                          '针对 1080p / 低分辨率显示器放大界面与日志字体，调整后实时生效并自动保存',
+                          'Scale UI & console fonts cleanly for 1080p / low-DPI displays with instant persistence'
+                        )}
                       </p>
                     </div>
                     {(typography.uiScale !== DEFAULT_TYPOGRAPHY.uiScale ||
@@ -378,7 +433,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className="h-7 px-2.5 rounded-lg bg-[#21242c] hover:bg-[#2c303b] border border-white/[0.08] text-xs text-[#c8cdd8] flex items-center gap-1 cursor-pointer shrink-0"
                       >
                         <RotateCcw className="w-3 h-3" />
-                        恢复默认
+                        {tr('恢复默认', 'Reset')}
                       </button>
                     )}
                   </div>
@@ -387,9 +442,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <div>
-                        <div className="text-xs font-semibold text-white">界面整体字号</div>
+                        <div className="text-xs font-semibold text-white">
+                          {tr('界面整体字号', 'Global UI Font Scale')}
+                        </div>
                         <div className="text-[11px] text-[#8d94a3] mt-0.5">
-                          同步缩放侧边栏、顶栏、按钮、标签与配置面板的全部文字
+                          {tr(
+                            '同步缩放侧边栏、顶栏、按钮、标签与配置面板的全部文字',
+                            'Scales sidebar, top bar, buttons, badges, and forms together'
+                          )}
                         </div>
                       </div>
                       <span className="px-2 py-0.5 rounded-md bg-[#3574f0]/20 border border-[#3574f0]/40 text-[#70b8ff] text-xs font-mono font-semibold shrink-0">
@@ -414,13 +474,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             }`}
                           >
                             <div className="text-xs font-semibold text-white">
-                              {preset.label}{' '}
+                              {isEn ? preset.labelEn : preset.label}{' '}
                               <span className="font-mono text-[10.5px] opacity-80">
                                 {Math.round(preset.scale * 100)}%
                               </span>
                             </div>
                             <div className="text-[10px] text-[#8d94a3] mt-0.5 truncate">
-                              {preset.hint}
+                              {isEn ? preset.hintEn : preset.hint}
                             </div>
                           </button>
                         );
@@ -454,9 +514,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-3">
                       <div className="flex items-center justify-between gap-2">
                         <div>
-                          <div className="text-xs font-semibold text-white">日志终端字号</div>
+                          <div className="text-xs font-semibold text-white">
+                            {tr('日志终端字号', 'Log Console Font Size')}
+                          </div>
                           <div className="text-[11px] text-[#8d94a3] mt-0.5">
-                            与控制台右上角 +/- 联动并永久记住
+                            {tr('与控制台右上角 +/- 联动并永久记住', 'Synced with console +/- controls and saved')}
                           </div>
                         </div>
                         <span className="px-2 py-0.5 rounded-md bg-[#3574f0]/20 border border-[#3574f0]/40 text-[#70b8ff] text-xs font-mono font-semibold shrink-0">
@@ -511,10 +573,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <div className="space-y-1">
                           <div className="text-xs font-semibold text-white flex items-center gap-1.5">
                             <Monitor className="w-3.5 h-3.5 text-[#4ade80]" />
-                            低分屏清晰增强（ClearType）
+                            {tr('低分屏清晰增强（ClearType）', 'Low-DPI Clarity Boost (ClearType)')}
                           </div>
                           <div className="text-[11px] text-[#8d94a3] leading-relaxed">
-                            启用原生次像素锐化、适度加粗小号文字并提高灰字对比度，解决 1080p / 普通显示器字体发虚或偏细问题。
+                            {tr(
+                              '启用原生次像素锐化、适度加粗小号文字并提高灰字对比度，解决 1080p / 普通显示器字体发虚或偏细问题。',
+                              'Enables native subpixel ClearType rendering and boosts subtle text contrast for crisp reading on 1080p / low-DPI monitors.'
+                            )}
                           </div>
                         </div>
                         <button
@@ -544,7 +609,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {/* Quick One-Click Low-DPI Combo */}
                       <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
                         <span className="text-[11px] text-[#8d94a3]">
-                          低分屏一键推荐（120% + 14.5px + 清晰增强）
+                          {tr(
+                            '低分屏一键推荐（120% + 14.5px + 清晰增强）',
+                            'One-click Low-DPI preset (120% + 14.5px + ClearType)'
+                          )}
                         </span>
                         <button
                           type="button"
@@ -557,7 +625,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           }
                           className="h-6 px-2.5 rounded-md bg-[#181a1f] hover:bg-[#2c303b] border border-white/[0.1] text-[11px] text-[#70b8ff] font-medium cursor-pointer shrink-0"
                         >
-                          一键应用
+                          {tr('一键应用', 'Apply')}
                         </button>
                       </div>
                     </div>
@@ -566,10 +634,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {/* 3. Live Typography Preview Box */}
                   <div className="p-3 rounded-xl bg-[#141518] border border-white/[0.08] space-y-2">
                     <div className="flex items-center justify-between text-[11px] text-[#8d94a3]">
-                      <span>实时日志与字体清晰度预览</span>
+                      <span>{tr('实时日志与字体清晰度预览', 'Live Log & Clarity Preview')}</span>
                       <span className="font-mono">
-                        界面 {Math.round(typography.uiScale * 100)}% · 日志 {typography.logFontSize}px
-                        {typography.crispText ? ' · ClearType 增强已开' : ''}
+                        {tr('界面', 'UI')} {Math.round(typography.uiScale * 100)}% ·{' '}
+                        {tr('日志', 'Log')} {typography.logFontSize}px
+                        {typography.crispText ? tr(' · ClearType 增强已开', ' · ClearType On') : ''}
                       </span>
                     </div>
                     <div
