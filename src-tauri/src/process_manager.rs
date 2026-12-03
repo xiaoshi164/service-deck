@@ -313,6 +313,13 @@ impl ProcessManager {
         }
     }
 
+    pub async fn get_runtime(&self, service_id: &str) -> ServiceRuntime {
+        let rts = self.runtimes.read().await;
+        rts.get(service_id)
+            .cloned()
+            .unwrap_or_else(|| ServiceRuntime::stopped(service_id.to_string()))
+    }
+
     pub async fn get_all_runtimes(&self, services: &[ServiceConfig]) -> HashMap<String, ServiceRuntime> {
         let rts = self.runtimes.read().await;
         let mut out = HashMap::new();

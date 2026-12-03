@@ -1,6 +1,9 @@
 import type {
+  AiCliConfig,
+  AiCliProviderId,
   AppConfig,
   ConfigLoadWarning,
+  DetectedAiCli,
   EnvGroup,
   LaunchOption,
   LogEntry,
@@ -14,10 +17,13 @@ import type {
   RuntimeInstall,
   RuntimeKind,
   RuntimeRequirement,
+  ScenarioCommandSuggestion,
+  ScenarioRunRecord,
   ScannedServiceCandidate,
   ServiceConfig,
   ServiceGroup,
   ServiceRuntime,
+  ServiceScenario,
   UpdateCheckResult,
   UpdateDownloadTask,
 } from '../../shared/types';
@@ -128,6 +134,89 @@ export const api = {
   clearLogs: (id: string) =>
     request<{ ok: boolean }>(`/api/services/${encodeURIComponent(id)}/logs/clear`, {
       method: 'POST',
+    }),
+
+  // Service Scenario Testing
+  listScenarioRuns: (serviceId: string) =>
+    request<{ runs: ScenarioRunRecord[] }>(
+      `/api/services/${encodeURIComponent(serviceId)}/scenarios/runs`
+    ),
+
+  getScenarioSuggestions: (serviceId: string) =>
+    request<{ commands: ScenarioCommandSuggestion[] }>(
+      `/api/services/${encodeURIComponent(serviceId)}/scenarios/suggestions`
+    ),
+
+  runServiceScenario: (serviceId: string, scenarioId: string, body?: { presetId?: string }) =>
+    request<{ run: ScenarioRunRecord }>(
+      `/api/services/${encodeURIComponent(serviceId)}/scenarios/${encodeURIComponent(scenarioId)}/run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body || {}),
+      }
+    ),
+
+  cancelScenarioRun: (serviceId: string, runId: string) =>
+    request<{ ok: boolean }>(
+      `/api/services/${encodeURIComponent(serviceId)}/scenarios/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST' }
+    ),
+
+  // AI CLI Settings & Scenario AI Invocation
+  getAiCliStatus: () =>
+    request<{ config: AiCliConfig; detected: DetectedAiCli[] }>('/api/ai-cli/status'),
+
+  updateAiCliConfig: (cfg: AiCliConfig) =>
+    request<{ config: AiCliConfig }>('/api/ai-cli/config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+
+  testAiCli: (cfg?: Partial<AiCliConfig>) =>
+    request<{
+      ok: boolean;
+      cliUsed: string;
+      command: string;
+      exitCode: number | null;
+      output: string;
+      durationMs: number;
+      error?: string;
+    }>('/api/ai-cli/test', {
+      method: 'POST',
+      body: JSON.stringify(cfg || {}),
+    }),
+
+  aiAnalyzeServiceScenarios: (
+    serviceId: string,
+    body?: { focus?: string; provider?: AiCliProviderId }
+  ) =>
+    request<{
+      summary: string;
+      scenarios: ServiceScenario[];
+      rawOutput: string;
+      cliUsed: string;
+      command: string;
+      durationMs: number;
+    }>(`/api/services/${encodeURIComponent(serviceId)}/scenarios/ai-analyze`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+
+  aiGenerateServiceTestData: (
+    serviceId: string,
+    body: { prompt: string; provider?: AiCliProviderId }
+  ) =>
+    request<{
+      ok: boolean;
+      cliUsed: string;
+      command: string;
+      exitCode: number | null;
+      output: string;
+      durationMs: number;
+      error?: string;
+    }>(`/api/services/${encodeURIComponent(serviceId)}/scenarios/ai-testdata`, {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
 
   getMultiLogs: (serviceIds: string[]) =>

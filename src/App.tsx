@@ -6,6 +6,7 @@ import {
   Cpu,
   Download,
   ExternalLink,
+  FlaskConical,
   FolderOpen,
   FolderSearch,
   HardDrive,
@@ -33,9 +34,11 @@ import type {
   RuntimeDownloadTask,
   RuntimeInstall,
   RuntimeKind,
+  ScenarioRunRecord,
   ServiceConfig,
   ServiceGroup,
   ServiceRuntime,
+  ServiceScenario,
   UpdateCheckResult,
   UpdateDownloadTask,
   WsServerMessage,
@@ -55,6 +58,7 @@ import { TopRunBar, type ActiveTarget } from './components/TopRunBar';
 import { ServicesSidebar } from './components/ServicesSidebar';
 import { LogConsole } from './components/LogConsole';
 import { EnvConfigPanel } from './components/EnvConfigPanel';
+import { ServiceScenariosPanel } from './components/ServiceScenariosPanel';
 import { GroupConfigPanel } from './components/GroupConfigPanel';
 import { ServiceEditorModal } from './components/ServiceEditorModal';
 import { GroupEditorModal } from './components/GroupEditorModal';
@@ -86,6 +90,9 @@ export function App() {
   });
   const [runtimes, setRuntimes] = useState<Record<string, ServiceRuntime>>({});
   const [logsByService, setLogsByService] = useState<Record<string, LogEntry[]>>({});
+  const [scenarioRunsByService, setScenarioRunsByService] = useState<
+    Record<string, ScenarioRunRecord[]>
+  >({});
   const [ports, setPorts] = useState<PortInfo[]>([]);
   const [installedRuntimes, setInstalledRuntimes] = useState<RuntimeInstall[]>([]);
   const [runtimeCatalog, setRuntimeCatalog] = useState<RuntimeCatalogItem[]>([]);
@@ -94,7 +101,7 @@ export function App() {
   const [wsConnected, setWsConnected] = useState(false);
 
   const [target, setTarget] = useState<ActiveTarget>(null);
-  const [activeTab, setActiveTab] = useState<'console' | 'env'>('console');
+  const [activeTab, setActiveTab] = useState<'console' | 'env' | 'scenarios'>('console');
   const [groupTab, setGroupTab] = useState<'console' | 'config'>('console');
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState(282);
@@ -318,6 +325,16 @@ export function App() {
             } else if (msg.task.status === 'error') {
               showToast(msg.task.message, true);
             }
+          } else if (msg.type === 'scenario_run') {
+            const incoming = msg.run;
+            setScenarioRunsByService((prev) => {
+              const cur = prev[incoming.serviceId] || [];
+              const exists = cur.some((r) => r.runId === incoming.runId);
+              const next = exists
+                ? cur.map((r) => (r.runId === incoming.runId ? incoming : r))
+                : [incoming, ...cur].slice(0, 20);
+              return { ...prev, [incoming.serviceId]: next };
+            });
           }
         } catch {
           // ignore malformed frames
@@ -352,6 +369,12 @@ export function App() {
           setLogsByService((prev) => ({ ...prev, [target.id]: res.entries }));
         });
       }
+      void api
+        .listScenarioRuns(target.id)
+        .then((res) => {
+          setScenarioRunsByService((prev) => ({ ...prev, [target.id]: res.runs }));
+        })
+        .catch(() => {});
     } else if (target.kind === 'group') {
       const grp = config.groups.find((g) => g.id === target.id);
       if (grp) {
@@ -1121,6 +1144,23 @@ export function App() {
                       <SlidersHorizontal className="w-3.5 h-3.5" />
                       {tr('环境与配置', 'Env & Config')}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('scenarios')}
+                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        activeTab === 'scenarios'
+                          ? 'bg-[#3574f0]/28 text-white font-medium'
+                          : 'text-[#8d94a3] hover:text-white'
+                      }`}
+                    >
+                      <FlaskConical className="w-3.5 h-3.5" />
+                      {tr('场景测试', 'Scenarios')}
+                      {(activeService.scenarios?.length || 0) > 0 && (
+                        <span className="px-1 py-[0.5px] rounded bg-white/10 text-[10px] tabular-nums">
+                          {activeService.scenarios!.length}
+                        </span>
+                      )}
+                    </button>
                   </div>
 
                   <button
@@ -1152,7 +1192,7 @@ export function App() {
                 </div>
               </div>
 
-              {/* Body: Console OR EnvConfig */}
+              {/* Body: Console OR EnvConfig OR Scenarios */}
               <div className="flex-1 min-h-0">
                 {activeTab === 'console' ? (
                   <LogConsole
@@ -1178,7 +1218,7 @@ export function App() {
                       })
                     }
                   />
-                ) : (
+                ) : activeTab === 'env' ? (
                   <EnvConfigPanel
                     service={activeService}
                     installedRuntimes={installedRuntimes}
@@ -1215,6 +1255,42 @@ export function App() {
                     onPickRuntimeDirForService={handlePickRuntimeDirForService}
                     onDetectRuntimeForService={handleDetectRuntimeForService}
                     onRefreshServiceEnvs={handleRefreshServiceEnvs}
+                  />
+                ) : (
+                  <ServiceScenariosPanel
+                    service={activeService}
+                    runtime={activeRuntime}
+                    runs={scenarioRunsByService[activeService.id] || []}
+                    aiCliConfig={config.aiCli}
+                    onOpenAiCliSettings={() => setSettingsModal({ open: true, tab: 'ai_cli' })}
+                    onSaveScenarios={async (sid: string, nextScenarios: ServiceScenario[]) => {
+                      try {
+                        const updated = await api.updateService(sid, { scenarios: nextScenarios });
+                        setConfig((prev) => ({
+                          ...prev,
+                          services: prev.services.map((s) => (s.id === updated.id ? updated : s)),
+                        }));
+                        showToast('测试场景已保存');
+                      } catch (err: unknown) {
+                        showToast(
+                          `保存场景失败: ${err instanceof Error ? err.message : String(err)}`,
+                          true
+                        );
+                        throw err;
+                      }
+                    }}
+                    onRunStarted={(run) => {
+                      setScenarioRunsByService((prev) => {
+                        const cur = prev[run.serviceId] || [];
+                        const exists = cur.some((r) => r.runId === run.runId);
+                        const next = exists
+                          ? cur.map((r) => (r.runId === run.runId ? run : r))
+                          : [run, ...cur].slice(0, 20);
+                        return { ...prev, [run.serviceId]: next };
+                      });
+                    }}
+                    onJumpToConsole={() => setActiveTab('console')}
+                    onShowToast={showToast}
                   />
                 )}
               </div>
@@ -1675,6 +1751,8 @@ export function App() {
           onPortsChanged={setPorts}
           mcpEnabled={config.mcp?.enabled !== false}
           onMcpConfigChanged={(mcp) => setConfig((prev) => ({ ...prev, mcp }))}
+          aiCliConfig={config.aiCli}
+          onAiCliConfigChanged={(aiCli) => setConfig((prev) => ({ ...prev, aiCli }))}
           currentVersion={appVersion}
           updateCheck={updateCheck}
           updateTask={updateTask}

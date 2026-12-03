@@ -103,6 +103,7 @@ pub fn create_empty_config() -> AppConfig {
         runtime_storage_dir: Some(default_runtime_storage_dir().to_string_lossy().to_string()),
         custom_runtimes: Vec::new(),
         mcp: Some(McpConfig::default()),
+        ai_cli: None,
     }
 }
 
@@ -499,6 +500,7 @@ setInterval(() => {
             node_runtime_id: None,
             maven_runtime_id: None,
             gradle_runtime_id: None,
+            scenarios: Vec::new(),
             created_at: now,
             updated_at: now,
         });
@@ -553,6 +555,7 @@ setInterval(() => {
             node_runtime_id: None,
             maven_runtime_id: None,
             gradle_runtime_id: None,
+            scenarios: Vec::new(),
             created_at: now,
             updated_at: now,
         });
@@ -623,6 +626,7 @@ setInterval(() => {
             node_runtime_id: None,
             maven_runtime_id: None,
             gradle_runtime_id: None,
+            scenarios: Vec::new(),
             created_at: now,
             updated_at: now,
         });

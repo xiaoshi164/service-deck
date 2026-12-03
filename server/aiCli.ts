@@ -1,0 +1,639 @@
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { TextDecoder, promisify } from 'node:util';
+import type {
+  AiCliConfig,
+  AiCliProviderId,
+  AppConfig,
+  DetectedAiCli,
+  ScenarioCommandSuggestion,
+  ScenarioStep,
+  ScenarioStepKind,
+  ServiceConfig,
+  ServiceScenario,
+} from '../shared/types.js';
+import { terminateProcessTreeVerified } from './portManager.js';
+import { stripAnsi } from './processManager.js';
+
+const execFileAsync = promisify(execFile);
+const MAX_OUTPUT_CHARS = 64_000;
+
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
+let gbDecoder: TextDecoder | null = null;
+try {
+  gbDecoder = new TextDecoder('gb18030');
+} catch {
+  gbDecoder = null;
+}
+
+function decodeBuf(buf: Buffer): string {
+  try {
+    return utf8FatalDecoder.decode(buf);
+  } catch {
+    return gbDecoder ? gbDecoder.decode(buf) : buf.toString('utf-8');
+  }
+}
+
+interface CliPresetMeta {
+  id: AiCliProviderId;
+  name: string;
+  binary: string;
+  description: string;
+}
+
+const CLI_PRESETS: CliPresetMeta[] = [
+  {
+    id: 'claude',
+    name: 'Claude Code CLI',
+    binary: 'claude',
+    description: 'Anthropic 官方 Claude Code CLI（通过 claude -p 读取 stdin 非交互执行）',
+  },
+  {
+    id: 'codex',
+    name: 'OpenAI Codex CLI',
+    binary: 'codex',
+    description: 'OpenAI Codex CLI（通过 codex exec - 读取 stdin 非交互执行）',
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini CLI',
+    binary: 'gemini',
+    description: 'Google Gemini CLI（通过标准输入非交互执行）',
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode CLI',
+    binary: 'opencode',
+    description: 'OpenCode CLI（通过 opencode run 非交互执行）',
+  },
+  {
+    id: 'custom',
+    name: '自定义 CLI 命令',
+    binary: '',
+    description: '支持任意本地 CLI 或脚本，可使用 {prompt_file} 占位符或通过 stdin 接收提示词',
+  },
+];
+
+export function getEffectiveAiCliConfig(config: AppConfig, overrideProvider?: AiCliProviderId): AiCliConfig {
+  const base: AiCliConfig = {
+    provider: config.aiCli?.provider || 'claude',
+    command: config.aiCli?.command,
+    extraArgs: config.aiCli?.extraArgs,
+    customArgsTemplate: config.aiCli?.customArgsTemplate,
+    timeoutSec: config.aiCli?.timeoutSec || 180,
+  };
+  if (overrideProvider && overrideProvider !== base.provider) {
+    return {
+      ...base,
+      provider: overrideProvider,
+      command: undefined,
+    };
+  }
+  return base;
+}
+
+async function whereBinary(bin: string): Promise<string | undefined> {
+  if (!bin) return undefined;
+  try {
+    const { stdout } = await execFileAsync('where', [bin], {
+      timeout: 3000,
+      windowsHide: true,
+    });
+    const first = stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find((s) => s && fs.existsSync(s));
+    return first;
+  } catch {
+    return undefined;
+  }
+}
+
+async function probeCliVersion(binPath: string): Promise<string | undefined> {
+  try {
+    const res = await execFileAsync('cmd.exe', ['/d', '/s', '/c', `""${binPath}" --version"`], {
+      timeout: 3500,
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    });
+    const line = `${res.stdout || ''}\n${res.stderr || ''}`
+      .split(/\r?\n/)
+      .map((s) => stripAnsi(s).trim())
+      .find(Boolean);
+    return line ? line.slice(0, 80) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function detectInstalledAiClis(): Promise<DetectedAiCli[]> {
+  return Promise.all(
+    CLI_PRESETS.map(async (meta): Promise<DetectedAiCli> => {
+      if (meta.id === 'custom') {
+        return {
+          id: meta.id,
+          name: meta.name,
+          binary: meta.binary,
+          description: meta.description,
+          installed: true,
+        };
+      }
+      const resolvedPath = await whereBinary(meta.binary);
+      const version = resolvedPath ? await probeCliVersion(resolvedPath) : undefined;
+      return {
+        id: meta.id,
+        name: meta.name,
+        binary: meta.binary,
+        description: meta.description,
+        installed: Boolean(resolvedPath),
+        resolvedPath,
+        version,
+      };
+    })
+  );
+}
+
+function quoteIfNeeded(p: string): string {
+  return /\s/.test(p) && !p.startsWith('"') ? `"${p}"` : p;
+}
+
+export function buildAiCliInvocation(
+  aiCfg: AiCliConfig,
+  promptFilePath: string
+): { commandLine: string; displayLabel: string; useStdin: boolean } {
+  const extra = (aiCfg.extraArgs || '').trim();
+  const customBin = (aiCfg.command || '').trim();
+  const preset = CLI_PRESETS.find((p) => p.id === aiCfg.provider);
+  const bin = customBin || preset?.binary || '';
+
+  if (aiCfg.provider === 'custom') {
+    const tmpl = (aiCfg.customArgsTemplate || '').trim();
+    const parts: string[] = [];
+    if (bin) parts.push(quoteIfNeeded(bin));
+    let useStdin = true;
+    if (tmpl) {
+      if (tmpl.includes('{prompt_file}')) {
+        parts.push(tmpl.replace(/\{prompt_file\}/g, promptFilePath));
+        useStdin = false;
+      } else {
+        parts.push(tmpl);
+      }
+    }
+    if (extra) parts.push(extra);
+    return {
+      commandLine: parts.join(' ').trim(),
+      displayLabel: bin || 'custom-cli',
+      useStdin,
+    };
+  }
+
+  const qBin = quoteIfNeeded(bin);
+  const parts: string[] = [qBin];
+  if (aiCfg.provider === 'claude') {
+    parts.push('-p');
+  } else if (aiCfg.provider === 'codex') {
+    parts.push('exec', '-');
+  } else if (aiCfg.provider === 'gemini') {
+    parts.push('-p', '"Follow the instructions provided via stdin."');
+  } else if (aiCfg.provider === 'opencode') {
+    parts.push('run', '"Follow the instructions provided via stdin."');
+  }
+  if (extra) parts.push(extra);
+
+  return {
+    commandLine: parts.join(' ').trim(),
+    displayLabel: preset?.name || bin,
+    useStdin: true,
+  };
+}
+
+export interface InvokeAiCliOptions {
+  aiCfg: AiCliConfig;
+  prompt: string;
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  onChunk?: (accumulated: string) => void;
+  onPid?: (pid: number | undefined) => void;
+  isCancelled?: () => boolean;
+}
+
+export interface InvokeAiCliResult {
+  ok: boolean;
+  exitCode: number | null;
+  output: string;
+  command: string;
+  cliUsed: string;
+  durationMs: number;
+  timedOut?: boolean;
+  cancelled?: boolean;
+  error?: string;
+}
+
+export async function invokeAiCli(opts: InvokeAiCliOptions): Promise<InvokeAiCliResult> {
+  const startedAt = Date.now();
+  const timeoutMs = Math.max(
+    5_000,
+    opts.timeoutMs ?? (opts.aiCfg.timeoutSec ? opts.aiCfg.timeoutSec * 1000 : 180_000)
+  );
+  const tmpFile = path.join(
+    os.tmpdir(),
+    `servicedeck-ai-prompt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.txt`
+  );
+
+  try {
+    fs.writeFileSync(tmpFile, opts.prompt, 'utf-8');
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      exitCode: null,
+      output: '',
+      command: '',
+      cliUsed: opts.aiCfg.provider,
+      durationMs: Date.now() - startedAt,
+      error: `写入临时提示词文件失败: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const { commandLine, displayLabel, useStdin } = buildAiCliInvocation(opts.aiCfg, tmpFile);
+  if (!commandLine) {
+    try {
+      fs.unlinkSync(tmpFile);
+    } catch {
+      // ignore
+    }
+    return {
+      ok: false,
+      exitCode: null,
+      output: '',
+      command: '',
+      cliUsed: displayLabel,
+      durationMs: Date.now() - startedAt,
+      error: '未配置有效的 AI CLI 命令，请在「设置 → AI CLI」中选择或填写命令',
+    };
+  }
+
+  const workDir = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : process.cwd();
+  const spawnEnv: NodeJS.ProcessEnv = {
+    ...(opts.env || process.env),
+    SERVICEDECK_PROMPT_FILE: tmpFile,
+  };
+
+  return new Promise<InvokeAiCliResult>((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let outputBuf = '';
+    let lastEmit = 0;
+
+    const child = spawn(commandLine, {
+      cwd: workDir,
+      env: spawnEnv,
+      shell: true,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    opts.onPid?.(child.pid);
+
+    if (useStdin && child.stdin) {
+      child.stdin.on('error', () => {
+        // ignore broken pipe if CLI exits early
+      });
+      child.stdin.write(opts.prompt, 'utf-8');
+      child.stdin.end();
+    } else if (child.stdin) {
+      child.stdin.end();
+    }
+
+    const onData = (chunk: Buffer) => {
+      const text = stripAnsi(decodeBuf(chunk)).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      outputBuf += text;
+      if (outputBuf.length > MAX_OUTPUT_CHARS * 2) {
+        outputBuf = outputBuf.slice(outputBuf.length - MAX_OUTPUT_CHARS);
+      }
+      const now = Date.now();
+      if (opts.onChunk && now - lastEmit >= 200) {
+        lastEmit = now;
+        opts.onChunk(outputBuf);
+      }
+    };
+
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onData);
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child.pid) {
+        void terminateProcessTreeVerified([child.pid], 3000);
+      } else {
+        child.kill('SIGKILL');
+      }
+    }, timeoutMs);
+
+    const finish = (code: number | null, spawnErr?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      opts.onPid?.(undefined);
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // ignore
+      }
+
+      const trimmedOut =
+        outputBuf.length > MAX_OUTPUT_CHARS
+          ? `...(已截断更早输出)\n${outputBuf.slice(outputBuf.length - MAX_OUTPUT_CHARS)}`
+          : outputBuf;
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const cancelled = opts.isCancelled?.() === true;
+
+      if (cancelled) {
+        resolve({
+          ok: false,
+          exitCode: code,
+          output: trimmedOut,
+          command: commandLine,
+          cliUsed: displayLabel,
+          durationMs,
+          cancelled: true,
+          error: '已手动终止 AI CLI 执行',
+        });
+        return;
+      }
+      if (spawnErr) {
+        resolve({
+          ok: false,
+          exitCode: null,
+          output: trimmedOut,
+          command: commandLine,
+          cliUsed: displayLabel,
+          durationMs,
+          error: `无法启动 AI CLI (${commandLine}): ${spawnErr}`,
+        });
+        return;
+      }
+      if (timedOut) {
+        resolve({
+          ok: false,
+          exitCode: code,
+          output: trimmedOut,
+          command: commandLine,
+          cliUsed: displayLabel,
+          durationMs,
+          timedOut: true,
+          error: `AI CLI 执行超时 (${Math.round(timeoutMs / 1000)}s)`,
+        });
+        return;
+      }
+      if (code !== 0) {
+        resolve({
+          ok: false,
+          exitCode: code,
+          output: trimmedOut,
+          command: commandLine,
+          cliUsed: displayLabel,
+          durationMs,
+          error: `AI CLI 返回非零退出码 (${code ?? 'null'})`,
+        });
+        return;
+      }
+      resolve({
+        ok: true,
+        exitCode: 0,
+        output: trimmedOut,
+        command: commandLine,
+        cliUsed: displayLabel,
+        durationMs,
+      });
+    };
+
+    child.on('error', (err) => finish(null, err.message));
+    child.on('close', (code) => finish(code));
+  });
+}
+
+export function buildProjectScenarioAnalysisPrompt(
+  service: ServiceConfig,
+  suggestions: ScenarioCommandSuggestion[],
+  focus?: string
+): string {
+  const presetNames = service.presets.map((p) => p.name).join(', ') || '默认';
+  const sugLines = suggestions
+    .map((s) => `- ${s.label}: \`${s.command}\` (${s.description})`)
+    .join('\n');
+
+  return [
+    `你正在作为 ServiceDeck 的「项目场景分析专家」，请分析当前工作目录中的项目并设计 1~3 个可直接执行的端到端业务场景测试。`,
+    ``,
+    `## 项目信息`,
+    `- 项目名称: ${service.name}`,
+    `- 项目类型: ${service.type}`,
+    `- 工作目录: ${service.cwd}`,
+    `- 启动命令: ${service.command}`,
+    `- 默认端口: ${service.port || '未指定'}`,
+    `- 已有环境预设: ${presetNames}`,
+    sugLines ? `- 已探测到的项目测试命令:\n${sugLines}` : '',
+    focus?.trim() ? `\n## 用户重点关注\n${focus.trim()}` : '',
+    ``,
+    `## 输出要求（务必严格遵守）`,
+    `请先快速阅读项目结构（如 pom.xml / build.gradle / package.json / 控制器或路由 / 测试目录），然后严格只输出一个 JSON 代码块（用 \`\`\`json 和 \`\`\` 包裹），格式如下：`,
+    '```json',
+    `{`,
+    `  "summary": "简明中文分析：项目核心业务模块、推荐造数方式、建议覆盖的测试场景",`,
+    `  "scenarios": [`,
+    `    {`,
+    `      "name": "场景名称（中文，简短明确）",`,
+    `      "description": "该场景验证的业务链路说明",`,
+    `      "autoStartService": true,`,
+    `      "stopAfterRun": false,`,
+    `      "steps": [`,
+    `        {`,
+    `          "name": "准备测试数据（可选 ai_cli 步骤）",`,
+    `          "kind": "ai_cli",`,
+    `          "aiPrompt": "为当前项目准备本场景所需的测试数据或前置状态"`,
+    `        },`,
+    `        {`,
+    `          "name": "运行项目测试命令",`,
+    `          "kind": "command",`,
+    `          "command": "实际可在当前目录运行的测试命令（可用 $SERVICEDECK_SERVICE_URL）",`,
+    `          "expectOutputContains": ""`,
+    `        },`,
+    `        {`,
+    `          "name": "验证服务端异步日志（如适用）",`,
+    `          "kind": "log_assert",`,
+    `          "pattern": "期望在服务日志中出现的关键字",`,
+    `          "timeoutMs": 20000`,
+    `        }`,
+    `      ]`,
+    `    }`,
+    `  ]`,
+    `}`,
+    '```',
+    `步骤 kind 仅允许: "command" | "log_assert" | "delay" | "ai_cli"。命令必须适配 Windows 环境。`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function buildTestDataGenerationPrompt(
+  service: ServiceConfig,
+  userPrompt: string,
+  activePort?: number,
+  presetName?: string
+): string {
+  return [
+    `你正在作为 ServiceDeck 的「测试数据创建助手」，在项目目录 \`${service.cwd}\` 中为项目「${service.name}」创建测试数据。`,
+    ``,
+    `## 当前上下文`,
+    `- 项目类型: ${service.type}`,
+    `- 当前环境预设: ${presetName || '默认'}`,
+    activePort ? `- 本地服务地址: http://127.0.0.1:${activePort} (环境变量 SERVICEDECK_SERVICE_URL / SERVICEDECK_SERVICE_PORT 已注入)` : '',
+    ``,
+    `## 用户的造数需求`,
+    userPrompt.trim(),
+    ``,
+    `## 执行要求`,
+    `- 请结合项目现有的数据模型/Schema/接口定义来创建真实可用的测试数据（如生成 SQL/JSON 测试数据文件、造数脚本或直接调用本地接口写入）。`,
+    `- 完成后请用简明中文总结：创建/修改了哪些文件或数据记录、关键 ID/账号信息，以及在场景测试中如何使用。`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function normalizeStep(raw: Record<string, unknown>, idx: number, now: number): ScenarioStep | null {
+  const kindRaw = String(raw.kind || 'command').trim();
+  const validKinds: ScenarioStepKind[] = ['command', 'log_assert', 'delay', 'ai_cli'];
+  const kind: ScenarioStepKind = validKinds.includes(kindRaw as ScenarioStepKind)
+    ? (kindRaw as ScenarioStepKind)
+    : 'command';
+  const name = String(raw.name || `步骤 ${idx + 1}`).trim();
+  const id = `step-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+
+  if (kind === 'command') {
+    const command = String(raw.command || '').trim();
+    if (!command) return null;
+    return {
+      id,
+      name,
+      kind: 'command',
+      enabled: raw.enabled !== false,
+      command,
+      cwd: typeof raw.cwd === 'string' && raw.cwd.trim() ? raw.cwd.trim() : undefined,
+      timeoutMs: typeof raw.timeoutMs === 'number' && raw.timeoutMs > 0 ? raw.timeoutMs : 120_000,
+      expectOutputContains:
+        typeof raw.expectOutputContains === 'string' && raw.expectOutputContains.trim()
+          ? raw.expectOutputContains.trim()
+          : undefined,
+    };
+  }
+  if (kind === 'log_assert') {
+    const pattern = String(raw.pattern || '').trim();
+    if (!pattern) return null;
+    return {
+      id,
+      name,
+      kind: 'log_assert',
+      enabled: raw.enabled !== false,
+      pattern,
+      useRegex: raw.useRegex === true,
+      sinceStepStart: raw.sinceStepStart !== false,
+      timeoutMs: typeof raw.timeoutMs === 'number' && raw.timeoutMs > 0 ? raw.timeoutMs : 30_000,
+    };
+  }
+  if (kind === 'ai_cli') {
+    const aiPrompt = String(raw.aiPrompt || raw.prompt || '').trim();
+    if (!aiPrompt) return null;
+    return {
+      id,
+      name,
+      kind: 'ai_cli',
+      enabled: raw.enabled !== false,
+      aiPrompt,
+      timeoutMs: typeof raw.timeoutMs === 'number' && raw.timeoutMs > 0 ? raw.timeoutMs : 180_000,
+      expectOutputContains:
+        typeof raw.expectOutputContains === 'string' && raw.expectOutputContains.trim()
+          ? raw.expectOutputContains.trim()
+          : undefined,
+    };
+  }
+  return {
+    id,
+    name,
+    kind: 'delay',
+    enabled: raw.enabled !== false,
+    delayMs: typeof raw.delayMs === 'number' && raw.delayMs >= 0 ? raw.delayMs : 2000,
+  };
+}
+
+export function parseProjectAnalysisOutput(rawOutput: string): {
+  summary: string;
+  scenarios: ServiceScenario[];
+} {
+  const candidates: string[] = [];
+  for (const m of rawOutput.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    if (m[1]) candidates.push(m[1].trim());
+  }
+  const firstBrace = rawOutput.indexOf('{');
+  const lastBrace = rawOutput.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(rawOutput.slice(firstBrace, lastBrace + 1));
+  }
+
+  for (const cand of candidates) {
+    try {
+      const parsed = JSON.parse(cand) as {
+        summary?: unknown;
+        scenarios?: unknown;
+      };
+      if (!parsed || typeof parsed !== 'object') continue;
+      const now = Date.now();
+      const rawScenarios = Array.isArray(parsed.scenarios) ? parsed.scenarios : [];
+      const scenarios: ServiceScenario[] = [];
+      for (let i = 0; i < rawScenarios.length; i++) {
+        const item = rawScenarios[i];
+        if (!item || typeof item !== 'object') continue;
+        const obj = item as Record<string, unknown>;
+        const rawSteps = Array.isArray(obj.steps) ? obj.steps : [];
+        const steps: ScenarioStep[] = [];
+        for (let j = 0; j < rawSteps.length; j++) {
+          const st = rawSteps[j];
+          if (!st || typeof st !== 'object') continue;
+          const norm = normalizeStep(st as Record<string, unknown>, j, now + i * 10);
+          if (norm) steps.push(norm);
+        }
+        if (steps.length === 0) continue;
+        scenarios.push({
+          id: `sc-ai-${now}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          name: String(obj.name || `AI 生成场景 ${i + 1}`).trim(),
+          description:
+            typeof obj.description === 'string' && obj.description.trim()
+              ? obj.description.trim()
+              : undefined,
+          autoStartService: obj.autoStartService !== false,
+          stopAfterRun: obj.stopAfterRun === true,
+          readyTimeoutMs: 45_000,
+          steps,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      const summary =
+        typeof parsed.summary === 'string' && parsed.summary.trim()
+          ? parsed.summary.trim()
+          : scenarios.length > 0
+            ? `已自动分析项目并生成 ${scenarios.length} 个推荐测试场景。`
+            : rawOutput.trim().slice(0, 2000);
+      return { summary, scenarios };
+    } catch {
+      // try next candidate
+    }
+  }
+
+  return {
+    summary: rawOutput.trim().slice(0, 3000) || 'AI CLI 未返回可解析的场景结构，请查看原始输出。',
+    scenarios: [],
+  };
+}

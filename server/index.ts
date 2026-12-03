@@ -5,6 +5,8 @@ import path from 'node:path';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import type {
+  AiCliConfig,
+  AiCliProviderId,
   AppConfig,
   ConfigLoadWarning,
   EnvGroup,
@@ -23,6 +25,15 @@ import {
   writeInstanceInfo,
 } from './storage.js';
 import { ProcessManager } from './processManager.js';
+import { ScenarioRunner, suggestScenarioCommands } from './scenarioRunner.js';
+import {
+  buildProjectScenarioAnalysisPrompt,
+  buildTestDataGenerationPrompt,
+  detectInstalledAiClis,
+  getEffectiveAiCliConfig,
+  invokeAiCli,
+  parseProjectAnalysisOutput,
+} from './aiCli.js';
 import { resolveServiceExecution } from './envResolver.js';
 import {
   inspectProjectEnvironments,
@@ -268,6 +279,11 @@ const pm = new ProcessManager({
   onLogsCleared: (serviceId) => broadcast({ type: 'logs_cleared', serviceId }),
 });
 
+const scenarioRunner = new ScenarioRunner({
+  pm,
+  onRunUpdate: (run) => broadcast({ type: 'scenario_run', run }),
+});
+
 wss.on('connection', (ws) => {
   const snapshot: WsServerMessage = {
     type: 'snapshot',
@@ -463,6 +479,7 @@ app.post('/api/services', async (req, res) => {
     nodeRuntimeId: body.nodeRuntimeId,
     mavenRuntimeId: body.mavenRuntimeId,
     gradleRuntimeId: body.gradleRuntimeId,
+    scenarios: body.scenarios || [],
     createdAt: now,
     updatedAt: now,
   };
@@ -508,6 +525,8 @@ app.post('/api/services/batch-import', async (req, res) => {
           javaRuntimeId: body.javaRuntimeId,
           nodeRuntimeId: body.nodeRuntimeId,
           mavenRuntimeId: body.mavenRuntimeId,
+          gradleRuntimeId: body.gradleRuntimeId,
+          scenarios: body.scenarios || [],
           createdAt: now,
           updatedAt: now,
         };
@@ -802,6 +821,203 @@ app.get('/api/services/:id/logs', (req, res) => {
 app.post('/api/services/:id/logs/clear', (req, res) => {
   pm.clearLogs(req.params.id);
   res.json({ ok: true });
+});
+
+// --- Service Scenario Testing ---
+app.get('/api/services/:id/scenarios/runs', (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  res.json({ runs: scenarioRunner.getRuns(svc.id) });
+});
+
+app.get('/api/services/:id/scenarios/suggestions', (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  res.json({ commands: suggestScenarioCommands(svc) });
+});
+
+app.post('/api/services/:id/scenarios/:scenarioId/run', (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  const scenario = (svc.scenarios || []).find((sc) => sc.id === req.params.scenarioId);
+  if (!scenario) {
+    res.status(404).json({ error: '未找到对应测试场景' });
+    return;
+  }
+  const presetId = typeof req.body?.presetId === 'string' ? req.body.presetId.trim() || undefined : undefined;
+  const run = scenarioRunner.startRun(svc, config, scenario, presetId);
+  res.json({ run });
+});
+
+app.post('/api/services/:id/scenarios/runs/:runId/cancel', (req, res) => {
+  const ok = scenarioRunner.cancelRun(req.params.runId);
+  res.json({ ok });
+});
+
+// --- AI CLI Settings & Scenario Assistant ---
+app.get('/api/ai-cli/status', async (_req, res) => {
+  const detected = await detectInstalledAiClis();
+  res.json({
+    config: getEffectiveAiCliConfig(config),
+    detected,
+  });
+});
+
+app.put('/api/ai-cli/config', async (req, res) => {
+  const body = (req.body || {}) as Partial<AiCliConfig>;
+  const validProviders: AiCliProviderId[] = ['claude', 'codex', 'gemini', 'opencode', 'custom'];
+  const provider: AiCliProviderId = validProviders.includes(body.provider as AiCliProviderId)
+    ? (body.provider as AiCliProviderId)
+    : 'claude';
+  const nextCfg: AiCliConfig = {
+    provider,
+    command: typeof body.command === 'string' && body.command.trim() ? body.command.trim() : undefined,
+    extraArgs:
+      typeof body.extraArgs === 'string' && body.extraArgs.trim() ? body.extraArgs.trim() : undefined,
+    customArgsTemplate:
+      typeof body.customArgsTemplate === 'string' && body.customArgsTemplate.trim()
+        ? body.customArgsTemplate.trim()
+        : undefined,
+    timeoutSec:
+      typeof body.timeoutSec === 'number' && Number.isFinite(body.timeoutSec) && body.timeoutSec >= 10
+        ? Math.min(900, Math.round(body.timeoutSec))
+        : 180,
+  };
+  try {
+    await commitConfig((draft) => {
+      draft.aiCli = nextCfg;
+    });
+    res.json({ config: nextCfg });
+  } catch (err) {
+    sendCommitError(res, err);
+  }
+});
+
+app.post('/api/ai-cli/test', async (req, res) => {
+  const body = (req.body || {}) as Partial<AiCliConfig>;
+  const base = getEffectiveAiCliConfig(config);
+  const testCfg: AiCliConfig = {
+    provider: body.provider || base.provider,
+    command: body.command !== undefined ? body.command || undefined : base.command,
+    extraArgs: body.extraArgs !== undefined ? body.extraArgs || undefined : base.extraArgs,
+    customArgsTemplate:
+      body.customArgsTemplate !== undefined
+        ? body.customArgsTemplate || undefined
+        : base.customArgsTemplate,
+    timeoutSec: 45,
+  };
+  const result = await invokeAiCli({
+    aiCfg: testCfg,
+    prompt: 'Reply with OK only.',
+    cwd: PROJECT_ROOT,
+    timeoutMs: 45_000,
+  });
+  res.json(result);
+});
+
+app.post('/api/services/:id/scenarios/ai-analyze', async (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  const focus = typeof req.body?.focus === 'string' ? req.body.focus : undefined;
+  const providerOverride = req.body?.provider as AiCliProviderId | undefined;
+  const aiCfg = getEffectiveAiCliConfig(config, providerOverride);
+  const suggestions = suggestScenarioCommands(svc);
+  const prompt = buildProjectScenarioAnalysisPrompt(svc, suggestions, focus);
+
+  const allRuntimes = await discoverAllRuntimes(config);
+  const { preview, spawnEnv } = resolveServiceExecution(svc, config, undefined, undefined, allRuntimes);
+  const liveRt = pm.getRuntime(svc.id);
+  const activePort = liveRt.detectedPort ?? preview.port ?? svc.port;
+  const env: NodeJS.ProcessEnv = {
+    ...spawnEnv,
+    SERVICEDECK_SERVICE_NAME: svc.name,
+    SERVICEDECK_PRESET_NAME: preview.presetName || '',
+    ...(activePort
+      ? {
+          SERVICEDECK_SERVICE_PORT: String(activePort),
+          SERVICEDECK_SERVICE_URL: `http://127.0.0.1:${activePort}`,
+        }
+      : {}),
+  };
+
+  const result = await invokeAiCli({
+    aiCfg,
+    prompt,
+    cwd: svc.cwd,
+    env,
+  });
+  if (!result.ok) {
+    res.status(500).json({
+      error: result.error || 'AI CLI 分析失败',
+      rawOutput: result.output,
+      cliUsed: result.cliUsed,
+      command: result.command,
+      durationMs: result.durationMs,
+    });
+    return;
+  }
+
+  const parsed = parseProjectAnalysisOutput(result.output);
+  res.json({
+    summary: parsed.summary,
+    scenarios: parsed.scenarios,
+    rawOutput: result.output,
+    cliUsed: result.cliUsed,
+    command: result.command,
+    durationMs: result.durationMs,
+  });
+});
+
+app.post('/api/services/:id/scenarios/ai-testdata', async (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  const userPrompt = String(req.body?.prompt || '').trim();
+  if (!userPrompt) {
+    res.status(400).json({ error: '请输入要创建的测试数据说明' });
+    return;
+  }
+  const providerOverride = req.body?.provider as AiCliProviderId | undefined;
+  const aiCfg = getEffectiveAiCliConfig(config, providerOverride);
+
+  const allRuntimes = await discoverAllRuntimes(config);
+  const { preview, spawnEnv } = resolveServiceExecution(svc, config, undefined, undefined, allRuntimes);
+  const liveRt = pm.getRuntime(svc.id);
+  const activePort = liveRt.detectedPort ?? preview.port ?? svc.port;
+  const env: NodeJS.ProcessEnv = {
+    ...spawnEnv,
+    SERVICEDECK_SERVICE_NAME: svc.name,
+    SERVICEDECK_PRESET_NAME: preview.presetName || '',
+    ...(activePort
+      ? {
+          SERVICEDECK_SERVICE_PORT: String(activePort),
+          SERVICEDECK_SERVICE_URL: `http://127.0.0.1:${activePort}`,
+        }
+      : {}),
+  };
+
+  const prompt = buildTestDataGenerationPrompt(svc, userPrompt, activePort, preview.presetName);
+  const result = await invokeAiCli({
+    aiCfg,
+    prompt,
+    cwd: svc.cwd,
+    env,
+  });
+  res.json(result);
 });
 
 app.post('/api/logs/multi', (req, res) => {

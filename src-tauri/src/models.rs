@@ -160,6 +160,185 @@ pub struct EnvPreset {
     pub vars: Option<Vec<EnvVarItem>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioStepKind {
+    Command,
+    LogAssert,
+    Delay,
+    AiCli,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AiCliProviderId {
+    Claude,
+    Codex,
+    Gemini,
+    Opencode,
+    Custom,
+}
+
+impl Default for AiCliProviderId {
+    fn default() -> Self {
+        Self::Claude
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiCliConfig {
+    #[serde(default)]
+    pub provider: AiCliProviderId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_args: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_args_template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_sec: Option<u64>,
+}
+
+impl Default for AiCliConfig {
+    fn default() -> Self {
+        Self {
+            provider: AiCliProviderId::Claude,
+            command: None,
+            extra_args: None,
+            custom_args_template: None,
+            timeout_sec: Some(180),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedAiCli {
+    pub id: AiCliProviderId,
+    pub name: String,
+    pub binary: String,
+    pub description: String,
+    pub installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScenarioStep {
+    pub id: String,
+    pub name: String,
+    pub kind: ScenarioStepKind,
+    #[serde(default = "default_true_opt", skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_output_contains: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_regex: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_step_start: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_provider: Option<AiCliProviderId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceScenario {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_start_service: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_after_run: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub steps: Vec<ScenarioStep>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScenarioStepResult {
+    pub step_id: String,
+    pub name: String,
+    pub kind: ScenarioStepKind,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_log_line: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_log_entry_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScenarioRunRecord {
+    pub run_id: String,
+    pub service_id: String,
+    pub scenario_id: String,
+    pub scenario_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_name: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_started: Option<bool>,
+    pub started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub steps: Vec<ScenarioStepResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_error_lines: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScenarioCommandSuggestion {
+    pub label: String,
+    pub command: String,
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceConfig {
@@ -203,6 +382,8 @@ pub struct ServiceConfig {
     pub maven_runtime_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gradle_runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenarios: Vec<ServiceScenario>,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
@@ -318,6 +499,8 @@ pub struct AppConfig {
     pub custom_runtimes: Vec<RuntimeInstall>,
     #[serde(default)]
     pub mcp: Option<McpConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_cli: Option<AiCliConfig>,
 }
 
 fn default_version() -> u32 {
@@ -617,6 +800,9 @@ pub enum WsServerMessage {
     },
     AppUpdate {
         task: UpdateDownloadTask,
+    },
+    ScenarioRun {
+        run: ScenarioRunRecord,
     },
 }
 

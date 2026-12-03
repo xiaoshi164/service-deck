@@ -77,6 +77,105 @@ export interface EnvPreset {
   vars?: EnvVarItem[];
 }
 
+export type ScenarioStepKind = 'command' | 'log_assert' | 'delay' | 'ai_cli';
+
+export type AiCliProviderId = 'claude' | 'codex' | 'gemini' | 'opencode' | 'custom';
+
+export interface AiCliConfig {
+  provider: AiCliProviderId;
+  command?: string;
+  extraArgs?: string;
+  customArgsTemplate?: string;
+  timeoutSec?: number;
+}
+
+export interface DetectedAiCli {
+  id: AiCliProviderId;
+  name: string;
+  binary: string;
+  description: string;
+  installed: boolean;
+  resolvedPath?: string;
+  version?: string;
+}
+
+export interface ScenarioStep {
+  id: string;
+  name: string;
+  kind: ScenarioStepKind;
+  enabled?: boolean;
+  command?: string;
+  cwd?: string;
+  timeoutMs?: number;
+  expectOutputContains?: string;
+  pattern?: string;
+  useRegex?: boolean;
+  sinceStepStart?: boolean;
+  delayMs?: number;
+  aiPrompt?: string;
+  aiProvider?: AiCliProviderId;
+}
+
+export interface ServiceScenario {
+  id: string;
+  name: string;
+  description?: string;
+  presetId?: string;
+  autoStartService?: boolean;
+  stopAfterRun?: boolean;
+  readyTimeoutMs?: number;
+  steps: ScenarioStep[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ScenarioRunStatus = 'running' | 'passed' | 'failed' | 'cancelled';
+export type ScenarioStepStatus =
+  | 'pending'
+  | 'running'
+  | 'passed'
+  | 'failed'
+  | 'skipped'
+  | 'cancelled';
+
+export interface ScenarioStepResult {
+  stepId: string;
+  name: string;
+  kind: ScenarioStepKind;
+  status: ScenarioStepStatus;
+  startedAt?: number;
+  finishedAt?: number;
+  durationMs?: number;
+  exitCode?: number | null;
+  command?: string;
+  output?: string;
+  matchedLogLine?: string;
+  matchedLogEntryId?: number;
+  error?: string;
+}
+
+export interface ScenarioRunRecord {
+  runId: string;
+  serviceId: string;
+  scenarioId: string;
+  scenarioName: string;
+  presetName?: string;
+  status: ScenarioRunStatus;
+  autoStarted?: boolean;
+  startedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+  steps: ScenarioStepResult[];
+  serviceErrorLines?: string[];
+  error?: string;
+}
+
+export interface ScenarioCommandSuggestion {
+  label: string;
+  command: string;
+  description: string;
+}
+
 export interface ServiceConfig {
   id: string;
   name: string;
@@ -100,6 +199,7 @@ export interface ServiceConfig {
   nodeRuntimeId?: string;
   mavenRuntimeId?: string;
   gradleRuntimeId?: string;
+  scenarios?: ServiceScenario[];
   createdAt: number;
   updatedAt: number;
 }
@@ -156,6 +256,7 @@ export interface AppConfig {
   runtimeStorageDir?: string;
   customRuntimes: RuntimeInstall[];
   mcp?: McpConfig;
+  aiCli?: AiCliConfig;
 }
 
 export type ServiceRuntimeStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
@@ -312,4 +413,5 @@ export type WsServerMessage =
   | { type: 'logs_cleared'; serviceId: string }
   | { type: 'config_updated'; config: AppConfig }
   | { type: 'runtime_download'; task: RuntimeDownloadTask }
-  | { type: 'app_update'; task: UpdateDownloadTask };
+  | { type: 'app_update'; task: UpdateDownloadTask }
+  | { type: 'scenario_run'; run: ScenarioRunRecord };

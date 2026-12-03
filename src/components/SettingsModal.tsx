@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   ArrowDownToLine,
+  Bot,
   Check,
   Globe,
   HardDrive,
@@ -14,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiCliConfig,
   McpConfig,
   PortInfo,
   RuntimeCatalogItem,
@@ -35,9 +37,10 @@ import { useI18n } from '../lib/i18n';
 import { RuntimeManagerModal } from './RuntimeManagerModal';
 import { PortManagerDrawer } from './PortManagerDrawer';
 import { McpModal } from './McpModal';
+import { AiCliSettingsPanel } from './AiCliSettingsPanel';
 import { UpdateModal } from './UpdateModal';
 
-export type SettingsTab = 'appearance' | 'runtimes' | 'ports' | 'mcp' | 'update';
+export type SettingsTab = 'appearance' | 'runtimes' | 'ports' | 'mcp' | 'ai_cli' | 'update';
 
 interface SettingsModalProps {
   initialTab?: SettingsTab;
@@ -64,6 +67,9 @@ interface SettingsModalProps {
   // MCP
   mcpEnabled: boolean;
   onMcpConfigChanged: (cfg: McpConfig) => void;
+  // AI CLI
+  aiCliConfig?: AiCliConfig;
+  onAiCliConfigChanged?: (cfg: AiCliConfig) => void;
   // Update
   currentVersion: string;
   updateCheck: UpdateCheckResult | null;
@@ -95,6 +101,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onPortsChanged,
   mcpEnabled,
   onMcpConfigChanged,
+  aiCliConfig,
+  onAiCliConfigChanged,
   currentVersion,
   updateCheck,
   updateTask,
@@ -153,6 +161,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <span
           className={`w-2 h-2 rounded-full ${mcpEnabled ? 'bg-[#4ade80]' : 'bg-[#555b68]'}`}
         />
+      ),
+    },
+    {
+      id: 'ai_cli',
+      label: tr('AI CLI 引擎', 'AI CLI'),
+      desc: tr('场景分析与测试造数 CLI', 'CLI for scenarios & test data'),
+      icon: <Bot className="w-4 h-4 text-[#a78bfa]" />,
+      badge: (
+        <span className="px-1.5 py-[1px] rounded bg-white/[0.07] text-[9.5px] font-mono text-[#c4b5fd]">
+          {aiCliConfig?.provider || 'claude'}
+        </span>
       ),
     },
     {
@@ -697,6 +716,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClose={onClose}
                 onConfigChanged={onMcpConfigChanged}
               />
+            )}
+
+            {activeTab === 'ai_cli' && (
+              <AiCliSettingsPanel onConfigChanged={onAiCliConfigChanged} />
             )}
 
             {activeTab === 'update' && (

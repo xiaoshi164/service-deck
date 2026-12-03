@@ -1,3 +1,7 @@
+use crate::ai_cli::{
+    ai_analyze_service_scenarios, ai_generate_service_testdata, get_ai_cli_status, test_ai_cli,
+    update_ai_cli_config,
+};
 use crate::env_resolver::resolve_service_execution;
 use crate::mcp::{
     get_mcp_status, install_mcp_client, list_mcp_clients, mcp_delete_handler, mcp_get_handler,
@@ -21,6 +25,7 @@ use crate::runtime_manager::{
 use crate::scanner::{
     inspect_project_environments, inspect_project_launch_options, scan_workspace_directory,
 };
+use crate::scenario_runner::{suggest_scenario_commands, ScenarioRunner};
 use tauri::Manager;
 use crate::storage::{
     backup_corrupted_config_and_reset, default_runtime_storage_dir, ensure_demo_services_installed,
@@ -82,6 +87,7 @@ pub struct AppState {
     pub config_write_lock: Mutex<()>,
     pub auth_token: String,
     pub pm: Arc<ProcessManager>,
+    pub scenario_runner: Arc<ScenarioRunner>,
     pub ws_tx: broadcast::Sender<String>,
     pub download_tasks: RwLock<HashMap<String, RuntimeDownloadTask>>,
     pub mcp_calls: RwLock<VecDeque<McpCallRecord>>,
@@ -96,6 +102,7 @@ impl AppState {
     pub fn new() -> Arc<Self> {
         let (ws_tx, _) = broadcast::channel::<String>(4096);
         let pm = ProcessManager::new(ws_tx.clone());
+        let scenario_runner = ScenarioRunner::new(Arc::clone(&pm), ws_tx.clone());
         let loaded = load_config_detailed();
         let auth_token = load_or_create_auth_token().unwrap_or_else(|e| {
             eprintln!("[ServiceDeck] auth token init fallback: {}", e);
@@ -107,6 +114,7 @@ impl AppState {
             config_write_lock: Mutex::new(()),
             auth_token,
             pm,
+            scenario_runner,
             ws_tx,
             download_tasks: RwLock::new(HashMap::new()),
             mcp_calls: RwLock::new(VecDeque::new()),
@@ -441,6 +449,31 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/services/{id}/stdin", post(send_stdin))
         .route("/api/services/{id}/logs", get(get_logs))
         .route("/api/services/{id}/logs/clear", post(clear_logs))
+        .route("/api/services/{id}/scenarios/runs", get(list_scenario_runs))
+        .route(
+            "/api/services/{id}/scenarios/suggestions",
+            get(get_scenario_suggestions),
+        )
+        .route(
+            "/api/services/{id}/scenarios/{scenarioId}/run",
+            post(run_service_scenario),
+        )
+        .route(
+            "/api/services/{id}/scenarios/runs/{runId}/cancel",
+            post(cancel_scenario_run),
+        )
+        .route(
+            "/api/services/{id}/scenarios/ai-analyze",
+            post(ai_analyze_service_scenarios),
+        )
+        .route(
+            "/api/services/{id}/scenarios/ai-testdata",
+            post(ai_generate_service_testdata),
+        )
+        // AI CLI Settings
+        .route("/api/ai-cli/status", get(get_ai_cli_status))
+        .route("/api/ai-cli/config", put(update_ai_cli_config))
+        .route("/api/ai-cli/test", post(test_ai_cli))
         .route("/api/logs/multi", post(get_multi_logs))
         // Env Groups
         .route("/api/env-groups", post(create_env_group))
@@ -786,6 +819,11 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
             .get("gradleRuntimeId")
             .and_then(|x| x.as_str())
             .map(str::to_string),
+        scenarios: v
+            .get("scenarios")
+            .cloned()
+            .and_then(|x| serde_json::from_value(x).ok())
+            .unwrap_or_default(),
         created_at: now,
         updated_at: now,
     })
@@ -1253,6 +1291,74 @@ async fn clear_logs(
 ) -> impl IntoResponse {
     state.pm.clear_logs(&id).await;
     Json(json!({ "ok": true }))
+}
+
+async fn list_scenario_runs(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let exists = state.config.read().await.services.iter().any(|s| s.id == id);
+    if !exists {
+        return err_json(StatusCode::NOT_FOUND, "未找到服务");
+    }
+    let runs = state.scenario_runner.get_runs(&id).await;
+    Json(json!({ "runs": runs })).into_response()
+}
+
+async fn get_scenario_suggestions(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let svc = {
+        let cfg = state.config.read().await;
+        cfg.services.iter().find(|s| s.id == id).cloned()
+    };
+    let Some(svc) = svc else {
+        return err_json(StatusCode::NOT_FOUND, "未找到服务");
+    };
+    let commands = tokio::task::spawn_blocking(move || suggest_scenario_commands(&svc))
+        .await
+        .unwrap_or_default();
+    Json(json!({ "commands": commands })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RunScenarioReq {
+    preset_id: Option<String>,
+}
+
+async fn run_service_scenario(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, scenario_id)): AxumPath<(String, String)>,
+    body: Option<Json<RunScenarioReq>>,
+) -> Response {
+    let cfg = state.config.read().await.clone();
+    let Some(svc) = cfg.services.iter().find(|s| s.id == id).cloned() else {
+        return err_json(StatusCode::NOT_FOUND, "未找到服务");
+    };
+    let Some(scenario) = svc
+        .scenarios
+        .iter()
+        .find(|sc| sc.id == scenario_id)
+        .cloned()
+    else {
+        return err_json(StatusCode::NOT_FOUND, "未找到对应测试场景");
+    };
+    let preset_id = body.and_then(|b| b.0.preset_id);
+    let run = state
+        .scenario_runner
+        .start_run(svc, cfg, scenario, preset_id)
+        .await;
+    Json(json!({ "run": run })).into_response()
+}
+
+async fn cancel_scenario_run(
+    State(state): State<Arc<AppState>>,
+    AxumPath((_id, run_id)): AxumPath<(String, String)>,
+) -> impl IntoResponse {
+    let ok = state.scenario_runner.cancel_run(&run_id).await;
+    Json(json!({ "ok": ok }))
 }
 
 #[derive(Deserialize)]

@@ -1,0 +1,1156 @@
+use crate::env_resolver::resolve_service_execution;
+use crate::models::{
+    now_ms, AiCliConfig, AiCliProviderId, AppConfig, DetectedAiCli, ScenarioCommandSuggestion,
+    ScenarioStep, ScenarioStepKind, ServiceConfig, ServiceScenario,
+};
+use crate::port_manager::{hide_window, terminate_process_tree_verified};
+use crate::process_manager::strip_ansi;
+use crate::runtime_manager::discover_all_runtimes;
+use crate::scenario_runner::suggest_scenario_commands;
+use crate::server::AppState;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use regex::Regex;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+
+const MAX_OUTPUT_BYTES: usize = 64_000;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn decode_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
+    cow.into_owned()
+}
+
+fn trim_output_tail(text: &str) -> String {
+    if text.len() <= MAX_OUTPUT_BYTES {
+        return text.to_string();
+    }
+    let mut start = text.len().saturating_sub(MAX_OUTPUT_BYTES);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...(已截断更早输出)\n{}", &text[start..])
+}
+
+struct CliPresetMeta {
+    id: AiCliProviderId,
+    name: &'static str,
+    binary: &'static str,
+    description: &'static str,
+}
+
+fn cli_presets() -> Vec<CliPresetMeta> {
+    vec![
+        CliPresetMeta {
+            id: AiCliProviderId::Claude,
+            name: "Claude Code CLI",
+            binary: "claude",
+            description: "Anthropic 官方 Claude Code CLI（通过 claude -p 读取 stdin 非交互执行）",
+        },
+        CliPresetMeta {
+            id: AiCliProviderId::Codex,
+            name: "OpenAI Codex CLI",
+            binary: "codex",
+            description: "OpenAI Codex CLI（通过 codex exec - 读取 stdin 非交互执行）",
+        },
+        CliPresetMeta {
+            id: AiCliProviderId::Gemini,
+            name: "Gemini CLI",
+            binary: "gemini",
+            description: "Google Gemini CLI（通过标准输入非交互执行）",
+        },
+        CliPresetMeta {
+            id: AiCliProviderId::Opencode,
+            name: "OpenCode CLI",
+            binary: "opencode",
+            description: "OpenCode CLI（通过 opencode run 非交互执行）",
+        },
+        CliPresetMeta {
+            id: AiCliProviderId::Custom,
+            name: "自定义 CLI 命令",
+            binary: "",
+            description: "支持任意本地 CLI 或脚本，可使用 {prompt_file} 占位符或通过 stdin 接收提示词",
+        },
+    ]
+}
+
+pub fn get_effective_ai_cli_config(
+    config: &AppConfig,
+    override_provider: Option<&AiCliProviderId>,
+) -> AiCliConfig {
+    let mut cfg = config.ai_cli.clone().unwrap_or_default();
+    if cfg.timeout_sec.unwrap_or(0) < 10 {
+        cfg.timeout_sec = Some(180);
+    }
+    if let Some(ov) = override_provider {
+        if *ov != cfg.provider {
+            cfg.provider = ov.clone();
+            cfg.command = None;
+        }
+    }
+    cfg
+}
+
+async fn where_binary(bin: &str) -> Option<String> {
+    if bin.is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new("where");
+    cmd.arg(bin);
+    cmd.kill_on_drop(true);
+    hide_window(&mut cmd);
+    let out = tokio::time::timeout(std::time::Duration::from_millis(3000), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && Path::new(s).exists())
+        .map(str::to_string)
+}
+
+async fn probe_cli_version(bin_path: &str) -> Option<String> {
+    let mut cmd = Command::new("cmd.exe");
+    #[cfg(windows)]
+    {
+        cmd.raw_arg("/D")
+            .raw_arg("/S")
+            .raw_arg("/C")
+            .raw_arg(format!("\"\"{}\" --version\"", bin_path));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.args(["/C", &format!("\"{}\" --version", bin_path)]);
+    }
+    cmd.kill_on_drop(true);
+    hide_window(&mut cmd);
+    let out = tokio::time::timeout(std::time::Duration::from_millis(3500), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    combined
+        .lines()
+        .map(|l| strip_ansi(l).trim().to_string())
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(80).collect())
+}
+
+pub async fn detect_installed_ai_clis() -> Vec<DetectedAiCli> {
+    let presets = cli_presets();
+    let mut handles = Vec::new();
+    for meta in presets {
+        handles.push(tokio::spawn(async move {
+            if meta.id == AiCliProviderId::Custom {
+                return DetectedAiCli {
+                    id: meta.id,
+                    name: meta.name.into(),
+                    binary: meta.binary.into(),
+                    description: meta.description.into(),
+                    installed: true,
+                    resolved_path: None,
+                    version: None,
+                };
+            }
+            let resolved_path = where_binary(meta.binary).await;
+            let version = match resolved_path.as_deref() {
+                Some(p) => probe_cli_version(p).await,
+                None => None,
+            };
+            DetectedAiCli {
+                id: meta.id,
+                name: meta.name.into(),
+                binary: meta.binary.into(),
+                description: meta.description.into(),
+                installed: resolved_path.is_some(),
+                resolved_path,
+                version,
+            }
+        }));
+    }
+    let mut results = Vec::new();
+    for h in handles {
+        if let Ok(item) = h.await {
+            results.push(item);
+        }
+    }
+    results
+}
+
+fn quote_if_needed(p: &str) -> String {
+    if p.chars().any(char::is_whitespace) && !p.starts_with('"') {
+        format!("\"{}\"", p)
+    } else {
+        p.to_string()
+    }
+}
+
+fn build_ai_cli_invocation(ai_cfg: &AiCliConfig, prompt_file_path: &str) -> (String, String, bool) {
+    let extra = ai_cfg.extra_args.as_deref().map(str::trim).unwrap_or("");
+    let custom_bin = ai_cfg.command.as_deref().map(str::trim).unwrap_or("");
+    let presets = cli_presets();
+    let preset = presets.iter().find(|p| p.id == ai_cfg.provider);
+    let bin = if !custom_bin.is_empty() {
+        custom_bin
+    } else {
+        preset.map(|p| p.binary).unwrap_or("")
+    };
+
+    if ai_cfg.provider == AiCliProviderId::Custom {
+        let tmpl = ai_cfg
+            .custom_args_template
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        let mut parts = Vec::new();
+        if !bin.is_empty() {
+            parts.push(quote_if_needed(bin));
+        }
+        let mut use_stdin = true;
+        if !tmpl.is_empty() {
+            if tmpl.contains("{prompt_file}") {
+                parts.push(tmpl.replace("{prompt_file}", prompt_file_path));
+                use_stdin = false;
+            } else {
+                parts.push(tmpl.to_string());
+            }
+        }
+        if !extra.is_empty() {
+            parts.push(extra.to_string());
+        }
+        let label = if bin.is_empty() {
+            "custom-cli".to_string()
+        } else {
+            bin.to_string()
+        };
+        return (parts.join(" ").trim().to_string(), label, use_stdin);
+    }
+
+    let q_bin = quote_if_needed(bin);
+    let mut parts = vec![q_bin];
+    match ai_cfg.provider {
+        AiCliProviderId::Claude => parts.push("-p".into()),
+        AiCliProviderId::Codex => {
+            parts.push("exec".into());
+            parts.push("-".into());
+        }
+        AiCliProviderId::Gemini => {
+            parts.push("-p".into());
+            parts.push("\"Follow the instructions provided via stdin.\"".into());
+        }
+        AiCliProviderId::Opencode => {
+            parts.push("run".into());
+            parts.push("\"Follow the instructions provided via stdin.\"".into());
+        }
+        AiCliProviderId::Custom => {}
+    }
+    if !extra.is_empty() {
+        parts.push(extra.to_string());
+    }
+    let label = preset
+        .map(|p| p.name.to_string())
+        .unwrap_or_else(|| bin.to_string());
+    (parts.join(" ").trim().to_string(), label, true)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvokeAiCliResult {
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub command: String,
+    pub cli_used: String,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub async fn invoke_ai_cli(
+    ai_cfg: &AiCliConfig,
+    prompt: &str,
+    cwd: &str,
+    env: Option<&HashMap<String, String>>,
+    timeout_ms_override: Option<u64>,
+    cancel_flag: Option<&AtomicBool>,
+    pid_slot: Option<&AtomicU32>,
+) -> InvokeAiCliResult {
+    let started_at = now_ms();
+    let timeout_ms = timeout_ms_override
+        .unwrap_or_else(|| ai_cfg.timeout_sec.unwrap_or(180) * 1000)
+        .max(5_000);
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!("servicedeck-ai-prompt-{}-{}.txt", started_at, seq));
+    let tmp_str = tmp_path.to_string_lossy().to_string();
+
+    if let Err(e) = fs::write(&tmp_path, prompt.as_bytes()) {
+        return InvokeAiCliResult {
+            ok: false,
+            exit_code: None,
+            output: String::new(),
+            command: String::new(),
+            cli_used: format!("{:?}", ai_cfg.provider).to_lowercase(),
+            duration_ms: now_ms().saturating_sub(started_at),
+            timed_out: None,
+            cancelled: None,
+            error: Some(format!("写入临时提示词文件失败: {}", e)),
+        };
+    }
+
+    let (command_line, display_label, use_stdin) = build_ai_cli_invocation(ai_cfg, &tmp_str);
+    if command_line.is_empty() {
+        let _ = fs::remove_file(&tmp_path);
+        return InvokeAiCliResult {
+            ok: false,
+            exit_code: None,
+            output: String::new(),
+            command: String::new(),
+            cli_used: display_label,
+            duration_ms: now_ms().saturating_sub(started_at),
+            timed_out: None,
+            cancelled: None,
+            error: Some("未配置有效的 AI CLI 命令，请在「设置 → AI CLI」中选择或填写命令".into()),
+        };
+    }
+
+    let mut spawn_env: HashMap<String, String> = match env {
+        Some(m) => m.clone(),
+        None => std::env::vars().collect(),
+    };
+    spawn_env.insert("SERVICEDECK_PROMPT_FILE".into(), tmp_str.clone());
+
+    let work_dir = if !cwd.is_empty() && Path::new(cwd).exists() {
+        cwd.to_string()
+    } else {
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| ".".into())
+    };
+
+    let mut cmd = Command::new("cmd.exe");
+    #[cfg(windows)]
+    {
+        cmd.raw_arg("/D")
+            .raw_arg("/S")
+            .raw_arg("/C")
+            .raw_arg(format!("\"{}\"", command_line));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.args(["/C", &command_line]);
+    }
+    cmd.current_dir(&work_dir)
+        .env_clear()
+        .envs(&spawn_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return InvokeAiCliResult {
+                ok: false,
+                exit_code: None,
+                output: String::new(),
+                command: command_line.clone(),
+                cli_used: display_label,
+                duration_ms: now_ms().saturating_sub(started_at),
+                timed_out: None,
+                cancelled: None,
+                error: Some(format!("无法启动 AI CLI ({}): {}", command_line, e)),
+            };
+        }
+    };
+
+    let pid = child.id().unwrap_or(0);
+    if let Some(slot) = pid_slot {
+        slot.store(pid, Ordering::SeqCst);
+    }
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if use_stdin {
+            let bytes = prompt.as_bytes().to_vec();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&bytes).await;
+                let _ = stdin.shutdown().await;
+            });
+        } else {
+            drop(stdin);
+        }
+    }
+
+    let shared_output = Arc::new(Mutex::new(String::new()));
+    let mut readers = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let buf_ref = Arc::clone(&shared_output);
+        readers.push(tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stdout.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let s = strip_ansi(&decode_bytes(&chunk[..n]))
+                            .replace("\r\n", "\n")
+                            .replace('\r', "\n");
+                        let mut g = buf_ref.lock().await;
+                        g.push_str(&s);
+                        if g.len() > MAX_OUTPUT_BYTES * 2 {
+                            *g = trim_output_tail(&g);
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let buf_ref = Arc::clone(&shared_output);
+        readers.push(tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let s = strip_ansi(&decode_bytes(&chunk[..n]))
+                            .replace("\r\n", "\n")
+                            .replace('\r', "\n");
+                        let mut g = buf_ref.lock().await;
+                        g.push_str(&s);
+                        if g.len() > MAX_OUTPUT_BYTES * 2 {
+                            *g = trim_output_tail(&g);
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let mut exit_code: Option<i32> = None;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+
+        if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            cancelled = true;
+            if pid > 0 {
+                let _ = terminate_process_tree_verified(&[pid], 3000).await;
+            } else {
+                let _ = child.kill().await;
+            }
+            break;
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            timed_out = true;
+            if pid > 0 {
+                let _ = terminate_process_tree_verified(&[pid], 3000).await;
+            } else {
+                let _ = child.kill().await;
+            }
+            break;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+
+    if let Some(slot) = pid_slot {
+        slot.store(0, Ordering::SeqCst);
+    }
+    for h in readers {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(800), h).await;
+    }
+    let _ = fs::remove_file(&tmp_path);
+
+    let output = trim_output_tail(&shared_output.lock().await);
+    let duration_ms = now_ms().saturating_sub(started_at);
+
+    if cancelled {
+        return InvokeAiCliResult {
+            ok: false,
+            exit_code,
+            output,
+            command: command_line,
+            cli_used: display_label,
+            duration_ms,
+            timed_out: None,
+            cancelled: Some(true),
+            error: Some("已手动终止 AI CLI 执行".into()),
+        };
+    }
+    if timed_out {
+        return InvokeAiCliResult {
+            ok: false,
+            exit_code,
+            output,
+            command: command_line,
+            cli_used: display_label,
+            duration_ms,
+            timed_out: Some(true),
+            cancelled: None,
+            error: Some(format!("AI CLI 执行超时 ({}s)", (timeout_ms + 500) / 1000)),
+        };
+    }
+    if exit_code != Some(0) {
+        return InvokeAiCliResult {
+            ok: false,
+            exit_code,
+            output,
+            command: command_line,
+            cli_used: display_label,
+            duration_ms,
+            timed_out: None,
+            cancelled: None,
+            error: Some(format!(
+                "AI CLI 返回非零退出码 ({})",
+                exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "null".into())
+            )),
+        };
+    }
+
+    InvokeAiCliResult {
+        ok: true,
+        exit_code: Some(0),
+        output,
+        command: command_line,
+        cli_used: display_label,
+        duration_ms,
+        timed_out: None,
+        cancelled: None,
+        error: None,
+    }
+}
+
+fn build_project_analysis_prompt(
+    service: &ServiceConfig,
+    suggestions: &[ScenarioCommandSuggestion],
+    focus: Option<&str>,
+) -> String {
+    let preset_names: String = if service.presets.is_empty() {
+        "默认".into()
+    } else {
+        service
+            .presets
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let sug_lines: String = suggestions
+        .iter()
+        .map(|s| format!("- {}: `{}` ({})", s.label, s.command, s.description))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut lines = vec![
+        "你正在作为 ServiceDeck 的「项目场景分析专家」，请分析当前工作目录中的项目并设计 1~3 个可直接执行的端到端业务场景测试。".to_string(),
+        String::new(),
+        "## 项目信息".into(),
+        format!("- 项目名称: {}", service.name),
+        format!("- 项目类型: {:?}", service.r#type).to_lowercase(),
+        format!("- 工作目录: {}", service.cwd),
+        format!("- 启动命令: {}", service.command),
+        format!(
+            "- 默认端口: {}",
+            service
+                .port
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "未指定".into())
+        ),
+        format!("- 已有环境预设: {}", preset_names),
+    ];
+    if !sug_lines.is_empty() {
+        lines.push(format!("- 已探测到的项目测试命令:\n{}", sug_lines));
+    }
+    if let Some(f) = focus.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("\n## 用户重点关注\n{}", f));
+    }
+    lines.push(String::new());
+    lines.push("## 输出要求（务必严格遵守）".into());
+    lines.push("请先快速阅读项目结构（如 pom.xml / build.gradle / package.json / 控制器或路由 / 测试目录），然后严格只输出一个 JSON 代码块（用 ```json 和 ``` 包裹），格式如下：".into());
+    lines.push("```json".into());
+    lines.push(r#"{
+  "summary": "简明中文分析：项目核心业务模块、推荐造数方式、建议覆盖的测试场景",
+  "scenarios": [
+    {
+      "name": "场景名称（中文，简短明确）",
+      "description": "该场景验证的业务链路说明",
+      "autoStartService": true,
+      "stopAfterRun": false,
+      "steps": [
+        {
+          "name": "准备测试数据（可选 ai_cli 步骤）",
+          "kind": "ai_cli",
+          "aiPrompt": "为当前项目准备本场景所需的测试数据或前置状态"
+        },
+        {
+          "name": "运行项目测试命令",
+          "kind": "command",
+          "command": "实际可在当前目录运行的测试命令（可用 $SERVICEDECK_SERVICE_URL）",
+          "expectOutputContains": ""
+        },
+        {
+          "name": "验证服务端异步日志（如适用）",
+          "kind": "log_assert",
+          "pattern": "期望在服务日志中出现的关键字",
+          "timeoutMs": 20000
+        }
+      ]
+    }
+  ]
+}"#.into());
+    lines.push("```".into());
+    lines.push("步骤 kind 仅允许: \"command\" | \"log_assert\" | \"delay\" | \"ai_cli\"。命令必须适配 Windows 环境。".into());
+    lines.join("\n")
+}
+
+fn build_testdata_prompt(
+    service: &ServiceConfig,
+    user_prompt: &str,
+    active_port: Option<u16>,
+    preset_name: Option<&str>,
+) -> String {
+    let mut lines = vec![
+        format!(
+            "你正在作为 ServiceDeck 的「测试数据创建助手」，在项目目录 `{}` 中为项目「{}」创建测试数据。",
+            service.cwd, service.name
+        ),
+        String::new(),
+        "## 当前上下文".into(),
+        format!("- 项目类型: {:?}", service.r#type).to_lowercase(),
+        format!("- 当前环境预设: {}", preset_name.unwrap_or("默认")),
+    ];
+    if let Some(p) = active_port {
+        lines.push(format!(
+            "- 本地服务地址: http://127.0.0.1:{} (环境变量 SERVICEDECK_SERVICE_URL / SERVICEDECK_SERVICE_PORT 已注入)",
+            p
+        ));
+    }
+    lines.push(String::new());
+    lines.push("## 用户的造数需求".into());
+    lines.push(user_prompt.trim().to_string());
+    lines.push(String::new());
+    lines.push("## 执行要求".into());
+    lines.push("- 请结合项目现有的数据模型/Schema/接口定义来创建真实可用的测试数据（如生成 SQL/JSON 测试数据文件、造数脚本或直接调用本地接口写入）。".into());
+    lines.push("- 完成后请用简明中文总结：创建/修改了哪些文件或数据记录、关键 ID/账号信息，以及在场景测试中如何使用。".into());
+    lines.join("\n")
+}
+
+fn normalize_step(raw: &Value, idx: usize, now: u64) -> Option<ScenarioStep> {
+    let kind_str = raw.get("kind").and_then(|v| v.as_str()).unwrap_or("command");
+    let kind = match kind_str {
+        "log_assert" => ScenarioStepKind::LogAssert,
+        "delay" => ScenarioStepKind::Delay,
+        "ai_cli" => ScenarioStepKind::AiCli,
+        _ => ScenarioStepKind::Command,
+    };
+    let name = raw
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("步骤 {}", idx + 1));
+    let enabled = raw.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = format!("step-{}-{}-{}", now, idx, seq);
+
+    match kind {
+        ScenarioStepKind::Command => {
+            let command = raw
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            Some(ScenarioStep {
+                id,
+                name,
+                kind: ScenarioStepKind::Command,
+                enabled: Some(enabled),
+                command: Some(command),
+                cwd: raw
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                timeout_ms: Some(
+                    raw.get("timeoutMs")
+                        .and_then(|v| v.as_u64())
+                        .filter(|t| *t > 0)
+                        .unwrap_or(120_000),
+                ),
+                expect_output_contains: raw
+                    .get("expectOutputContains")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                pattern: None,
+                use_regex: None,
+                since_step_start: None,
+                delay_ms: None,
+                ai_prompt: None,
+                ai_provider: None,
+            })
+        }
+        ScenarioStepKind::LogAssert => {
+            let pattern = raw
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            Some(ScenarioStep {
+                id,
+                name,
+                kind: ScenarioStepKind::LogAssert,
+                enabled: Some(enabled),
+                command: None,
+                cwd: None,
+                timeout_ms: Some(
+                    raw.get("timeoutMs")
+                        .and_then(|v| v.as_u64())
+                        .filter(|t| *t > 0)
+                        .unwrap_or(30_000),
+                ),
+                expect_output_contains: None,
+                pattern: Some(pattern),
+                use_regex: Some(raw.get("useRegex").and_then(|v| v.as_bool()).unwrap_or(false)),
+                since_step_start: Some(
+                    raw.get("sinceStepStart")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                ),
+                delay_ms: None,
+                ai_prompt: None,
+                ai_provider: None,
+            })
+        }
+        ScenarioStepKind::AiCli => {
+            let prompt = raw
+                .get("aiPrompt")
+                .or_else(|| raw.get("prompt"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            Some(ScenarioStep {
+                id,
+                name,
+                kind: ScenarioStepKind::AiCli,
+                enabled: Some(enabled),
+                command: None,
+                cwd: None,
+                timeout_ms: Some(
+                    raw.get("timeoutMs")
+                        .and_then(|v| v.as_u64())
+                        .filter(|t| *t > 0)
+                        .unwrap_or(180_000),
+                ),
+                expect_output_contains: raw
+                    .get("expectOutputContains")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                pattern: None,
+                use_regex: None,
+                since_step_start: None,
+                delay_ms: None,
+                ai_prompt: Some(prompt),
+                ai_provider: None,
+            })
+        }
+        ScenarioStepKind::Delay => Some(ScenarioStep {
+            id,
+            name,
+            kind: ScenarioStepKind::Delay,
+            enabled: Some(enabled),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            expect_output_contains: None,
+            pattern: None,
+            use_regex: None,
+            since_step_start: None,
+            delay_ms: Some(raw.get("delayMs").and_then(|v| v.as_u64()).unwrap_or(2000)),
+            ai_prompt: None,
+            ai_provider: None,
+        }),
+    }
+}
+
+fn parse_project_analysis_output(raw_output: &str) -> (String, Vec<ServiceScenario>) {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(re) = Regex::new(r"(?is)```(?:json)?\s*([\s\S]*?)```") {
+        for caps in re.captures_iter(raw_output) {
+            if let Some(m) = caps.get(1) {
+                candidates.push(m.as_str().trim().to_string());
+            }
+        }
+    }
+    if let (Some(first), Some(last)) = (raw_output.find('{'), raw_output.rfind('}')) {
+        if last > first {
+            candidates.push(raw_output[first..=last].to_string());
+        }
+    }
+
+    for cand in candidates {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&cand) {
+            if !parsed.is_object() {
+                continue;
+            }
+            let now = now_ms();
+            let mut scenarios = Vec::new();
+            if let Some(arr) = parsed.get("scenarios").and_then(|v| v.as_array()) {
+                for (i, item) in arr.iter().enumerate() {
+                    let mut steps = Vec::new();
+                    if let Some(st_arr) = item.get("steps").and_then(|v| v.as_array()) {
+                        for (j, st) in st_arr.iter().enumerate() {
+                            if let Some(norm) = normalize_step(st, j, now + (i as u64) * 10) {
+                                steps.push(norm);
+                            }
+                        }
+                    }
+                    if steps.is_empty() {
+                        continue;
+                    }
+                    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    scenarios.push(ServiceScenario {
+                        id: format!("sc-ai-{}-{}-{}", now, i, seq),
+                        name: item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("AI 生成场景 {}", i + 1)),
+                        description: item
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        preset_id: None,
+                        auto_start_service: Some(
+                            item.get("autoStartService")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true),
+                        ),
+                        stop_after_run: Some(
+                            item.get("stopAfterRun")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        ),
+                        ready_timeout_ms: Some(45_000),
+                        steps,
+                        created_at: now,
+                        updated_at: now,
+                    });
+                }
+            }
+            let summary = parsed
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if !scenarios.is_empty() {
+                        format!("已自动分析项目并生成 {} 个推荐测试场景。", scenarios.len())
+                    } else {
+                        raw_output.trim().chars().take(2000).collect()
+                    }
+                });
+            return (summary, scenarios);
+        }
+    }
+
+    let fallback: String = raw_output.trim().chars().take(3000).collect();
+    (
+        if fallback.is_empty() {
+            "AI CLI 未返回可解析的场景结构，请查看原始输出。".into()
+        } else {
+            fallback
+        },
+        Vec::new(),
+    )
+}
+
+fn parse_provider(val: Option<&Value>) -> Option<AiCliProviderId> {
+    val.and_then(|v| serde_json::from_value::<AiCliProviderId>(v.clone()).ok())
+}
+
+// --- Axum HTTP Handlers ---
+
+pub async fn get_ai_cli_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = {
+        let c = state.config.read().await;
+        get_effective_ai_cli_config(&c, None)
+    };
+    let detected = detect_installed_ai_clis().await;
+    Json(json!({ "config": cfg, "detected": detected }))
+}
+
+pub async fn update_ai_cli_config(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let provider = parse_provider(body.get("provider")).unwrap_or(AiCliProviderId::Claude);
+    let command = body
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let extra_args = body
+        .get("extraArgs")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let custom_args_template = body
+        .get("customArgsTemplate")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let timeout_sec = body
+        .get("timeoutSec")
+        .and_then(|v| v.as_u64())
+        .filter(|t| *t >= 10)
+        .map(|t| t.min(900))
+        .unwrap_or(180);
+
+    let next_cfg = AiCliConfig {
+        provider,
+        command,
+        extra_args,
+        custom_args_template,
+        timeout_sec: Some(timeout_sec),
+    };
+    let saved_clone = next_cfg.clone();
+
+    match state
+        .commit_config(|cfg| {
+            cfg.ai_cli = Some(saved_clone);
+            Ok(())
+        })
+        .await
+    {
+        Ok(_) => Json(json!({ "config": next_cfg })).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+pub async fn test_ai_cli(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let base = {
+        let c = state.config.read().await;
+        get_effective_ai_cli_config(&c, None)
+    };
+    let val = body.map(|b| b.0).unwrap_or(Value::Null);
+    let test_cfg = AiCliConfig {
+        provider: parse_provider(val.get("provider")).unwrap_or(base.provider),
+        command: if val.get("command").is_some() {
+            val.get("command")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            base.command
+        },
+        extra_args: if val.get("extraArgs").is_some() {
+            val.get("extraArgs")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            base.extra_args
+        },
+        custom_args_template: if val.get("customArgsTemplate").is_some() {
+            val.get("customArgsTemplate")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            base.custom_args_template
+        },
+        timeout_sec: Some(45),
+    };
+
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| ".".into());
+    let res = invoke_ai_cli(
+        &test_cfg,
+        "Reply with OK only.",
+        &cwd,
+        None,
+        Some(45_000),
+        None,
+        None,
+    )
+    .await;
+    Json(res).into_response()
+}
+
+pub async fn ai_analyze_service_scenarios(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let cfg = state.config.read().await.clone();
+    let Some(svc) = cfg.services.iter().find(|s| s.id == id).cloned() else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "未找到服务" }))).into_response();
+    };
+
+    let val = body.map(|b| b.0).unwrap_or(Value::Null);
+    let focus = val.get("focus").and_then(|v| v.as_str()).map(str::to_string);
+    let provider_override = parse_provider(val.get("provider"));
+    let ai_cfg = get_effective_ai_cli_config(&cfg, provider_override.as_ref());
+
+    let svc_for_sug = svc.clone();
+    let suggestions = tokio::task::spawn_blocking(move || suggest_scenario_commands(&svc_for_sug))
+        .await
+        .unwrap_or_default();
+    let prompt = build_project_analysis_prompt(&svc, &suggestions, focus.as_deref());
+
+    let all_runtimes = discover_all_runtimes(&cfg).await;
+    let resolved = resolve_service_execution(&svc, &cfg, None, None, &all_runtimes);
+    let live_rt = state.pm.get_runtime(&svc.id).await;
+    let active_port = live_rt.detected_port.or(resolved.preview.port).or(svc.port);
+    let mut env = resolved.spawn_env;
+    env.insert("SERVICEDECK_SERVICE_NAME".into(), svc.name.clone());
+    env.insert(
+        "SERVICEDECK_PRESET_NAME".into(),
+        resolved.preview.preset_name.unwrap_or_default(),
+    );
+    if let Some(p) = active_port {
+        env.insert("SERVICEDECK_SERVICE_PORT".into(), p.to_string());
+        env.insert(
+            "SERVICEDECK_SERVICE_URL".into(),
+            format!("http://127.0.0.1:{}", p),
+        );
+    }
+
+    let result = invoke_ai_cli(&ai_cfg, &prompt, &svc.cwd, Some(&env), None, None, None).await;
+    if !result.ok {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": result.error.unwrap_or_else(|| "AI CLI 分析失败".into()),
+                "rawOutput": result.output,
+                "cliUsed": result.cli_used,
+                "command": result.command,
+                "durationMs": result.duration_ms,
+            })),
+        )
+            .into_response();
+    }
+
+    let (summary, scenarios) = parse_project_analysis_output(&result.output);
+    Json(json!({
+        "summary": summary,
+        "scenarios": scenarios,
+        "rawOutput": result.output,
+        "cliUsed": result.cli_used,
+        "command": result.command,
+        "durationMs": result.duration_ms,
+    }))
+    .into_response()
+}
+
+pub async fn ai_generate_service_testdata(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let cfg = state.config.read().await.clone();
+    let Some(svc) = cfg.services.iter().find(|s| s.id == id).cloned() else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "未找到服务" }))).into_response();
+    };
+    let user_prompt = body
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if user_prompt.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "请输入要创建的测试数据说明" })),
+        )
+            .into_response();
+    }
+
+    let provider_override = parse_provider(body.get("provider"));
+    let ai_cfg = get_effective_ai_cli_config(&cfg, provider_override.as_ref());
+
+    let all_runtimes = discover_all_runtimes(&cfg).await;
+    let resolved = resolve_service_execution(&svc, &cfg, None, None, &all_runtimes);
+    let live_rt = state.pm.get_runtime(&svc.id).await;
+    let active_port = live_rt.detected_port.or(resolved.preview.port).or(svc.port);
+    let preset_name = resolved.preview.preset_name.clone();
+    let mut env = resolved.spawn_env;
+    env.insert("SERVICEDECK_SERVICE_NAME".into(), svc.name.clone());
+    env.insert(
+        "SERVICEDECK_PRESET_NAME".into(),
+        preset_name.clone().unwrap_or_default(),
+    );
+    if let Some(p) = active_port {
+        env.insert("SERVICEDECK_SERVICE_PORT".into(), p.to_string());
+        env.insert(
+            "SERVICEDECK_SERVICE_URL".into(),
+            format!("http://127.0.0.1:{}", p),
+        );
+    }
+
+    let prompt = build_testdata_prompt(&svc, user_prompt, active_port, preset_name.as_deref());
+    let result = invoke_ai_cli(&ai_cfg, &prompt, &svc.cwd, Some(&env), None, None, None).await;
+    Json(result).into_response()
+}

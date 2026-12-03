@@ -1,0 +1,413 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  CheckCircle2,
+  Loader2,
+  Play,
+  RefreshCw,
+  Save,
+  Terminal,
+  XCircle,
+} from 'lucide-react';
+import type { AiCliConfig, AiCliProviderId, DetectedAiCli } from '../../shared/types';
+import { api } from '../lib/api';
+
+interface AiCliSettingsPanelProps {
+  onConfigChanged?: (cfg: AiCliConfig) => void;
+}
+
+const PROVIDER_HINTS: Record<AiCliProviderId, { defaultCmd: string; extraArgsPlaceholder: string }> = {
+  claude: {
+    defaultCmd: 'claude -p --permission-mode acceptEdits',
+    extraArgsPlaceholder: '例如: --model claude-sonnet-4-6 或 --dangerously-skip-permissions',
+  },
+  codex: {
+    defaultCmd: 'codex exec -',
+    extraArgsPlaceholder: '例如: --full-auto 或 -m gpt-5.4',
+  },
+  gemini: {
+    defaultCmd: 'gemini -p "<prompt>"',
+    extraArgsPlaceholder: '例如: -y 或 -m gemini-2.5-pro',
+  },
+  opencode: {
+    defaultCmd: 'opencode run "<prompt>"',
+    extraArgsPlaceholder: '例如: --model anthropic/claude-sonnet-4-5',
+  },
+  custom: {
+    defaultCmd: '自定义 CLI 命令',
+    extraArgsPlaceholder: '附加全局参数（可选）',
+  },
+};
+
+export const AiCliSettingsPanel: React.FC<AiCliSettingsPanelProps> = ({ onConfigChanged }) => {
+  const [loading, setLoading] = useState(true);
+  const [rescanning, setRescanning] = useState(false);
+  const [detected, setDetected] = useState<DetectedAiCli[]>([]);
+  const [draft, setDraft] = useState<AiCliConfig>({
+    provider: 'claude',
+    timeoutSec: 180,
+  });
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [savedTip, setSavedTip] = useState(false);
+  const [error, setError] = useState('');
+
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    cliUsed: string;
+    command: string;
+    exitCode: number | null;
+    output: string;
+    durationMs: number;
+    error?: string;
+  } | null>(null);
+
+  const loadStatus = async (isRescan = false) => {
+    if (isRescan) setRescanning(true);
+    else setLoading(true);
+    setError('');
+    try {
+      const res = await api.getAiCliStatus();
+      setDetected(res.detected || []);
+      setDraft({
+        provider: res.config?.provider || 'claude',
+        command: res.config?.command || '',
+        extraArgs: res.config?.extraArgs || '',
+        customArgsTemplate: res.config?.customArgsTemplate || '',
+        timeoutSec: res.config?.timeoutSec || 180,
+      });
+      setDirty(false);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+      setRescanning(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadStatus(false);
+  }, []);
+
+  const updateDraft = (patch: Partial<AiCliConfig>) => {
+    setDraft((prev) => ({ ...prev, ...patch }));
+    setDirty(true);
+    setSavedTip(false);
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    setError('');
+    try {
+      const payload: AiCliConfig = {
+        provider: draft.provider,
+        command: draft.command?.trim() || undefined,
+        extraArgs: draft.extraArgs?.trim() || undefined,
+        customArgsTemplate: draft.customArgsTemplate?.trim() || undefined,
+        timeoutSec: Math.max(10, Math.min(900, Math.round(Number(draft.timeoutSec) || 180))),
+      };
+      const res = await api.updateAiCliConfig(payload);
+      setDraft({
+        provider: res.config.provider,
+        command: res.config.command || '',
+        extraArgs: res.config.extraArgs || '',
+        customArgsTemplate: res.config.customArgsTemplate || '',
+        timeoutSec: res.config.timeoutSec || 180,
+      });
+      setDirty(false);
+      setSavedTip(true);
+      onConfigChanged?.(res.config);
+      setTimeout(() => setSavedTip(false), 2200);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTest = async () => {
+    setTesting(true);
+    setTestResult(null);
+    setError('');
+    try {
+      const res = await api.testAiCli({
+        provider: draft.provider,
+        command: draft.command?.trim() || undefined,
+        extraArgs: draft.extraArgs?.trim() || undefined,
+        customArgsTemplate: draft.customArgsTemplate?.trim() || undefined,
+      });
+      setTestResult(res);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const hint = PROVIDER_HINTS[draft.provider] || PROVIDER_HINTS.claude;
+
+  if (loading) {
+    return (
+      <div className="h-full flex items-center justify-center gap-2 text-xs text-[#8d94a3]">
+        <Loader2 className="w-4 h-4 animate-spin text-[#56a8f5]" />
+        正在检测本机已安装的 AI CLI...
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-full overflow-y-auto p-5 space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-white flex items-center gap-1.5">
+            <Bot className="w-4 h-4 text-[#a78bfa]" />
+            AI CLI 引擎配置
+          </h3>
+          <p className="text-xs text-[#8d94a3] mt-1 leading-relaxed">
+            选择本机已安装的 AI 编程 CLI（Claude Code / Codex / Gemini CLI / OpenCode / 自定义 CLI），即可在「场景测试」中直接调用它分析项目生成测试场景、自动创建测试数据，或编排为场景步骤。
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={rescanning}
+          onClick={() => void loadStatus(true)}
+          className="h-7 px-2.5 rounded-lg bg-[#21242c] hover:bg-[#2c303b] disabled:opacity-50 border border-white/[0.08] text-xs text-[#c8cdd8] hover:text-white flex items-center gap-1.5 cursor-pointer shrink-0"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 text-[#38bdf8] ${rescanning ? 'animate-spin' : ''}`} />
+          重新探测本机 CLI
+        </button>
+      </div>
+
+      {error && (
+        <div className="px-3 py-2 rounded-lg bg-[#f75464]/12 border border-[#f75464]/35 text-xs text-[#ffd6da] flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-[#ff8b96] shrink-0" />
+          <span className="break-all">{error}</span>
+        </div>
+      )}
+
+      {/* Detected CLI Cards */}
+      <div className="space-y-2">
+        <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8d94a3]">
+          选择默认 AI CLI
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {detected.map((item) => {
+            const active = draft.provider === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => updateDraft({ provider: item.id })}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-1.5 ${
+                  active
+                    ? 'bg-[#3574f0]/16 border-[#3574f0] ring-1 ring-[#3574f0]/45'
+                    : 'bg-[#21242c] border-white/[0.08] hover:border-white/[0.2]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Terminal className="w-3.5 h-3.5 text-[#a78bfa] shrink-0" />
+                    <span className="text-xs font-semibold text-white truncate">{item.name}</span>
+                  </div>
+                  {item.id === 'custom' ? (
+                    <span className="px-1.5 py-[1px] rounded-full bg-white/[0.08] text-[#c8cdd8] text-[9.5px] shrink-0">
+                      自定义
+                    </span>
+                  ) : item.installed ? (
+                    <span className="px-1.5 py-[1px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/30 text-[#4ade80] text-[9.5px] shrink-0">
+                      已安装
+                    </span>
+                  ) : (
+                    <span className="px-1.5 py-[1px] rounded-full bg-white/[0.05] text-[#7c8393] text-[9.5px] shrink-0">
+                      未检测到
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-[#8d94a3] leading-snug">{item.description}</div>
+                {item.version && (
+                  <div className="text-[10px] font-mono text-[#70b8ff] truncate" title={item.version}>
+                    {item.version}
+                  </div>
+                )}
+                {item.resolvedPath && (
+                  <div
+                    className="text-[10px] font-mono text-[#666c7a] truncate"
+                    title={item.resolvedPath}
+                  >
+                    {item.resolvedPath}
+                  </div>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Advanced CLI Invocation Options */}
+      <div className="p-4 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-semibold text-white">调用参数与超时设置</div>
+            <div className="text-[11px] text-[#8d94a3] mt-0.5">
+              默认调用模式：<span className="font-mono text-[#c8cdd8]">{hint.defaultCmd}</span>
+              {' · '}提示词通过 UTF-8 临时文件（<span className="font-mono text-[#70b8ff]">SERVICEDECK_PROMPT_FILE</span>）与标准输入安全传递，避免 Windows 命令行转义问题。
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-[11px] text-[#9aa0ae] mb-1">
+              {draft.provider === 'custom'
+                ? '自定义命令 / 可执行文件路径（必填）'
+                : '可执行文件路径覆盖（留空使用 PATH 自动查找）'}
+            </label>
+            <input
+              value={draft.command || ''}
+              onChange={(e) => updateDraft({ command: e.target.value })}
+              placeholder={
+                draft.provider === 'custom'
+                  ? '例如: my-ai-cli 或 C:\\tools\\agent.cmd'
+                  : `留空默认使用 ${draft.provider}`
+              }
+              className="w-full h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-[#9aa0ae] mb-1">
+              附加参数（Extra Args，可选）
+            </label>
+            <input
+              value={draft.extraArgs || ''}
+              onChange={(e) => updateDraft({ extraArgs: e.target.value })}
+              placeholder={hint.extraArgsPlaceholder}
+              className="w-full h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
+            />
+          </div>
+        </div>
+
+        {draft.provider === 'custom' && (
+          <div>
+            <label className="block text-[11px] text-[#9aa0ae] mb-1">
+              自定义参数模板（可选，支持 <span className="font-mono text-[#70b8ff]">{'{prompt_file}'}</span> 占位符；留空则通过 stdin 传入 prompt）
+            </label>
+            <input
+              value={draft.customArgsTemplate || ''}
+              onChange={(e) => updateDraft({ customArgsTemplate: e.target.value })}
+              placeholder='例如: run --prompt-file "{prompt_file}"'
+              className="w-full h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
+            />
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <label className="flex items-center gap-2 text-xs text-[#c8cdd8]">
+            <span className="text-[11px] text-[#9aa0ae]">默认执行超时（秒）:</span>
+            <input
+              type="number"
+              min={10}
+              max={900}
+              value={draft.timeoutSec ?? 180}
+              onChange={(e) =>
+                updateDraft({
+                  timeoutSec: Math.max(10, Math.min(900, Number(e.target.value) || 180)),
+                })
+              }
+              className="w-24 h-7 px-2 rounded-md bg-[#141518] border border-white/[0.09] text-xs text-white outline-none"
+            />
+            <span className="text-[10.5px] text-[#7c8393]">（建议 120–300 秒）</span>
+          </label>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={testing}
+              onClick={() => void handleTest()}
+              className="px-3 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-50 border border-white/[0.1] text-xs text-white flex items-center gap-1.5 cursor-pointer"
+            >
+              {testing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#56a8f5]" />
+              ) : (
+                <Play className="w-3.5 h-3.5 text-[#4ade80]" />
+              )}
+              {testing ? '测试调用中...' : '测试连通性'}
+            </button>
+
+            <button
+              type="button"
+              disabled={saving || (!dirty && !savedTip)}
+              onClick={() => void handleSave()}
+              className={`px-3.5 h-8 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
+                savedTip
+                  ? 'bg-[#2f7d4b] text-white'
+                  : dirty
+                    ? 'bg-[#3574f0] hover:bg-[#4682f5] text-white'
+                    : 'bg-[#282c35] text-[#7c8393] cursor-not-allowed'
+              }`}
+            >
+              {saving ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : savedTip ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+              {saving ? '保存中...' : savedTip ? '已保存' : '保存配置'}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Connectivity Test Output */}
+      {testResult && (
+        <div
+          className={`p-3.5 rounded-xl border space-y-2 ${
+            testResult.ok
+              ? 'bg-[#4ade80]/8 border-[#4ade80]/30'
+              : 'bg-[#f75464]/10 border-[#f75464]/35'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-1.5 font-medium">
+              {testResult.ok ? (
+                <>
+                  <CheckCircle2 className="w-4 h-4 text-[#4ade80]" />
+                  <span className="text-[#4ade80]">CLI 调用成功</span>
+                </>
+              ) : (
+                <>
+                  <XCircle className="w-4 h-4 text-[#ff8b96]" />
+                  <span className="text-[#ff8b96]">CLI 调用失败</span>
+                </>
+              )}
+              <span className="text-[11px] font-mono text-[#9aa0ae]">
+                ({testResult.cliUsed} · {(testResult.durationMs / 1000).toFixed(1)}s)
+              </span>
+            </div>
+            {testResult.exitCode !== null && (
+              <span className="text-[11px] font-mono text-[#8d94a3]">
+                exit={testResult.exitCode}
+              </span>
+            )}
+          </div>
+          <div className="text-[11px] font-mono text-[#8d94a3] break-all">
+            $ {testResult.command}
+          </div>
+          {testResult.error && (
+            <div className="text-xs text-[#ffd6da] break-all">{testResult.error}</div>
+          )}
+          {testResult.output && (
+            <pre className="p-2.5 rounded-lg bg-[#111317] border border-white/[0.06] text-[11px] font-mono-log text-[#dfe1e5] max-h-40 overflow-auto whitespace-pre-wrap break-all">
+              {testResult.output}
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

@@ -242,6 +242,7 @@ process.exit(1);
   let token = cli.token;
   const createdServiceIds = [];
   let originalMcpConfig = null;
+  let originalAiCliConfig = null;
   const results = [];
 
   console.log(
@@ -306,6 +307,7 @@ process.exit(1);
         const okBoot = await apiJson(baseUrl, token, 'GET', '/api/bootstrap');
         assert.equal(okBoot.status, 200);
         originalMcpConfig = okBoot.json?.config?.mcp ?? null;
+        originalAiCliConfig = okBoot.json?.config?.aiCli ?? null;
       },
       results
     );
@@ -579,6 +581,305 @@ setTimeout(() => process.exit(0), 10000);
       },
       results
     );
+
+    // 8. Service Scenario Testing: auto-start + command step with injected env + async log_assert + stopAfterRun
+    await runTest(
+      'Service scenario runner auto-starts service, executes command step with injected URL, and passes async log_assert',
+      async () => {
+        const scDir = path.join(tmpRoot, 'scenario-project');
+        fs.mkdirSync(scDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(scDir, 'package.json'),
+          JSON.stringify({ name: 'scenario-demo', scripts: { test: 'node trigger.cjs' } }, null, 2),
+          'utf-8'
+        );
+
+        const srvScript = path.join(scDir, 'server.cjs');
+        fs.writeFileSync(
+          srvScript,
+          `const http = require('node:http');
+const port = Number(process.env.PORT || 18950);
+const server = http.createServer((req, res) => {
+  if (req.url === '/trigger') {
+    setTimeout(() => console.log('AsyncOrderEvent processed orderId=42'), 250);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ accepted: true }));
+    return;
+  }
+  res.writeHead(200);
+  res.end('ok');
+});
+server.listen(port, '127.0.0.1', () => {
+  console.log('Started ScenarioDemoApplication in 0.1 seconds — http://127.0.0.1:' + port);
+});
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+`,
+          'utf-8'
+        );
+
+        const triggerScript = path.join(scDir, 'trigger.cjs');
+        fs.writeFileSync(
+          triggerScript,
+          `const url = process.env.SERVICEDECK_SERVICE_URL;
+if (!url) { console.error('missing SERVICEDECK_SERVICE_URL'); process.exit(2); }
+fetch(url + '/trigger')
+  .then((r) => r.json())
+  .then((j) => {
+    if (!j.accepted) process.exit(3);
+    console.log('TRIGGER_OK:' + process.env.SERVICEDECK_SERVICE_PORT);
+  })
+  .catch((e) => { console.error(e); process.exit(4); });
+`,
+          'utf-8'
+        );
+
+        const scPort = await getFreePort();
+        const scenarioId = 'sc-e2e-order-flow';
+        const createRes = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-scenario-svc',
+          type: 'node',
+          cwd: scDir,
+          command: `"${process.execPath}" "${srvScript}"`,
+          port: scPort,
+          vars: [{ key: 'PORT', value: String(scPort), enabled: true }],
+          scenarios: [
+            {
+              id: scenarioId,
+              name: '自动拉起 + 触发命令 + 异步日志断言',
+              autoStartService: true,
+              stopAfterRun: true,
+              readyTimeoutMs: 15000,
+              steps: [
+                {
+                  id: 'st-cmd',
+                  name: '触发异步事件',
+                  kind: 'command',
+                  enabled: true,
+                  command: `"${process.execPath}" "${triggerScript}"`,
+                  expectOutputContains: `TRIGGER_OK:${scPort}`,
+                  timeoutMs: 15000,
+                },
+                {
+                  id: 'st-log',
+                  name: '等待异步消费日志',
+                  kind: 'log_assert',
+                  enabled: true,
+                  pattern: 'AsyncOrderEvent processed orderId=42',
+                  useRegex: false,
+                  sinceStepStart: true,
+                  timeoutMs: 10000,
+                },
+              ],
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            },
+          ],
+        });
+        assert.ok(createRes.status === 200 || createRes.status === 201);
+        const svcId = createRes.json.id;
+        createdServiceIds.push(svcId);
+
+        // Suggestions endpoint should detect package.json test script
+        const sugRes = await apiJson(baseUrl, token, 'GET', `/api/services/${svcId}/scenarios/suggestions`);
+        assert.equal(sugRes.status, 200);
+        assert.ok(
+          sugRes.json.commands.some((c) => c.command.includes('test')),
+          `Expected test suggestion in ${JSON.stringify(sugRes.json)}`
+        );
+
+        // Run scenario while service is STOPPED -> should auto-start, pass both steps, then stopAfterRun
+        const runRes = await apiJson(
+          baseUrl,
+          token,
+          'POST',
+          `/api/services/${svcId}/scenarios/${scenarioId}/run`,
+          {}
+        );
+        assert.equal(runRes.status, 200, JSON.stringify(runRes.json));
+        const runId = runRes.json.run.runId;
+
+        let latestRun = null;
+        for (let i = 0; i < 60; i++) {
+          await new Promise((r) => setTimeout(r, 200));
+          const listRes = await apiJson(baseUrl, token, 'GET', `/api/services/${svcId}/scenarios/runs`);
+          latestRun = (listRes.json.runs || []).find((r) => r.runId === runId);
+          if (latestRun && latestRun.status !== 'running') break;
+        }
+        assert.ok(latestRun, 'Scenario run record must exist');
+        assert.equal(latestRun.status, 'passed', JSON.stringify(latestRun));
+        assert.equal(latestRun.autoStarted, true);
+        assert.equal(latestRun.steps[0].status, 'passed');
+        assert.equal(latestRun.steps[1].status, 'passed');
+        assert.match(latestRun.steps[1].matchedLogLine || '', /AsyncOrderEvent processed orderId=42/);
+
+        // Wait briefly and confirm stopAfterRun stopped the service
+        await new Promise((r) => setTimeout(r, 400));
+        const portStillOpen = await isTcpPortOpen(scPort);
+        assert.equal(portStillOpen, false, `Port ${scPort} should be closed after stopAfterRun`);
+      },
+      results
+    );
+
+    // 9. AI CLI configuration, connectivity test, project analysis, test data generation, and ai_cli scenario step
+    await runTest(
+      'AI CLI settings, test, project scenario analysis, testdata creation, and ai_cli scenario step work end-to-end',
+      async () => {
+        const aiDir = path.join(tmpRoot, 'ai-cli-project');
+        fs.mkdirSync(aiDir, { recursive: true });
+        const mockCliScript = path.join(aiDir, 'mock-ai-cli.cjs');
+        fs.writeFileSync(
+          mockCliScript,
+          `const fs = require('node:fs');
+const promptFile = process.argv[2] || process.env.SERVICEDECK_PROMPT_FILE;
+const prompt = promptFile && fs.existsSync(promptFile)
+  ? fs.readFileSync(promptFile, 'utf-8')
+  : fs.readFileSync(0, 'utf-8');
+
+if (prompt.includes('Reply with OK only')) {
+  console.log('OK');
+  process.exit(0);
+}
+if (prompt.includes('项目场景分析专家')) {
+  console.log('分析结果如下：\\n\`\`\`json\\n' + JSON.stringify({
+    summary: '已识别订单与用户模块，建议覆盖冒烟与造数场景',
+    scenarios: [
+      {
+        name: 'AI 生成核心下单场景',
+        description: '自动造数并验证接口',
+        autoStartService: true,
+        stopAfterRun: false,
+        steps: [
+          { name: 'AI 准备测试数据', kind: 'ai_cli', aiPrompt: '创建 2 条测试订单并输出 SEED_DONE' },
+          { name: '运行测试命令', kind: 'command', command: 'echo smoke-ok' }
+        ]
+      }
+    ]
+  }, null, 2) + '\\n\`\`\`');
+  process.exit(0);
+}
+if (prompt.includes('测试数据创建助手')) {
+  const url = process.env.SERVICEDECK_SERVICE_URL || 'none';
+  console.log('SEED_DATA_CREATED url=' + url + ' promptLen=' + prompt.length);
+  process.exit(0);
+}
+if (prompt.includes('STEP_AI_SEED')) {
+  console.log('STEP_AI_SEED_OK:' + (process.env.SERVICEDECK_SERVICE_PORT || 'none'));
+  process.exit(0);
+}
+console.log('MOCK_CLI_FALLBACK');
+`,
+          'utf-8'
+        );
+
+        // 9a. GET /api/ai-cli/status lists built-in CLIs + custom
+        const statusRes = await apiJson(baseUrl, token, 'GET', '/api/ai-cli/status');
+        assert.equal(statusRes.status, 200);
+        const ids = (statusRes.json.detected || []).map((d) => d.id);
+        for (const required of ['claude', 'codex', 'gemini', 'opencode', 'custom']) {
+          assert.ok(ids.includes(required), `Missing detected CLI entry: ${required}`);
+        }
+
+        // 9b. PUT /api/ai-cli/config saves custom mock CLI using {prompt_file}
+        const cfgRes = await apiJson(baseUrl, token, 'PUT', '/api/ai-cli/config', {
+          provider: 'custom',
+          command: process.execPath,
+          customArgsTemplate: `"${mockCliScript}" "{prompt_file}"`,
+          timeoutSec: 60,
+        });
+        assert.equal(cfgRes.status, 200, JSON.stringify(cfgRes.json));
+        assert.equal(cfgRes.json.config.provider, 'custom');
+
+        // 9c. POST /api/ai-cli/test succeeds
+        const testRes = await apiJson(baseUrl, token, 'POST', '/api/ai-cli/test', {});
+        assert.equal(testRes.status, 200, JSON.stringify(testRes.json));
+        assert.equal(testRes.json.ok, true, JSON.stringify(testRes.json));
+        assert.match(testRes.json.output || '', /OK/);
+
+        // Create a service with an ai_cli scenario step
+        const aiSvcPort = await getFreePort();
+        const aiScenarioId = 'sc-ai-step-e2e';
+        const createRes = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-ai-cli-svc',
+          type: 'node',
+          cwd: aiDir,
+          command: `"${process.execPath}" -e "console.log('Started AiDemo in 0.1s'); setTimeout(()=>{}, 5000)"`,
+          port: aiSvcPort,
+          scenarios: [
+            {
+              id: aiScenarioId,
+              name: 'AI CLI 步骤造数验证',
+              autoStartService: false,
+              stopAfterRun: false,
+              steps: [
+                {
+                  id: 'st-ai-1',
+                  name: '调用 AI CLI 造数',
+                  kind: 'ai_cli',
+                  enabled: true,
+                  aiPrompt: '请执行 STEP_AI_SEED 任务',
+                  expectOutputContains: `STEP_AI_SEED_OK:${aiSvcPort}`,
+                  timeoutMs: 15000,
+                },
+              ],
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            },
+          ],
+        });
+        assert.ok(createRes.status === 200 || createRes.status === 201);
+        const svcId = createRes.json.id;
+        createdServiceIds.push(svcId);
+
+        // 9d. POST /api/services/:id/scenarios/ai-analyze parses structured scenarios
+        const analyzeRes = await apiJson(
+          baseUrl,
+          token,
+          'POST',
+          `/api/services/${svcId}/scenarios/ai-analyze`,
+          { focus: '核心下单' }
+        );
+        assert.equal(analyzeRes.status, 200, JSON.stringify(analyzeRes.json));
+        assert.match(analyzeRes.json.summary || '', /订单/);
+        assert.equal(analyzeRes.json.scenarios.length, 1);
+        assert.equal(analyzeRes.json.scenarios[0].name, 'AI 生成核心下单场景');
+        assert.equal(analyzeRes.json.scenarios[0].steps[0].kind, 'ai_cli');
+
+        // 9e. POST /api/services/:id/scenarios/ai-testdata creates test data with injected URL
+        const tdRes = await apiJson(
+          baseUrl,
+          token,
+          'POST',
+          `/api/services/${svcId}/scenarios/ai-testdata`,
+          { prompt: '生成 3 条测试订单数据' }
+        );
+        assert.equal(tdRes.status, 200, JSON.stringify(tdRes.json));
+        assert.equal(tdRes.json.ok, true, JSON.stringify(tdRes.json));
+        assert.match(tdRes.json.output || '', new RegExp(`SEED_DATA_CREATED url=http://127\\.0\\.0\\.1:${aiSvcPort}`));
+
+        // 9f. Scenario runner executes ai_cli step and validates expectOutputContains
+        const runRes = await apiJson(
+          baseUrl,
+          token,
+          'POST',
+          `/api/services/${svcId}/scenarios/${aiScenarioId}/run`,
+          {}
+        );
+        assert.equal(runRes.status, 200, JSON.stringify(runRes.json));
+        const runId = runRes.json.run.runId;
+        let finalRun = null;
+        for (let i = 0; i < 40; i++) {
+          await new Promise((r) => setTimeout(r, 150));
+          const listRes = await apiJson(baseUrl, token, 'GET', `/api/services/${svcId}/scenarios/runs`);
+          finalRun = (listRes.json.runs || []).find((r) => r.runId === runId);
+          if (finalRun && finalRun.status !== 'running') break;
+        }
+        assert.ok(finalRun, 'AI CLI scenario run must exist');
+        assert.equal(finalRun.status, 'passed', JSON.stringify(finalRun));
+        assert.equal(finalRun.steps[0].status, 'passed');
+        assert.match(finalRun.steps[0].output || '', new RegExp(`STEP_AI_SEED_OK:${aiSvcPort}`));
+      },
+      results
+    );
   } finally {
     // Cleanup temporary services & restore MCP mode when targeting external server
     if (baseUrl && token) {
@@ -592,6 +893,13 @@ setTimeout(() => process.exit(0), 10000);
       if (externalMode && originalMcpConfig) {
         try {
           await apiJson(baseUrl, token, 'PUT', '/api/mcp/config', originalMcpConfig);
+        } catch {
+          // ignore
+        }
+      }
+      if (externalMode && originalAiCliConfig) {
+        try {
+          await apiJson(baseUrl, token, 'PUT', '/api/ai-cli/config', originalAiCliConfig);
         } catch {
           // ignore
         }
