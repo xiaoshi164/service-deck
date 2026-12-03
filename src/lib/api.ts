@@ -285,6 +285,15 @@ export const api = {
       { method: 'POST' }
     ),
 
+  refreshServiceEnvs: (serviceId: string) =>
+    request<{
+      service: ServiceConfig;
+      addedNames: string[];
+      totalPresets: number;
+      springProfiles: string[];
+      envFiles: string[];
+    }>(`/api/services/${encodeURIComponent(serviceId)}/refresh-envs`, { method: 'POST' }),
+
   // MCP Server
   getMcpStatus: () =>
     request<{

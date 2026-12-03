@@ -13,6 +13,7 @@ import {
   Minus,
   Play,
   Plus,
+  RefreshCw,
   RotateCw,
   Search,
   Settings,
@@ -45,6 +46,8 @@ interface TopRunBarProps {
   isMaximized?: boolean;
   onSelectTarget: (t: ActiveTarget) => void;
   onSelectServicePreset: (serviceId: string, presetId: string) => void;
+  onRefreshServiceEnvs: (serviceId: string) => void;
+  refreshingEnvServiceId?: string | null;
   onSelectGroupPresetName: (presetName: string) => void;
   onRunTarget: () => void;
   onRestartTarget: () => void;
@@ -87,6 +90,8 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   isMaximized = false,
   onSelectTarget,
   onSelectServicePreset,
+  onRefreshServiceEnvs,
+  refreshingEnvServiceId,
   onSelectGroupPresetName,
   onRunTarget,
   onRestartTarget,
@@ -253,8 +258,10 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   }, [config.services, activeGroup]);
 
   const showEnvSelector = Boolean(
-    (activeService && activeService.presets.length > 0) ||
-      (activeGroup && availableGroupPresetNames.length > 0)
+    activeService || (activeGroup && availableGroupPresetNames.length > 0)
+  );
+  const isRefreshingActiveEnv = Boolean(
+    activeService && refreshingEnvServiceId === activeService.id
   );
 
   const filteredGroups = useMemo(() => {
@@ -454,14 +461,46 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
             </button>
 
             {envMenuOpen && (
-              <div className="absolute left-0 top-9 w-60 popover-surface rounded-xl overflow-hidden py-1.5 z-50">
-                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#666c7a]">
-                  {activeService ? '选择启动环境预设' : '统一覆盖编排组环境'}
+              <div className="absolute left-0 top-9 w-64 popover-surface rounded-xl overflow-hidden py-1.5 z-50">
+                <div className="px-3 py-1 flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-[#666c7a]">
+                    {activeService ? '选择启动环境预设' : '统一覆盖编排组环境'}
+                  </span>
+                  {activeService && (
+                    <button
+                      type="button"
+                      disabled={isRefreshingActiveEnv}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRefreshServiceEnvs(activeService.id);
+                      }}
+                      title="重新扫描当前项目目录并刷新环境预设"
+                      className="px-1.5 py-0.5 rounded bg-white/[0.06] hover:bg-[#3574f0]/25 disabled:opacity-50 text-[10.5px] text-[#70b8ff] hover:text-white inline-flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${isRefreshingActiveEnv ? 'animate-spin' : ''}`}
+                      />
+                      <span>{isRefreshingActiveEnv ? '刷新中' : '刷新环境'}</span>
+                    </button>
+                  )}
                 </div>
                 {activeService ? (
                   activeService.presets.length === 0 ? (
-                    <div className="px-3 py-3 text-xs text-[#7c8393]">
-                      暂无预设，可在「环境与配置」添加
+                    <div className="px-3 py-2.5 space-y-2">
+                      <div className="text-xs text-[#7c8393]">
+                        暂无预设，当前使用项目默认配置
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isRefreshingActiveEnv}
+                        onClick={() => onRefreshServiceEnvs(activeService.id)}
+                        className="w-full h-7 rounded-lg bg-[#3574f0]/20 hover:bg-[#3574f0]/35 border border-[#3574f0]/40 text-xs text-[#70b8ff] hover:text-white flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${isRefreshingActiveEnv ? 'animate-spin' : ''}`}
+                        />
+                        <span>{isRefreshingActiveEnv ? '正在扫描项目环境...' : '扫描并刷新该项目环境'}</span>
+                      </button>
                     </div>
                   ) : (
                     activeService.presets.map((p) => {

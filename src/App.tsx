@@ -14,6 +14,7 @@ import {
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   RotateCw,
   SlidersHorizontal,
   Sparkles,
@@ -99,6 +100,7 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState(282);
   const [nowTick, setNowTick] = useState(Date.now());
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
+  const [refreshingEnvServiceId, setRefreshingEnvServiceId] = useState<string | null>(null);
   const [configWarning, setConfigWarning] = useState<ConfigLoadWarning | null>(null);
   const [resettingConfig, setResettingConfig] = useState(false);
   const [theme, setTheme] = useState<AppTheme>(() => getSavedTheme());
@@ -267,13 +269,20 @@ export function App() {
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
+    let hadDisconnect = false;
 
     const connect = () => {
       if (disposed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${proto}//${window.location.host}/ws`);
 
-      ws.onopen = () => setWsConnected(true);
+      ws.onopen = () => {
+        setWsConnected(true);
+        if (hadDisconnect) {
+          hadDisconnect = false;
+          void loadBootstrap();
+        }
+      };
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data) as WsServerMessage;
@@ -317,6 +326,7 @@ export function App() {
 
       ws.onclose = () => {
         setWsConnected(false);
+        hadDisconnect = true;
         if (!disposed) {
           reconnectTimer = setTimeout(connect, 1500);
         }
@@ -329,7 +339,7 @@ export function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, []);
+  }, [loadBootstrap, loadRuntimes, showToast]);
 
   // Fetch initial scrollback when selecting a service or group
   const fetchedIdsRef = useRef<Set<string>>(new Set());
@@ -413,15 +423,54 @@ export function App() {
   // Actions
   const handleSelectServicePreset = async (serviceId: string, presetId: string) => {
     try {
-      await api.updateService(serviceId, { activePresetId: presetId || undefined });
+      const updated = await api.updateService(serviceId, {
+        activePresetId: (presetId || null) as unknown as string | undefined,
+      });
+      setConfig((prev) => ({
+        ...prev,
+        services: prev.services.map((s) => (s.id === updated.id ? updated : s)),
+      }));
     } catch (err: unknown) {
       showToast(`切换环境保存失败: ${err instanceof Error ? err.message : String(err)}`, true);
     }
   };
 
+  const handleRefreshServiceEnvs = async (serviceId: string) => {
+    setRefreshingEnvServiceId(serviceId);
+    try {
+      const res = await api.refreshServiceEnvs(serviceId);
+      setConfig((prev) => ({
+        ...prev,
+        services: prev.services.map((s) => (s.id === res.service.id ? res.service : s)),
+      }));
+      if (res.addedNames.length > 0) {
+        showToast(
+          `「${res.service.name}」已刷新环境，新增：${res.addedNames.join('、')}（共 ${res.totalPresets} 个）`
+        );
+      } else if (res.totalPresets > 0) {
+        showToast(`「${res.service.name}」环境已是最新（共 ${res.totalPresets} 个）`);
+      } else {
+        showToast(`「${res.service.name}」未在项目目录发现多环境配置文件`);
+      }
+    } catch (err: unknown) {
+      showToast(`刷新项目环境失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      setRefreshingEnvServiceId((cur) => (cur === serviceId ? null : cur));
+    }
+  };
+
   const handleStartService = async (serviceId: string, presetId?: string) => {
     try {
-      await api.startService(serviceId, { presetId });
+      const rt = await api.startService(serviceId, { presetId });
+      setRuntimes((prev) => ({ ...prev, [rt.serviceId]: rt }));
+      if (presetId) {
+        setConfig((prev) => ({
+          ...prev,
+          services: prev.services.map((s) =>
+            s.id === serviceId ? { ...s, activePresetId: presetId } : s
+          ),
+        }));
+      }
       setTarget({ kind: 'service', id: serviceId });
       setActiveTab('console');
       void api.listPorts().then((r) => setPorts(r.ports)).catch(() => {});
@@ -432,7 +481,8 @@ export function App() {
 
   const handleStopService = async (serviceId: string) => {
     try {
-      await api.stopService(serviceId);
+      const rt = await api.stopService(serviceId);
+      setRuntimes((prev) => ({ ...prev, [rt.serviceId]: rt }));
       setTimeout(() => void api.listPorts().then((r) => setPorts(r.ports)).catch(() => {}), 500);
     } catch (err: unknown) {
       showToast(`停止失败（可重试）: ${err instanceof Error ? err.message : String(err)}`, true);
@@ -441,7 +491,16 @@ export function App() {
 
   const handleRestartService = async (serviceId: string, presetId?: string) => {
     try {
-      await api.restartService(serviceId, { presetId });
+      const rt = await api.restartService(serviceId, { presetId });
+      setRuntimes((prev) => ({ ...prev, [rt.serviceId]: rt }));
+      if (presetId) {
+        setConfig((prev) => ({
+          ...prev,
+          services: prev.services.map((s) =>
+            s.id === serviceId ? { ...s, activePresetId: presetId } : s
+          ),
+        }));
+      }
       setActiveTab('console');
     } catch (err: unknown) {
       showToast(`重启失败: ${err instanceof Error ? err.message : String(err)}`, true);
@@ -521,6 +580,10 @@ export function App() {
   const activeServiceRunning =
     activeRuntime?.status === 'running' || activeRuntime?.status === 'starting';
   const activeServiceConflict = activeService ? conflictByServiceId.get(activeService.id) : undefined;
+  const activeDiagnosis = useMemo(
+    () => diagnoseLatestFailure(displayedLogs, activeService, activeRuntime),
+    [displayedLogs, activeService, activeRuntime]
+  );
 
   const downloadingRuntimeCount = useMemo(
     () =>
@@ -591,6 +654,12 @@ export function App() {
   const handleDetectRuntimeForService = async (serviceId: string) => {
     try {
       const res = await api.detectServiceRuntime(serviceId);
+      if (res.service) {
+        setConfig((prev) => ({
+          ...prev,
+          services: prev.services.map((s) => (s.id === res.service.id ? res.service : s)),
+        }));
+      }
       if (res.requiredRuntime) {
         showToast(
           `已识别项目需要 ${res.requiredRuntime.kind.toUpperCase()} ${res.requiredRuntime.rawVersion} (${res.requiredRuntime.sourceFile})`
@@ -622,6 +691,8 @@ export function App() {
           setGroupTab('console');
         }}
         onSelectServicePreset={(sid, pid) => void handleSelectServicePreset(sid, pid)}
+        onRefreshServiceEnvs={(sid) => void handleRefreshServiceEnvs(sid)}
+        refreshingEnvServiceId={refreshingEnvServiceId}
         onSelectGroupPresetName={setSelectedGroupPresetName}
         onRunTarget={handleRunTarget}
         onRestartTarget={handleRestartTarget}
@@ -705,12 +776,22 @@ export function App() {
           onStartService={(id) => void handleStartService(id)}
           onStopService={(id) => void handleStopService(id)}
           onRestartService={(id) => void handleRestartService(id)}
+          onRefreshServiceEnvs={(id) => void handleRefreshServiceEnvs(id)}
+          refreshingEnvServiceId={refreshingEnvServiceId}
           onEditService={(svc) => setServiceModal({ open: true, editing: svc, defaultGroupId: null })}
           onDeleteService={(svc) => {
             if (window.confirm(`确定删除服务「${svc.name}」吗？`)) {
               void api
                 .deleteService(svc.id)
                 .then(() => {
+                  setConfig((prev) => ({
+                    ...prev,
+                    services: prev.services.filter((s) => s.id !== svc.id),
+                    groups: prev.groups.map((g) => ({
+                      ...g,
+                      items: g.items.filter((it) => it.serviceId !== svc.id),
+                    })),
+                  }));
                   if (target?.kind === 'service' && target.id === svc.id) setTarget(null);
                 })
                 .catch((err: unknown) =>
@@ -727,7 +808,13 @@ export function App() {
             const nextItems = [...grp.items, { serviceId, waitForReady: true, delayMs: 300 }];
             void api
               .updateGroup(grp.id, { items: nextItems })
-              .then(() => showToast(`已将服务加入分组「${grp.name}」`))
+              .then((updated) => {
+                setConfig((prev) => ({
+                  ...prev,
+                  groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                }));
+                showToast(`已将服务加入分组「${grp.name}」`);
+              })
               .catch((err: unknown) =>
                 showToast(`加入分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
               );
@@ -736,7 +823,13 @@ export function App() {
             const nextItems = grp.items.filter((it) => it.serviceId !== serviceId);
             void api
               .updateGroup(grp.id, { items: nextItems })
-              .then(() => showToast(`已从分组「${grp.name}」移出`))
+              .then((updated) => {
+                setConfig((prev) => ({
+                  ...prev,
+                  groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                }));
+                showToast(`已从分组「${grp.name}」移出`);
+              })
               .catch((err: unknown) =>
                 showToast(`移出分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
               );
@@ -763,6 +856,10 @@ export function App() {
               void api
                 .deleteGroup(grp.id)
                 .then(() => {
+                  setConfig((prev) => ({
+                    ...prev,
+                    groups: prev.groups.filter((g) => g.id !== grp.id),
+                  }));
                   if (target?.kind === 'group' && target.id === grp.id) setTarget(null);
                 })
                 .catch((err: unknown) =>
@@ -1028,6 +1125,24 @@ export function App() {
 
                   <button
                     type="button"
+                    disabled={refreshingEnvServiceId === activeService.id}
+                    onClick={() => void handleRefreshServiceEnvs(activeService.id)}
+                    title={tr(
+                      '重新扫描当前项目目录并刷新环境预设',
+                      'Rescan current project folder and refresh environment presets'
+                    )}
+                    className="px-2 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-50 border border-white/[0.08] text-[#c8cdd8] hover:text-white text-xs flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 text-[#38bdf8] ${
+                        refreshingEnvServiceId === activeService.id ? 'animate-spin' : ''
+                      }`}
+                    />
+                    <span className="hidden xl:inline">{tr('刷新环境', 'Refresh Env')}</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => setServiceModal({ open: true, editing: activeService })}
                     title="编辑服务基础命令与目录"
                     className="p-1.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
@@ -1053,11 +1168,7 @@ export function App() {
                     onChangeFontSize={(next) =>
                       setTypography((prev) => ({ ...prev, logFontSize: next }))
                     }
-                    diagnosis={diagnoseLatestFailure(
-                      displayedLogs,
-                      activeService,
-                      activeRuntime
-                    )}
+                    diagnosis={activeDiagnosis}
                     diagnosisKey={`${activeService.id}:${activeRuntime?.stoppedAt || 0}`}
                     onOpenPortConflict={(port) =>
                       setSettingsModal({
@@ -1103,6 +1214,7 @@ export function App() {
                     }}
                     onPickRuntimeDirForService={handlePickRuntimeDirForService}
                     onDetectRuntimeForService={handleDetectRuntimeForService}
+                    onRefreshServiceEnvs={handleRefreshServiceEnvs}
                   />
                 )}
               </div>
@@ -1260,7 +1372,11 @@ export function App() {
                     group={activeGroup}
                     services={config.services}
                     onSaveGroup={async (gid, patch) => {
-                      await api.updateGroup(gid, patch);
+                      const updated = await api.updateGroup(gid, patch);
+                      setConfig((prev) => ({
+                        ...prev,
+                        groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                      }));
                       showToast('分组配置已保存');
                     }}
                   />
@@ -1420,19 +1536,33 @@ export function App() {
           onSave={async (payload, existingId, targetGroupId) => {
             try {
               if (existingId) {
-                await api.updateService(existingId, payload);
+                const updated = await api.updateService(existingId, payload);
+                setConfig((prev) => ({
+                  ...prev,
+                  services: prev.services.map((s) => (s.id === updated.id ? updated : s)),
+                }));
                 showToast('服务配置已更新');
               } else {
                 const created = await api.createService(payload);
+                setConfig((prev) => ({
+                  ...prev,
+                  services: prev.services.some((s) => s.id === created.id)
+                    ? prev.services.map((s) => (s.id === created.id ? created : s))
+                    : [...prev.services, created],
+                }));
                 if (targetGroupId) {
                   const grp = config.groups.find((g) => g.id === targetGroupId);
                   if (grp && !grp.items.some((it) => it.serviceId === created.id)) {
-                    await api.updateGroup(grp.id, {
+                    const updatedGrp = await api.updateGroup(grp.id, {
                       items: [
                         ...grp.items,
                         { serviceId: created.id, waitForReady: true, delayMs: 300 },
                       ],
                     });
+                    setConfig((prev) => ({
+                      ...prev,
+                      groups: prev.groups.map((g) => (g.id === updatedGrp.id ? updatedGrp : g)),
+                    }));
                   }
                 }
                 setTarget({ kind: 'service', id: created.id });
@@ -1456,10 +1586,20 @@ export function App() {
           onSave={async (payload, existingId) => {
             try {
               if (existingId) {
-                await api.updateGroup(existingId, payload);
+                const updated = await api.updateGroup(existingId, payload);
+                setConfig((prev) => ({
+                  ...prev,
+                  groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                }));
                 showToast('自定义分组已更新');
               } else {
                 const created = await api.createGroup(payload);
+                setConfig((prev) => ({
+                  ...prev,
+                  groups: prev.groups.some((g) => g.id === created.id)
+                    ? prev.groups.map((g) => (g.id === created.id ? created : g))
+                    : [...prev.groups, created],
+                }));
                 setTarget({ kind: 'group', id: created.id });
                 showToast(`已创建自定义分组：${created.name}`);
               }

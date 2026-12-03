@@ -16,7 +16,7 @@ use crate::port_manager::{kill_process_tree, list_listening_ports};
 use crate::process_manager::ProcessManager;
 use crate::runtime_manager::{
     detect_project_runtime_requirement, discover_all_runtimes, download_and_install_runtime,
-    inspect_runtime_directory, runtime_catalog,
+    inspect_runtime_directory, invalidate_runtime_cache, runtime_catalog,
 };
 use crate::scanner::{
     inspect_project_environments, inspect_project_launch_options, scan_workspace_directory,
@@ -94,7 +94,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new() -> Arc<Self> {
-        let (ws_tx, _) = broadcast::channel::<String>(512);
+        let (ws_tx, _) = broadcast::channel::<String>(4096);
         let pm = ProcessManager::new(ws_tx.clone());
         let loaded = load_config_detailed();
         let auth_token = load_or_create_auth_token().unwrap_or_else(|e| {
@@ -431,6 +431,10 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
             "/api/services/{id}/detect-runtime",
             post(detect_service_runtime),
         )
+        .route(
+            "/api/services/{id}/refresh-envs",
+            post(refresh_service_envs),
+        )
         .route("/api/services/{id}/start", post(start_service))
         .route("/api/services/{id}/stop", post(stop_service))
         .route("/api/services/{id}/restart", post(restart_service))
@@ -539,20 +543,69 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
     let services = state.config.read().await.services.clone();
     let runtimes = state.pm.get_all_runtimes(&services).await;
     if let Ok(snap) = serde_json::to_string(&WsServerMessage::Snapshot { runtimes }) {
-        let _ = sender.send(Message::Text(snap.into())).await;
+        if sender.send(Message::Text(snap.into())).await.is_err() {
+            return;
+        }
     }
 
     let mut rx = state.ws_tx.subscribe();
-    let send_task = tokio::spawn(async move {
-        while let Ok(msg) = rx.recv().await {
-            if sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
+    let state_send = Arc::clone(&state);
+    let mut send_task = tokio::spawn(async move {
+        let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(20));
+        ping_interval.tick().await;
+        loop {
+            tokio::select! {
+                recv_res = rx.recv() => {
+                    match recv_res {
+                        Ok(msg) => {
+                            if sender.send(Message::Text(msg.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            // Never drop the WebSocket sender on burst lag; resync latest state and keep streaming.
+                            let cfg = state_send.config.read().await.clone();
+                            let rts = state_send.pm.get_all_runtimes(&cfg.services).await;
+                            if let Ok(cfg_msg) = serde_json::to_string(&WsServerMessage::ConfigUpdated { config: cfg }) {
+                                if sender.send(Message::Text(cfg_msg.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            if let Ok(snap_msg) = serde_json::to_string(&WsServerMessage::Snapshot { runtimes: rts }) {
+                                if sender.send(Message::Text(snap_msg.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    if sender.send(Message::Ping(Vec::<u8>::new().into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
 
-    while let Some(Ok(_)) = receiver.next().await {}
-    send_task.abort();
+    let mut recv_task = tokio::spawn(async move {
+        while let Some(frame) = receiver.next().await {
+            match frame {
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    tokio::select! {
+        _ = &mut send_task => {
+            recv_task.abort();
+        }
+        _ = &mut recv_task => {
+            send_task.abort();
+        }
+    }
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -912,6 +965,170 @@ async fn detect_service_runtime(
     {
         Ok((_, (svc, req))) => {
             Json(json!({ "service": svc, "requiredRuntime": req })).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn refresh_service_envs(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let target = {
+        let cfg = state.config.read().await;
+        cfg.services
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.cwd.clone(), s.command.clone()))
+    };
+    let Some((cwd, command)) = target else {
+        return err_json(StatusCode::NOT_FOUND, "未找到服务");
+    };
+
+    let (spring_profiles, env_files, detected_port) = tokio::task::spawn_blocking(move || {
+        inspect_project_environments(&cwd, Some(&command))
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), Vec::new(), None));
+
+    let preset_colors = [
+        "#57965C", "#E5C07B", "#F75464", "#3574F0", "#C77DBB", "#2AACB8",
+    ];
+    let sp_for_resp = spring_profiles.clone();
+    let ef_for_resp = env_files.clone();
+
+    match state
+        .commit_config(|cfg| {
+            let Some(svc) = cfg.services.iter_mut().find(|s| s.id == id) else {
+                return Err(CommitError::NotFound("未找到服务".into()));
+            };
+            let mut existing_names: std::collections::HashSet<String> = svc
+                .presets
+                .iter()
+                .map(|p| p.name.to_lowercase())
+                .collect();
+            let mut existing_profiles: std::collections::HashSet<String> = svc
+                .presets
+                .iter()
+                .filter_map(|p| p.spring_profile.as_deref())
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            let mut added_names: Vec<String> = Vec::new();
+            let now = now_ms();
+
+            let add_env_file_presets = |presets: &mut Vec<crate::models::EnvPreset>,
+                                        existing_names: &mut std::collections::HashSet<String>,
+                                        added_names: &mut Vec<String>,
+                                        files_list: &[String]| {
+                let has_base_env = files_list.iter().any(|x| x == ".env");
+                for ef in files_list {
+                    let clean_name = if ef == ".env" {
+                        "default".to_string()
+                    } else {
+                        ef.strip_prefix(".env.").unwrap_or(ef).to_string()
+                    };
+                    if clean_name.is_empty() || existing_names.contains(&clean_name.to_lowercase()) {
+                        continue;
+                    }
+                    existing_names.insert(clean_name.to_lowercase());
+                    let files = if ef == ".env" {
+                        vec![".env".to_string()]
+                    } else if has_base_env {
+                        vec![".env".to_string(), ef.clone()]
+                    } else {
+                        vec![ef.clone()]
+                    };
+                    let color = preset_colors[presets.len() % preset_colors.len()].to_string();
+                    presets.push(crate::models::EnvPreset {
+                        id: format!("preset-{}-{}-{}", now, added_names.len(), rand_suffix()),
+                        name: clean_name.clone(),
+                        color: Some(color),
+                        port: None,
+                        spring_profile: None,
+                        jvm_args: None,
+                        extra_args: None,
+                        env_files: Some(files),
+                        env_group_ids: None,
+                        vars: Some(Vec::new()),
+                    });
+                    added_names.push(clean_name);
+                }
+            };
+
+            if svc.r#type == ServiceType::Spring {
+                for prof in &spring_profiles {
+                    let key = prof.to_lowercase();
+                    if existing_names.contains(&key) || existing_profiles.contains(&key) {
+                        continue;
+                    }
+                    existing_names.insert(key.clone());
+                    existing_profiles.insert(key);
+                    let color = preset_colors[svc.presets.len() % preset_colors.len()].to_string();
+                    svc.presets.push(crate::models::EnvPreset {
+                        id: format!("preset-{}-{}-{}", now, added_names.len(), rand_suffix()),
+                        name: prof.clone(),
+                        color: Some(color),
+                        port: None,
+                        spring_profile: Some(prof.clone()),
+                        jvm_args: None,
+                        extra_args: None,
+                        env_files: Some(Vec::new()),
+                        env_group_ids: None,
+                        vars: Some(Vec::new()),
+                    });
+                    added_names.push(prof.clone());
+                }
+                if spring_profiles.is_empty() && !env_files.is_empty() {
+                    add_env_file_presets(
+                        &mut svc.presets,
+                        &mut existing_names,
+                        &mut added_names,
+                        &env_files,
+                    );
+                }
+            } else {
+                add_env_file_presets(
+                    &mut svc.presets,
+                    &mut existing_names,
+                    &mut added_names,
+                    &env_files,
+                );
+            }
+
+            svc.discovered_env_files = env_files;
+            if svc.port.is_none() {
+                svc.port = detected_port;
+            }
+            let active_valid = svc
+                .active_preset_id
+                .as_deref()
+                .map(|aid| svc.presets.iter().any(|p| p.id == aid))
+                .unwrap_or(false);
+            if !active_valid {
+                svc.active_preset_id = svc.presets.first().map(|p| p.id.clone());
+            }
+            svc.updated_at = now;
+
+            let total_presets = svc.presets.len();
+            Ok((svc.id.clone(), added_names, total_presets))
+        })
+        .await
+    {
+        Ok((cfg, (updated_id, added_names, total_presets))) => {
+            if let Some(sealed) = cfg.services.into_iter().find(|s| s.id == updated_id) {
+                Json(json!({
+                    "service": sealed,
+                    "addedNames": added_names,
+                    "totalPresets": total_presets,
+                    "springProfiles": sp_for_resp,
+                    "envFiles": ef_for_resp,
+                }))
+                .into_response()
+            } else {
+                err_json(StatusCode::NOT_FOUND, "未找到服务")
+            }
         }
         Err(e) => e.into_response(),
     }
@@ -1534,6 +1751,7 @@ async fn list_runtimes(State(state): State<Arc<AppState>>) -> impl IntoResponse 
 }
 
 async fn rescan_runtimes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    invalidate_runtime_cache();
     let cfg = state.config.read().await.clone();
     let installed = discover_all_runtimes(&cfg).await;
     let storage_dir = cfg
@@ -1564,6 +1782,7 @@ async fn set_storage_dir(
         .await
     {
         Ok((cfg, ())) => {
+            invalidate_runtime_cache();
             let installed = discover_all_runtimes(&cfg).await;
             Json(json!({ "storageDir": resolved_str, "installed": installed })).into_response()
         }
@@ -1621,6 +1840,7 @@ async fn add_runtime_dir(
         .await
     {
         Ok((cfg, ())) => {
+            invalidate_runtime_cache();
             let installed = discover_all_runtimes(&cfg).await;
             Json(json!({ "added": found, "installed": installed })).into_response()
         }
@@ -1707,6 +1927,7 @@ async fn delete_runtime(
         .await
     {
         Ok((cfg, ())) => {
+            invalidate_runtime_cache();
             let installed = discover_all_runtimes(&cfg).await;
             Json(json!({ "installed": installed })).into_response()
         }
@@ -1786,6 +2007,7 @@ async fn download_runtime(
         .await;
 
         if let Ok(rt) = res {
+            invalidate_runtime_cache();
             let bind_clone = bind_sid.clone();
             if let Err(e) = state_bg
                 .commit_config(|cfg| {

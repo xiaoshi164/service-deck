@@ -114,6 +114,7 @@ export class ProcessManager {
   private runtimes = new Map<string, ServiceRuntime>();
   private logs = new Map<string, LogEntry[]>();
   private pendingBroadcast = new Map<string, LogEntry[]>();
+  private dirtyStatusIds = new Set<string>();
   private flushTimer: NodeJS.Timeout | null = null;
   private statsTimer: NodeJS.Timeout | null = null;
   private nextLogId = 1;
@@ -239,27 +240,28 @@ export class ProcessManager {
     }
 
     const rt = this.runtimes.get(serviceId);
-    let statusDirty = false;
+    let immediateDirty = false;
+    let counterDirty = false;
     if (rt) {
       rt.logCount++;
       if (level === 'ERROR') {
         rt.errorCount++;
-        statusDirty = true;
+        counterDirty = true;
       } else if (level === 'WARN') {
         rt.warnCount++;
-        statusDirty = true;
+        counterDirty = true;
       }
 
       if (stream !== 'system') {
         const { urls, port } = extractUrlsAndPort(plain);
         if (port && rt.detectedPort !== port) {
           rt.detectedPort = port;
-          statusDirty = true;
+          immediateDirty = true;
         }
         for (const u of urls) {
           if (!rt.detectedUrls.includes(u) && rt.detectedUrls.length < 6) {
             rt.detectedUrls.push(u);
-            statusDirty = true;
+            immediateDirty = true;
           }
         }
 
@@ -269,7 +271,7 @@ export class ProcessManager {
             : /(Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|Local:\s*https?:\/\/)/i;
           if ((readyRe && readyRe.test(plain)) || port !== undefined) {
             rt.status = 'running';
-            statusDirty = true;
+            immediateDirty = true;
             const managed = this.processes.get(serviceId);
             if (managed) {
               const resolvers = managed.readyResolvers.splice(0);
@@ -279,8 +281,11 @@ export class ProcessManager {
         }
       }
 
-      if (statusDirty) {
+      if (immediateDirty) {
+        this.dirtyStatusIds.delete(serviceId);
         this.onStatusChange({ ...rt });
+      } else if (counterDirty) {
+        this.dirtyStatusIds.add(serviceId);
       }
     }
 
@@ -303,6 +308,16 @@ export class ProcessManager {
       }
     }
     this.pendingBroadcast.clear();
+    if (this.dirtyStatusIds.size > 0) {
+      const ids = Array.from(this.dirtyStatusIds);
+      this.dirtyStatusIds.clear();
+      for (const sid of ids) {
+        const rt = this.runtimes.get(sid);
+        if (rt) {
+          this.onStatusChange({ ...rt });
+        }
+      }
+    }
   }
 
   public async startService(
@@ -493,28 +508,31 @@ export class ProcessManager {
         return;
       }
 
-      // Natural exit: verify whether any child descendants are still alive before clearing tracking!
+      // Natural exit: only continue tracking surviving detached children when the outer launcher exited cleanly (code === 0).
+      // On non-zero failure exits, do NOT mistake lingering build daemons (e.g. Gradle Daemon) for a running service.
       void (async () => {
-        const surviving = await getAlivePids(Array.from(managed.trackedPids));
-        if (this.processes.get(service.id)?.runToken !== runToken) return;
-        if (managed.inFlightStop) return;
+        if (code === 0) {
+          const surviving = await getAlivePids(Array.from(managed.trackedPids));
+          if (this.processes.get(service.id)?.runToken !== runToken) return;
+          if (managed.inFlightStop) return;
 
-        if (surviving.length > 0) {
-          managed.trackedPids = new Set(surviving);
-          const currentRt = this.runtimes.get(service.id);
-          if (currentRt) {
-            currentRt.pid = surviving[0];
-            currentRt.status = 'running';
-            this.onStatusChange({ ...currentRt });
+          if (surviving.length > 0) {
+            managed.trackedPids = new Set(surviving);
+            const currentRt = this.runtimes.get(service.id);
+            if (currentRt) {
+              currentRt.pid = surviving[0];
+              currentRt.status = 'running';
+              this.onStatusChange({ ...currentRt });
+            }
+            this.pushLog(
+              service.id,
+              `\x1b[33m⚠ 外层启动进程已退出，但托管子进程仍在运行 (PID: ${surviving.join(', ')})，继续跟踪中\x1b[0m`,
+              'system',
+              service,
+              runToken
+            );
+            return;
           }
-          this.pushLog(
-            service.id,
-            `\x1b[33m⚠ 外层启动进程已退出，但托管子进程仍在运行 (PID: ${surviving.join(', ')})，继续跟踪中\x1b[0m`,
-            'system',
-            service,
-            runToken
-          );
-          return;
         }
 
         this.processes.delete(service.id);

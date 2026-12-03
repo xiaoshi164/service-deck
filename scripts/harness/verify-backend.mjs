@@ -481,6 +481,104 @@ process.exit(1);
       },
       results
     );
+
+    // 7. Error burst recovery + switching environments + POST /api/services/:id/refresh-envs
+    await runTest(
+      'Failed-start error burst does not block switching environments, and refresh-envs discovers new project envs',
+      async () => {
+        const envProjectDir = path.join(tmpRoot, 'env-refresh-project');
+        fs.mkdirSync(envProjectDir, { recursive: true });
+        fs.writeFileSync(path.join(envProjectDir, '.env'), 'BASE_KEY=1\n', 'utf-8');
+        fs.writeFileSync(path.join(envProjectDir, '.env.bad'), 'MODE=bad\n', 'utf-8');
+
+        const envScript = path.join(envProjectDir, 'run.cjs');
+        fs.writeFileSync(
+          envScript,
+          `if (process.env.MODE === 'bad') {
+  for (let i = 0; i < 800; i++) {
+    console.error('Error: simulated burst stack frame line ' + i);
+  }
+  process.exit(1);
+}
+console.log('Started EnvRefreshApp in 0.1 seconds');
+setTimeout(() => process.exit(0), 10000);
+`,
+          'utf-8'
+        );
+
+        const createRes = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-env-switch-svc',
+          type: 'node',
+          cwd: envProjectDir,
+          command: `"${process.execPath}" "${envScript}"`,
+          presets: [],
+        });
+        assert.ok(createRes.status === 200 || createRes.status === 201);
+        const svcId = createRes.json.id;
+        createdServiceIds.push(svcId);
+
+        // First refresh discovers .env (default) and .env.bad (bad)
+        const ref1 = await apiJson(baseUrl, token, 'POST', `/api/services/${svcId}/refresh-envs`);
+        assert.equal(ref1.status, 200, JSON.stringify(ref1.json));
+        assert.ok(ref1.json.addedNames.includes('bad'), `Expected 'bad' in ${JSON.stringify(ref1.json)}`);
+        const badPreset = ref1.json.service.presets.find((p) => p.name === 'bad');
+        assert.ok(badPreset, 'bad preset must exist after refresh-envs');
+
+        // Switch to 'bad' preset and start -> fails with 800-line error burst
+        const switchBad = await apiJson(baseUrl, token, 'PUT', `/api/services/${svcId}`, {
+          activePresetId: badPreset.id,
+        });
+        assert.equal(switchBad.status, 200);
+        assert.equal(switchBad.json.activePresetId, badPreset.id);
+
+        const startBad = await apiJson(baseUrl, token, 'POST', `/api/services/${svcId}/start`, {
+          presetId: badPreset.id,
+        });
+        assert.equal(startBad.status, 200);
+
+        // Wait until process exits with error
+        let finalStatus = 'starting';
+        for (let i = 0; i < 40; i++) {
+          await new Promise((r) => setTimeout(r, 150));
+          const boot = await apiJson(baseUrl, token, 'GET', '/api/bootstrap');
+          finalStatus = boot.json.runtimes?.[svcId]?.status;
+          if (finalStatus === 'error' || finalStatus === 'stopped') break;
+        }
+        assert.equal(finalStatus, 'error', 'Bad environment launch should settle in error status');
+
+        // Add a new .env.good file on disk and refresh environments directly
+        fs.writeFileSync(path.join(envProjectDir, '.env.good'), 'MODE=good\n', 'utf-8');
+        const ref2 = await apiJson(baseUrl, token, 'POST', `/api/services/${svcId}/refresh-envs`);
+        assert.equal(ref2.status, 200, JSON.stringify(ref2.json));
+        assert.deepEqual(ref2.json.addedNames, ['good']);
+        const goodPreset = ref2.json.service.presets.find((p) => p.name === 'good');
+        assert.ok(goodPreset, 'good preset must be discovered by refresh-envs');
+
+        // Switch from failed 'bad' preset to 'good' preset and start -> must succeed cleanly
+        const switchGood = await apiJson(baseUrl, token, 'PUT', `/api/services/${svcId}`, {
+          activePresetId: goodPreset.id,
+        });
+        assert.equal(switchGood.status, 200);
+        assert.equal(switchGood.json.activePresetId, goodPreset.id);
+
+        const startGood = await apiJson(baseUrl, token, 'POST', `/api/services/${svcId}/start`, {
+          presetId: goodPreset.id,
+        });
+        assert.equal(startGood.status, 200);
+
+        let goodStatus = 'starting';
+        for (let i = 0; i < 40; i++) {
+          await new Promise((r) => setTimeout(r, 150));
+          const boot = await apiJson(baseUrl, token, 'GET', '/api/bootstrap');
+          goodStatus = boot.json.runtimes?.[svcId]?.status;
+          if (goodStatus === 'running') break;
+        }
+        assert.equal(goodStatus, 'running', 'Service should switch to good env and reach running');
+
+        await apiJson(baseUrl, token, 'POST', `/api/services/${svcId}/stop`);
+      },
+      results
+    );
   } finally {
     // Cleanup temporary services & restore MCP mode when targeting external server
     if (baseUrl && token) {

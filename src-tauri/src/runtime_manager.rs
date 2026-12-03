@@ -10,7 +10,33 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use tokio::process::Command;
+
+struct RuntimeCache {
+    entries: Vec<RuntimeInstall>,
+    storage_dir: String,
+    scanned_at_ms: u64,
+}
+
+fn runtime_cache() -> &'static StdMutex<Option<RuntimeCache>> {
+    static CACHE: OnceLock<StdMutex<Option<RuntimeCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(None))
+}
+
+pub fn invalidate_runtime_cache() {
+    if let Ok(mut g) = runtime_cache().lock() {
+        *g = None;
+    }
+}
+
+async fn run_cmd_output_timeout(mut cmd: Command, timeout_ms: u64) -> Option<std::process::Output> {
+    cmd.kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), cmd.output())
+        .await
+        .ok()?
+        .ok()
+}
 
 pub fn runtime_catalog() -> Vec<RuntimeCatalogItem> {
     vec![
@@ -488,7 +514,7 @@ async fn probe_java(exe: &Path) -> Option<(String, u32)> {
     let mut cmd = Command::new(exe);
     cmd.arg("-version");
     hide_window(&mut cmd);
-    let out = cmd.output().await.ok()?;
+    let out = run_cmd_output_timeout(cmd, 5000).await?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stderr),
@@ -504,7 +530,7 @@ async fn probe_node(exe: &Path) -> Option<(String, u32)> {
     let mut cmd = Command::new(exe);
     cmd.arg("-v");
     hide_window(&mut cmd);
-    let out = cmd.output().await.ok()?;
+    let out = run_cmd_output_timeout(cmd, 5000).await?;
     let ver = String::from_utf8_lossy(&out.stdout)
         .trim()
         .trim_start_matches(['v', 'V'])
@@ -528,7 +554,7 @@ async fn probe_maven(exe: &Path) -> Option<(String, u32)> {
         cmd.args(["/C", &format!("\"{}\" -v", exe.to_string_lossy())]);
     }
     hide_window(&mut cmd);
-    let out = cmd.output().await.ok()?;
+    let out = run_cmd_output_timeout(cmd, 6000).await?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -552,7 +578,7 @@ async fn probe_gradle(exe: &Path) -> Option<(String, u32)> {
         cmd.args(["/C", &format!("\"{}\" -v", exe.to_string_lossy())]);
     }
     hide_window(&mut cmd);
-    let out = cmd.output().await.ok()?;
+    let out = run_cmd_output_timeout(cmd, 8000).await?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -727,7 +753,7 @@ async fn where_exec(bin: &str) -> Vec<PathBuf> {
     let mut cmd = Command::new("where");
     cmd.arg(bin);
     hide_window(&mut cmd);
-    let Ok(out) = cmd.output().await else {
+    let Some(out) = run_cmd_output_timeout(cmd, 4000).await else {
         return Vec::new();
     };
     String::from_utf8_lossy(&out.stdout)
@@ -737,12 +763,50 @@ async fn where_exec(bin: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn merge_custom_and_detected(
+    custom: &[RuntimeInstall],
+    detected: &[RuntimeInstall],
+) -> Vec<RuntimeInstall> {
+    let mut by_key: HashMap<(RuntimeKind, String), RuntimeInstall> = HashMap::new();
+    for rt in detected {
+        by_key.insert((rt.kind, normalize_dir_for_id(Path::new(&rt.home_dir))), rt.clone());
+    }
+    for c in custom {
+        let p = Path::new(&c.home_dir);
+        if p.exists() {
+            let mut normalized = c.clone();
+            normalized.id = make_runtime_id(c.kind, p);
+            by_key.insert((c.kind, normalize_dir_for_id(p)), normalized);
+        }
+    }
+    let mut list: Vec<RuntimeInstall> = by_key.into_values().collect();
+    list.sort_by(|a, b| {
+        a.kind
+            .as_str()
+            .cmp(b.kind.as_str())
+            .then(b.major.cmp(&a.major))
+            .then(b.version.cmp(&a.version))
+    });
+    list
+}
+
 pub async fn discover_all_runtimes(config: &AppConfig) -> Vec<RuntimeInstall> {
     let storage_dir = config
         .runtime_storage_dir
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(default_runtime_storage_dir);
+    let storage_key = storage_dir.to_string_lossy().to_lowercase();
+
+    if let Ok(guard) = runtime_cache().lock() {
+        if let Some(ref cached) = *guard {
+            if cached.storage_dir == storage_key
+                && now_ms().saturating_sub(cached.scanned_at_ms) < 15_000
+            {
+                return merge_custom_and_detected(&config.custom_runtimes, &cached.entries);
+            }
+        }
+    }
 
     let mut jobs: Vec<(PathBuf, RuntimeKind, RuntimeSource)> = Vec::new();
     let mut seen: HashSet<(RuntimeKind, String)> = HashSet::new();
@@ -868,30 +932,22 @@ pub async fn discover_all_runtimes(config: &AppConfig) -> Vec<RuntimeInstall> {
         }));
     }
 
-    let mut by_key: HashMap<(RuntimeKind, String), RuntimeInstall> = HashMap::new();
+    let mut detected: Vec<RuntimeInstall> = Vec::new();
     for h in handles {
         if let Ok(Some(rt)) = h.await {
-            by_key.insert((rt.kind, normalize_dir_for_id(Path::new(&rt.home_dir))), rt);
-        }
-    }
-    for c in &config.custom_runtimes {
-        let p = Path::new(&c.home_dir);
-        if p.exists() {
-            let mut normalized = c.clone();
-            normalized.id = make_runtime_id(c.kind, p);
-            by_key.insert((c.kind, normalize_dir_for_id(p)), normalized);
+            detected.push(rt);
         }
     }
 
-    let mut list: Vec<RuntimeInstall> = by_key.into_values().collect();
-    list.sort_by(|a, b| {
-        a.kind
-            .as_str()
-            .cmp(b.kind.as_str())
-            .then(b.major.cmp(&a.major))
-            .then(b.version.cmp(&a.version))
-    });
-    list
+    if let Ok(mut guard) = runtime_cache().lock() {
+        *guard = Some(RuntimeCache {
+            entries: detected.clone(),
+            storage_dir: storage_key,
+            scanned_at_ms: now_ms(),
+        });
+    }
+
+    merge_custom_and_detected(&config.custom_runtimes, &detected)
 }
 
 pub fn match_best_runtime(

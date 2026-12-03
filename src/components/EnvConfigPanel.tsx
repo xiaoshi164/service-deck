@@ -35,6 +35,7 @@ interface EnvConfigPanelProps {
   onOpenRuntimeManager: (tab: 'installed' | 'download', kind?: RuntimeKind) => void;
   onPickRuntimeDirForService: (serviceId: string, kind?: RuntimeKind) => Promise<void>;
   onDetectRuntimeForService: (serviceId: string) => Promise<void>;
+  onRefreshServiceEnvs?: (serviceId: string) => Promise<void>;
 }
 
 const PRESET_COLORS = ['#57965C', '#E5C07B', '#F75464', '#3574F0', '#C77DBB', '#2AACB8'];
@@ -58,6 +59,7 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
   onOpenRuntimeManager,
   onPickRuntimeDirForService,
   onDetectRuntimeForService,
+  onRefreshServiceEnvs,
 }) => {
   const [presets, setPresets] = useState<EnvPreset[]>(service.presets || []);
   const [selectedPresetId, setSelectedPresetId] = useState<string>(
@@ -150,6 +152,10 @@ export const EnvConfigPanel: React.FC<EnvConfigPanelProps> = ({
     setDetectingEnvs(true);
     setDetectEnvMsg(null);
     try {
+      if (!dirty && onRefreshServiceEnvs) {
+        await onRefreshServiceEnvs(service.id);
+        return;
+      }
       const res = await api.inspectLaunchOptions(service.cwd, service.command);
       const existingNames = new Set(presets.map((p) => p.name.toLowerCase()));
       const added: EnvPreset[] = [];

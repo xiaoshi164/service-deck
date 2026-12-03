@@ -12,6 +12,7 @@ import {
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   RotateCw,
   Search,
   Square,
@@ -36,6 +37,8 @@ interface ServicesSidebarProps {
   onStartService: (id: string) => void;
   onStopService: (id: string) => void;
   onRestartService: (id: string) => void;
+  onRefreshServiceEnvs: (id: string) => void;
+  refreshingEnvServiceId?: string | null;
   onEditService: (svc: ServiceConfig) => void;
   onDeleteService: (svc: ServiceConfig) => void;
   onCreateGroup: () => void;
@@ -100,6 +103,8 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
   onStartService,
   onStopService,
   onRestartService,
+  onRefreshServiceEnvs,
+  refreshingEnvServiceId,
   onEditService,
   onDeleteService,
   onCreateGroup,
@@ -259,6 +264,17 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 </button>
               </>
             )}
+            <button
+              type="button"
+              disabled={refreshingEnvServiceId === svc.id}
+              onClick={() => onRefreshServiceEnvs(svc.id)}
+              title={`刷新「${svc.name}」的项目环境预设`}
+              className="p-1 rounded-md hover:bg-white/[0.1] disabled:opacity-50 text-[#38bdf8] hover:text-white cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${refreshingEnvServiceId === svc.id ? 'animate-spin' : ''}`}
+              />
+            </button>
             <button
               type="button"
               onClick={() => onEditService(svc)}

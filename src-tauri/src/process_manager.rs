@@ -203,6 +203,7 @@ pub struct ProcessManager {
     runtimes: RwLock<HashMap<String, ServiceRuntime>>,
     logs: RwLock<HashMap<String, VecDeque<LogEntry>>>,
     pending_logs: Mutex<HashMap<String, Vec<LogEntry>>>,
+    dirty_status_ids: Mutex<HashSet<String>>,
     next_log_id: AtomicU64,
     next_run_token: AtomicU64,
     ws_tx: broadcast::Sender<String>,
@@ -215,6 +216,7 @@ impl ProcessManager {
             runtimes: RwLock::new(HashMap::new()),
             logs: RwLock::new(HashMap::new()),
             pending_logs: Mutex::new(HashMap::new()),
+            dirty_status_ids: Mutex::new(HashSet::new()),
             next_log_id: AtomicU64::new(1),
             next_run_token: AtomicU64::new(1),
             ws_tx,
@@ -228,13 +230,34 @@ impl ProcessManager {
                 let drained: Vec<(String, Vec<LogEntry>)> = {
                     let mut guard = pm_flush.pending_logs.lock().await;
                     if guard.is_empty() {
-                        continue;
+                        Vec::new()
+                    } else {
+                        guard.drain().collect()
                     }
-                    guard.drain().collect()
                 };
                 for (service_id, entries) in drained {
                     if !entries.is_empty() {
                         pm_flush.broadcast(&WsServerMessage::Logs { service_id, entries });
+                    }
+                }
+                let dirty_ids: Vec<String> = {
+                    let mut guard = pm_flush.dirty_status_ids.lock().await;
+                    if guard.is_empty() {
+                        Vec::new()
+                    } else {
+                        guard.drain().collect()
+                    }
+                };
+                if !dirty_ids.is_empty() {
+                    let snapshots: Vec<ServiceRuntime> = {
+                        let rts = pm_flush.runtimes.read().await;
+                        dirty_ids
+                            .iter()
+                            .filter_map(|sid| rts.get(sid).cloned())
+                            .collect()
+                    };
+                    for rt in snapshots {
+                        pm_flush.broadcast(&WsServerMessage::Status { runtime: rt });
                     }
                 }
             }
@@ -387,17 +410,18 @@ impl ProcessManager {
         }
 
         let mut became_ready = false;
+        let mut counter_dirty = false;
         {
             let mut rts = self.runtimes.write().await;
             if let Some(rt) = rts.get_mut(service_id) {
-                let mut dirty = false;
+                let mut immediate_dirty = false;
                 rt.log_count += 1;
                 if level == "ERROR" {
                     rt.error_count += 1;
-                    dirty = true;
+                    counter_dirty = true;
                 } else if level == "WARN" {
                     rt.warn_count += 1;
-                    dirty = true;
+                    counter_dirty = true;
                 }
 
                 if stream != "system" {
@@ -405,13 +429,13 @@ impl ProcessManager {
                     if let Some(p) = port {
                         if rt.detected_port != Some(p) {
                             rt.detected_port = Some(p);
-                            dirty = true;
+                            immediate_dirty = true;
                         }
                     }
                     for u in urls {
                         if !rt.detected_urls.contains(&u) && rt.detected_urls.len() < 6 {
                             rt.detected_urls.push(u);
-                            dirty = true;
+                            immediate_dirty = true;
                         }
                     }
                     if rt.status == ServiceRuntimeStatus::Starting {
@@ -434,17 +458,23 @@ impl ProcessManager {
                                 rt.startup_duration_ms = Some(ready_now.saturating_sub(sa));
                             }
                             became_ready = true;
-                            dirty = true;
+                            immediate_dirty = true;
                         }
                     }
                 }
 
-                if dirty {
+                if immediate_dirty {
+                    counter_dirty = false;
                     self.broadcast(&WsServerMessage::Status {
                         runtime: rt.clone(),
                     });
                 }
             }
+        }
+
+        if counter_dirty {
+            let mut dirty = self.dirty_status_ids.lock().await;
+            dirty.insert(service_id.to_string());
         }
 
         if became_ready {
@@ -931,39 +961,45 @@ impl ProcessManager {
                 return;
             }
 
-            let surviving = get_alive_pids(&tracked).await;
-            if !surviving.is_empty() {
-                let mut procs = pm_wait.procs.write().await;
-                if let Some(p) = procs.get_mut(&sid_wait) {
-                    if p.run_token == run_token && !p.stopping {
-                        p.tracked_pids = surviving.iter().copied().collect();
-                        drop(procs);
-                        let mut rts = pm_wait.runtimes.write().await;
-                        if let Some(cur) = rts.get_mut(&sid_wait) {
-                            cur.pid = surviving.first().copied();
-                            cur.status = ServiceRuntimeStatus::Running;
-                            pm_wait.broadcast(&WsServerMessage::Status {
-                                runtime: cur.clone(),
-                            });
+            // Only continue tracking surviving detached children when the outer launcher exited cleanly (code == 0).
+            // If the root launch command exited with a non-zero error code, treat it as a real failure rather than
+            // mistaking a lingering build daemon (e.g. Gradle Daemon) for a healthy running service.
+            let is_clean_exit = exit_code == Some(0);
+            if is_clean_exit {
+                let surviving = get_alive_pids(&tracked).await;
+                if !surviving.is_empty() {
+                    let mut procs = pm_wait.procs.write().await;
+                    if let Some(p) = procs.get_mut(&sid_wait) {
+                        if p.run_token == run_token && !p.stopping {
+                            p.tracked_pids = surviving.iter().copied().collect();
+                            drop(procs);
+                            let mut rts = pm_wait.runtimes.write().await;
+                            if let Some(cur) = rts.get_mut(&sid_wait) {
+                                cur.pid = surviving.first().copied();
+                                cur.status = ServiceRuntimeStatus::Running;
+                                pm_wait.broadcast(&WsServerMessage::Status {
+                                    runtime: cur.clone(),
+                                });
+                            }
+                            let pids_str = surviving
+                                .iter()
+                                .map(|x| x.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            pm_wait
+                                .push_log(
+                                    &sid_wait,
+                                    format!(
+                                        "\x1b[33m⚠ 外层启动进程已退出，但托管子进程仍在运行 (PID: {})，继续跟踪中\x1b[0m",
+                                        pids_str
+                                    ),
+                                    "system",
+                                    None,
+                                    Some(run_token),
+                                )
+                                .await;
+                            return;
                         }
-                        let pids_str = surviving
-                            .iter()
-                            .map(|x| x.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        pm_wait
-                            .push_log(
-                                &sid_wait,
-                                format!(
-                                    "\x1b[33m⚠ 外层启动进程已退出，但托管子进程仍在运行 (PID: {})，继续跟踪中\x1b[0m",
-                                    pids_str
-                                ),
-                                "system",
-                                None,
-                                Some(run_token),
-                            )
-                            .await;
-                        return;
                     }
                 }
             }

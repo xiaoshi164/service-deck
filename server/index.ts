@@ -615,6 +615,106 @@ app.post('/api/services/:id/detect-runtime', async (req, res) => {
   }
 });
 
+app.post('/api/services/:id/refresh-envs', async (req, res) => {
+  const id = req.params.id;
+  const currentSvc = config.services.find((s) => s.id === id);
+  if (!currentSvc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  const { springProfiles, envFiles, port } = inspectProjectEnvironments(
+    currentSvc.cwd,
+    currentSvc.command
+  );
+  const presetColors = ['#57965C', '#E5C07B', '#F75464', '#3574F0', '#C77DBB', '#2AACB8'];
+  try {
+    const out = await commitConfig((draft) => {
+      const idx = draft.services.findIndex((s) => s.id === id);
+      if (idx === -1) throw new HttpCommitError(404, '未找到服务');
+      const svc = draft.services[idx];
+      const existingNames = new Set(svc.presets.map((p) => p.name.toLowerCase()));
+      const existingProfiles = new Set(
+        svc.presets
+          .map((p) => p.springProfile?.trim().toLowerCase())
+          .filter((x): x is string => Boolean(x))
+      );
+      const addedNames: string[] = [];
+      const now = Date.now();
+      const nextPresets = [...svc.presets];
+
+      const addEnvFilePresets = () => {
+        for (const ef of envFiles) {
+          const cleanName = ef === '.env' ? 'default' : ef.replace(/^\.env\./, '');
+          if (!cleanName || existingNames.has(cleanName.toLowerCase())) continue;
+          existingNames.add(cleanName.toLowerCase());
+          const files =
+            ef === '.env'
+              ? ['.env']
+              : envFiles.includes('.env')
+                ? ['.env', ef]
+                : [ef];
+          nextPresets.push({
+            id: `preset-${now}-${addedNames.length}-${Math.random().toString(36).slice(2, 6)}`,
+            name: cleanName,
+            color: presetColors[nextPresets.length % presetColors.length],
+            envFiles: files,
+            vars: [],
+          });
+          addedNames.push(cleanName);
+        }
+      };
+
+      if (svc.type === 'spring') {
+        for (const prof of springProfiles) {
+          const key = prof.toLowerCase();
+          if (existingNames.has(key) || existingProfiles.has(key)) continue;
+          existingNames.add(key);
+          existingProfiles.add(key);
+          nextPresets.push({
+            id: `preset-${now}-${addedNames.length}-${Math.random().toString(36).slice(2, 6)}`,
+            name: prof,
+            color: presetColors[nextPresets.length % presetColors.length],
+            springProfile: prof,
+            envFiles: [],
+            vars: [],
+          });
+          addedNames.push(prof);
+        }
+        if (springProfiles.length === 0 && envFiles.length > 0) {
+          addEnvFilePresets();
+        }
+      } else {
+        addEnvFilePresets();
+      }
+
+      const validActive =
+        svc.activePresetId && nextPresets.some((p) => p.id === svc.activePresetId)
+          ? svc.activePresetId
+          : nextPresets[0]?.id;
+
+      const updated: ServiceConfig = {
+        ...svc,
+        discoveredEnvFiles: envFiles,
+        presets: nextPresets,
+        activePresetId: validActive,
+        port: svc.port ?? port,
+        updatedAt: now,
+      };
+      draft.services[idx] = updated;
+      return {
+        service: updated,
+        addedNames,
+        totalPresets: nextPresets.length,
+        springProfiles,
+        envFiles,
+      };
+    });
+    res.json(out);
+  } catch (err) {
+    sendCommitError(res, err);
+  }
+});
+
 // --- Service Runtime Actions ---
 app.post('/api/services/:id/start', async (req, res) => {
   const id = req.params.id;

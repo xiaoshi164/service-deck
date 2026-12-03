@@ -103,19 +103,24 @@ pub fn inspect_project_environments(
     // Check if command targets a specific Gradle (:submod:bootRun) or Maven (-pl submod) submodule
     let mut target_dir = dir.to_path_buf();
     if let Some(cmd) = command {
+        let mut matched_sub = false;
         if let Ok(re) = Regex::new(r"(?:^|\s):([A-Za-z0-9_.:-]+):[A-Za-z0-9_-]+") {
             if let Some(caps) = re.captures(cmd) {
                 let mod_rel = caps[1].replace(':', std::path::MAIN_SEPARATOR_STR);
                 let cand = dir.join(&mod_rel);
                 if cand.exists() && cand.is_dir() {
                     target_dir = cand;
+                    matched_sub = true;
                 }
             }
-        } else if let Ok(re) = Regex::new(r"(?:^|\s)-pl\s+([A-Za-z0-9_./\\-]+)") {
-            if let Some(caps) = re.captures(cmd) {
-                let cand = dir.join(caps[1].trim());
-                if cand.exists() && cand.is_dir() {
-                    target_dir = cand;
+        }
+        if !matched_sub {
+            if let Ok(re) = Regex::new(r"(?:^|\s)-pl\s+([A-Za-z0-9_./\\-]+)") {
+                if let Some(caps) = re.captures(cmd) {
+                    let cand = dir.join(caps[1].trim());
+                    if cand.exists() && cand.is_dir() {
+                        target_dir = cand;
+                    }
                 }
             }
         }
