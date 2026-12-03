@@ -777,7 +777,7 @@ console.log('MOCK_CLI_FALLBACK');
         const statusRes = await apiJson(baseUrl, token, 'GET', '/api/ai-cli/status');
         assert.equal(statusRes.status, 200);
         const ids = (statusRes.json.detected || []).map((d) => d.id);
-        for (const required of ['claude', 'codex', 'gemini', 'opencode', 'custom']) {
+        for (const required of ['claude', 'codex', 'gemini', 'opencode', 'qoder', 'custom']) {
           assert.ok(ids.includes(required), `Missing detected CLI entry: ${required}`);
         }
 

@@ -942,7 +942,7 @@ app.get('/api/ai-cli/status', async (_req, res) => {
 
 app.put('/api/ai-cli/config', async (req, res) => {
   const body = (req.body || {}) as Partial<AiCliConfig>;
-  const validProviders: AiCliProviderId[] = ['claude', 'codex', 'gemini', 'opencode', 'custom'];
+  const validProviders: AiCliProviderId[] = ['claude', 'codex', 'gemini', 'opencode', 'qoder', 'custom'];
   const provider: AiCliProviderId = validProviders.includes(body.provider as AiCliProviderId)
     ? (body.provider as AiCliProviderId)
     : 'claude';

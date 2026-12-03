@@ -176,6 +176,7 @@ pub enum AiCliProviderId {
     Codex,
     Gemini,
     Opencode,
+    Qoder,
     Custom,
 }
 

@@ -35,6 +35,10 @@ const PROVIDER_HINTS: Record<AiCliProviderId, { defaultCmd: string; extraArgsPla
     defaultCmd: 'opencode run "<prompt>"',
     extraArgsPlaceholder: '例如: --model anthropic/claude-sonnet-4-5',
   },
+  qoder: {
+    defaultCmd: 'qodercli -p (自动兼容 qoder -p)',
+    extraArgsPlaceholder: '例如: --output-format text 或 --dangerously-skip-permissions',
+  },
   custom: {
     defaultCmd: '自定义 CLI 命令',
     extraArgsPlaceholder: '附加全局参数（可选）',
@@ -168,7 +172,7 @@ export const AiCliSettingsPanel: React.FC<AiCliSettingsPanelProps> = ({ onConfig
             AI CLI 引擎配置
           </h3>
           <p className="text-xs text-[#8d94a3] mt-1 leading-relaxed">
-            选择本机已安装的 AI 编程 CLI（Claude Code / Codex / Gemini CLI / OpenCode / 自定义 CLI），即可在「场景测试」中直接调用它分析项目生成测试场景、自动创建测试数据，或编排为场景步骤。
+            选择本机已安装的 AI 编程 CLI（Claude Code / Codex / Gemini CLI / OpenCode / Qoder CLI / 自定义 CLI），即可在「场景测试」中直接调用它分析项目生成测试场景、自动创建测试数据，或编排为场景步骤。
           </p>
         </div>
         <button

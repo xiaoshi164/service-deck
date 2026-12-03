@@ -79,7 +79,7 @@ export interface EnvPreset {
 
 export type ScenarioStepKind = 'command' | 'log_assert' | 'delay' | 'ai_cli';
 
-export type AiCliProviderId = 'claude' | 'codex' | 'gemini' | 'opencode' | 'custom';
+export type AiCliProviderId = 'claude' | 'codex' | 'gemini' | 'opencode' | 'qoder' | 'custom';
 
 export interface AiCliConfig {
   provider: AiCliProviderId;

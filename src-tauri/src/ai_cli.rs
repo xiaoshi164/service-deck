@@ -51,6 +51,7 @@ struct CliPresetMeta {
     id: AiCliProviderId,
     name: &'static str,
     binary: &'static str,
+    alt_binaries: &'static [&'static str],
     description: &'static str,
 }
 
@@ -60,30 +61,42 @@ fn cli_presets() -> Vec<CliPresetMeta> {
             id: AiCliProviderId::Claude,
             name: "Claude Code CLI",
             binary: "claude",
+            alt_binaries: &[],
             description: "Anthropic 官方 Claude Code CLI（通过 claude -p 读取 stdin 非交互执行）",
         },
         CliPresetMeta {
             id: AiCliProviderId::Codex,
             name: "OpenAI Codex CLI",
             binary: "codex",
+            alt_binaries: &[],
             description: "OpenAI Codex CLI（通过 codex exec - 读取 stdin 非交互执行）",
         },
         CliPresetMeta {
             id: AiCliProviderId::Gemini,
             name: "Gemini CLI",
             binary: "gemini",
+            alt_binaries: &[],
             description: "Google Gemini CLI（通过标准输入非交互执行）",
         },
         CliPresetMeta {
             id: AiCliProviderId::Opencode,
             name: "OpenCode CLI",
             binary: "opencode",
+            alt_binaries: &[],
             description: "OpenCode CLI（通过 opencode run 非交互执行）",
+        },
+        CliPresetMeta {
+            id: AiCliProviderId::Qoder,
+            name: "Qoder CLI",
+            binary: "qodercli",
+            alt_binaries: &["qoder"],
+            description: "Qoder CLI（自动识别 qodercli / qoder，通过 -p 读取 stdin 非交互执行）",
         },
         CliPresetMeta {
             id: AiCliProviderId::Custom,
             name: "自定义 CLI 命令",
             binary: "",
+            alt_binaries: &[],
             description: "支持任意本地 CLI 或脚本，可使用 {prompt_file} 占位符或通过 stdin 接收提示词",
         },
     ]
@@ -172,7 +185,17 @@ pub async fn detect_installed_ai_clis() -> Vec<DetectedAiCli> {
                     version: None,
                 };
             }
-            let resolved_path = where_binary(meta.binary).await;
+            let mut resolved_path = where_binary(meta.binary).await;
+            let mut matched_bin = meta.binary;
+            if resolved_path.is_none() {
+                for alt in meta.alt_binaries {
+                    if let Some(hit) = where_binary(alt).await {
+                        resolved_path = Some(hit);
+                        matched_bin = alt;
+                        break;
+                    }
+                }
+            }
             let version = match resolved_path.as_deref() {
                 Some(p) => probe_cli_version(p).await,
                 None => None,
@@ -180,7 +203,7 @@ pub async fn detect_installed_ai_clis() -> Vec<DetectedAiCli> {
             DetectedAiCli {
                 id: meta.id,
                 name: meta.name.into(),
-                binary: meta.binary.into(),
+                binary: matched_bin.into(),
                 description: meta.description.into(),
                 installed: resolved_path.is_some(),
                 resolved_path,
@@ -249,7 +272,7 @@ fn build_ai_cli_invocation(ai_cfg: &AiCliConfig, prompt_file_path: &str) -> (Str
     let q_bin = quote_if_needed(bin);
     let mut parts = vec![q_bin];
     match ai_cfg.provider {
-        AiCliProviderId::Claude => parts.push("-p".into()),
+        AiCliProviderId::Claude | AiCliProviderId::Qoder => parts.push("-p".into()),
         AiCliProviderId::Codex => {
             parts.push("exec".into());
             parts.push("-".into());
@@ -322,7 +345,21 @@ pub async fn invoke_ai_cli(
         };
     }
 
-    let (command_line, display_label, use_stdin) = build_ai_cli_invocation(ai_cfg, &tmp_str);
+    let mut effective_cfg = ai_cfg.clone();
+    if effective_cfg.provider == AiCliProviderId::Qoder
+        && effective_cfg
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        if where_binary("qodercli").await.is_none() && where_binary("qoder").await.is_some() {
+            effective_cfg.command = Some("qoder".into());
+        }
+    }
+
+    let (command_line, display_label, use_stdin) = build_ai_cli_invocation(&effective_cfg, &tmp_str);
     if command_line.is_empty() {
         let _ = fs::remove_file(&tmp_path);
         return InvokeAiCliResult {

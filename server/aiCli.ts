@@ -40,6 +40,7 @@ interface CliPresetMeta {
   id: AiCliProviderId;
   name: string;
   binary: string;
+  altBinaries?: string[];
   description: string;
 }
 
@@ -67,6 +68,13 @@ const CLI_PRESETS: CliPresetMeta[] = [
     name: 'OpenCode CLI',
     binary: 'opencode',
     description: 'OpenCode CLI（通过 opencode run 非交互执行）',
+  },
+  {
+    id: 'qoder',
+    name: 'Qoder CLI',
+    binary: 'qodercli',
+    altBinaries: ['qoder'],
+    description: 'Qoder CLI（自动识别 qodercli / qoder，通过 -p 读取 stdin 非交互执行）',
   },
   {
     id: 'custom',
@@ -140,12 +148,23 @@ export async function detectInstalledAiClis(): Promise<DetectedAiCli[]> {
           installed: true,
         };
       }
-      const resolvedPath = await whereBinary(meta.binary);
+      let resolvedPath = await whereBinary(meta.binary);
+      let matchedBin = meta.binary;
+      if (!resolvedPath && meta.altBinaries?.length) {
+        for (const alt of meta.altBinaries) {
+          const hit = await whereBinary(alt);
+          if (hit) {
+            resolvedPath = hit;
+            matchedBin = alt;
+            break;
+          }
+        }
+      }
       const version = resolvedPath ? await probeCliVersion(resolvedPath) : undefined;
       return {
         id: meta.id,
         name: meta.name,
-        binary: meta.binary,
+        binary: matchedBin,
         description: meta.description,
         installed: Boolean(resolvedPath),
         resolvedPath,
@@ -191,7 +210,7 @@ export function buildAiCliInvocation(
 
   const qBin = quoteIfNeeded(bin);
   const parts: string[] = [qBin];
-  if (aiCfg.provider === 'claude') {
+  if (aiCfg.provider === 'claude' || aiCfg.provider === 'qoder') {
     parts.push('-p');
   } else if (aiCfg.provider === 'codex') {
     parts.push('exec', '-');
@@ -257,7 +276,18 @@ export async function invokeAiCli(opts: InvokeAiCliOptions): Promise<InvokeAiCli
     };
   }
 
-  const { commandLine, displayLabel, useStdin } = buildAiCliInvocation(opts.aiCfg, tmpFile);
+  let effectiveCfg = opts.aiCfg;
+  if (effectiveCfg.provider === 'qoder' && !effectiveCfg.command?.trim()) {
+    const primary = await whereBinary('qodercli');
+    if (!primary) {
+      const fallback = await whereBinary('qoder');
+      if (fallback) {
+        effectiveCfg = { ...effectiveCfg, command: 'qoder' };
+      }
+    }
+  }
+
+  const { commandLine, displayLabel, useStdin } = buildAiCliInvocation(effectiveCfg, tmpFile);
   if (!commandLine) {
     try {
       fs.unlinkSync(tmpFile);

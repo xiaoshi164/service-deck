@@ -945,6 +945,7 @@ export const ServiceScenariosPanel: React.FC<ServiceScenariosPanelProps> = ({
                                 <option value="codex">OpenAI Codex (codex)</option>
                                 <option value="gemini">Gemini CLI (gemini)</option>
                                 <option value="opencode">OpenCode (opencode)</option>
+                                <option value="qoder">Qoder CLI (qodercli / qoder)</option>
                                 <option value="custom">自定义 CLI (custom)</option>
                               </select>
                             </div>

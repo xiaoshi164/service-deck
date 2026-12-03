@@ -40,6 +40,7 @@ const PROVIDER_OPTIONS: Array<{ id: AiCliProviderId; label: string }> = [
   { id: 'codex', label: 'OpenAI Codex (codex)' },
   { id: 'gemini', label: 'Gemini CLI (gemini)' },
   { id: 'opencode', label: 'OpenCode (opencode)' },
+  { id: 'qoder', label: 'Qoder CLI (qodercli / qoder)' },
   { id: 'custom', label: '自定义 CLI (custom)' },
 ];
 
