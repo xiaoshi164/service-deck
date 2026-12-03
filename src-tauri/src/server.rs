@@ -2,6 +2,10 @@ use crate::ai_cli::{
     ai_analyze_service_scenarios, ai_generate_service_testdata, get_ai_cli_status, test_ai_cli,
     update_ai_cli_config,
 };
+use crate::dependency_manager::{
+    cancel_service_setup, get_service_deps, inspect_service_dependencies, run_service_setup,
+    start_service_setup, update_npm_registry, RunSetupOptions,
+};
 use crate::env_resolver::resolve_service_execution;
 use crate::mcp::{
     get_mcp_status, install_mcp_client, list_mcp_clients, mcp_delete_handler, mcp_get_handler,
@@ -444,6 +448,8 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
             post(refresh_service_envs),
         )
         .route("/api/services/{id}/start", post(start_service))
+        .route("/api/services/{id}/deps", get(get_service_deps))
+        .route("/api/services/{id}/setup", post(run_service_setup))
         .route("/api/services/{id}/stop", post(stop_service))
         .route("/api/services/{id}/restart", post(restart_service))
         .route("/api/services/{id}/stdin", post(send_stdin))
@@ -474,6 +480,7 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/ai-cli/status", get(get_ai_cli_status))
         .route("/api/ai-cli/config", put(update_ai_cli_config))
         .route("/api/ai-cli/test", post(test_ai_cli))
+        .route("/api/settings/npm-registry", put(update_npm_registry))
         .route("/api/logs/multi", post(get_multi_logs))
         // Env Groups
         .route("/api/env-groups", post(create_env_group))
@@ -819,6 +826,13 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
             .get("gradleRuntimeId")
             .and_then(|x| x.as_str())
             .map(str::to_string),
+        setup_command: v
+            .get("setupCommand")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        auto_setup_on_missing: v.get("autoSetupOnMissing").and_then(|x| x.as_bool()),
         scenarios: v
             .get("scenarios")
             .cloned()
@@ -1217,6 +1231,32 @@ async fn start_service(
         (s, cfg_r)
     };
 
+    if svc.auto_setup_on_missing == Some(true) {
+        let svc_check = svc.clone();
+        let dep = tokio::task::spawn_blocking(move || inspect_service_dependencies(&svc_check, false))
+            .await
+            .ok();
+        if let Some(d) = dep {
+            if d.status == "missing" && d.effective_command.is_some() {
+                let opts = RunSetupOptions {
+                    command: None,
+                    start_after: true,
+                    preset_id: req.preset_id,
+                    preset_name: req.preset_name,
+                    clear_previous_logs: req.clear_previous_logs.unwrap_or(false),
+                    reason_label: Some("检测到缺少依赖，启动前自动准备环境".into()),
+                };
+                if let Err(e) =
+                    start_service_setup(Arc::clone(&state.pm), svc.clone(), cfg, opts).await
+                {
+                    return err_json(StatusCode::INTERNAL_SERVER_ERROR, e);
+                }
+                let rt = state.pm.get_runtime(&svc.id).await;
+                return Json(rt).into_response();
+            }
+        }
+    }
+
     match state
         .pm
         .start_service(
@@ -1237,6 +1277,7 @@ async fn stop_service(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let _ = cancel_service_setup(&id).await;
     match state.pm.stop_service(&id).await {
         Ok(rt) => Json(rt).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),

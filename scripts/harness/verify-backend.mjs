@@ -243,6 +243,7 @@ process.exit(1);
   const createdServiceIds = [];
   let originalMcpConfig = null;
   let originalAiCliConfig = null;
+  let originalNpmRegistry = null;
   const results = [];
 
   console.log(
@@ -308,6 +309,7 @@ process.exit(1);
         assert.equal(okBoot.status, 200);
         originalMcpConfig = okBoot.json?.config?.mcp ?? null;
         originalAiCliConfig = okBoot.json?.config?.aiCli ?? null;
+        originalNpmRegistry = okBoot.json?.config?.npmRegistry ?? null;
       },
       results
     );
@@ -880,6 +882,132 @@ console.log('MOCK_CLI_FALLBACK');
       },
       results
     );
+
+    // 10. Dependency detection (missing/ok + pnpm + monorepo), npm registry injection, and autoSetupOnMissing on start
+    await runTest(
+      'Dependency detection, npm_config_registry injection, and autoSetupOnMissing auto-prepares and starts service',
+      async () => {
+        const depDir = path.join(tmpRoot, 'frontend-auto-setup');
+        fs.mkdirSync(depDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(depDir, 'package.json'),
+          JSON.stringify(
+            {
+              name: 'demo-frontend',
+              dependencies: { vite: '^6.0.0' },
+            },
+            null,
+            2
+          ),
+          'utf-8'
+        );
+        fs.writeFileSync(path.join(depDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf-8');
+
+        const setupScript = path.join(depDir, 'fake-install.cjs');
+        fs.writeFileSync(
+          setupScript,
+          `const fs = require('node:fs');
+const path = require('node:path');
+fs.mkdirSync(path.join(__dirname, 'node_modules', 'vite'), { recursive: true });
+fs.writeFileSync(path.join(__dirname, 'node_modules', 'vite', 'index.js'), 'module.exports = 1;', 'utf-8');
+console.log('FAKE_INSTALL_DONE registry=' + (process.env.npm_config_registry || 'none'));
+`,
+          'utf-8'
+        );
+
+        const appScript = path.join(depDir, 'dev-server.cjs');
+        fs.writeFileSync(
+          appScript,
+          `const fs = require('node:fs');
+const path = require('node:path');
+if (!fs.existsSync(path.join(__dirname, 'node_modules', 'vite', 'index.js'))) {
+  console.error("Error: Cannot find module 'vite'");
+  process.exit(1);
+}
+console.log('VITE ready in 80 ms — Local: http://127.0.0.1:15999/');
+setTimeout(() => process.exit(0), 10000);
+`,
+          'utf-8'
+        );
+
+        // Configure npm registry
+        const regRes = await apiJson(baseUrl, token, 'PUT', '/api/settings/npm-registry', {
+          npmRegistry: 'https://registry.npmmirror.com',
+        });
+        assert.equal(regRes.status, 200, JSON.stringify(regRes.json));
+        assert.equal(regRes.json.npmRegistry, 'https://registry.npmmirror.com');
+
+        const createRes = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-frontend-deps-svc',
+          type: 'node',
+          cwd: depDir,
+          command: `"${process.execPath}" "${appScript}"`,
+          setupCommand: `"${process.execPath}" "${setupScript}"`,
+          autoSetupOnMissing: true,
+        });
+        assert.ok(createRes.status === 200 || createRes.status === 201);
+        const svcId = createRes.json.id;
+        createdServiceIds.push(svcId);
+
+        // Before setup: deps status must be 'missing' and packageManager 'pnpm'
+        const deps1 = await apiJson(baseUrl, token, 'GET', `/api/services/${svcId}/deps`);
+        assert.equal(deps1.status, 200, JSON.stringify(deps1.json));
+        assert.equal(deps1.json.status, 'missing');
+        assert.equal(deps1.json.packageManager, 'pnpm');
+        assert.equal(deps1.json.suggestedCommand, 'pnpm install');
+
+        // Start service -> autoSetupOnMissing runs fake-install.cjs first, then starts dev-server.cjs
+        const startRes = await apiJson(baseUrl, token, 'POST', `/api/services/${svcId}/start`, {});
+        assert.equal(startRes.status, 200, JSON.stringify(startRes.json));
+
+        let finalStatus = 'stopped';
+        for (let i = 0; i < 50; i++) {
+          await new Promise((r) => setTimeout(r, 150));
+          const boot = await apiJson(baseUrl, token, 'GET', '/api/bootstrap');
+          const rt = boot.json.runtimes?.[svcId];
+          finalStatus = rt?.status;
+          if (finalStatus === 'running' && !rt?.preparing) break;
+        }
+        assert.equal(finalStatus, 'running', 'Service should reach running after auto-setup');
+
+        // Logs must contain FAKE_INSTALL_DONE with injected npm_config_registry
+        const logsRes = await apiJson(baseUrl, token, 'GET', `/api/services/${svcId}/logs`);
+        const allText = (logsRes.json.entries || []).map((e) => e.plain).join('\n');
+        assert.match(allText, /FAKE_INSTALL_DONE registry=https:\/\/registry\.npmmirror\.com/);
+
+        // After setup: deps status must now be 'ok'
+        const deps2 = await apiJson(baseUrl, token, 'GET', `/api/services/${svcId}/deps`);
+        assert.equal(deps2.status, 200);
+        assert.equal(deps2.json.status, 'ok');
+
+        await apiJson(baseUrl, token, 'POST', `/api/services/${svcId}/stop`);
+
+        // Monorepo workspace root check
+        const monoRoot = path.join(tmpRoot, 'mono-root');
+        const monoWeb = path.join(monoRoot, 'apps', 'web');
+        fs.mkdirSync(path.join(monoRoot, 'node_modules', 'react'), { recursive: true });
+        fs.mkdirSync(monoWeb, { recursive: true });
+        fs.writeFileSync(path.join(monoRoot, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n', 'utf-8');
+        fs.writeFileSync(
+          path.join(monoWeb, 'package.json'),
+          JSON.stringify({ name: 'mono-web', dependencies: { react: '^19.0.0' } }),
+          'utf-8'
+        );
+        const monoCreate = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-mono-web',
+          type: 'node',
+          cwd: monoWeb,
+          command: 'echo mono',
+        });
+        const monoId = monoCreate.json.id;
+        createdServiceIds.push(monoId);
+        const monoDeps = await apiJson(baseUrl, token, 'GET', `/api/services/${monoId}/deps`);
+        assert.equal(monoDeps.status, 200);
+        assert.equal(monoDeps.json.status, 'ok', `Monorepo child should find root node_modules: ${JSON.stringify(monoDeps.json)}`);
+        assert.ok(monoDeps.json.workspaceRoot, 'workspaceRoot should be detected');
+      },
+      results
+    );
   } finally {
     // Cleanup temporary services & restore MCP mode when targeting external server
     if (baseUrl && token) {
@@ -900,6 +1028,15 @@ console.log('MOCK_CLI_FALLBACK');
       if (externalMode && originalAiCliConfig) {
         try {
           await apiJson(baseUrl, token, 'PUT', '/api/ai-cli/config', originalAiCliConfig);
+        } catch {
+          // ignore
+        }
+      }
+      if (externalMode) {
+        try {
+          await apiJson(baseUrl, token, 'PUT', '/api/settings/npm-registry', {
+            npmRegistry: originalNpmRegistry,
+          });
         } catch {
           // ignore
         }

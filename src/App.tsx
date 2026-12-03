@@ -12,6 +12,8 @@ import {
   HardDrive,
   Hexagon,
   Layers,
+  Loader2,
+  Package,
   Pencil,
   Play,
   Plus,
@@ -36,6 +38,7 @@ import type {
   RuntimeKind,
   ScenarioRunRecord,
   ServiceConfig,
+  ServiceDependencyStatus,
   ServiceGroup,
   ServiceRuntime,
   ServiceScenario,
@@ -134,6 +137,9 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [appVersion, setAppVersion] = useState('2.3.0');
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [depStatusByService, setDepStatusByService] = useState<
+    Record<string, ServiceDependencyStatus>
+  >({});
   const [updateTask, setUpdateTask] = useState<UpdateDownloadTask>({
     status: 'idle',
     downloadedBytes: 0,
@@ -603,10 +609,58 @@ export function App() {
   const activeServiceRunning =
     activeRuntime?.status === 'running' || activeRuntime?.status === 'starting';
   const activeServiceConflict = activeService ? conflictByServiceId.get(activeService.id) : undefined;
+  const activeDepStatus = activeService ? depStatusByService[activeService.id] : undefined;
   const activeDiagnosis = useMemo(
     () => diagnoseLatestFailure(displayedLogs, activeService, activeRuntime),
     [displayedLogs, activeService, activeRuntime]
   );
+
+  const refreshServiceDeps = useCallback(async (serviceId: string) => {
+    try {
+      const st = await api.getServiceDeps(serviceId);
+      setDepStatusByService((prev) => ({ ...prev, [serviceId]: st }));
+    } catch {
+      // ignore transient inspection error
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeService) return;
+    void refreshServiceDeps(activeService.id);
+  }, [
+    activeService?.id,
+    activeService?.cwd,
+    activeService?.setupCommand,
+    activeRuntime?.preparing,
+    activeRuntime?.status,
+    refreshServiceDeps,
+  ]);
+
+  const handleRunServiceSetup = async (
+    serviceId: string,
+    opts?: { startAfter?: boolean; command?: string }
+  ) => {
+    try {
+      const res = await api.runServiceSetup(serviceId, {
+        startAfter: opts?.startAfter,
+        command: opts?.command,
+      });
+      if (res.runtime) {
+        setRuntimes((prev) => ({ ...prev, [serviceId]: res.runtime }));
+      }
+      setActiveTab('console');
+      showToast(
+        opts?.startAfter
+          ? `正在执行「${res.command}」，完成后将自动启动服务`
+          : `正在执行准备命令：${res.command}`
+      );
+    } catch (err: unknown) {
+      showToast(
+        `启动依赖准备失败: ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+    }
+  };
 
   const downloadingRuntimeCount = useMemo(
     () =>
@@ -1105,7 +1159,52 @@ export function App() {
                     </button>
                   )}
 
-                  {/* Stop / Runtime Diagnostic Error Pill */}
+                  {/* Dependency / Setup Status Chip */}
+                  {activeRuntime?.preparing ? (
+                    <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#3574f0]/20 border border-[#3574f0]/45 text-[#70b8ff] text-[11px]">
+                      <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                      <span>{tr('正在安装依赖 / 准备环境...', 'Preparing dependencies...')}</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleStopService(activeService.id)}
+                        className="ml-0.5 px-1.5 py-[1px] rounded bg-[#5e2a34] hover:bg-[#7a3340] text-[#ffd6da] text-[10.5px] cursor-pointer"
+                      >
+                        {tr('终止', 'Stop')}
+                      </button>
+                    </div>
+                  ) : activeDepStatus?.status === 'missing' && activeDepStatus.effectiveCommand ? (
+                    <div
+                      title={activeDepStatus.reason}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#f0c674]/14 border border-[#f0c674]/40 text-[#f0c674] text-[11px]"
+                    >
+                      <Package className="w-3 h-3 shrink-0" />
+                      <span>{tr('缺少依赖', 'Missing deps')}</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleRunServiceSetup(activeService.id)}
+                        className="ml-1 px-1.5 py-[1px] rounded bg-[#3574f0] hover:bg-[#4682f5] text-white font-mono text-[10.5px] cursor-pointer"
+                      >
+                        {tr(`一键 ${activeDepStatus.effectiveCommand}`, `Run ${activeDepStatus.effectiveCommand}`)}
+                      </button>
+                    </div>
+                  ) : activeDepStatus?.status === 'outdated' && activeDepStatus.effectiveCommand ? (
+                    <div
+                      title={activeDepStatus.reason}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#38bdf8]/12 border border-[#38bdf8]/35 text-[#7dd3fc] text-[11px]"
+                    >
+                      <Package className="w-3 h-3 shrink-0" />
+                      <span>{tr('依赖有更新', 'Deps outdated')}</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleRunServiceSetup(activeService.id)}
+                        className="ml-1 px-1.5 py-[1px] rounded bg-[#3574f0]/80 hover:bg-[#4682f5] text-white text-[10.5px] cursor-pointer"
+                      >
+                        {tr('更新依赖', 'Update')}
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {/* Stop / Runtime Diagnostic Error Pill + Missing-Dependency Auto-Heal */}
                   {activeRuntime?.lastError && (
                     <span
                       title={activeRuntime.lastError}
@@ -1115,6 +1214,24 @@ export function App() {
                       <span className="truncate">{activeRuntime.lastError}</span>
                     </span>
                   )}
+                  {!activeRuntime?.preparing &&
+                    activeRuntime?.status === 'error' &&
+                    activeDepStatus?.effectiveCommand &&
+                    (activeDepStatus.status === 'missing' ||
+                      activeDepStatus.status === 'outdated' ||
+                      activeDiagnosis?.category === 'build_launch_error') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleRunServiceSetup(activeService.id, { startAfter: true })
+                        }
+                        title={`自动执行 ${activeDepStatus.effectiveCommand}，成功后自动重新启动服务`}
+                        className="px-2 py-0.5 rounded-md bg-[#2f7d4b] hover:bg-[#379258] border border-[#4ade80]/35 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Package className="w-3 h-3" />
+                        {tr('一键安装依赖并重试启动', 'Install deps & retry')}
+                      </button>
+                    )}
                 </div>
 
                 {/* Right: Segmented Sub-Tabs & Edit */}
@@ -1162,6 +1279,23 @@ export function App() {
                       )}
                     </button>
                   </div>
+
+                  {activeDepStatus?.effectiveCommand && (
+                    <button
+                      type="button"
+                      disabled={Boolean(activeRuntime?.preparing)}
+                      onClick={() => void handleRunServiceSetup(activeService.id)}
+                      title={`执行准备/依赖命令：${activeDepStatus.effectiveCommand}`}
+                      className="px-2 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-50 border border-white/[0.08] text-[#c8cdd8] hover:text-white text-xs flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      {activeRuntime?.preparing ? (
+                        <Loader2 className="w-3.5 h-3.5 text-[#56a8f5] animate-spin" />
+                      ) : (
+                        <Package className="w-3.5 h-3.5 text-[#4ade80]" />
+                      )}
+                      <span className="hidden xl:inline">{tr('安装依赖', 'Setup')}</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -1753,6 +1887,10 @@ export function App() {
           onMcpConfigChanged={(mcp) => setConfig((prev) => ({ ...prev, mcp }))}
           aiCliConfig={config.aiCli}
           onAiCliConfigChanged={(aiCli) => setConfig((prev) => ({ ...prev, aiCli }))}
+          npmRegistry={config.npmRegistry}
+          onNpmRegistryChanged={(npmRegistry) =>
+            setConfig((prev) => ({ ...prev, npmRegistry }))
+          }
           currentVersion={appVersion}
           updateCheck={updateCheck}
           updateTask={updateTask}

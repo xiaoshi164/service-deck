@@ -117,6 +117,7 @@ export const WorkspaceScannerModal: React.FC<WorkspaceScannerModalProps> = ({
           springConfigFiles: c.springConfigFiles,
           discoveredEnvFiles: c.envFiles,
           requiredRuntime: c.requiredRuntime,
+          autoSetupOnMissing: c.type === 'node' ? true : undefined,
           presets,
           activePresetId: presets[0]?.id,
           envGroupIds: [],

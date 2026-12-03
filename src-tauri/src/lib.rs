@@ -1,4 +1,5 @@
 mod ai_cli;
+mod dependency_manager;
 pub mod diagnosis;
 mod env_resolver;
 mod mcp;

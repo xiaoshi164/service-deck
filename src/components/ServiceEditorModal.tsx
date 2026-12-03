@@ -75,6 +75,10 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const [springBuildTool, setSpringBuildTool] = useState<SpringBuildTool>(initialSpringTool);
   const [jvmArgs, setJvmArgs] = useState(initial?.jvmArgs || '');
   const [readyPattern, setReadyPattern] = useState(initial?.readyPattern || '');
+  const [setupCommand, setSetupCommand] = useState(initial?.setupCommand || '');
+  const [autoSetupOnMissing, setAutoSetupOnMissing] = useState<boolean>(
+    initial ? Boolean(initial.autoSetupOnMissing) : false
+  );
   const [javaRuntimeId, setJavaRuntimeId] = useState<string>(initial?.javaRuntimeId || 'auto');
   const [mavenRuntimeId, setMavenRuntimeId] = useState<string>(initial?.mavenRuntimeId || 'auto');
   const [gradleRuntimeId, setGradleRuntimeId] = useState<string>(initial?.gradleRuntimeId || 'auto');
@@ -152,9 +156,11 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
       } else if (next === 'node') {
         setCommand('npm run dev');
         setPort('5173');
+        setAutoSetupOnMissing(true);
       } else {
         setCommand('');
         setPort('');
+        setAutoSetupOnMissing(false);
       }
     }
   };
@@ -209,6 +215,8 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
           | string
           | undefined,
         readyPattern: (readyPattern.trim() || null) as unknown as string | undefined,
+        setupCommand: (setupCommand.trim() || null) as unknown as string | undefined,
+        autoSetupOnMissing,
         javaRuntimeId: (type === 'spring' || type === 'custom'
           ? javaRuntimeId === 'auto'
             ? null
@@ -727,6 +735,29 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                 value={readyPattern}
                 onChange={(e) => setReadyPattern(e.target.value)}
                 placeholder="如 Started .*Application"
+                className="w-full h-8 px-2.5 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
+              />
+            </div>
+
+            <div className="col-span-2 p-3 rounded-lg bg-[#212328] border border-[#393b40] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-medium text-[#dfe1e5]">
+                  依赖安装 / 环境准备命令（可选）
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-[#c8cdd8] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoSetupOnMissing}
+                    onChange={(e) => setAutoSetupOnMissing(e.target.checked)}
+                    className="accent-[#3574f0] cursor-pointer"
+                  />
+                  <span>启动时若缺少 node_modules 自动先执行准备命令</span>
+                </label>
+              </div>
+              <input
+                value={setupCommand}
+                onChange={(e) => setSetupCommand(e.target.value)}
+                placeholder="留空自动识别（pnpm / yarn / bun / npm install 或 mvn compile）；也可填复合命令如 pnpm install && pnpm run build:types"
                 className="w-full h-8 px-2.5 rounded bg-[#1e1f22] border border-[#393b40] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
               />
             </div>

@@ -34,6 +34,7 @@ import {
   type DisplayTypography,
 } from '../lib/theme';
 import { useI18n } from '../lib/i18n';
+import { api } from '../lib/api';
 import { RuntimeManagerModal } from './RuntimeManagerModal';
 import { PortManagerDrawer } from './PortManagerDrawer';
 import { McpModal } from './McpModal';
@@ -70,6 +71,9 @@ interface SettingsModalProps {
   // AI CLI
   aiCliConfig?: AiCliConfig;
   onAiCliConfigChanged?: (cfg: AiCliConfig) => void;
+  // npm Registry
+  npmRegistry?: string;
+  onNpmRegistryChanged?: (registry?: string) => void;
   // Update
   currentVersion: string;
   updateCheck: UpdateCheckResult | null;
@@ -103,6 +107,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onMcpConfigChanged,
   aiCliConfig,
   onAiCliConfigChanged,
+  npmRegistry,
+  onNpmRegistryChanged,
   currentVersion,
   updateCheck,
   updateTask,
@@ -112,6 +118,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const { locale, setLocale, isEn, tr } = useI18n();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [registryDraft, setRegistryDraft] = useState(npmRegistry || '');
+  const [savingRegistry, setSavingRegistry] = useState(false);
+  const [registrySaved, setRegistrySaved] = useState(false);
+
+  const handleSaveNpmRegistry = async (nextVal: string) => {
+    setSavingRegistry(true);
+    try {
+      const cleaned = nextVal.trim() || null;
+      const res = await api.updateNpmRegistry(cleaned);
+      setRegistryDraft(res.npmRegistry || '');
+      onNpmRegistryChanged?.(res.npmRegistry || undefined);
+      setRegistrySaved(true);
+      setTimeout(() => setRegistrySaved(false), 1800);
+    } finally {
+      setSavingRegistry(false);
+    }
+  };
 
   const downloadingCount = Object.values(runtimeDownloads).filter(
     (t) => t.status === 'downloading' || t.status === 'extracting'
@@ -687,17 +710,68 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
 
             {activeTab === 'runtimes' && (
-              <RuntimeManagerModal
-                embedded
-                installed={installedRuntimes}
-                catalog={runtimeCatalog}
-                storageDir={runtimeStorageDir}
-                downloadTasks={runtimeDownloads}
-                initialTab={initialRuntimeTab}
-                initialFilterKind={initialRuntimeKind}
-                onClose={onClose}
-                onRefresh={onRefreshRuntimes}
-              />
+              <div className="h-full flex flex-col min-h-0">
+                {/* Compact npm Registry Bar */}
+                <div className="shrink-0 px-4 py-2.5 bg-[#21242c] border-b border-white/[0.08] flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-[11px] font-semibold text-white shrink-0">
+                    {tr('npm 镜像源:', 'npm Registry:')}
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {[
+                      { label: tr('系统默认', 'Default'), url: '' },
+                      { label: 'npmmirror (国内加速)', url: 'https://registry.npmmirror.com' },
+                      { label: 'npmjs 官方', url: 'https://registry.npmjs.org' },
+                    ].map((preset) => {
+                      const active = (registryDraft.trim() || '') === preset.url;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          disabled={savingRegistry}
+                          onClick={() => {
+                            setRegistryDraft(preset.url);
+                            void handleSaveNpmRegistry(preset.url);
+                          }}
+                          className={`px-2 h-6 rounded text-[11px] border cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-[#3574f0]/25 border-[#3574f0] text-white'
+                              : 'bg-[#16181d] border-white/[0.08] text-[#9aa0ae] hover:text-white'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <input
+                    value={registryDraft}
+                    onChange={(e) => setRegistryDraft(e.target.value)}
+                    placeholder="自定义 Registry URL（安装依赖时通过 npm_config_registry 注入）"
+                    className="flex-1 min-w-[180px] h-6 px-2 rounded bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-[11px] font-mono text-white outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingRegistry}
+                    onClick={() => void handleSaveNpmRegistry(registryDraft)}
+                    className="px-2.5 h-6 rounded bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer shrink-0"
+                  >
+                    {registrySaved ? tr('已保存', 'Saved') : tr('保存', 'Save')}
+                  </button>
+                </div>
+                <div className="flex-1 min-h-0">
+                  <RuntimeManagerModal
+                    embedded
+                    installed={installedRuntimes}
+                    catalog={runtimeCatalog}
+                    storageDir={runtimeStorageDir}
+                    downloadTasks={runtimeDownloads}
+                    initialTab={initialRuntimeTab}
+                    initialFilterKind={initialRuntimeKind}
+                    onClose={onClose}
+                    onRefresh={onRefreshRuntimes}
+                  />
+                </div>
+              </div>
             )}
 
             {activeTab === 'ports' && (

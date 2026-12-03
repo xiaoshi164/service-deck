@@ -199,6 +199,8 @@ export interface ServiceConfig {
   nodeRuntimeId?: string;
   mavenRuntimeId?: string;
   gradleRuntimeId?: string;
+  setupCommand?: string;
+  autoSetupOnMissing?: boolean;
   scenarios?: ServiceScenario[];
   createdAt: number;
   updatedAt: number;
@@ -257,6 +259,21 @@ export interface AppConfig {
   customRuntimes: RuntimeInstall[];
   mcp?: McpConfig;
   aiCli?: AiCliConfig;
+  npmRegistry?: string;
+}
+
+export type DependencyHealth = 'ok' | 'missing' | 'outdated' | 'unknown';
+
+export interface ServiceDependencyStatus {
+  serviceId: string;
+  status: DependencyHealth;
+  kind: 'node' | 'maven' | 'gradle' | 'custom' | 'none';
+  packageManager?: 'pnpm' | 'yarn' | 'bun' | 'npm' | 'maven' | 'gradle';
+  suggestedCommand?: string;
+  effectiveCommand?: string;
+  reason?: string;
+  workspaceRoot?: string;
+  isRunningSetup?: boolean;
 }
 
 export type ServiceRuntimeStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
@@ -281,6 +298,7 @@ export interface ServiceRuntime {
   memoryMb?: number;
   resolvedCommand?: string;
   lastError?: string;
+  preparing?: boolean;
 }
 
 export type LogLevel = 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | 'PLAIN' | 'SYSTEM';

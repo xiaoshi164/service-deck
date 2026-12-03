@@ -104,6 +104,7 @@ pub fn create_empty_config() -> AppConfig {
         custom_runtimes: Vec::new(),
         mcp: Some(McpConfig::default()),
         ai_cli: None,
+        npm_registry: None,
     }
 }
 
@@ -500,6 +501,8 @@ setInterval(() => {
             node_runtime_id: None,
             maven_runtime_id: None,
             gradle_runtime_id: None,
+            setup_command: None,
+            auto_setup_on_missing: None,
             scenarios: Vec::new(),
             created_at: now,
             updated_at: now,
@@ -555,6 +558,8 @@ setInterval(() => {
             node_runtime_id: None,
             maven_runtime_id: None,
             gradle_runtime_id: None,
+            setup_command: None,
+            auto_setup_on_missing: None,
             scenarios: Vec::new(),
             created_at: now,
             updated_at: now,
@@ -626,6 +631,8 @@ setInterval(() => {
             node_runtime_id: None,
             maven_runtime_id: None,
             gradle_runtime_id: None,
+            setup_command: None,
+            auto_setup_on_missing: None,
             scenarios: Vec::new(),
             created_at: now,
             updated_at: now,

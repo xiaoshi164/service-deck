@@ -21,6 +21,7 @@ import type {
   ScenarioRunRecord,
   ScannedServiceCandidate,
   ServiceConfig,
+  ServiceDependencyStatus,
   ServiceGroup,
   ServiceRuntime,
   ServiceScenario,
@@ -105,6 +106,36 @@ export const api = {
   stopService: (id: string) =>
     request<ServiceRuntime>(`/api/services/${encodeURIComponent(id)}/stop`, {
       method: 'POST',
+    }),
+
+  getServiceDeps: (id: string) =>
+    request<ServiceDependencyStatus>(`/api/services/${encodeURIComponent(id)}/deps`),
+
+  runServiceSetup: (
+    id: string,
+    body?: {
+      command?: string;
+      startAfter?: boolean;
+      presetId?: string;
+      presetName?: string;
+      clearPreviousLogs?: boolean;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      command: string;
+      cwd: string;
+      alreadyRunning?: boolean;
+      runtime: ServiceRuntime;
+    }>(`/api/services/${encodeURIComponent(id)}/setup`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+
+  updateNpmRegistry: (npmRegistry: string | null) =>
+    request<{ npmRegistry: string | null }>('/api/settings/npm-registry', {
+      method: 'PUT',
+      body: JSON.stringify({ npmRegistry }),
     }),
 
   restartService: (id: string, body?: { presetId?: string; presetName?: string }) =>

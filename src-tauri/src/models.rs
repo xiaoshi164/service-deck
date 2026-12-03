@@ -382,6 +382,10 @@ pub struct ServiceConfig {
     pub maven_runtime_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gradle_runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_setup_on_missing: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scenarios: Vec<ServiceScenario>,
     #[serde(default)]
@@ -501,6 +505,28 @@ pub struct AppConfig {
     pub mcp: Option<McpConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_cli: Option<AiCliConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npm_registry: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceDependencyStatus {
+    pub service_id: String,
+    pub status: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_manager: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_running_setup: Option<bool>,
 }
 
 fn default_version() -> u32 {
@@ -557,6 +583,8 @@ pub struct ServiceRuntime {
     pub resolved_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparing: Option<bool>,
 }
 
 impl ServiceRuntime {
@@ -581,6 +609,7 @@ impl ServiceRuntime {
             memory_mb: None,
             resolved_command: None,
             last_error: None,
+            preparing: None,
         }
     }
 }

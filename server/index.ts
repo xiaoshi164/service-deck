@@ -25,6 +25,11 @@ import {
   writeInstanceInfo,
 } from './storage.js';
 import { ProcessManager } from './processManager.js';
+import {
+  cancelServiceSetup,
+  inspectServiceDependencies,
+  startServiceSetup,
+} from './dependencyManager.js';
 import { ScenarioRunner, suggestScenarioCommands } from './scenarioRunner.js';
 import {
   buildProjectScenarioAnalysisPrompt,
@@ -479,6 +484,8 @@ app.post('/api/services', async (req, res) => {
     nodeRuntimeId: body.nodeRuntimeId,
     mavenRuntimeId: body.mavenRuntimeId,
     gradleRuntimeId: body.gradleRuntimeId,
+    setupCommand: body.setupCommand?.trim() || undefined,
+    autoSetupOnMissing: body.autoSetupOnMissing === true ? true : undefined,
     scenarios: body.scenarios || [],
     createdAt: now,
     updatedAt: now,
@@ -526,6 +533,8 @@ app.post('/api/services/batch-import', async (req, res) => {
           nodeRuntimeId: body.nodeRuntimeId,
           mavenRuntimeId: body.mavenRuntimeId,
           gradleRuntimeId: body.gradleRuntimeId,
+          setupCommand: body.setupCommand?.trim() || undefined,
+          autoSetupOnMissing: body.autoSetupOnMissing === true ? true : undefined,
           scenarios: body.scenarios || [],
           createdAt: now,
           updatedAt: now,
@@ -566,6 +575,7 @@ app.put('/api/services/:id', async (req, res) => {
         'jvmArgs',
         'readyPattern',
         'category',
+        'setupCommand',
       ];
       for (const k of nullableKeys) {
         if ((next as unknown as Record<string, unknown>)[k] === null) {
@@ -755,6 +765,20 @@ app.post('/api/services/:id/start', async (req, res) => {
       });
     }
     const freshSvc = config.services.find((s) => s.id === id) || svc;
+    if (freshSvc.autoSetupOnMissing) {
+      const dep = inspectServiceDependencies(freshSvc);
+      if (dep.status === 'missing' && dep.effectiveCommand) {
+        await startServiceSetup(pm, freshSvc, config, {
+          startAfter: true,
+          presetId,
+          presetName,
+          clearPreviousLogs: Boolean(clearPreviousLogs),
+          reasonLabel: '检测到缺少依赖，启动前自动准备环境',
+        });
+        res.json(pm.getRuntime(freshSvc.id));
+        return;
+      }
+    }
     const rt = await pm.startService(freshSvc, config, {
       presetId,
       presetName,
@@ -766,8 +790,52 @@ app.post('/api/services/:id/start', async (req, res) => {
   }
 });
 
+app.get('/api/services/:id/deps', (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  res.json(inspectServiceDependencies(svc));
+});
+
+app.post('/api/services/:id/setup', async (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  try {
+    const { command, startAfter, presetId, presetName, clearPreviousLogs } = req.body || {};
+    const out = await startServiceSetup(pm, svc, config, {
+      command: typeof command === 'string' ? command : undefined,
+      startAfter: Boolean(startAfter),
+      presetId: typeof presetId === 'string' ? presetId : undefined,
+      presetName: typeof presetName === 'string' ? presetName : undefined,
+      clearPreviousLogs: Boolean(clearPreviousLogs),
+    });
+    res.json({ ...out, runtime: pm.getRuntime(svc.id) });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.put('/api/settings/npm-registry', async (req, res) => {
+  const raw = req.body?.npmRegistry;
+  const cleaned = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+  try {
+    await commitConfig((draft) => {
+      draft.npmRegistry = cleaned;
+    });
+    res.json({ npmRegistry: cleaned ?? null });
+  } catch (err) {
+    sendCommitError(res, err);
+  }
+});
+
 app.post('/api/services/:id/stop', async (req, res) => {
   try {
+    await cancelServiceSetup(req.params.id);
     const rt = await pm.stopService(req.params.id);
     res.json(rt);
   } catch (err: unknown) {

@@ -374,6 +374,37 @@ impl ProcessManager {
         });
     }
 
+    pub async fn append_external_log(&self, service_id: &str, raw: String, stream: &str) {
+        self.push_log(service_id, raw, stream, None, None).await;
+    }
+
+    pub async fn set_preparing(
+        &self,
+        service_id: &str,
+        preparing: bool,
+        last_error: Option<Option<String>>,
+    ) -> ServiceRuntime {
+        let snapshot = {
+            let mut rts = self.runtimes.write().await;
+            let rt = rts
+                .entry(service_id.to_string())
+                .or_insert_with(|| ServiceRuntime::stopped(service_id.to_string()));
+            rt.preparing = if preparing { Some(true) } else { None };
+            if let Some(err_opt) = last_error {
+                rt.last_error = err_opt;
+            }
+            rt.clone()
+        };
+        {
+            let mut dirty = self.dirty_status_ids.lock().await;
+            dirty.remove(service_id);
+        }
+        self.broadcast(&WsServerMessage::Status {
+            runtime: snapshot.clone(),
+        });
+        snapshot
+    }
+
     async fn push_log(
         &self,
         service_id: &str,
@@ -560,6 +591,7 @@ impl ProcessManager {
             memory_mb: None,
             resolved_command: Some(resolved.preview.command.clone()),
             last_error: None,
+            preparing: None,
         };
 
         {

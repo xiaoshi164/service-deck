@@ -204,6 +204,39 @@ export class ProcessManager {
     this.onLogsCleared(serviceId);
   }
 
+  public appendExternalLog(
+    serviceId: string,
+    raw: string,
+    stream: 'stdout' | 'stderr' | 'system' = 'system'
+  ): void {
+    this.pushLog(serviceId, raw, stream);
+  }
+
+  public setPreparing(serviceId: string, preparing: boolean, lastError?: string | null): ServiceRuntime {
+    let rt = this.runtimes.get(serviceId);
+    if (!rt) {
+      rt = {
+        serviceId,
+        status: 'stopped',
+        detectedUrls: [],
+        errorCount: 0,
+        warnCount: 0,
+        logCount: this.logs.get(serviceId)?.length || 0,
+      };
+      this.runtimes.set(serviceId, rt);
+    }
+    rt.preparing = preparing ? true : undefined;
+    if (lastError === null) {
+      rt.lastError = undefined;
+    } else if (typeof lastError === 'string') {
+      rt.lastError = lastError;
+    }
+    this.dirtyStatusIds.delete(serviceId);
+    const snapshot = { ...rt };
+    this.onStatusChange(snapshot);
+    return snapshot;
+  }
+
   private pushLog(
     serviceId: string,
     raw: string,
