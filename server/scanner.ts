@@ -124,7 +124,63 @@ export function inspectProjectEnvironments(
   if (envFiles.length === 0 && targetDir !== dirStr) {
     envFiles = scanEnvFiles(dirStr);
   }
+  if (!port) {
+    port = detectNodeProjectPort(targetDir, command);
+    if (!port && targetDir !== dirStr) {
+      port = detectNodeProjectPort(dirStr, command);
+    }
+  }
   return { springProfiles, envFiles, port };
+}
+
+function detectNodeProjectPort(dir: string, command?: string): number | undefined {
+  const pkgPath = path.join(dir, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as {
+        scripts?: Record<string, string>;
+      };
+      const scripts = pkg.scripts || {};
+      const scriptNames = Object.keys(scripts);
+      let chosen: string | undefined;
+      if (command) {
+        const m = command.match(/(?:npm\s+run|pnpm|yarn)\s+([A-Za-z0-9:_-]+)/i);
+        if (m && scripts[m[1]]) chosen = m[1];
+      }
+      if (!chosen) {
+        const preferred = ['dev', 'start', 'serve', 'dev:server', 'dev:client', 'preview'];
+        chosen = preferred.find((s) => Boolean(scripts[s])) || scriptNames[0];
+      }
+      if (chosen && scripts[chosen]) {
+        const body = scripts[chosen];
+        const portMatch = body.match(/(?:--port|-p|PORT=)\s*(\d{2,5})/i);
+        if (portMatch) {
+          const p = Number(portMatch[1]);
+          if (p > 0 && p <= 65535) return p;
+        }
+        if (/\bvite\b/i.test(body)) return 5173;
+        if (/\bnext\b/i.test(body)) return 3000;
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+  // Check .env / .env.development for PORT=xxxx
+  for (const envName of ['.env.development', '.env.local', '.env']) {
+    const ep = path.join(dir, envName);
+    if (!fs.existsSync(ep)) continue;
+    try {
+      const text = fs.readFileSync(ep, 'utf-8');
+      const m = text.match(/^\s*(?:PORT|VITE_PORT)\s*=\s*(\d{2,5})\b/m);
+      if (m) {
+        const p = Number(m[1]);
+        if (p > 0 && p <= 65535) return p;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return undefined;
 }
 
 function scanEnvFiles(dir: string): string[] {

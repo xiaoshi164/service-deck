@@ -282,23 +282,41 @@ fn build_ai_cli_invocation(ai_cfg: &AiCliConfig, prompt_file_path: &str) -> (Str
     let q_bin = quote_if_needed(bin);
     let mut parts = vec![q_bin];
     match ai_cfg.provider {
-        AiCliProviderId::Claude | AiCliProviderId::Qoder => parts.push("-p".into()),
+        AiCliProviderId::Claude | AiCliProviderId::Qoder => {
+            parts.push("-p".into());
+            if !extra.is_empty() {
+                parts.push(extra.to_string());
+            }
+        }
         AiCliProviderId::Codex => {
             parts.push("exec".into());
+            if !extra.contains("--skip-git-repo-check") {
+                parts.push("--skip-git-repo-check".into());
+            }
+            if !extra.is_empty() {
+                parts.push(extra.to_string());
+            }
             parts.push("-".into());
         }
         AiCliProviderId::Gemini => {
             parts.push("-p".into());
             parts.push("\"Follow the instructions provided via stdin.\"".into());
+            if !extra.is_empty() {
+                parts.push(extra.to_string());
+            }
         }
         AiCliProviderId::Opencode => {
             parts.push("run".into());
             parts.push("\"Follow the instructions provided via stdin.\"".into());
+            if !extra.is_empty() {
+                parts.push(extra.to_string());
+            }
         }
-        AiCliProviderId::Custom => {}
-    }
-    if !extra.is_empty() {
-        parts.push(extra.to_string());
+        AiCliProviderId::Custom => {
+            if !extra.is_empty() {
+                parts.push(extra.to_string());
+            }
+        }
     }
     let label = preset
         .map(|p| p.name.to_string())

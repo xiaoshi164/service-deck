@@ -75,12 +75,23 @@ function inferFromInspection(
       options.find((o) => o.category === 'script' && /\bdev\b/i.test(o.label)) ||
       options.find((o) => o.category === 'script' && /\bstart\b/i.test(o.label)) ||
       options.find((o) => o.category === 'script');
+    const desc = devScript?.description || '';
+    const scriptPortMatch = desc.match(/(?:--port|-p|PORT=)\s*(\d{2,5})/i);
+    const inferredPort =
+      port ??
+      (scriptPortMatch
+        ? Number(scriptPortMatch[1])
+        : /\bvite\b/i.test(desc)
+          ? 5173
+          : /\bnext\b/i.test(desc)
+            ? 3000
+            : undefined);
     return {
       cwd,
       name: seg,
       type: 'node',
       command: devScript?.command || 'npm run dev',
-      port: port ?? 5173,
+      port: inferredPort,
     };
   }
   return {

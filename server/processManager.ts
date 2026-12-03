@@ -737,10 +737,16 @@ export class ProcessManager {
         group.items.map(async (item) => {
           const svc = serviceMap.get(item.serviceId);
           if (!svc) return;
-          await this.startService(svc, config, {
-            presetId: item.presetId,
-            presetName: item.presetId ? undefined : targetPresetName,
-          });
+          const st = this.getRuntime(svc.id).status;
+          if (st === 'running' || st === 'starting') return;
+          try {
+            await this.startService(svc, config, {
+              presetId: item.presetId,
+              presetName: item.presetId ? undefined : targetPresetName,
+            });
+          } catch {
+            // Do not abort launching other services in the group
+          }
         })
       );
       return;
@@ -749,12 +755,23 @@ export class ProcessManager {
     for (const item of group.items) {
       const svc = serviceMap.get(item.serviceId);
       if (!svc) continue;
-      await this.startService(svc, config, {
-        presetId: item.presetId,
-        presetName: item.presetId ? undefined : targetPresetName,
-      });
+      const st = this.getRuntime(svc.id).status;
+      if (st === 'running') {
+        continue;
+      }
+      if (st !== 'starting') {
+        try {
+          await this.startService(svc, config, {
+            presetId: item.presetId,
+            presetName: item.presetId ? undefined : targetPresetName,
+          });
+        } catch {
+          // Continue launching remaining services even if one fails
+          continue;
+        }
+      }
       if (item.waitForReady) {
-        await this.waitForServiceReady(svc.id, 30000);
+        await this.waitForServiceReady(svc.id, 15000);
       }
       if (item.delayMs && item.delayMs > 0) {
         await new Promise((r) => setTimeout(r, item.delayMs));

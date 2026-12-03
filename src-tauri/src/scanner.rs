@@ -140,8 +140,79 @@ pub fn inspect_project_environments(
     } else {
         env_files
     };
+    if port.is_none() {
+        port = detect_node_project_port(&target_dir, command);
+        if port.is_none() && target_dir != dir {
+            port = detect_node_project_port(dir, command);
+        }
+    }
 
     (spring_profiles, env_files, port)
+}
+
+fn detect_node_project_port(dir: &Path, command: Option<&str>) -> Option<u16> {
+    let pkg_path = dir.join("package.json");
+    if pkg_path.exists() {
+        if let Ok(raw) = fs::read_to_string(&pkg_path) {
+            if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(scripts) = pkg.get("scripts").and_then(|s| s.as_object()) {
+                    let mut chosen: Option<String> = None;
+                    if let Some(cmd) = command {
+                        if let Ok(re) = Regex::new(r"(?i)(?:npm\s+run|pnpm|yarn)\s+([A-Za-z0-9:_-]+)") {
+                            if let Some(caps) = re.captures(cmd) {
+                                let name = caps[1].to_string();
+                                if scripts.contains_key(&name) {
+                                    chosen = Some(name);
+                                }
+                            }
+                        }
+                    }
+                    if chosen.is_none() {
+                        let preferred = ["dev", "start", "serve", "dev:server", "dev:client", "preview"];
+                        chosen = preferred
+                            .iter()
+                            .find(|p| scripts.contains_key(**p))
+                            .map(|s| s.to_string())
+                            .or_else(|| scripts.keys().next().cloned());
+                    }
+                    if let Some(sc_name) = chosen {
+                        if let Some(body) = scripts.get(&sc_name).and_then(|v| v.as_str()) {
+                            if let Ok(re) = Regex::new(r"(?i)(?:--port|-p|PORT=)\s*(\d{2,5})") {
+                                if let Some(caps) = re.captures(body) {
+                                    if let Ok(p) = caps[1].parse::<u16>() {
+                                        if p > 0 {
+                                            return Some(p);
+                                        }
+                                    }
+                                }
+                            }
+                            if body.to_lowercase().contains("vite") {
+                                return Some(5173);
+                            }
+                            if body.to_lowercase().contains("next") {
+                                return Some(3000);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for env_name in [".env.development", ".env.local", ".env"] {
+        let ep = dir.join(env_name);
+        if let Ok(text) = fs::read_to_string(&ep) {
+            if let Ok(re) = Regex::new(r"(?m)^\s*(?:PORT|VITE_PORT)\s*=\s*(\d{2,5})\b") {
+                if let Some(caps) = re.captures(&text) {
+                    if let Ok(p) = caps[1].parse::<u16>() {
+                        if p > 0 {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn scan_env_files(dir: &Path) -> Vec<String> {

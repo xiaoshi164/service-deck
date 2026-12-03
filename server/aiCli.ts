@@ -223,14 +223,23 @@ export function buildAiCliInvocation(
   const parts: string[] = [qBin];
   if (aiCfg.provider === 'claude' || aiCfg.provider === 'qoder') {
     parts.push('-p');
+    if (extra) parts.push(extra);
   } else if (aiCfg.provider === 'codex') {
-    parts.push('exec', '-');
+    parts.push('exec');
+    if (!extra.includes('--skip-git-repo-check')) {
+      parts.push('--skip-git-repo-check');
+    }
+    if (extra) parts.push(extra);
+    parts.push('-');
   } else if (aiCfg.provider === 'gemini') {
     parts.push('-p', '"Follow the instructions provided via stdin."');
+    if (extra) parts.push(extra);
   } else if (aiCfg.provider === 'opencode') {
     parts.push('run', '"Follow the instructions provided via stdin."');
+    if (extra) parts.push(extra);
+  } else if (extra) {
+    parts.push(extra);
   }
-  if (extra) parts.push(extra);
 
   return {
     commandLine: parts.join(' ').trim(),

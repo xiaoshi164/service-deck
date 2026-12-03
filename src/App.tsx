@@ -1393,14 +1393,16 @@ export function App() {
                     const sts = activeGroup.items.map(
                       (it) => runtimes[it.serviceId]?.status || 'stopped'
                     );
-                    const allRun = total > 0 && sts.every((s) => s === 'running');
+                    const runningCount = sts.filter((s) => s === 'running').length;
+                    const allRun = total > 0 && runningCount === total;
                     const anyStarting = sts.some((s) => s === 'starting');
                     const anyActive = sts.some((s) => s === 'running' || s === 'starting');
+                    const remainingCount = total - runningCount;
                     return (
                       <>
                         <button
                           type="button"
-                          disabled={total === 0 || allRun || anyStarting}
+                          disabled={total === 0 || allRun}
                           onClick={() =>
                             void api.startGroup(
                               activeGroup.id,
@@ -1408,13 +1410,19 @@ export function App() {
                             )
                           }
                           className={`h-7 px-3 rounded-lg text-xs font-medium flex items-center gap-1 ${
-                            total === 0 || allRun || anyStarting
+                            total === 0 || allRun
                               ? 'bg-[#252832] border border-white/[0.06] text-[#7c8393] cursor-not-allowed'
                               : 'bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] text-white cursor-pointer'
                           }`}
                         >
                           <Play className="w-3 h-3 fill-current" />
-                          {anyStarting ? '启动中...' : allRun ? '已全部启动' : '一键启动组'}
+                          {allRun
+                            ? '已全部启动'
+                            : runningCount > 0
+                              ? `启动剩余 (${remainingCount})`
+                              : anyStarting
+                                ? '继续启动剩余'
+                                : '一键启动组'}
                         </button>
                         <button
                           type="button"

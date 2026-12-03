@@ -27,7 +27,7 @@ export const GroupEditorModal: React.FC<GroupEditorModalProps> = ({
   const [description, setDescription] = useState(initial?.description || '');
   const [color, setColor] = useState(initial?.color || GROUP_COLORS[0]);
   const [launchMode, setLaunchMode] = useState<'sequential' | 'parallel'>(
-    initial?.launchMode || 'sequential'
+    initial?.launchMode || 'parallel'
   );
   const [defaultPresetName, setDefaultPresetName] = useState(initial?.defaultPresetName || '');
   const [items, setItems] = useState<ServiceGroupItem[]>(initial?.items || []);

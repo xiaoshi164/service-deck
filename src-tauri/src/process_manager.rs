@@ -1432,9 +1432,14 @@ impl ProcessManager {
                         .await;
                     }
 
-                    let _ = pm
-                        .start_service(svc.clone(), cfg, item.preset_id, pname, false)
-                        .await;
+                    let cur_status = pm.get_runtime(&svc.id).await.status;
+                    if cur_status != ServiceRuntimeStatus::Running
+                        && cur_status != ServiceRuntimeStatus::Starting
+                    {
+                        let _ = pm
+                            .start_service(svc.clone(), cfg, item.preset_id, pname, false)
+                            .await;
+                    }
                     if must_wait_ready {
                         pm.wait_for_ready(&svc.id, 60_000).await;
                     }
@@ -1466,6 +1471,12 @@ impl ProcessManager {
                         target_preset.clone()
                     };
                     handles.push(tokio::spawn(async move {
+                        let st = pm.get_runtime(&svc.id).await.status;
+                        if st == ServiceRuntimeStatus::Running
+                            || st == ServiceRuntimeStatus::Starting
+                        {
+                            return;
+                        }
                         let _ = pm
                             .start_service(svc, cfg, item.preset_id, pname, false)
                             .await;
@@ -1482,16 +1493,26 @@ impl ProcessManager {
             let Some(svc) = service_map.get(&item.service_id).cloned() else {
                 continue;
             };
+            let st = self.get_runtime(&svc.id).await.status;
+            if st == ServiceRuntimeStatus::Running {
+                continue;
+            }
             let pname = if item.preset_id.is_some() {
                 None
             } else {
                 target_preset.clone()
             };
-            let _ = self
-                .start_service(svc.clone(), config.clone(), item.preset_id, pname, false)
-                .await;
+            if st != ServiceRuntimeStatus::Starting {
+                if self
+                    .start_service(svc.clone(), config.clone(), item.preset_id, pname, false)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+            }
             if item.wait_for_ready == Some(true) {
-                self.wait_for_ready(&svc.id, 60_000).await;
+                self.wait_for_ready(&svc.id, 15_000).await;
             }
             if let Some(ms) = item.delay_ms {
                 if ms > 0 {
