@@ -9,10 +9,10 @@ import {
   FolderOpen,
   FolderPlus,
   Hexagon,
+  Loader2,
   Pencil,
   Play,
   Plus,
-  RefreshCw,
   RotateCw,
   Search,
   Square,
@@ -37,8 +37,6 @@ interface ServicesSidebarProps {
   onStartService: (id: string) => void;
   onStopService: (id: string) => void;
   onRestartService: (id: string) => void;
-  onRefreshServiceEnvs: (id: string) => void;
-  refreshingEnvServiceId?: string | null;
   onEditService: (svc: ServiceConfig) => void;
   onDeleteService: (svc: ServiceConfig) => void;
   onCreateGroup: () => void;
@@ -103,8 +101,6 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
   onStartService,
   onStopService,
   onRestartService,
-  onRefreshServiceEnvs,
-  refreshingEnvServiceId,
   onEditService,
   onDeleteService,
   onCreateGroup,
@@ -185,6 +181,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
       <div key={`${parentGroup ? parentGroup.id + '-' : ''}${svc.id}`}>
         <div
           onClick={() => onSelectTarget({ kind: 'service', id: svc.id })}
+          onDoubleClick={() => onEditService(svc)}
           className={`group mx-1.5 my-[1px] rounded-lg flex items-center gap-1.5 pr-2 py-1.5 cursor-pointer select-none transition-colors ${
             indented ? 'pl-6' : 'pl-2.5'
           } ${
@@ -204,9 +201,19 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
           )}
           <StatusDot status={rt?.status} />
           <ServiceTypeIcon type={svc.type} />
-          <span className="truncate flex-1 text-[12.5px]" title={svc.name}>
+          <span className="truncate flex-1 text-[12.5px]" title={`${svc.name}（双击可编辑服务）`}>
             {svc.name}
           </span>
+
+          {rt?.preparing && (
+            <span
+              title="正在执行依赖安装 / 环境准备..."
+              className="inline-flex items-center gap-1 px-1.5 py-[0.5px] rounded-full bg-[#3574f0]/20 text-[#70b8ff] text-[9.5px] shrink-0"
+            >
+              <Loader2 className="w-2.5 h-2.5 animate-spin" />
+              安装中
+            </span>
+          )}
 
           {rt && rt.errorCount > 0 && (
             <span
@@ -229,6 +236,20 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
             <span className="group-hover:hidden px-1.5 py-[0.5px] rounded-md bg-white/[0.05] border border-white/[0.08] text-[10px] text-[#9aa0ae] shrink-0">
               {presetLabel}
             </span>
+          )}
+
+          {isSelected && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onEditService(svc);
+              }}
+              title="编辑服务（启动方式、运行环境、依赖管理）"
+              className="group-hover:hidden p-1 rounded-md hover:bg-white/[0.12] text-[#b4bfd6] hover:text-white cursor-pointer shrink-0"
+            >
+              <Pencil className="w-3 h-3" />
+            </button>
           )}
 
           <div
@@ -266,19 +287,8 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
             )}
             <button
               type="button"
-              disabled={refreshingEnvServiceId === svc.id}
-              onClick={() => onRefreshServiceEnvs(svc.id)}
-              title={`刷新「${svc.name}」的项目环境预设`}
-              className="p-1 rounded-md hover:bg-white/[0.1] disabled:opacity-50 text-[#38bdf8] hover:text-white cursor-pointer"
-            >
-              <RefreshCw
-                className={`w-3 h-3 ${refreshingEnvServiceId === svc.id ? 'animate-spin' : ''}`}
-              />
-            </button>
-            <button
-              type="button"
               onClick={() => onEditService(svc)}
-              title="编辑配置"
+              title="编辑服务（启动方式、运行环境、依赖管理）"
               className="p-1 rounded-md hover:bg-white/[0.1] text-[#9aa0ae] hover:text-white cursor-pointer"
             >
               <Pencil className="w-3 h-3" />
@@ -501,14 +511,6 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
               <span className="text-[10px] font-normal px-1.5 rounded bg-white/[0.04] text-[#7c8393]">
                 {config.groups.length}
               </span>
-            </button>
-            <button
-              type="button"
-              onClick={onCreateGroup}
-              title="新建分组"
-              className="p-0.5 rounded hover:bg-white/[0.08] text-[#7c8393] hover:text-white cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
 

@@ -218,6 +218,38 @@ export const api = {
       body: JSON.stringify(cfg || {}),
     }),
 
+  installAiCli: (provider: AiCliProviderId) =>
+    request<{
+      ok: boolean;
+      provider: AiCliProviderId;
+      command: string;
+      exitCode: number | null;
+      output: string;
+      durationMs: number;
+      detected: DetectedAiCli[];
+      error?: string;
+    }>('/api/ai-cli/install', {
+      method: 'POST',
+      body: JSON.stringify({ provider }),
+    }),
+
+  aiDiagnoseService: (
+    serviceId: string,
+    body?: { provider?: AiCliProviderId; diagnosisText?: string }
+  ) =>
+    request<{
+      ok: boolean;
+      cliUsed: string;
+      command: string;
+      exitCode: number | null;
+      output: string;
+      durationMs: number;
+      error?: string;
+    }>(`/api/services/${encodeURIComponent(serviceId)}/diagnose-ai`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+
   aiAnalyzeServiceScenarios: (
     serviceId: string,
     body?: { focus?: string; provider?: AiCliProviderId }

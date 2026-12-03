@@ -8,17 +8,16 @@ import {
   ExternalLink,
   FlaskConical,
   FolderOpen,
-  FolderSearch,
   HardDrive,
   Hexagon,
   Layers,
   Loader2,
-  Package,
+  Network,
   Pencil,
   Play,
   Plus,
-  RefreshCw,
   RotateCw,
+  Settings,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -30,6 +29,7 @@ import {
 import type {
   AppConfig,
   ConfigLoadWarning,
+  DetectedAiCli,
   LogEntry,
   PortInfo,
   RuntimeCatalogItem,
@@ -60,12 +60,11 @@ import {
 import { TopRunBar, type ActiveTarget } from './components/TopRunBar';
 import { ServicesSidebar } from './components/ServicesSidebar';
 import { LogConsole } from './components/LogConsole';
-import { EnvConfigPanel } from './components/EnvConfigPanel';
 import { ServiceScenariosPanel } from './components/ServiceScenariosPanel';
 import { GroupConfigPanel } from './components/GroupConfigPanel';
+import { AddServiceQuickModal, type AddServicePrefill } from './components/AddServiceQuickModal';
 import { ServiceEditorModal } from './components/ServiceEditorModal';
 import { GroupEditorModal } from './components/GroupEditorModal';
-import { WorkspaceScannerModal } from './components/WorkspaceScannerModal';
 import { CommandPalette } from './components/CommandPalette';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 
@@ -104,13 +103,13 @@ export function App() {
   const [wsConnected, setWsConnected] = useState(false);
 
   const [target, setTarget] = useState<ActiveTarget>(null);
-  const [activeTab, setActiveTab] = useState<'console' | 'env' | 'scenarios'>('console');
+  const [activeTab, setActiveTab] = useState<'console' | 'scenarios'>('console');
   const [groupTab, setGroupTab] = useState<'console' | 'config'>('console');
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState(282);
   const [nowTick, setNowTick] = useState(Date.now());
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
-  const [refreshingEnvServiceId, setRefreshingEnvServiceId] = useState<string | null>(null);
+  const [detectedAiClis, setDetectedAiClis] = useState<DetectedAiCli[]>([]);
   const [configWarning, setConfigWarning] = useState<ConfigLoadWarning | null>(null);
   const [resettingConfig, setResettingConfig] = useState(false);
   const [theme, setTheme] = useState<AppTheme>(() => getSavedTheme());
@@ -119,13 +118,17 @@ export function App() {
   const [isMaximized, setIsMaximized] = useState(false);
 
   // Modals & Drawers
+  const [addQuickModal, setAddQuickModal] = useState<{
+    open: boolean;
+    defaultGroupId?: string | null;
+  }>({ open: false });
   const [serviceModal, setServiceModal] = useState<{
     open: boolean;
     editing?: ServiceConfig | null;
+    prefill?: AddServicePrefill | null;
     defaultGroupId?: string | null;
   }>({ open: false });
   const [groupModal, setGroupModal] = useState<{ open: boolean; editing?: ServiceGroup | null }>({ open: false });
-  const [scannerOpen, setScannerOpen] = useState(false);
   const [settingsModal, setSettingsModal] = useState<{
     open: boolean;
     tab: SettingsTab;
@@ -239,6 +242,10 @@ export function App() {
   useEffect(() => {
     void loadBootstrap();
     void loadRuntimes();
+    void api
+      .getAiCliStatus()
+      .then((res) => setDetectedAiClis(res.detected || []))
+      .catch(() => {});
     void api.listPorts().then((r) => setPorts(r.ports)).catch(() => {});
     void api
       .getWindowState()
@@ -464,29 +471,37 @@ export function App() {
     }
   };
 
-  const handleRefreshServiceEnvs = async (serviceId: string) => {
-    setRefreshingEnvServiceId(serviceId);
-    try {
-      const res = await api.refreshServiceEnvs(serviceId);
-      setConfig((prev) => ({
-        ...prev,
-        services: prev.services.map((s) => (s.id === res.service.id ? res.service : s)),
-      }));
-      if (res.addedNames.length > 0) {
-        showToast(
-          `「${res.service.name}」已刷新环境，新增：${res.addedNames.join('、')}（共 ${res.totalPresets} 个）`
+  const handleDeleteService = (svc: ServiceConfig) => {
+    if (window.confirm(`确定删除服务「${svc.name}」吗？`)) {
+      void api
+        .deleteService(svc.id)
+        .then(() => {
+          setConfig((prev) => ({
+            ...prev,
+            services: prev.services.filter((s) => s.id !== svc.id),
+            groups: prev.groups.map((g) => ({
+              ...g,
+              items: g.items.filter((it) => it.serviceId !== svc.id),
+            })),
+          }));
+          if (target?.kind === 'service' && target.id === svc.id) setTarget(null);
+        })
+        .catch((err: unknown) =>
+          showToast(`删除服务失败: ${err instanceof Error ? err.message : String(err)}`, true)
         );
-      } else if (res.totalPresets > 0) {
-        showToast(`「${res.service.name}」环境已是最新（共 ${res.totalPresets} 个）`);
-      } else {
-        showToast(`「${res.service.name}」未在项目目录发现多环境配置文件`);
-      }
-    } catch (err: unknown) {
-      showToast(`刷新项目环境失败: ${err instanceof Error ? err.message : String(err)}`, true);
-    } finally {
-      setRefreshingEnvServiceId((cur) => (cur === serviceId ? null : cur));
     }
   };
+
+  const configuredAiCliLabel = useMemo(() => {
+    const provider = config.aiCli?.provider || 'claude';
+    if (provider === 'custom') {
+      const cmd = config.aiCli?.command?.trim();
+      return cmd ? cmd : null;
+    }
+    const match = detectedAiClis.find((d) => d.id === provider);
+    if (match?.installed) return provider;
+    return null;
+  }, [config.aiCli, detectedAiClis]);
 
   const handleStartService = async (serviceId: string, presetId?: string) => {
     try {
@@ -728,26 +743,12 @@ export function App() {
     }
   };
 
-  const handleDetectRuntimeForService = async (serviceId: string) => {
-    try {
-      const res = await api.detectServiceRuntime(serviceId);
-      if (res.service) {
-        setConfig((prev) => ({
-          ...prev,
-          services: prev.services.map((s) => (s.id === res.service.id ? res.service : s)),
-        }));
-      }
-      if (res.requiredRuntime) {
-        showToast(
-          `已识别项目需要 ${res.requiredRuntime.kind.toUpperCase()} ${res.requiredRuntime.rawVersion} (${res.requiredRuntime.sourceFile})`
-        );
-      } else {
-        showToast('未检测到显式版本文件，将使用系统默认环境');
-      }
-    } catch (err: unknown) {
-      showToast(`检测运行环境失败: ${err instanceof Error ? err.message : String(err)}`, true);
-    }
-  };
+  const effectiveRailTab: 'console' | 'scenarios' =
+    activeService && activeTab === 'scenarios' ? 'scenarios' : 'console';
+  const hasSettingsNotice =
+    Boolean(updateCheck?.hasUpdate) ||
+    conflictByServiceId.size > 0 ||
+    downloadingRuntimeCount > 0;
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#181a1f] text-[#e6e8ee] overflow-hidden">
@@ -757,39 +758,19 @@ export function App() {
         runtimes={runtimes}
         target={target}
         selectedGroupPresetName={selectedGroupPresetName}
-        conflictPortCount={conflictByServiceId.size}
-        downloadingRuntimeCount={downloadingRuntimeCount}
-        updateAvailableVersion={updateCheck?.hasUpdate ? updateCheck.latestVersion : null}
         isDesktop={isDesktop}
         isMaximized={isMaximized}
         onSelectTarget={(t) => {
           setTarget(t);
-          setActiveTab('console');
+          if (t?.kind === 'group') setActiveTab('console');
           setGroupTab('console');
         }}
         onSelectServicePreset={(sid, pid) => void handleSelectServicePreset(sid, pid)}
-        onRefreshServiceEnvs={(sid) => void handleRefreshServiceEnvs(sid)}
-        refreshingEnvServiceId={refreshingEnvServiceId}
         onSelectGroupPresetName={setSelectedGroupPresetName}
         onRunTarget={handleRunTarget}
         onRestartTarget={handleRestartTarget}
         onStopTarget={handleStopTarget}
-        onOpenScanner={() => setScannerOpen(true)}
-        onOpenSettings={() => {
-          void loadRuntimes();
-          setSettingsModal({
-            open: true,
-            tab: updateCheck?.hasUpdate
-              ? 'update'
-              : conflictByServiceId.size > 0
-                ? 'ports'
-                : 'appearance',
-            runtimeTab: 'installed',
-            runtimeKind: 'all',
-            runtimeServiceId: activeService?.id || null,
-          });
-        }}
-        onOpenNewService={() => setServiceModal({ open: true, editing: null, defaultGroupId: null })}
+        onOpenNewService={() => setAddQuickModal({ open: true, defaultGroupId: null })}
         onOpenPalette={() => setPaletteOpen(true)}
         onInstallDemo={() => void handleInstallDemo()}
         onMinimizeWindow={() => void api.minimizeWindow()}
@@ -838,8 +819,123 @@ export function App() {
         </div>
       )}
 
-      {/* Main Split Workspace */}
+      {/* Main Split Workspace with Primary Left Activity Rail */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
+        <nav
+          aria-label="主工作区导航"
+          className="w-[58px] shrink-0 bg-[#12141a] border-r border-white/[0.07] py-2.5 px-1.5 flex flex-col items-center justify-between gap-2 select-none"
+        >
+          <div className="w-full flex flex-col items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActiveTab('console')}
+              title={tr('服务列表与实时控制台日志', 'Console & Live Logs')}
+              className={`w-full py-2 px-1 rounded-lg border flex flex-col items-center gap-1 text-[10px] cursor-pointer transition-colors ${
+                effectiveRailTab === 'console'
+                  ? 'bg-[#3574f0]/20 border-[#3574f0]/45 text-white font-semibold'
+                  : 'border-transparent text-[#9aa0ae] hover:bg-white/[0.05] hover:text-white'
+              }`}
+            >
+              <Terminal className="w-4 h-4" />
+              <span>{tr('控制台', 'Console')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!activeService) {
+                  const fallbackId =
+                    activeGroup?.items[0]?.serviceId || config.services[0]?.id;
+                  if (fallbackId) {
+                    setTarget({ kind: 'service', id: fallbackId });
+                  }
+                }
+                setActiveTab('scenarios');
+              }}
+              title={tr('项目场景测试 · 内置浏览器自动化与 AI 探索', 'Scenario Testing')}
+              className={`relative w-full py-2 px-1 rounded-lg border flex flex-col items-center gap-1 text-[10px] cursor-pointer transition-colors ${
+                effectiveRailTab === 'scenarios'
+                  ? 'bg-[#3574f0]/20 border-[#3574f0]/45 text-white font-semibold'
+                  : 'border-transparent text-[#9aa0ae] hover:bg-white/[0.05] hover:text-white'
+              }`}
+            >
+              <FlaskConical className="w-4 h-4" />
+              <span>{tr('场景测试', 'Tests')}</span>
+              {(activeService?.scenarios?.length || 0) > 0 && (
+                <span className="absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-[#3574f0] text-white font-mono text-[9.5px] inline-flex items-center justify-center">
+                  {activeService!.scenarios!.length}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="w-full flex flex-col items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                setSettingsModal({
+                  open: true,
+                  tab: 'ports',
+                  runtimeTab: 'installed',
+                  runtimeKind: 'all',
+                  runtimeServiceId: activeService?.id || null,
+                })
+              }
+              title={
+                conflictByServiceId.size > 0
+                  ? `端口管理（发现 ${conflictByServiceId.size} 个冲突）`
+                  : tr('本机端口监听与冲突释放', 'Port Manager')
+              }
+              className="relative w-full py-2 px-1 rounded-lg border border-transparent text-[#9aa0ae] hover:bg-white/[0.05] hover:text-white flex flex-col items-center gap-1 text-[10px] cursor-pointer transition-colors"
+            >
+              <Network className="w-4 h-4" />
+              <span>{tr('端口', 'Ports')}</span>
+              {conflictByServiceId.size > 0 && (
+                <span className="absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-[#f0c674] text-[#141518] font-mono font-bold text-[9.5px] inline-flex items-center justify-center">
+                  {conflictByServiceId.size}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                void loadRuntimes();
+                setSettingsModal({
+                  open: true,
+                  tab: updateCheck?.hasUpdate
+                    ? 'update'
+                    : conflictByServiceId.size > 0
+                      ? 'ports'
+                      : 'appearance',
+                  runtimeTab: 'installed',
+                  runtimeKind: 'all',
+                  runtimeServiceId: activeService?.id || null,
+                });
+              }}
+              title={
+                updateCheck?.hasUpdate
+                  ? `设置中心（发现新版本 v${updateCheck.latestVersion}）`
+                  : tr('设置中心', 'Settings')
+              }
+              className="relative w-full py-2 px-1 rounded-lg border border-transparent text-[#9aa0ae] hover:bg-white/[0.05] hover:text-white flex flex-col items-center gap-1 text-[10px] cursor-pointer transition-colors"
+            >
+              <Settings className="w-4 h-4" />
+              <span>{tr('设置', 'Settings')}</span>
+              {hasSettingsNotice && (
+                <span
+                  className={`absolute top-1.5 right-2 w-2 h-2 rounded-full ${
+                    conflictByServiceId.size > 0
+                      ? 'bg-[#f0c674]'
+                      : downloadingRuntimeCount > 0
+                        ? 'bg-[#38bdf8] animate-pulse-dot'
+                        : 'bg-[#3574f0]'
+                  }`}
+                />
+              )}
+            </button>
+          </div>
+        </nav>
+
         <ServicesSidebar
           config={config}
           runtimes={runtimes}
@@ -847,38 +943,19 @@ export function App() {
           width={sidebarWidth}
           onSelectTarget={(t) => {
             setTarget(t);
-            setActiveTab('console');
+            if (t?.kind === 'group') setActiveTab('console');
             setGroupTab('console');
           }}
           onStartService={(id) => void handleStartService(id)}
           onStopService={(id) => void handleStopService(id)}
           onRestartService={(id) => void handleRestartService(id)}
-          onRefreshServiceEnvs={(id) => void handleRefreshServiceEnvs(id)}
-          refreshingEnvServiceId={refreshingEnvServiceId}
-          onEditService={(svc) => setServiceModal({ open: true, editing: svc, defaultGroupId: null })}
-          onDeleteService={(svc) => {
-            if (window.confirm(`确定删除服务「${svc.name}」吗？`)) {
-              void api
-                .deleteService(svc.id)
-                .then(() => {
-                  setConfig((prev) => ({
-                    ...prev,
-                    services: prev.services.filter((s) => s.id !== svc.id),
-                    groups: prev.groups.map((g) => ({
-                      ...g,
-                      items: g.items.filter((it) => it.serviceId !== svc.id),
-                    })),
-                  }));
-                  if (target?.kind === 'service' && target.id === svc.id) setTarget(null);
-                })
-                .catch((err: unknown) =>
-                  showToast(`删除服务失败: ${err instanceof Error ? err.message : String(err)}`, true)
-                );
-            }
-          }}
+          onEditService={(svc) =>
+            setServiceModal({ open: true, editing: svc, prefill: null, defaultGroupId: null })
+          }
+          onDeleteService={handleDeleteService}
           onCreateGroup={() => setGroupModal({ open: true, editing: null })}
           onCreateServiceInGroup={(groupId) =>
-            setServiceModal({ open: true, editing: null, defaultGroupId: groupId })
+            setAddQuickModal({ open: true, defaultGroupId: groupId })
           }
           onAddServiceToGroup={(grp, serviceId) => {
             if (grp.items.some((it) => it.serviceId === serviceId)) return;
@@ -1159,8 +1236,8 @@ export function App() {
                     </button>
                   )}
 
-                  {/* Dependency / Setup Status Chip */}
-                  {activeRuntime?.preparing ? (
+                  {/* Active Setup Progress Indicator (only while actively preparing) */}
+                  {activeRuntime?.preparing && (
                     <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#3574f0]/20 border border-[#3574f0]/45 text-[#70b8ff] text-[11px]">
                       <Loader2 className="w-3 h-3 animate-spin shrink-0" />
                       <span>{tr('正在安装依赖 / 准备环境...', 'Preparing dependencies...')}</span>
@@ -1172,39 +1249,9 @@ export function App() {
                         {tr('终止', 'Stop')}
                       </button>
                     </div>
-                  ) : activeDepStatus?.status === 'missing' && activeDepStatus.effectiveCommand ? (
-                    <div
-                      title={activeDepStatus.reason}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#f0c674]/14 border border-[#f0c674]/40 text-[#f0c674] text-[11px]"
-                    >
-                      <Package className="w-3 h-3 shrink-0" />
-                      <span>{tr('缺少依赖', 'Missing deps')}</span>
-                      <button
-                        type="button"
-                        onClick={() => void handleRunServiceSetup(activeService.id)}
-                        className="ml-1 px-1.5 py-[1px] rounded bg-[#3574f0] hover:bg-[#4682f5] text-white font-mono text-[10.5px] cursor-pointer"
-                      >
-                        {tr(`一键 ${activeDepStatus.effectiveCommand}`, `Run ${activeDepStatus.effectiveCommand}`)}
-                      </button>
-                    </div>
-                  ) : activeDepStatus?.status === 'outdated' && activeDepStatus.effectiveCommand ? (
-                    <div
-                      title={activeDepStatus.reason}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#38bdf8]/12 border border-[#38bdf8]/35 text-[#7dd3fc] text-[11px]"
-                    >
-                      <Package className="w-3 h-3 shrink-0" />
-                      <span>{tr('依赖有更新', 'Deps outdated')}</span>
-                      <button
-                        type="button"
-                        onClick={() => void handleRunServiceSetup(activeService.id)}
-                        className="ml-1 px-1.5 py-[1px] rounded bg-[#3574f0]/80 hover:bg-[#4682f5] text-white text-[10.5px] cursor-pointer"
-                      >
-                        {tr('更新依赖', 'Update')}
-                      </button>
-                    </div>
-                  ) : null}
+                  )}
 
-                  {/* Stop / Runtime Diagnostic Error Pill + Missing-Dependency Auto-Heal */}
+                  {/* Stop / Runtime Error Pill */}
                   {activeRuntime?.lastError && (
                     <span
                       title={activeRuntime.lastError}
@@ -1214,119 +1261,10 @@ export function App() {
                       <span className="truncate">{activeRuntime.lastError}</span>
                     </span>
                   )}
-                  {!activeRuntime?.preparing &&
-                    activeRuntime?.status === 'error' &&
-                    activeDepStatus?.effectiveCommand &&
-                    (activeDepStatus.status === 'missing' ||
-                      activeDepStatus.status === 'outdated' ||
-                      activeDiagnosis?.category === 'build_launch_error') && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleRunServiceSetup(activeService.id, { startAfter: true })
-                        }
-                        title={`自动执行 ${activeDepStatus.effectiveCommand}，成功后自动重新启动服务`}
-                        className="px-2 py-0.5 rounded-md bg-[#2f7d4b] hover:bg-[#379258] border border-[#4ade80]/35 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Package className="w-3 h-3" />
-                        {tr('一键安装依赖并重试启动', 'Install deps & retry')}
-                      </button>
-                    )}
-                </div>
-
-                {/* Right: Segmented Sub-Tabs & Edit */}
-                <div className="flex items-center gap-1.5">
-                  <div className="flex items-center bg-[#141518] p-0.5 rounded-lg border border-white/[0.07]">
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('console')}
-                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
-                        activeTab === 'console'
-                          ? 'bg-[#3574f0]/28 text-white font-medium'
-                          : 'text-[#8d94a3] hover:text-white'
-                      }`}
-                    >
-                      <Terminal className="w-3.5 h-3.5" />
-                      {tr('控制台日志', 'Console')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('env')}
-                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
-                        activeTab === 'env'
-                          ? 'bg-[#3574f0]/28 text-white font-medium'
-                          : 'text-[#8d94a3] hover:text-white'
-                      }`}
-                    >
-                      <SlidersHorizontal className="w-3.5 h-3.5" />
-                      {tr('环境与配置', 'Env & Config')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('scenarios')}
-                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
-                        activeTab === 'scenarios'
-                          ? 'bg-[#3574f0]/28 text-white font-medium'
-                          : 'text-[#8d94a3] hover:text-white'
-                      }`}
-                    >
-                      <FlaskConical className="w-3.5 h-3.5" />
-                      {tr('场景测试', 'Scenarios')}
-                      {(activeService.scenarios?.length || 0) > 0 && (
-                        <span className="px-1 py-[0.5px] rounded bg-white/10 text-[10px] tabular-nums">
-                          {activeService.scenarios!.length}
-                        </span>
-                      )}
-                    </button>
-                  </div>
-
-                  {activeDepStatus?.effectiveCommand && (
-                    <button
-                      type="button"
-                      disabled={Boolean(activeRuntime?.preparing)}
-                      onClick={() => void handleRunServiceSetup(activeService.id)}
-                      title={`执行准备/依赖命令：${activeDepStatus.effectiveCommand}`}
-                      className="px-2 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-50 border border-white/[0.08] text-[#c8cdd8] hover:text-white text-xs flex items-center gap-1 cursor-pointer transition-colors"
-                    >
-                      {activeRuntime?.preparing ? (
-                        <Loader2 className="w-3.5 h-3.5 text-[#56a8f5] animate-spin" />
-                      ) : (
-                        <Package className="w-3.5 h-3.5 text-[#4ade80]" />
-                      )}
-                      <span className="hidden xl:inline">{tr('安装依赖', 'Setup')}</span>
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    disabled={refreshingEnvServiceId === activeService.id}
-                    onClick={() => void handleRefreshServiceEnvs(activeService.id)}
-                    title={tr(
-                      '重新扫描当前项目目录并刷新环境预设',
-                      'Rescan current project folder and refresh environment presets'
-                    )}
-                    className="px-2 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-50 border border-white/[0.08] text-[#c8cdd8] hover:text-white text-xs flex items-center gap-1 cursor-pointer transition-colors"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 text-[#38bdf8] ${
-                        refreshingEnvServiceId === activeService.id ? 'animate-spin' : ''
-                      }`}
-                    />
-                    <span className="hidden xl:inline">{tr('刷新环境', 'Refresh Env')}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setServiceModal({ open: true, editing: activeService })}
-                    title="编辑服务基础命令与目录"
-                    className="p-1.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
-                  >
-                    <Pencil className="w-3.5 h-3.5" />
-                  </button>
                 </div>
               </div>
 
-              {/* Body: Console OR EnvConfig OR Scenarios */}
+              {/* Body: Console OR Scenarios */}
               <div className="flex-1 min-h-0">
                 {activeTab === 'console' ? (
                   <LogConsole
@@ -1344,6 +1282,19 @@ export function App() {
                     }
                     diagnosis={activeDiagnosis}
                     diagnosisKey={`${activeService.id}:${activeRuntime?.stoppedAt || 0}`}
+                    aiCliLabel={configuredAiCliLabel}
+                    onOpenAiCliSettings={() =>
+                      setSettingsModal({
+                        open: true,
+                        tab: 'ai_cli',
+                        runtimeTab: 'installed',
+                        runtimeKind: 'all',
+                        runtimeServiceId: activeService.id,
+                      })
+                    }
+                    onAiDiagnose={(diagnosisText) =>
+                      api.aiDiagnoseService(activeService.id, { diagnosisText })
+                    }
                     onOpenPortConflict={(port) =>
                       setSettingsModal({
                         open: true,
@@ -1351,44 +1302,6 @@ export function App() {
                         filterPort: port,
                       })
                     }
-                  />
-                ) : activeTab === 'env' ? (
-                  <EnvConfigPanel
-                    service={activeService}
-                    installedRuntimes={installedRuntimes}
-                    isRunning={activeServiceRunning}
-                    runningPresetId={activeRuntime?.activePresetId}
-                    onUpdateService={async (id, patch) => {
-                      try {
-                        const updated = await api.updateService(id, patch);
-                        setConfig((prev) => ({
-                          ...prev,
-                          services: prev.services.map((s) => (s.id === updated.id ? updated : s)),
-                        }));
-                        showToast('环境配置已保存');
-                      } catch (err: unknown) {
-                        showToast(
-                          `保存配置失败: ${err instanceof Error ? err.message : String(err)}`,
-                          true
-                        );
-                        throw err;
-                      }
-                    }}
-                    onStartWithPreset={(sid, pid) => void handleStartService(sid, pid)}
-                    onRestartWithPreset={(sid, pid) => void handleRestartService(sid, pid)}
-                    onOpenRuntimeManager={(tab, kind) => {
-                      void loadRuntimes();
-                      setSettingsModal({
-                        open: true,
-                        tab: 'runtimes',
-                        runtimeTab: tab,
-                        runtimeKind: kind || 'all',
-                        runtimeServiceId: activeService.id,
-                      });
-                    }}
-                    onPickRuntimeDirForService={handlePickRuntimeDirForService}
-                    onDetectRuntimeForService={handleDetectRuntimeForService}
-                    onRefreshServiceEnvs={handleRefreshServiceEnvs}
                   />
                 ) : (
                   <ServiceScenariosPanel
@@ -1616,19 +1529,11 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setScannerOpen(true)}
-                  className="px-4 h-9 rounded-lg bg-[#23262f] hover:bg-[#2c303b] border border-white/[0.1] text-[#e6e8ee] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
-                >
-                  <FolderSearch className="w-4 h-4 text-[#56a8f5]" />
-                  扫描本地项目目录
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setServiceModal({ open: true, editing: null })}
+                  onClick={() => setAddQuickModal({ open: true, defaultGroupId: null })}
                   className="px-4 h-9 rounded-lg bg-[#23262f] hover:bg-[#2c303b] border border-white/[0.1] text-[#e6e8ee] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
                 >
                   <Plus className="w-4 h-4 text-[#4ade80]" />
-                  手动新建服务
+                  添加新服务
                 </button>
               </div>
               <div className="flex items-center gap-5 text-[11px] text-[#666c7a]">
@@ -1726,24 +1631,83 @@ export function App() {
           onStartGroup={(id) => {
             const grp = config.groups.find((g) => g.id === id);
             setTarget({ kind: 'group', id });
+            setActiveTab('console');
             void api.startGroup(id, grp?.defaultPresetName || undefined);
           }}
-          onOpenScanner={() => setScannerOpen(true)}
+          onEditService={(svc) =>
+            setServiceModal({ open: true, editing: svc, prefill: null, defaultGroupId: null })
+          }
           onOpenPortManager={() => setSettingsModal({ open: true, tab: 'ports' })}
-          onOpenNewService={() => setServiceModal({ open: true, editing: null, defaultGroupId: null })}
+          onOpenNewService={() => setAddQuickModal({ open: true, defaultGroupId: null })}
           onOpenNewGroup={() => setGroupModal({ open: true, editing: null })}
         />
       )}
 
       {/* Modals & Drawers */}
+      {addQuickModal.open && (
+        <AddServiceQuickModal
+          groups={config.groups}
+          services={config.services}
+          defaultGroupId={addQuickModal.defaultGroupId}
+          onGroupCreated={(created) => {
+            setConfig((prev) => ({
+              ...prev,
+              groups: prev.groups.some((g) => g.id === created.id)
+                ? prev.groups
+                : [...prev.groups, created],
+            }));
+          }}
+          onEditExistingService={(svc) => {
+            setAddQuickModal({ open: false });
+            setServiceModal({ open: true, editing: svc, prefill: null, defaultGroupId: null });
+          }}
+          onClose={() => setAddQuickModal({ open: false })}
+          onProceed={(prefill) => {
+            setAddQuickModal({ open: false });
+            setServiceModal({
+              open: true,
+              editing: null,
+              prefill,
+              defaultGroupId: prefill.groupId,
+            });
+          }}
+        />
+      )}
+
       {serviceModal.open && (
         <ServiceEditorModal
           initial={serviceModal.editing}
+          prefill={serviceModal.prefill}
           installedRuntimes={installedRuntimes}
           groups={config.groups}
           defaultGroupId={serviceModal.defaultGroupId}
+          depStatus={
+            serviceModal.editing ? depStatusByService[serviceModal.editing.id] || null : null
+          }
+          isPreparing={
+            serviceModal.editing ? Boolean(runtimes[serviceModal.editing.id]?.preparing) : false
+          }
+          recentLogs={
+            serviceModal.editing ? logsByService[serviceModal.editing.id] || [] : []
+          }
+          npmRegistry={config.npmRegistry}
+          onRefreshRuntimes={loadRuntimes}
+          onRunServiceSetup={async (sid, opts) => {
+            await handleRunServiceSetup(sid, opts);
+          }}
+          onOpenRuntimeManager={(tab, kind) => {
+            void loadRuntimes();
+            setSettingsModal({
+              open: true,
+              tab: 'runtimes',
+              runtimeTab: tab,
+              runtimeKind: kind || 'all',
+              runtimeServiceId: serviceModal.editing?.id || null,
+            });
+          }}
+          onDeleteService={handleDeleteService}
           onClose={() => setServiceModal({ open: false })}
-          onSave={async (payload, existingId, targetGroupId) => {
+          onSave={async (payload, existingId, targetGroupId, opts) => {
             try {
               if (existingId) {
                 const updated = await api.updateService(existingId, payload);
@@ -1751,6 +1715,37 @@ export function App() {
                   ...prev,
                   services: prev.services.map((s) => (s.id === updated.id ? updated : s)),
                 }));
+                // Sync group membership if changed
+                const currentGrp = config.groups.find((g) =>
+                  g.items.some((it) => it.serviceId === existingId)
+                );
+                const nextGrpId = targetGroupId || null;
+                if ((currentGrp?.id || null) !== nextGrpId) {
+                  if (currentGrp) {
+                    const removed = await api.updateGroup(currentGrp.id, {
+                      items: currentGrp.items.filter((it) => it.serviceId !== existingId),
+                    });
+                    setConfig((prev) => ({
+                      ...prev,
+                      groups: prev.groups.map((g) => (g.id === removed.id ? removed : g)),
+                    }));
+                  }
+                  if (nextGrpId) {
+                    const targetGrp = config.groups.find((g) => g.id === nextGrpId);
+                    if (targetGrp && !targetGrp.items.some((it) => it.serviceId === existingId)) {
+                      const added = await api.updateGroup(targetGrp.id, {
+                        items: [
+                          ...targetGrp.items,
+                          { serviceId: existingId, waitForReady: true, delayMs: 300 },
+                        ],
+                      });
+                      setConfig((prev) => ({
+                        ...prev,
+                        groups: prev.groups.map((g) => (g.id === added.id ? added : g)),
+                      }));
+                    }
+                  }
+                }
                 showToast('服务配置已更新');
               } else {
                 const created = await api.createService(payload);
@@ -1776,9 +1771,15 @@ export function App() {
                   }
                 }
                 setTarget({ kind: 'service', id: created.id });
-                showToast(
-                  targetGroupId ? `已创建服务「${created.name}」并加入分组` : `已创建服务：${created.name}`
-                );
+                if (opts?.runSetupAfterCreate) {
+                  void handleRunServiceSetup(created.id);
+                } else {
+                  showToast(
+                    targetGroupId
+                      ? `已创建服务「${created.name}」并加入分组`
+                      : `已创建服务：${created.name}`
+                  );
+                }
               }
             } catch (err: unknown) {
               showToast(`保存服务失败: ${err instanceof Error ? err.message : String(err)}`, true);
@@ -1817,17 +1818,6 @@ export function App() {
               showToast(`保存分组失败: ${err instanceof Error ? err.message : String(err)}`, true);
               throw err;
             }
-          }}
-        />
-      )}
-
-      {scannerOpen && (
-        <WorkspaceScannerModal
-          recentPaths={config.recentScanPaths}
-          onClose={() => setScannerOpen(false)}
-          onImported={async () => {
-            await loadBootstrap();
-            showToast('服务导入成功！');
           }}
         />
       )}
@@ -1886,7 +1876,13 @@ export function App() {
           mcpEnabled={config.mcp?.enabled !== false}
           onMcpConfigChanged={(mcp) => setConfig((prev) => ({ ...prev, mcp }))}
           aiCliConfig={config.aiCli}
-          onAiCliConfigChanged={(aiCli) => setConfig((prev) => ({ ...prev, aiCli }))}
+          onAiCliConfigChanged={(aiCli) => {
+            setConfig((prev) => ({ ...prev, aiCli }));
+            void api
+              .getAiCliStatus()
+              .then((res) => setDetectedAiClis(res.detected || []))
+              .catch(() => {});
+          }}
           npmRegistry={config.npmRegistry}
           onNpmRegistryChanged={(npmRegistry) =>
             setConfig((prev) => ({ ...prev, npmRegistry }))
@@ -1896,7 +1892,13 @@ export function App() {
           updateTask={updateTask}
           onUpdateCheckResult={setUpdateCheck}
           onUpdateTaskChange={setUpdateTask}
-          onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
+          onClose={() => {
+            setSettingsModal((prev) => ({ ...prev, open: false }));
+            void api
+              .getAiCliStatus()
+              .then((res) => setDetectedAiClis(res.detected || []))
+              .catch(() => {});
+          }}
         />
       )}
 

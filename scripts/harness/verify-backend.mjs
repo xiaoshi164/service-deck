@@ -764,6 +764,10 @@ if (prompt.includes('测试数据创建助手')) {
   console.log('SEED_DATA_CREATED url=' + url + ' promptLen=' + prompt.length);
   process.exit(0);
 }
+if (prompt.includes('本地服务故障诊断专家')) {
+  console.log('根本原因：缺少依赖包 vite。修复步骤：进入编辑服务点击一键安装依赖。');
+  process.exit(0);
+}
 if (prompt.includes('STEP_AI_SEED')) {
   console.log('STEP_AI_SEED_OK:' + (process.env.SERVICEDECK_SERVICE_PORT || 'none'));
   process.exit(0);
@@ -780,6 +784,14 @@ console.log('MOCK_CLI_FALLBACK');
         for (const required of ['claude', 'codex', 'gemini', 'opencode', 'qoder', 'custom']) {
           assert.ok(ids.includes(required), `Missing detected CLI entry: ${required}`);
         }
+        const geminiEntry = (statusRes.json.detected || []).find((d) => d.id === 'gemini');
+        assert.match(geminiEntry?.installCommand || '', /npm install -g @google\/gemini-cli/);
+
+        // 9a2. POST /api/ai-cli/install rejects non-installable custom provider cleanly
+        const badInstall = await apiJson(baseUrl, token, 'POST', '/api/ai-cli/install', {
+          provider: 'custom',
+        });
+        assert.equal(badInstall.status, 400);
 
         // 9b. PUT /api/ai-cli/config saves custom mock CLI using {prompt_file}
         const cfgRes = await apiJson(baseUrl, token, 'PUT', '/api/ai-cli/config', {
@@ -879,6 +891,18 @@ console.log('MOCK_CLI_FALLBACK');
         assert.equal(finalRun.status, 'passed', JSON.stringify(finalRun));
         assert.equal(finalRun.steps[0].status, 'passed');
         assert.match(finalRun.steps[0].output || '', new RegExp(`STEP_AI_SEED_OK:${aiSvcPort}`));
+
+        // 9g. POST /api/services/:id/diagnose-ai runs root-cause analysis via configured AI CLI
+        const diagAiRes = await apiJson(
+          baseUrl,
+          token,
+          'POST',
+          `/api/services/${svcId}/diagnose-ai`,
+          { diagnosisText: 'Command vite not found' }
+        );
+        assert.equal(diagAiRes.status, 200, JSON.stringify(diagAiRes.json));
+        assert.equal(diagAiRes.json.ok, true);
+        assert.match(diagAiRes.json.output || '', /一键安装依赖/);
       },
       results
     );

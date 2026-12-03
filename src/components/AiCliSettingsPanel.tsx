@@ -4,6 +4,7 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  Download,
   Loader2,
   Play,
   RefreshCw,
@@ -59,6 +60,12 @@ export const AiCliSettingsPanel: React.FC<AiCliSettingsPanelProps> = ({ onConfig
   const [error, setError] = useState('');
 
   const [testing, setTesting] = useState(false);
+  const [installingId, setInstallingId] = useState<AiCliProviderId | null>(null);
+  const [installNotice, setInstallNotice] = useState<{
+    ok: boolean;
+    message: string;
+    output?: string;
+  } | null>(null);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     cliUsed: string;
@@ -75,15 +82,26 @@ export const AiCliSettingsPanel: React.FC<AiCliSettingsPanelProps> = ({ onConfig
     setError('');
     try {
       const res = await api.getAiCliStatus();
-      setDetected(res.detected || []);
+      const det = res.detected || [];
+      setDetected(det);
+      const savedProv = res.config?.provider || 'claude';
+      const savedCmd = res.config?.command || '';
+      const isSavedAvailable =
+        savedProv === 'custom' ||
+        Boolean(savedCmd.trim()) ||
+        Boolean(det.find((d) => d.id === savedProv)?.installed);
+      const firstInstalled = det.find((d) => d.id !== 'custom' && d.installed);
+      const effectiveProv: AiCliProviderId = isSavedAvailable
+        ? savedProv
+        : firstInstalled?.id || 'custom';
       setDraft({
-        provider: res.config?.provider || 'claude',
-        command: res.config?.command || '',
+        provider: effectiveProv,
+        command: savedCmd,
         extraArgs: res.config?.extraArgs || '',
         customArgsTemplate: res.config?.customArgsTemplate || '',
         timeoutSec: res.config?.timeoutSec || 180,
       });
-      setDirty(false);
+      setDirty(effectiveProv !== savedProv);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -151,7 +169,63 @@ export const AiCliSettingsPanel: React.FC<AiCliSettingsPanelProps> = ({ onConfig
     }
   };
 
+  const handleInstall = async (item: DetectedAiCli) => {
+    setInstallingId(item.id);
+    setInstallNotice(null);
+    setError('');
+    try {
+      const res = await api.installAiCli(item.id);
+      if (res.detected) {
+        setDetected(res.detected);
+      }
+      if (res.ok) {
+        const nextCfg: AiCliConfig = {
+          provider: item.id,
+          command: undefined,
+          extraArgs: draft.extraArgs?.trim() || undefined,
+          customArgsTemplate: undefined,
+          timeoutSec: draft.timeoutSec || 180,
+        };
+        try {
+          const saved = await api.updateAiCliConfig(nextCfg);
+          setDraft({
+            provider: saved.config.provider,
+            command: saved.config.command || '',
+            extraArgs: saved.config.extraArgs || '',
+            customArgsTemplate: saved.config.customArgsTemplate || '',
+            timeoutSec: saved.config.timeoutSec || 180,
+          });
+          setDirty(false);
+          onConfigChanged?.(saved.config);
+        } catch {
+          setDraft((prev) => ({ ...prev, provider: item.id }));
+          setDirty(true);
+        }
+        setInstallNotice({
+          ok: true,
+          message: `已成功安装 ${item.name}（耗时 ${(res.durationMs / 1000).toFixed(1)}s），并已自动设为当前默认 CLI`,
+          output: res.output,
+        });
+      } else {
+        setInstallNotice({
+          ok: false,
+          message: res.error || `安装 ${item.name} 失败`,
+          output: res.output,
+        });
+      }
+    } catch (err: unknown) {
+      setInstallNotice({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setInstallingId(null);
+    }
+  };
+
   const hint = PROVIDER_HINTS[draft.provider] || PROVIDER_HINTS.claude;
+  const installedItems = detected.filter((d) => d.installed || d.id === 'custom');
+  const uninstalledItems = detected.filter((d) => !d.installed && d.id !== 'custom');
 
   if (loading) {
     return (
@@ -193,13 +267,18 @@ export const AiCliSettingsPanel: React.FC<AiCliSettingsPanelProps> = ({ onConfig
         </div>
       )}
 
-      {/* Detected CLI Cards */}
+      {/* Installed CLI Cards Only (+ Custom Command) */}
       <div className="space-y-2">
-        <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8d94a3]">
-          选择默认 AI CLI
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8d94a3]">
+            已安装的 AI CLI 与自定义命令（点击设为默认）
+          </div>
+          <span className="text-[11px] text-[#7c8393]">
+            仅展示本机已检测到的 CLI
+          </span>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-          {detected.map((item) => {
+          {installedItems.map((item) => {
             const active = draft.provider === item.id;
             return (
               <button
@@ -221,13 +300,9 @@ export const AiCliSettingsPanel: React.FC<AiCliSettingsPanelProps> = ({ onConfig
                     <span className="px-1.5 py-[1px] rounded-full bg-white/[0.08] text-[#c8cdd8] text-[9.5px] shrink-0">
                       自定义
                     </span>
-                  ) : item.installed ? (
+                  ) : (
                     <span className="px-1.5 py-[1px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/30 text-[#4ade80] text-[9.5px] shrink-0">
                       已安装
-                    </span>
-                  ) : (
-                    <span className="px-1.5 py-[1px] rounded-full bg-white/[0.05] text-[#7c8393] text-[9.5px] shrink-0">
-                      未检测到
                     </span>
                   )}
                 </div>
@@ -250,6 +325,80 @@ export const AiCliSettingsPanel: React.FC<AiCliSettingsPanelProps> = ({ onConfig
           })}
         </div>
       </div>
+
+      {/* Uninstalled CLIs with One-Click Install */}
+      {uninstalledItems.length > 0 && (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8d94a3]">
+              尚未安装 · 支持一键安装
+            </div>
+            <span className="text-[11px] text-[#7c8393]">
+              安装后自动使用当前 npm 镜像源并移入上方列表
+            </span>
+          </div>
+          <div className="space-y-2">
+            {uninstalledItems.map((item) => {
+              const isInstalling = installingId === item.id;
+              return (
+                <div
+                  key={item.id}
+                  className="px-3.5 py-2.5 rounded-xl bg-[#1a1d24] border border-dashed border-white/[0.12] flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-semibold text-white">{item.name}</span>
+                      {item.installCommand && (
+                        <code className="px-1.5 py-0.5 rounded bg-[#111318] border border-white/[0.06] text-[10.5px] font-mono text-[#7dd3fc]">
+                          {item.installCommand}
+                        </code>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-[#8d94a3]">{item.description}</div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={installingId !== null || !item.installCommand}
+                    onClick={() => void handleInstall(item)}
+                    className="px-3 h-7 rounded-lg bg-[#2f7d4b] hover:bg-[#379258] disabled:opacity-50 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    {isInstalling ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    {isInstalling ? '安装中...' : '一键安装'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {installNotice && (
+        <div
+          className={`p-3 rounded-xl border space-y-1.5 text-xs ${
+            installNotice.ok
+              ? 'bg-[#4ade80]/10 border-[#4ade80]/30 text-[#d8ffe5]'
+              : 'bg-[#f75464]/10 border-[#f75464]/35 text-[#ffd6da]'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 font-medium">
+            {installNotice.ok ? (
+              <CheckCircle2 className="w-4 h-4 text-[#4ade80] shrink-0" />
+            ) : (
+              <XCircle className="w-4 h-4 text-[#ff8b96] shrink-0" />
+            )}
+            <span>{installNotice.message}</span>
+          </div>
+          {installNotice.output && (
+            <pre className="p-2 rounded-lg bg-[#111317] border border-white/[0.06] text-[10.5px] font-mono-log text-[#cfd5e2] max-h-32 overflow-auto whitespace-pre-wrap break-all">
+              {installNotice.output}
+            </pre>
+          )}
+        </div>
+      )}
 
       {/* Advanced CLI Invocation Options */}
       <div className="p-4 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-3.5">

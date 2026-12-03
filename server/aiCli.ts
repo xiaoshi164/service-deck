@@ -10,6 +10,7 @@ import type {
   BrowserAction,
   BrowserActionKind,
   DetectedAiCli,
+  LogEntry,
   ScenarioCommandSuggestion,
   ScenarioStep,
   ScenarioStepKind,
@@ -18,6 +19,7 @@ import type {
 } from '../shared/types.js';
 import { terminateProcessTreeVerified } from './portManager.js';
 import { stripAnsi } from './processManager.js';
+import { discoverAllRuntimes } from './runtimeManager.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_OUTPUT_CHARS = 64_000;
@@ -44,6 +46,7 @@ interface CliPresetMeta {
   binary: string;
   altBinaries?: string[];
   description: string;
+  installCommand?: string;
 }
 
 const CLI_PRESETS: CliPresetMeta[] = [
@@ -52,24 +55,28 @@ const CLI_PRESETS: CliPresetMeta[] = [
     name: 'Claude Code CLI',
     binary: 'claude',
     description: 'Anthropic 官方 Claude Code CLI（通过 claude -p 读取 stdin 非交互执行）',
+    installCommand: 'npm install -g @anthropic-ai/claude-code',
   },
   {
     id: 'codex',
     name: 'OpenAI Codex CLI',
     binary: 'codex',
     description: 'OpenAI Codex CLI（通过 codex exec - 读取 stdin 非交互执行）',
+    installCommand: 'npm install -g @openai/codex',
   },
   {
     id: 'gemini',
     name: 'Gemini CLI',
     binary: 'gemini',
     description: 'Google Gemini CLI（通过标准输入非交互执行）',
+    installCommand: 'npm install -g @google/gemini-cli',
   },
   {
     id: 'opencode',
     name: 'OpenCode CLI',
     binary: 'opencode',
     description: 'OpenCode CLI（通过 opencode run 非交互执行）',
+    installCommand: 'npm install -g opencode-ai',
   },
   {
     id: 'qoder',
@@ -77,6 +84,7 @@ const CLI_PRESETS: CliPresetMeta[] = [
     binary: 'qodercli',
     altBinaries: ['qoder'],
     description: 'Qoder CLI（自动识别 qodercli / qoder，通过 -p 读取 stdin 非交互执行）',
+    installCommand: 'npm install -g @qoder-ai/qodercli',
   },
   {
     id: 'custom',
@@ -171,6 +179,7 @@ export async function detectInstalledAiClis(): Promise<DetectedAiCli[]> {
         installed: Boolean(resolvedPath),
         resolvedPath,
         version,
+        installCommand: meta.installCommand,
       };
     })
   );
@@ -712,4 +721,207 @@ export function parseProjectAnalysisOutput(rawOutput: string): {
     summary: rawOutput.trim().slice(0, 3000) || 'AI CLI 未返回可解析的场景结构，请查看原始输出。',
     scenarios: [],
   };
+}
+
+export interface InstallAiCliResult {
+  ok: boolean;
+  provider: AiCliProviderId;
+  command: string;
+  exitCode: number | null;
+  output: string;
+  durationMs: number;
+  detected: DetectedAiCli[];
+  error?: string;
+}
+
+export async function installAiCliProvider(
+  provider: AiCliProviderId,
+  config: AppConfig
+): Promise<InstallAiCliResult> {
+  const startedAt = Date.now();
+  const preset = CLI_PRESETS.find((p) => p.id === provider);
+  if (!preset || !preset.installCommand) {
+    const detected = await detectInstalledAiClis();
+    return {
+      ok: false,
+      provider,
+      command: '',
+      exitCode: null,
+      output: '',
+      durationMs: Date.now() - startedAt,
+      detected,
+      error: '该 AI CLI 不支持一键安装',
+    };
+  }
+
+  const installCmd = preset.installCommand;
+  const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
+  const registry = config.npmRegistry?.trim();
+  if (registry) {
+    spawnEnv.npm_config_registry = registry;
+  }
+  let hasNpm = Boolean(await whereBinary('npm'));
+  try {
+    const runtimes = await discoverAllRuntimes(config);
+    const nodeRt = runtimes.find((r) => r.kind === 'node' && (r.executablePath || r.homeDir));
+    const nodeBinDir = nodeRt?.executablePath
+      ? path.dirname(nodeRt.executablePath)
+      : nodeRt?.homeDir;
+    if (nodeBinDir) {
+      if (
+        fs.existsSync(path.join(nodeBinDir, 'npm.cmd')) ||
+        fs.existsSync(path.join(nodeBinDir, 'npm'))
+      ) {
+        hasNpm = true;
+      }
+      const pathKey =
+        Object.keys(spawnEnv).find((k) => k.toLowerCase() === 'path') || 'PATH';
+      const curPath = spawnEnv[pathKey] || '';
+      if (!curPath.toLowerCase().includes(nodeBinDir.toLowerCase())) {
+        spawnEnv[pathKey] = `${nodeBinDir}${path.delimiter}${curPath}`;
+      }
+    }
+  } catch {
+    // fallback to system PATH
+  }
+
+  if (!hasNpm) {
+    const detected = await detectInstalledAiClis();
+    return {
+      ok: false,
+      provider,
+      command: installCmd,
+      exitCode: null,
+      output: '',
+      durationMs: Date.now() - startedAt,
+      detected,
+      error: '未检测到 npm，请先在「设置 → 运行环境」一键下载 Node.js 后再试',
+    };
+  }
+
+  const execRes = await new Promise<{
+    exitCode: number | null;
+    output: string;
+    spawnErr?: string;
+    timedOut?: boolean;
+  }>((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let outputBuf = '';
+    const child = spawn(installCmd, {
+      cwd: process.cwd(),
+      env: spawnEnv,
+      shell: true,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const onData = (chunk: Buffer) => {
+      outputBuf += stripAnsi(decodeBuf(chunk)).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      if (outputBuf.length > MAX_OUTPUT_CHARS) {
+        outputBuf = outputBuf.slice(outputBuf.length - MAX_OUTPUT_CHARS);
+      }
+    };
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onData);
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child.pid) {
+        void terminateProcessTreeVerified([child.pid], 3000);
+      } else {
+        child.kill('SIGKILL');
+      }
+    }, 240_000);
+
+    const done = (code: number | null, spawnErr?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ exitCode: code, output: outputBuf, spawnErr, timedOut });
+    };
+    child.on('error', (err) => done(null, err.message));
+    child.on('close', (code) => done(code));
+  });
+
+  const detected = await detectInstalledAiClis();
+  const durationMs = Math.max(0, Date.now() - startedAt);
+
+  if (execRes.spawnErr) {
+    return {
+      ok: false,
+      provider,
+      command: installCmd,
+      exitCode: null,
+      output: execRes.output,
+      durationMs,
+      detected,
+      error: `无法启动安装命令: ${execRes.spawnErr}`,
+    };
+  }
+  if (execRes.timedOut) {
+    return {
+      ok: false,
+      provider,
+      command: installCmd,
+      exitCode: execRes.exitCode,
+      output: execRes.output,
+      durationMs,
+      detected,
+      error: '安装超时（240s），请检查网络或 npm 镜像源配置',
+    };
+  }
+  if (execRes.exitCode !== 0) {
+    return {
+      ok: false,
+      provider,
+      command: installCmd,
+      exitCode: execRes.exitCode,
+      output: execRes.output,
+      durationMs,
+      detected,
+      error: `安装命令退出码异常 (${execRes.exitCode ?? 'null'})`,
+    };
+  }
+
+  return {
+    ok: true,
+    provider,
+    command: installCmd,
+    exitCode: 0,
+    output: execRes.output,
+    durationMs,
+    detected,
+  };
+}
+
+export function buildServiceErrorDiagnosisPrompt(
+  service: ServiceConfig,
+  logs: LogEntry[],
+  diagnosisText?: string
+): string {
+  const recentLines = logs
+    .slice(-60)
+    .map((e) => `[${e.level}] ${e.plain}`)
+    .join('\n');
+
+  return [
+    `你正在作为 ServiceDeck 的「本地服务故障诊断专家」，请分析以下本地服务启动或运行失败的根本原因，并给出可直接执行的修复方案。`,
+    ``,
+    `## 服务信息`,
+    `- 服务名称: ${service.name}`,
+    `- 服务类型: ${service.type}`,
+    `- 工作目录: ${service.cwd}`,
+    `- 启动命令: ${service.command}`,
+    `- 配置端口: ${service.port || '未指定'}`,
+    diagnosisText?.trim() ? `\n## 结构化错误摘要\n${diagnosisText.trim()}` : '',
+    recentLines ? `\n## 最近控制台日志\n\`\`\`\n${recentLines.slice(-12000)}\n\`\`\`` : '',
+    ``,
+    `## 输出要求`,
+    `- 请直接用简明中文分点输出（不要修改任何文件，仅做只读分析）：`,
+    `  1. **根本原因**：一两句话点出核心故障原因与关键报错位置。`,
+    `  2. **修复步骤**：给出具体、可直接照做的 1~3 步修复方法或命令。`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 }

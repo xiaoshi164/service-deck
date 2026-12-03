@@ -269,6 +269,8 @@ pub struct DetectedAiCli {
     pub resolved_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

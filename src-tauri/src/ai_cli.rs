@@ -1,8 +1,8 @@
 use crate::env_resolver::resolve_service_execution;
 use crate::models::{
     now_ms, AiCliConfig, AiCliProviderId, AppConfig, BrowserAction, BrowserActionKind,
-    DetectedAiCli, ScenarioCommandSuggestion, ScenarioStep, ScenarioStepKind, ServiceConfig,
-    ServiceScenario,
+    DetectedAiCli, LogEntry, RuntimeKind, ScenarioCommandSuggestion, ScenarioStep,
+    ScenarioStepKind, ServiceConfig, ServiceScenario,
 };
 use crate::port_manager::{hide_window, terminate_process_tree_verified};
 use crate::process_manager::strip_ansi;
@@ -54,6 +54,7 @@ struct CliPresetMeta {
     binary: &'static str,
     alt_binaries: &'static [&'static str],
     description: &'static str,
+    install_command: Option<&'static str>,
 }
 
 fn cli_presets() -> Vec<CliPresetMeta> {
@@ -64,6 +65,7 @@ fn cli_presets() -> Vec<CliPresetMeta> {
             binary: "claude",
             alt_binaries: &[],
             description: "Anthropic 官方 Claude Code CLI（通过 claude -p 读取 stdin 非交互执行）",
+            install_command: Some("npm install -g @anthropic-ai/claude-code"),
         },
         CliPresetMeta {
             id: AiCliProviderId::Codex,
@@ -71,6 +73,7 @@ fn cli_presets() -> Vec<CliPresetMeta> {
             binary: "codex",
             alt_binaries: &[],
             description: "OpenAI Codex CLI（通过 codex exec - 读取 stdin 非交互执行）",
+            install_command: Some("npm install -g @openai/codex"),
         },
         CliPresetMeta {
             id: AiCliProviderId::Gemini,
@@ -78,6 +81,7 @@ fn cli_presets() -> Vec<CliPresetMeta> {
             binary: "gemini",
             alt_binaries: &[],
             description: "Google Gemini CLI（通过标准输入非交互执行）",
+            install_command: Some("npm install -g @google/gemini-cli"),
         },
         CliPresetMeta {
             id: AiCliProviderId::Opencode,
@@ -85,6 +89,7 @@ fn cli_presets() -> Vec<CliPresetMeta> {
             binary: "opencode",
             alt_binaries: &[],
             description: "OpenCode CLI（通过 opencode run 非交互执行）",
+            install_command: Some("npm install -g opencode-ai"),
         },
         CliPresetMeta {
             id: AiCliProviderId::Qoder,
@@ -92,6 +97,7 @@ fn cli_presets() -> Vec<CliPresetMeta> {
             binary: "qodercli",
             alt_binaries: &["qoder"],
             description: "Qoder CLI（自动识别 qodercli / qoder，通过 -p 读取 stdin 非交互执行）",
+            install_command: Some("npm install -g @qoder-ai/qodercli"),
         },
         CliPresetMeta {
             id: AiCliProviderId::Custom,
@@ -99,6 +105,7 @@ fn cli_presets() -> Vec<CliPresetMeta> {
             binary: "",
             alt_binaries: &[],
             description: "支持任意本地 CLI 或脚本，可使用 {prompt_file} 占位符或通过 stdin 接收提示词",
+            install_command: None,
         },
     ]
 }
@@ -184,6 +191,7 @@ pub async fn detect_installed_ai_clis() -> Vec<DetectedAiCli> {
                     installed: true,
                     resolved_path: None,
                     version: None,
+                    install_command: None,
                 };
             }
             let mut resolved_path = where_binary(meta.binary).await;
@@ -209,6 +217,7 @@ pub async fn detect_installed_ai_clis() -> Vec<DetectedAiCli> {
                 installed: resolved_path.is_some(),
                 resolved_path,
                 version,
+                install_command: meta.install_command.map(str::to_string),
             }
         }));
     }
@@ -1284,4 +1293,268 @@ pub async fn ai_generate_service_testdata(
     let prompt = build_testdata_prompt(&svc, user_prompt, active_port, preset_name.as_deref());
     let result = invoke_ai_cli(&ai_cfg, &prompt, &svc.cwd, Some(&env), None, None, None).await;
     Json(result).into_response()
+}
+
+fn build_error_diagnosis_prompt(
+    service: &ServiceConfig,
+    logs: &[LogEntry],
+    diagnosis_text: Option<&str>,
+) -> String {
+    let recent_lines: String = logs
+        .iter()
+        .map(|e| format!("[{}] {}", e.level, e.plain))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed_logs: String = if recent_lines.len() > 12_000 {
+        let mut start = recent_lines.len() - 12_000;
+        while start < recent_lines.len() && !recent_lines.is_char_boundary(start) {
+            start += 1;
+        }
+        recent_lines[start..].to_string()
+    } else {
+        recent_lines
+    };
+
+    let mut lines = vec![
+        "你正在作为 ServiceDeck 的「本地服务故障诊断专家」，请分析以下本地服务启动或运行失败的根本原因，并给出可直接执行的修复方案。".to_string(),
+        String::new(),
+        "## 服务信息".into(),
+        format!("- 服务名称: {}", service.name),
+        format!("- 服务类型: {:?}", service.r#type).to_lowercase(),
+        format!("- 工作目录: {}", service.cwd),
+        format!("- 启动命令: {}", service.command),
+        format!(
+            "- 配置端口: {}",
+            service
+                .port
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "未指定".into())
+        ),
+    ];
+    if let Some(dt) = diagnosis_text.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("\n## 结构化错误摘要\n{}", dt));
+    }
+    if !trimmed_logs.is_empty() {
+        lines.push(format!("\n## 最近控制台日志\n```\n{}\n```", trimmed_logs));
+    }
+    lines.push(String::new());
+    lines.push("## 输出要求".into());
+    lines.push("- 请直接用简明中文分点输出（不要修改任何文件，仅做只读分析）：".into());
+    lines.push("  1. **根本原因**：一两句话点出核心故障原因与关键报错位置。".into());
+    lines.push("  2. **修复步骤**：给出具体、可直接照做的 1~3 步修复方法或命令。".into());
+    lines.join("\n")
+}
+
+pub async fn install_ai_cli(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let started_at = now_ms();
+    let Some(provider) = parse_provider(body.get("provider")) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "不支持一键安装该 AI CLI" })),
+        )
+            .into_response();
+    };
+    let presets = cli_presets();
+    let Some(install_cmd) = presets
+        .iter()
+        .find(|p| p.id == provider)
+        .and_then(|p| p.install_command)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "不支持一键安装该 AI CLI" })),
+        )
+            .into_response();
+    };
+
+    let cfg = state.config.read().await.clone();
+    let mut spawn_env: HashMap<String, String> = std::env::vars().collect();
+    if let Some(reg) = cfg
+        .npm_registry
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        spawn_env.insert("npm_config_registry".into(), reg.to_string());
+    }
+    let mut has_npm = where_binary("npm").await.is_some();
+    let all_runtimes = discover_all_runtimes(&cfg).await;
+    if let Some(node_rt) = all_runtimes.iter().find(|r| r.kind == RuntimeKind::Node) {
+        let bin_dir = Path::new(&node_rt.executable_path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| node_rt.home_dir.clone());
+        if !bin_dir.is_empty() {
+            if Path::new(&bin_dir).join("npm.cmd").exists()
+                || Path::new(&bin_dir).join("npm").exists()
+            {
+                has_npm = true;
+            }
+            let path_key = spawn_env
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case("PATH"))
+                .cloned()
+                .unwrap_or_else(|| "PATH".into());
+            let cur_path = spawn_env.get(&path_key).cloned().unwrap_or_default();
+            if !cur_path
+                .to_ascii_lowercase()
+                .contains(&bin_dir.to_ascii_lowercase())
+            {
+                spawn_env.insert(path_key, format!("{};{}", bin_dir, cur_path));
+            }
+        }
+    }
+
+    if !has_npm {
+        let detected = detect_installed_ai_clis().await;
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "provider": provider,
+                "command": install_cmd,
+                "exitCode": Value::Null,
+                "output": "",
+                "durationMs": now_ms().saturating_sub(started_at),
+                "detected": detected,
+                "error": "未检测到 npm，请先在「设置 → 运行环境」一键下载 Node.js 后再试"
+            })),
+        )
+            .into_response();
+    }
+
+    let mut cmd = Command::new("cmd.exe");
+    #[cfg(windows)]
+    {
+        cmd.raw_arg("/D")
+            .raw_arg("/S")
+            .raw_arg("/C")
+            .raw_arg(format!("\"{}\"", install_cmd));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.args(["/C", install_cmd]);
+    }
+    cmd.env_clear()
+        .envs(&spawn_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    hide_window(&mut cmd);
+
+    let out_res = tokio::time::timeout(std::time::Duration::from_secs(240), cmd.output()).await;
+    let detected = detect_installed_ai_clis().await;
+    let duration_ms = now_ms().saturating_sub(started_at);
+
+    match out_res {
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "provider": provider,
+                "command": install_cmd,
+                "exitCode": Value::Null,
+                "output": "",
+                "durationMs": duration_ms,
+                "detected": detected,
+                "error": "安装超时（240s），请检查网络或 npm 镜像源配置"
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "provider": provider,
+                "command": install_cmd,
+                "exitCode": Value::Null,
+                "output": "",
+                "durationMs": duration_ms,
+                "detected": detected,
+                "error": format!("无法启动安装命令: {}", e)
+            })),
+        )
+            .into_response(),
+        Ok(Ok(out)) => {
+            let combined = format!(
+                "{}\n{}",
+                strip_ansi(&decode_bytes(&out.stdout)),
+                strip_ansi(&decode_bytes(&out.stderr))
+            );
+            let output = trim_output_tail(combined.trim());
+            let code = out.status.code();
+            let ok = code == Some(0);
+            let status = if ok {
+                StatusCode::OK
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            let err_msg = if ok {
+                Value::Null
+            } else {
+                json!(format!(
+                    "安装命令退出码异常 ({})",
+                    code.map(|c| c.to_string()).unwrap_or_else(|| "null".into())
+                ))
+            };
+            (
+                status,
+                Json(json!({
+                    "ok": ok,
+                    "provider": provider,
+                    "command": install_cmd,
+                    "exitCode": code,
+                    "output": output,
+                    "durationMs": duration_ms,
+                    "detected": detected,
+                    "error": err_msg
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+pub async fn ai_diagnose_service(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let cfg = state.config.read().await.clone();
+    let Some(svc) = cfg.services.iter().find(|s| s.id == id).cloned() else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "未找到服务" }))).into_response();
+    };
+    let val = body.map(|b| b.0).unwrap_or(Value::Null);
+    let provider_override = parse_provider(val.get("provider"));
+    let diagnosis_text = val
+        .get("diagnosisText")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let ai_cfg = get_effective_ai_cli_config(&cfg, provider_override.as_ref());
+
+    let logs = state.pm.get_logs(&svc.id, Some(60)).await;
+    let prompt = build_error_diagnosis_prompt(&svc, &logs, diagnosis_text.as_deref());
+
+    let all_runtimes = discover_all_runtimes(&cfg).await;
+    let resolved = resolve_service_execution(&svc, &cfg, None, None, &all_runtimes);
+    let result = invoke_ai_cli(
+        &ai_cfg,
+        &prompt,
+        &svc.cwd,
+        Some(&resolved.spawn_env),
+        Some(90_000),
+        None,
+        None,
+    )
+    .await;
+    let status = if result.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, Json(result)).into_response()
 }

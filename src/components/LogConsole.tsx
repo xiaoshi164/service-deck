@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   AlertTriangle,
   ArrowDown,
+  Bot,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -10,12 +11,14 @@ import {
   Download,
   Filter,
   Hash,
+  Loader2,
   Minus,
   Network,
   Plus,
   Regex,
   Search,
   Send,
+  Sparkles,
   Trash2,
   WrapText,
   X,
@@ -65,6 +68,15 @@ interface LogConsoleProps {
   diagnosis?: ErrorDiagnosis | null;
   diagnosisKey?: string;
   onOpenPortConflict?: (port: number) => void;
+  aiCliLabel?: string | null;
+  onOpenAiCliSettings?: () => void;
+  onAiDiagnose?: (diagnosisText: string) => Promise<{
+    ok: boolean;
+    cliUsed: string;
+    output: string;
+    durationMs: number;
+    error?: string;
+  }>;
 }
 
 export const LogConsole: React.FC<LogConsoleProps> = ({
@@ -82,6 +94,9 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   diagnosis = null,
   diagnosisKey = '',
   onOpenPortConflict,
+  aiCliLabel = null,
+  onOpenAiCliSettings,
+  onAiDiagnose,
 }) => {
   const { tr } = useI18n();
   const [searchQuery, setSearchQuery] = useState('');
@@ -115,6 +130,21 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   const [copiedRowId, setCopiedRowId] = useState<number | null>(null);
   const [copiedDiagnosis, setCopiedDiagnosis] = useState(false);
   const [dismissedDiagnosisKey, setDismissedDiagnosisKey] = useState<string>('');
+  const [aiDiagLoading, setAiDiagLoading] = useState(false);
+  const [aiDiagResult, setAiDiagResult] = useState<{
+    key: string;
+    ok: boolean;
+    cliUsed: string;
+    output: string;
+    durationMs: number;
+    error?: string;
+  } | null>(null);
+  const [copiedAiResult, setCopiedAiResult] = useState(false);
+
+  useEffect(() => {
+    setAiDiagResult(null);
+    setAiDiagLoading(false);
+  }, [diagnosisKey]);
   const [highlightedEntryId, setHighlightedEntryId] = useState<number | null>(null);
   const [stdinValue, setStdinValue] = useState('');
 
@@ -919,7 +949,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
               {diagnosis.conflictPort && onOpenPortConflict && (
                 <button
                   type="button"
@@ -940,6 +970,50 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                   定位日志行
                 </button>
               )}
+              {aiCliLabel && onAiDiagnose && (
+                <button
+                  type="button"
+                  disabled={aiDiagLoading}
+                  onClick={async () => {
+                    setAiDiagLoading(true);
+                    try {
+                      const res = await onAiDiagnose(diagnosis.copyText);
+                      setAiDiagResult({ ...res, key: diagnosisKey });
+                    } catch (err: unknown) {
+                      setAiDiagResult({
+                        key: diagnosisKey,
+                        ok: false,
+                        cliUsed: aiCliLabel,
+                        output: '',
+                        durationMs: 0,
+                        error: err instanceof Error ? err.message : String(err),
+                      });
+                    } finally {
+                      setAiDiagLoading(false);
+                    }
+                  }}
+                  title={`调用已配置的 ${aiCliLabel} 一键分析根因与修复建议`}
+                  className="px-2.5 h-6 rounded-md bg-gradient-to-r from-[#0ea5e9] to-[#6d4aff] hover:brightness-110 disabled:opacity-60 text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                >
+                  {aiDiagLoading ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3 h-3" />
+                  )}
+                  {aiDiagLoading ? 'AI 分析中...' : `AI CLI 一键分析 (${aiCliLabel})`}
+                </button>
+              )}
+              {!aiCliLabel && onOpenAiCliSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenAiCliSettings}
+                  title="配置或一键安装 AI CLI 后可直接在报错处自动分析根因"
+                  className="px-2 h-6 rounded-md bg-[#282c35] hover:bg-[#323744] border border-[#a78bfa]/35 text-[#c4b5fd] hover:text-white text-[11px] flex items-center gap-1 cursor-pointer"
+                >
+                  <Bot className="w-3 h-3" />
+                  配置 AI CLI 分析
+                </button>
+              )}
               <button
                 type="button"
                 onClick={async () => {
@@ -947,14 +1021,14 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                   setCopiedDiagnosis(true);
                   setTimeout(() => setCopiedDiagnosis(false), 1600);
                 }}
-                className="px-2 h-6 rounded-md bg-[#3574f0] hover:bg-[#4682f5] text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                className="px-2 h-6 rounded-md bg-[#282c35] hover:bg-[#323744] border border-white/[0.1] text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
               >
                 {copiedDiagnosis ? (
-                  <Check className="w-3 h-3" />
+                  <Check className="w-3 h-3 text-[#4ade80]" />
                 ) : (
                   <Copy className="w-3 h-3" />
                 )}
-                {copiedDiagnosis ? '已复制' : '复制诊断给 AI'}
+                {copiedDiagnosis ? '已复制' : '复制诊断'}
               </button>
               <button
                 type="button"
@@ -966,6 +1040,52 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
               </button>
             </div>
           </div>
+
+          {aiDiagResult && aiDiagResult.key === diagnosisKey && (
+            <div className="mt-1 p-2.5 rounded-lg bg-[#11131a]/95 border border-[#a78bfa]/35 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[#c4b5fd]">
+                  <Bot className="w-3.5 h-3.5" />
+                  {aiDiagResult.cliUsed} 诊断分析
+                  {aiDiagResult.durationMs > 0 && (
+                    <span className="font-mono font-normal text-[#8d94a3]">
+                      ({(aiDiagResult.durationMs / 1000).toFixed(1)}s)
+                    </span>
+                  )}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {aiDiagResult.output && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(aiDiagResult.output);
+                        setCopiedAiResult(true);
+                        setTimeout(() => setCopiedAiResult(false), 1500);
+                      }}
+                      className="px-1.5 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10.5px] text-[#c8cdd8] cursor-pointer"
+                    >
+                      {copiedAiResult ? '已复制' : '复制结果'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setAiDiagResult(null)}
+                    className="p-0.5 rounded hover:bg-white/[0.08] text-[#8d94a3] hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+              {aiDiagResult.error && (
+                <div className="text-[11px] text-[#ff8b96]">{aiDiagResult.error}</div>
+              )}
+              {aiDiagResult.output && (
+                <pre className="text-[11.5px] text-[#e2e8f0] whitespace-pre-wrap break-words max-h-48 overflow-y-auto leading-relaxed font-sans">
+                  {aiDiagResult.output}
+                </pre>
+              )}
+            </div>
+          )}
         </div>
       )}
 

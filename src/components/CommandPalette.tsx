@@ -2,16 +2,16 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Coffee,
   Cpu,
-  FolderSearch,
   Hexagon,
   Layers,
   Network,
+  Pencil,
   Play,
   Plus,
   Search,
   Square,
 } from 'lucide-react';
-import type { AppConfig, ServiceRuntime } from '../../shared/types';
+import type { AppConfig, ServiceConfig, ServiceRuntime } from '../../shared/types';
 import type { ActiveTarget } from './TopRunBar';
 
 interface CommandPaletteProps {
@@ -22,7 +22,7 @@ interface CommandPaletteProps {
   onStartService: (id: string) => void;
   onStopService: (id: string) => void;
   onStartGroup: (id: string) => void;
-  onOpenScanner: () => void;
+  onEditService: (svc: ServiceConfig) => void;
   onOpenPortManager: () => void;
   onOpenNewService: () => void;
   onOpenNewGroup: () => void;
@@ -51,7 +51,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onStartService,
   onStopService,
   onStartGroup,
-  onOpenScanner,
+  onEditService,
   onOpenPortManager,
   onOpenNewService,
   onOpenNewGroup,
@@ -130,29 +130,29 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               },
             },
       });
+      list.push({
+        id: `edit:${svc.id}`,
+        label: `编辑服务 · ${svc.name}`,
+        sublabel: '配置启动方式、运行环境、环境预设与依赖安装',
+        group: '服务管理',
+        icon: <Pencil className="w-3.5 h-3.5 text-[#70b8ff]" />,
+        action: () => {
+          onClose();
+          onEditService(svc);
+        },
+      });
     }
 
     list.push(
       {
-        id: 'act:scan',
-        label: '扫描工作区目录',
-        sublabel: '自动发现 Spring Boot / Node.js 项目与环境文件',
+        id: 'act:new',
+        label: '添加新服务',
+        sublabel: '选择项目目录与所属分组后打开编辑服务',
         group: '快捷操作',
-        icon: <FolderSearch className="w-4 h-4 text-[#56a8f5]" />,
+        icon: <Plus className="w-4 h-4 text-[#4ade80]" />,
         action: () => {
           onClose();
-          onOpenScanner();
-        },
-      },
-      {
-        id: 'act:ports',
-        label: '端口占用检测与一键释放',
-        sublabel: '查看本机监听端口并清理冲突进程',
-        group: '快捷操作',
-        icon: <Network className="w-4 h-4 text-[#38bdf8]" />,
-        action: () => {
-          onClose();
-          onOpenPortManager();
+          onOpenNewService();
         },
       },
       {
@@ -167,14 +167,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         },
       },
       {
-        id: 'act:new',
-        label: '新建服务启动项',
-        sublabel: '手动添加 Java / Node / 自定义服务',
+        id: 'act:ports',
+        label: '端口占用检测与一键释放',
+        sublabel: '查看本机监听端口并清理冲突进程',
         group: '快捷操作',
-        icon: <Plus className="w-4 h-4 text-[#4ade80]" />,
+        icon: <Network className="w-4 h-4 text-[#38bdf8]" />,
         action: () => {
           onClose();
-          onOpenNewService();
+          onOpenPortManager();
         },
       }
     );
@@ -196,7 +196,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onStartService,
     onStopService,
     onStartGroup,
-    onOpenScanner,
+    onEditService,
     onOpenPortManager,
     onOpenNewService,
     onOpenNewGroup,

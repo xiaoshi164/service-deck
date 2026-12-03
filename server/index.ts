@@ -35,9 +35,11 @@ import { resolveArtifactFilePath } from './browserRunner.js';
 import { aiExploreBrowserPage } from './aiBrowserExplorer.js';
 import {
   buildProjectScenarioAnalysisPrompt,
+  buildServiceErrorDiagnosisPrompt,
   buildTestDataGenerationPrompt,
   detectInstalledAiClis,
   getEffectiveAiCliConfig,
+  installAiCliProvider,
   invokeAiCli,
   parseProjectAnalysisOutput,
 } from './aiCli.js';
@@ -1003,6 +1005,42 @@ app.post('/api/ai-cli/test', async (req, res) => {
     timeoutMs: 45_000,
   });
   res.json(result);
+});
+
+app.post('/api/ai-cli/install', async (req, res) => {
+  const validProviders: AiCliProviderId[] = ['claude', 'codex', 'gemini', 'opencode', 'qoder'];
+  const provider = String(req.body?.provider || '').trim() as AiCliProviderId;
+  if (!validProviders.includes(provider)) {
+    res.status(400).json({ error: '不支持一键安装该 AI CLI' });
+    return;
+  }
+  const result = await installAiCliProvider(provider, config);
+  res.status(result.ok ? 200 : 500).json(result);
+});
+
+app.post('/api/services/:id/diagnose-ai', async (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  const providerOverride = req.body?.provider as AiCliProviderId | undefined;
+  const diagnosisText =
+    typeof req.body?.diagnosisText === 'string' ? req.body.diagnosisText : undefined;
+  const aiCfg = getEffectiveAiCliConfig(config, providerOverride);
+  const logs = pm.getLogs(svc.id, 60);
+  const prompt = buildServiceErrorDiagnosisPrompt(svc, logs, diagnosisText);
+
+  const allRuntimes = await discoverAllRuntimes(config);
+  const { spawnEnv } = resolveServiceExecution(svc, config, undefined, undefined, allRuntimes);
+  const result = await invokeAiCli({
+    aiCfg,
+    prompt,
+    cwd: svc.cwd,
+    env: spawnEnv,
+    timeoutMs: 90_000,
+  });
+  res.status(result.ok ? 200 : 500).json(result);
 });
 
 app.post('/api/services/:id/scenarios/ai-analyze', async (req, res) => {

@@ -1,0 +1,478 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  Coffee,
+  Cpu,
+  FolderOpen,
+  Hexagon,
+  Loader2,
+  Pencil,
+  Plus,
+  X,
+} from 'lucide-react';
+import type {
+  LaunchOption,
+  ServiceConfig,
+  ServiceGroup,
+  ServiceType,
+} from '../../shared/types';
+import { api } from '../lib/api';
+
+export interface AddServicePrefill {
+  cwd: string;
+  name: string;
+  type: ServiceType;
+  command: string;
+  port?: number;
+  springBuildTool?: 'maven' | 'gradle' | 'jar' | 'custom';
+  groupId: string | null;
+}
+
+const GROUP_COLORS = ['#3574F0', '#38BDF8', '#4ADE80', '#C77DBB', '#F0C674', '#FB7185'];
+
+function normalizePathKey(p: string): string {
+  return p.trim().replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
+}
+
+interface AddServiceQuickModalProps {
+  groups: ServiceGroup[];
+  services: ServiceConfig[];
+  defaultGroupId?: string | null;
+  onGroupCreated: (group: ServiceGroup) => void;
+  onEditExistingService: (svc: ServiceConfig) => void;
+  onClose: () => void;
+  onProceed: (prefill: AddServicePrefill) => void;
+}
+
+function inferFromInspection(
+  cwd: string,
+  options: LaunchOption[],
+  springProfiles: string[],
+  envFiles: string[],
+  port?: number
+): Omit<AddServicePrefill, 'groupId'> {
+  const seg = cwd.split(/[\\/]/).filter(Boolean).pop() || 'my-service';
+  const hasSpringOpt =
+    springProfiles.length > 0 || options.some((o) => o.category !== 'script');
+  const hasNodeOpt =
+    envFiles.length > 0 || options.some((o) => o.category === 'script');
+
+  if (hasSpringOpt && !hasNodeOpt) {
+    const first = options.find((o) => o.category !== 'script');
+    return {
+      cwd,
+      name: seg,
+      type: 'spring',
+      command: first?.command || 'mvn spring-boot:run',
+      port: port ?? 8080,
+      springBuildTool: first?.buildTool || 'maven',
+    };
+  }
+  if (hasNodeOpt) {
+    const devScript =
+      options.find((o) => o.category === 'script' && /\bdev\b/i.test(o.label)) ||
+      options.find((o) => o.category === 'script' && /\bstart\b/i.test(o.label)) ||
+      options.find((o) => o.category === 'script');
+    return {
+      cwd,
+      name: seg,
+      type: 'node',
+      command: devScript?.command || 'npm run dev',
+      port: port ?? 5173,
+    };
+  }
+  return {
+    cwd,
+    name: seg,
+    type: 'custom',
+    command: options[0]?.command || '',
+    port,
+  };
+}
+
+export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
+  groups,
+  services,
+  defaultGroupId = null,
+  onGroupCreated,
+  onEditExistingService,
+  onClose,
+  onProceed,
+}) => {
+  const [cwd, setCwd] = useState('');
+  const [selectedGroupId, setSelectedGroupId] = useState<string>(defaultGroupId || '');
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [savingGroup, setSavingGroup] = useState(false);
+  const [inspecting, setInspecting] = useState(false);
+  const [inspected, setInspected] = useState<{
+    options: LaunchOption[];
+    springProfiles: string[];
+    envFiles: string[];
+    port?: number;
+  } | null>(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    const trimmed = cwd.trim();
+    if (!trimmed) {
+      setInspected(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setInspecting(true);
+      try {
+        const res = await api.inspectLaunchOptions(trimmed);
+        if (!cancelled) {
+          setInspected({
+            options: res.options || [],
+            springProfiles: res.springProfiles || [],
+            envFiles: res.envFiles || [],
+            port: res.port,
+          });
+        }
+      } catch {
+        if (!cancelled) setInspected(null);
+      } finally {
+        if (!cancelled) setInspecting(false);
+      }
+    }, 220);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [cwd]);
+
+  const duplicateService = useMemo(() => {
+    const key = normalizePathKey(cwd);
+    if (!key) return null;
+    return services.find((s) => normalizePathKey(s.cwd) === key) || null;
+  }, [cwd, services]);
+
+  const handlePickFolder = async () => {
+    try {
+      const res = await api.pickFolder();
+      if (res.path) {
+        setCwd(res.path);
+        setError('');
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleInlineCreateGroup = async () => {
+    const gName = newGroupName.trim();
+    if (!gName) return;
+    setSavingGroup(true);
+    setError('');
+    try {
+      const created = await api.createGroup({
+        name: gName,
+        color: GROUP_COLORS[groups.length % GROUP_COLORS.length],
+        launchMode: 'parallel',
+        items: [],
+      });
+      onGroupCreated(created);
+      setSelectedGroupId(created.id);
+      setNewGroupName('');
+      setCreatingGroup(false);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingGroup(false);
+    }
+  };
+
+  const inferred = cwd.trim()
+    ? inferFromInspection(
+        cwd.trim(),
+        inspected?.options || [],
+        inspected?.springProfiles || [],
+        inspected?.envFiles || [],
+        inspected?.port
+      )
+    : null;
+
+  const envCount =
+    (inspected?.springProfiles.length || 0) + (inspected?.envFiles.length || 0);
+
+  const selectedGroup = groups.find((g) => g.id === selectedGroupId);
+
+  const handleContinue = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = cwd.trim();
+    if (!trimmed) {
+      setError('请先选择或填写项目目录');
+      return;
+    }
+    const base = inferFromInspection(
+      trimmed,
+      inspected?.options || [],
+      inspected?.springProfiles || [],
+      inspected?.envFiles || [],
+      inspected?.port
+    );
+    onProceed({
+      ...base,
+      groupId: selectedGroupId || null,
+    });
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <form
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={handleContinue}
+        className="w-full max-w-[580px] bg-[#1c1e24] border border-white/[0.12] rounded-xl shadow-2xl overflow-hidden flex flex-col"
+      >
+        {/* Header */}
+        <div className="px-4 py-3 bg-[#21242c] border-b border-white/[0.08] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-[#3574f0]/20 border border-[#3574f0]/40 text-[#70b8ff] flex items-center justify-center">
+              <Plus className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-[13.5px] font-semibold text-white">添加新服务</h2>
+              <p className="text-[11px] text-[#8d94a3]">
+                选好项目目录与所属分组后，直接打开编辑服务
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded-md hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Single-Page Body: Directory + Group */}
+        <div className="p-4 space-y-3.5 max-h-[75vh] overflow-y-auto">
+          {/* Project Directory */}
+          <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-semibold text-white">项目目录 *</label>
+              {inspecting ? (
+                <span className="inline-flex items-center gap-1 text-[10.5px] text-[#70b8ff]">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  正在识别项目结构...
+                </span>
+              ) : inferred ? (
+                <span className="px-2 py-[1px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/30 text-[#4ade80] text-[10px]">
+                  已自动识别项目结构
+                </span>
+              ) : null}
+            </div>
+
+            <div className="flex gap-2">
+              <input
+                autoFocus
+                value={cwd}
+                onChange={(e) => {
+                  setCwd(e.target.value);
+                  setError('');
+                }}
+                placeholder="例如: D:\Projects\my-service"
+                className="flex-1 h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handlePickFolder()}
+                className="px-3 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.1] text-xs text-[#e6e8ee] flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-[#f0c674]" />
+                选择目录...
+              </button>
+            </div>
+
+            {duplicateService && (
+              <div className="px-2.5 py-2 rounded-lg bg-[#f0c674]/12 border border-[#f0c674]/35 flex items-center justify-between gap-2 text-[11px] text-[#f0c674]">
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    该目录已存在服务「{duplicateService.name}」
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onEditExistingService(duplicateService)}
+                  className="px-2 py-0.5 rounded bg-[#f0c674]/20 hover:bg-[#f0c674]/30 text-white inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <Pencil className="w-3 h-3" />
+                  直接编辑该服务
+                </button>
+              </div>
+            )}
+
+            {inferred && (
+              <div className="px-2.5 py-2 rounded-lg bg-[#14161c] border border-white/[0.06] flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] inline-flex items-center gap-1 text-[#e6e8ee]">
+                  {inferred.type === 'spring' ? (
+                    <>
+                      <Coffee className="w-3 h-3 text-[#6aab73]" />
+                      Java / Spring Boot
+                    </>
+                  ) : inferred.type === 'node' ? (
+                    <>
+                      <Hexagon className="w-3 h-3 text-[#f0c674]" />
+                      Node.js / 前端
+                    </>
+                  ) : (
+                    <>
+                      <Cpu className="w-3 h-3 text-[#56a8f5]" />
+                      自定义命令
+                    </>
+                  )}
+                </span>
+                {inspected && inspected.options.length > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] font-mono text-[#c8cdd8]">
+                    {inspected.options.length} 种启动方式
+                  </span>
+                )}
+                {envCount > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-[#4ade80]/12 border border-[#4ade80]/30 text-[#4ade80]">
+                    {envCount} 个环境配置
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Group Selector + Inline Quick Create */}
+          <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-white">所属分组（可选）</span>
+              <button
+                type="button"
+                onClick={() => setCreatingGroup((v) => !v)}
+                className="px-2 h-6 rounded-md bg-[#16181e] hover:bg-[#2c303b] border border-white/[0.09] text-[10.5px] text-[#c8cdd8] hover:text-white flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3 h-3" />
+                新建分组
+              </button>
+            </div>
+
+            {creatingGroup && (
+              <div className="flex items-center gap-2">
+                <input
+                  autoFocus
+                  value={newGroupName}
+                  onChange={(e) => setNewGroupName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleInlineCreateGroup();
+                    } else if (e.key === 'Escape') {
+                      setCreatingGroup(false);
+                    }
+                  }}
+                  placeholder="输入新分组名称，回车立即创建并选中..."
+                  className="flex-1 h-7 px-2.5 rounded-lg bg-[#141518] border border-[#3574f0]/60 text-xs text-white outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={savingGroup || !newGroupName.trim()}
+                  onClick={() => void handleInlineCreateGroup()}
+                  className="px-2.5 h-7 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-50 text-xs text-white cursor-pointer"
+                >
+                  {savingGroup ? '创建中...' : '创建'}
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {groups.map((g) => {
+                const active = selectedGroupId === g.id;
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => setSelectedGroupId(g.id)}
+                    className={`px-3 py-2.5 rounded-lg border text-left flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[#3574f0]/18 border-[#3574f0] ring-1 ring-[#3574f0]/40 text-white'
+                        : 'bg-[#14161c] border-white/[0.08] text-[#d5d8e0] hover:border-white/[0.18]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-2.5 h-2.5 rounded-sm shrink-0"
+                        style={{ backgroundColor: g.color || '#3574f0' }}
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium truncate">{g.name}</div>
+                        <div className="text-[10.5px] text-[#8d94a3]">
+                          {g.items.length} 个服务
+                        </div>
+                      </div>
+                    </div>
+                    {active && <Check className="w-3.5 h-3.5 text-[#70b8ff] shrink-0" />}
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => setSelectedGroupId('')}
+                className={`px-3 py-2.5 rounded-lg border text-left flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                  selectedGroupId === ''
+                    ? 'bg-[#3574f0]/18 border-[#3574f0] ring-1 ring-[#3574f0]/40 text-white'
+                    : 'bg-[#14161c] border-white/[0.08] text-[#d5d8e0] hover:border-white/[0.18]'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-2.5 h-2.5 rounded-sm bg-[#6c7385] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium">暂不分组</div>
+                    <div className="text-[10.5px] text-[#8d94a3]">放入默认根目录</div>
+                  </div>
+                </div>
+                {selectedGroupId === '' && (
+                  <Check className="w-3.5 h-3.5 text-[#70b8ff] shrink-0" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {error && (
+            <div className="px-3 py-2 rounded-lg bg-[#f75464]/15 border border-[#f75464]/45 text-xs text-[#ff8b96]">
+              {error}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-4 py-3 bg-[#16181f] border-t border-white/[0.08] flex items-center justify-between gap-3">
+          <span className="text-[11px] text-[#8d94a3] truncate">
+            已选分组：
+            <strong className="text-white ml-1">{selectedGroup?.name || '暂不分组'}</strong>
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3.5 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] text-xs text-[#dfe1e5] cursor-pointer"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              className="px-4 h-8 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
+            >
+              <span>确定并打开编辑服务</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+};

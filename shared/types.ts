@@ -141,6 +141,7 @@ export interface DetectedAiCli {
   installed: boolean;
   resolvedPath?: string;
   version?: string;
+  installCommand?: string;
 }
 
 export interface ScenarioStep {

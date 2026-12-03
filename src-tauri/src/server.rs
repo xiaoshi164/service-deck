@@ -1,7 +1,7 @@
 use crate::ai_browser_explorer::ai_explore_service_browser;
 use crate::ai_cli::{
-    ai_analyze_service_scenarios, ai_generate_service_testdata, get_ai_cli_status, test_ai_cli,
-    update_ai_cli_config,
+    ai_analyze_service_scenarios, ai_diagnose_service, ai_generate_service_testdata,
+    get_ai_cli_status, install_ai_cli, test_ai_cli, update_ai_cli_config,
 };
 use crate::browser_runner::get_scenario_artifact;
 use crate::dependency_manager::{
@@ -457,6 +457,7 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/services/{id}/stdin", post(send_stdin))
         .route("/api/services/{id}/logs", get(get_logs))
         .route("/api/services/{id}/logs/clear", post(clear_logs))
+        .route("/api/services/{id}/diagnose-ai", post(ai_diagnose_service))
         .route("/api/services/{id}/scenarios/runs", get(list_scenario_runs))
         .route(
             "/api/services/{id}/scenarios/suggestions",
@@ -490,6 +491,7 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/ai-cli/status", get(get_ai_cli_status))
         .route("/api/ai-cli/config", put(update_ai_cli_config))
         .route("/api/ai-cli/test", post(test_ai_cli))
+        .route("/api/ai-cli/install", post(install_ai_cli))
         .route("/api/settings/npm-registry", put(update_npm_registry))
         .route("/api/logs/multi", post(get_multi_logs))
         // Env Groups

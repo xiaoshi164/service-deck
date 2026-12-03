@@ -5,7 +5,6 @@ import {
   Coffee,
   Copy,
   Cpu,
-  FolderSearch,
   Hexagon,
   Layers,
   Loader2,
@@ -13,10 +12,8 @@ import {
   Minus,
   Play,
   Plus,
-  RefreshCw,
   RotateCw,
   Search,
-  Settings,
   Sparkles,
   Square,
   X,
@@ -39,21 +36,14 @@ interface TopRunBarProps {
   runtimes: Record<string, ServiceRuntime>;
   target: ActiveTarget;
   selectedGroupPresetName: string;
-  conflictPortCount: number;
-  downloadingRuntimeCount: number;
-  updateAvailableVersion?: string | null;
   isDesktop?: boolean;
   isMaximized?: boolean;
   onSelectTarget: (t: ActiveTarget) => void;
   onSelectServicePreset: (serviceId: string, presetId: string) => void;
-  onRefreshServiceEnvs: (serviceId: string) => void;
-  refreshingEnvServiceId?: string | null;
   onSelectGroupPresetName: (presetName: string) => void;
   onRunTarget: () => void;
   onRestartTarget: () => void;
   onStopTarget: () => void;
-  onOpenScanner: () => void;
-  onOpenSettings: () => void;
   onOpenNewService: () => void;
   onOpenPalette: () => void;
   onInstallDemo: () => void;
@@ -83,21 +73,14 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   runtimes,
   target,
   selectedGroupPresetName,
-  conflictPortCount,
-  downloadingRuntimeCount,
-  updateAvailableVersion,
   isDesktop = false,
   isMaximized = false,
   onSelectTarget,
   onSelectServicePreset,
-  onRefreshServiceEnvs,
-  refreshingEnvServiceId,
   onSelectGroupPresetName,
   onRunTarget,
   onRestartTarget,
   onStopTarget,
-  onOpenScanner,
-  onOpenSettings,
   onOpenNewService,
   onOpenPalette,
   onInstallDemo,
@@ -125,9 +108,6 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
-
-  const hasSettingsNotice =
-    Boolean(updateAvailableVersion) || conflictPortCount > 0 || downloadingRuntimeCount > 0;
 
   const isInteractiveElement = (el: EventTarget | null) => {
     if (!(el instanceof HTMLElement)) return false;
@@ -259,9 +239,6 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
 
   const showEnvSelector = Boolean(
     activeService || (activeGroup && availableGroupPresetNames.length > 0)
-  );
-  const isRefreshingActiveEnv = Boolean(
-    activeService && refreshingEnvServiceId === activeService.id
   );
 
   const filteredGroups = useMemo(() => {
@@ -466,41 +443,13 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-[#666c7a]">
                     {activeService ? '选择启动环境预设' : '统一覆盖编排组环境'}
                   </span>
-                  {activeService && (
-                    <button
-                      type="button"
-                      disabled={isRefreshingActiveEnv}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onRefreshServiceEnvs(activeService.id);
-                      }}
-                      title="重新扫描当前项目目录并刷新环境预设"
-                      className="px-1.5 py-0.5 rounded bg-white/[0.06] hover:bg-[#3574f0]/25 disabled:opacity-50 text-[10.5px] text-[#70b8ff] hover:text-white inline-flex items-center gap-1 cursor-pointer transition-colors"
-                    >
-                      <RefreshCw
-                        className={`w-3 h-3 ${isRefreshingActiveEnv ? 'animate-spin' : ''}`}
-                      />
-                      <span>{isRefreshingActiveEnv ? '刷新中' : '刷新环境'}</span>
-                    </button>
-                  )}
                 </div>
                 {activeService ? (
                   activeService.presets.length === 0 ? (
-                    <div className="px-3 py-2.5 space-y-2">
+                    <div className="px-3 py-2.5">
                       <div className="text-xs text-[#7c8393]">
-                        暂无预设，当前使用项目默认配置
+                        暂无预设，可在「编辑服务」中刷新或新增环境
                       </div>
-                      <button
-                        type="button"
-                        disabled={isRefreshingActiveEnv}
-                        onClick={() => onRefreshServiceEnvs(activeService.id)}
-                        className="w-full h-7 rounded-lg bg-[#3574f0]/20 hover:bg-[#3574f0]/35 border border-[#3574f0]/40 text-xs text-[#70b8ff] hover:text-white flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-                      >
-                        <RefreshCw
-                          className={`w-3 h-3 ${isRefreshingActiveEnv ? 'animate-spin' : ''}`}
-                        />
-                        <span>{isRefreshingActiveEnv ? '正在扫描项目环境...' : '扫描并刷新该项目环境'}</span>
-                      </button>
                     </div>
                   ) : (
                     activeService.presets.map((p) => {
@@ -677,49 +626,12 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
 
         <button
           type="button"
-          onClick={onOpenScanner}
-          title={tr('扫描本地目录自动发现 Spring Boot / Node.js 启动项', 'Scan folder to auto-discover Spring Boot / Node.js services')}
-          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
-        >
-          <FolderSearch className="w-3.5 h-3.5 text-[#56a8f5]" />
-          <span className="hidden xl:inline">{tr('扫描目录', 'Scan')}</span>
-        </button>
-
-        <button
-          type="button"
           onClick={onOpenNewService}
-          title={tr('手动新建服务启动项', 'Create new service')}
+          title={tr('选择项目目录与分组后添加服务', 'Add new service')}
           className="h-7 px-2.5 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] text-white text-xs font-medium flex items-center gap-1 cursor-pointer shadow-sm shadow-[#3574f0]/25"
         >
           <Plus className="w-3.5 h-3.5" />
           <span>{tr('服务', 'Service')}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          title={
-            updateAvailableVersion
-              ? tr(`设置（发现新版本 v${updateAvailableVersion}）`, `Settings (Update v${updateAvailableVersion} available)`)
-              : conflictPortCount > 0
-                ? tr(`设置（发现 ${conflictPortCount} 个端口冲突）`, `Settings (${conflictPortCount} port conflicts)`)
-                : tr('设置（语言 / 界面主题 / 运行环境 / 端口 / MCP / 检查更新）', 'Settings (Language / Themes / Runtimes / Ports / MCP / Updates)')
-          }
-          className="relative h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
-        >
-          <Settings className="w-3.5 h-3.5 text-[#9aa0ae]" />
-          <span className="hidden lg:inline">{tr('设置', 'Settings')}</span>
-          {hasSettingsNotice && (
-            <span
-              className={`w-2 h-2 rounded-full ${
-                conflictPortCount > 0
-                  ? 'bg-[#f0c674]'
-                  : downloadingRuntimeCount > 0
-                    ? 'bg-[#38bdf8] animate-pulse-dot'
-                    : 'bg-[#3574f0]'
-              }`}
-            />
-          )}
         </button>
 
         {/* Integrated Frameless Desktop Window Controls */}
