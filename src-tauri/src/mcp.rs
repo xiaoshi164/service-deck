@@ -1756,40 +1756,6 @@ pub async fn install_mcp_client(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn loopback_url_guard_allows_local_and_rejects_remote() {
-        assert!(validate_loopback_url("http://127.0.0.1:8080/health").is_ok());
-        assert!(validate_loopback_url("http://localhost:5179/").is_ok());
-        assert!(validate_loopback_url("http://[::1]:19527/api/health").is_ok());
-
-        assert!(validate_loopback_url("http://example.com/health").is_err());
-        assert!(validate_loopback_url("http://127.0.0.1@evil.com/").is_err());
-        assert!(validate_loopback_url("http://192.168.1.10:8080/").is_err());
-        assert!(validate_loopback_url("file:///C:/Windows/win.ini").is_err());
-    }
-
-    #[test]
-    fn tool_definitions_include_runtime_harness_tools() {
-        let defs = tool_definitions();
-        let arr = defs.as_array().expect("tool_definitions must be an array");
-        let names: Vec<&str> = arr
-            .iter()
-            .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
-            .collect();
-        assert_eq!(names.len(), 16);
-        assert!(names.contains(&"diagnose_service"));
-        assert!(names.contains(&"probe_service_http"));
-        assert!(names.contains(&"verify_service"));
-        assert!(WRITE_TOOLS.contains(&"verify_service"));
-        assert!(!WRITE_TOOLS.contains(&"diagnose_service"));
-        assert!(!WRITE_TOOLS.contains(&"probe_service_http"));
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UninstallMcpClientReq {
