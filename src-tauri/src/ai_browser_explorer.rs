@@ -191,7 +191,7 @@ fn build_explore_prompt(
     lines.push("## 输出格式（严格只输出一个 JSON 代码块）".into());
     lines.push("```json".into());
     lines.push(
-        r#"{
+        r##"{
   "done": false,
   "passed": true,
   "thought": "简短中文说明本轮判断与操作意图",
@@ -200,7 +200,7 @@ fn build_explore_prompt(
     { "kind": "fill", "selector": "#id或placeholder=...", "value": "输入内容" },
     { "kind": "click", "selector": "#btn或text=按钮文案" }
   ]
-}"#
+}"##
         .into(),
     );
     lines.push("```".into());
