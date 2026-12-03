@@ -1350,6 +1350,519 @@ console.log('\`\`\`json\\n' + JSON.stringify({
       },
       results
     );
+
+    // 13. Group-Scoped AI Goal-Driven Cross-Service Scenario Testing (Preflight + Auto-Start + Screenshots + Replay + Failure Correlation)
+    await runTest(
+      'Group scenario testing runs AI preflight, fixes port mismatch, auto-starts services, captures real cross-end screenshots, replays frozen actions, and correlates backend errors on failure',
+      async () => {
+        const grpDir = path.join(tmpRoot, 'group-scenario-e2e');
+        const apiDir = path.join(grpDir, 'activity-api');
+        const adminDir = path.join(grpDir, 'admin-web');
+        const h5Dir = path.join(grpDir, 'h5-mobile');
+        fs.mkdirSync(apiDir, { recursive: true });
+        fs.mkdirSync(adminDir, { recursive: true });
+        fs.mkdirSync(h5Dir, { recursive: true });
+
+        const apiPort = await getFreePort();
+        const adminPort = await getFreePort();
+        const h5Port = await getFreePort();
+
+        // Backend API service
+        const apiScript = path.join(apiDir, 'server.cjs');
+        fs.writeFileSync(
+          apiScript,
+          `const http = require('node:http');
+const port = Number(process.env.PORT || ${apiPort});
+let activityCreated = false;
+const server = http.createServer((req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    const data = body ? JSON.parse(body) : {};
+    if (req.url === '/api/activities' && req.method === 'POST') {
+      activityCreated = true;
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, title: data.title || '内推活动' }));
+      return;
+    }
+    if (req.url === '/api/signup' && req.method === 'POST') {
+      if (data.role === 'crash') {
+        console.error('ERROR NullPointerException at SignupService.java:88 when validating quota');
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Internal Server Error' }));
+        return;
+      }
+      if (!activityCreated) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '活动尚未创建' }));
+        return;
+      }
+      if (data.role !== 'employee') {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '权限拦截：仅限内部员工报名' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ msg: '报名成功: ' + (data.user || 'emp') }));
+      return;
+    }
+    res.writeHead(404); res.end('Not found');
+  });
+});
+server.listen(port, '127.0.0.1', () => {
+  console.log('Started ActivityApi in 0.2 seconds — Local: http://127.0.0.1:' + port + '/');
+});
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+`,
+          'utf-8'
+        );
+
+        // Admin Web service
+        const adminScript = path.join(adminDir, 'admin.cjs');
+        fs.writeFileSync(
+          adminScript,
+          `const http = require('node:http');
+const port = Number(process.env.PORT || ${adminPort});
+const apiBase = process.env.VITE_API_URL || 'http://127.0.0.1:${apiPort}';
+const html = \`<!doctype html><html><head><meta charset="utf-8"><title>管理端后台</title></head>
+<body style="font-family:sans-serif;padding:24px;background:#f8fafc">
+  <h1>活动管理后台</h1>
+  <input id="actTitle" placeholder="活动名称" />
+  <button id="createBtn" type="button">发布内部活动</button>
+  <div id="adminStatus">待发布</div>
+  <script>
+    document.getElementById('createBtn').addEventListener('click', async () => {
+      const title = document.getElementById('actTitle').value;
+      const r = await fetch('\${apiBase}/api/activities', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title })
+      });
+      const j = await r.json();
+      document.getElementById('adminStatus').textContent = j.ok ? ('活动已发布: ' + j.title) : '发布失败';
+    });
+  </script>
+</body></html>\`;
+const server = http.createServer((_req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(html);
+});
+server.listen(port, '127.0.0.1', () => {
+  console.log('ready in 40 ms — Local: http://127.0.0.1:' + port + '/');
+});
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+`,
+          'utf-8'
+        );
+
+        // H5 Mobile service with intentional .env port mismatch (19999 != apiPort)
+        fs.writeFileSync(
+          path.join(h5Dir, '.env'),
+          `VITE_API_URL=http://127.0.0.1:19999\n`,
+          'utf-8'
+        );
+        const h5Script = path.join(h5Dir, 'h5.cjs');
+        fs.writeFileSync(
+          h5Script,
+          `const http = require('node:http');
+const port = Number(process.env.PORT || ${h5Port});
+const apiBase = process.env.VITE_API_URL || 'http://127.0.0.1:19999';
+const html = \`<!doctype html><html><head><meta charset="utf-8"><title>H5活动报名端</title></head>
+<body style="font-family:sans-serif;padding:24px;background:#eff6ff">
+  <h1>H5 活动报名页</h1>
+  <input id="roleInput" placeholder="角色" />
+  <input id="userInput" placeholder="姓名" />
+  <button id="signupBtn" type="button">立即报名</button>
+  <div id="h5Result">等待提交</div>
+  <script>
+    document.getElementById('signupBtn').addEventListener('click', async () => {
+      const role = document.getElementById('roleInput').value;
+      const user = document.getElementById('userInput').value;
+      const r = await fetch('\${apiBase}/api/signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role, user })
+      });
+      const j = await r.json();
+      document.getElementById('h5Result').textContent = r.ok ? j.msg : (j.error || '请求异常');
+    });
+  </script>
+</body></html>\`;
+const server = http.createServer((_req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(html);
+});
+server.listen(port, '127.0.0.1', () => {
+  console.log('ready in 40 ms — Local: http://127.0.0.1:' + port + '/');
+});
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+`,
+          'utf-8'
+        );
+
+        // Create the 3 services
+        const sApi = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'activity-api',
+          type: 'spring',
+          cwd: apiDir,
+          command: `"${process.execPath}" "${apiScript}"`,
+          port: apiPort,
+          vars: [{ key: 'PORT', value: String(apiPort), enabled: true }],
+        });
+        const sAdmin = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'admin-web',
+          type: 'node',
+          cwd: adminDir,
+          command: `"${process.execPath}" "${adminScript}"`,
+          port: adminPort,
+          vars: [
+            { key: 'PORT', value: String(adminPort), enabled: true },
+            { key: 'VITE_API_URL', value: `http://127.0.0.1:${apiPort}`, enabled: true },
+          ],
+        });
+        const sH5 = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'h5-mobile',
+          type: 'node',
+          cwd: h5Dir,
+          command: `"${process.execPath}" "${h5Script}"`,
+          port: h5Port,
+          discoveredEnvFiles: ['.env'],
+          presets: [{ id: 'p-dev', name: 'dev', envFiles: ['.env'], port: h5Port }],
+          activePresetId: 'p-dev',
+          vars: [{ key: 'PORT', value: String(h5Port), enabled: true }],
+        });
+        const apiSvcId = sApi.json.id;
+        const adminSvcId = sAdmin.json.id;
+        const h5SvcId = sH5.json.id;
+        createdServiceIds.push(apiSvcId, adminSvcId, h5SvcId);
+
+        // Start ONLY activity-api beforehand so preflight detects 1 running + 2 stopped
+        await apiJson(baseUrl, token, 'POST', `/api/services/${apiSvcId}/start`, {});
+        for (let i = 0; i < 40; i++) {
+          const b = await apiJson(baseUrl, token, 'GET', '/api/bootstrap');
+          if (b.json.runtimes[apiSvcId]?.status === 'running') break;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+
+        // Create the ServiceGroup
+        const grpRes = await apiJson(baseUrl, token, 'POST', '/api/groups', {
+          name: '活动报名业务组',
+          launchMode: 'sequential',
+          items: [
+            { serviceId: apiSvcId, waitForReady: true },
+            { serviceId: adminSvcId, waitForReady: true },
+            { serviceId: h5SvcId, waitForReady: true },
+          ],
+        });
+        assert.equal(grpRes.status, 200, JSON.stringify(grpRes.json));
+        const grpId = grpRes.json.id;
+
+        try {
+          // Mock AI CLI handling Group Preflight + Pass Multi-Round + Failure Attribution
+          const mockGroupCli = path.join(grpDir, 'mock-group-cli.cjs');
+          fs.writeFileSync(
+            mockGroupCli,
+            `const fs = require('node:fs');
+const promptFile = process.argv[2] || process.env.SERVICEDECK_PROMPT_FILE;
+const prompt = fs.readFileSync(promptFile, 'utf-8');
+
+if (prompt.includes('分组级全链路测试前置分析专家')) {
+  console.log('\`\`\`json\\n' + JSON.stringify({
+    suggestedName: '用户报名及权限范围控制',
+    summary: '先在管理端发布内部活动，再切换至 H5 端校验外部访客越权拦截与内部员工正常报名',
+    suggestedStartServiceId: '${adminSvcId}',
+    suggestedStartUrl: '/',
+    services: [
+      { serviceId: '${apiSvcId}', needed: true, role: 'backend', startOrder: 1, reason: '提供活动发布与报名鉴权接口' },
+      { serviceId: '${adminSvcId}', needed: true, role: 'admin', startOrder: 2, reason: '用于创建内部限定活动' },
+      { serviceId: '${h5SvcId}', needed: true, role: 'h5', startOrder: 3, reason: '验证不同角色用户报名权限控制' }
+    ],
+    inputs: [
+      { key: 'emp_name', label: '测试员工账号', defaultValue: 'zhangsan', required: true }
+    ]
+  }) + '\\n\`\`\`');
+  process.exit(0);
+}
+
+// Failure scenario branch
+if (prompt.includes('CRASH_TEST_GOAL')) {
+  if (prompt.includes('SignupService.java:88') || prompt.includes('HTTP 500') || prompt.includes('请求异常')) {
+    console.log('\`\`\`json\\n' + JSON.stringify({
+      done: true,
+      passed: false,
+      checkpointTitle: 'H5 提交异常配额校验',
+      serviceId: '${h5SvcId}',
+      thought: '捕获到后端抛出 NullPointerException 导致 HTTP 500',
+      expectedBehavior: 'H5 提交报名后应返回友好结果且后端无未捕获异常',
+      actualBehavior: 'H5 页面提示请求异常，/api/signup 返回 HTTP 500',
+      failureReason: '后端 SignupService.java:88 发生 NullPointerException 空指针异常',
+      rootCauseAnalysis: 'H5 调用 POST /api/signup 时后端 SignupService.java 第 88 行未判空抛出 NullPointerException',
+      actions: []
+    }) + '\\n\`\`\`');
+    process.exit(0);
+  }
+  console.log('\`\`\`json\\n' + JSON.stringify({
+    done: false,
+    passed: true,
+    checkpointTitle: '打开 H5 触发异常分支',
+    serviceId: '${h5SvcId}',
+    thought: '切换到 H5 端并提交 crash 角色验证异常捕获',
+    actions: [
+      { serviceId: '${h5SvcId}', kind: 'goto', url: 'http://127.0.0.1:${h5Port}/' },
+      { serviceId: '${h5SvcId}', kind: 'fill', selector: '#roleInput', value: 'crash' },
+      { serviceId: '${h5SvcId}', kind: 'click', selector: '#signupBtn' },
+      { serviceId: '${h5SvcId}', kind: 'wait', delayMs: 300 }
+    ]
+  }) + '\\n\`\`\`');
+  process.exit(0);
+}
+
+// Normal pass scenario branch (Admin -> H5)
+const bodySection = (prompt.split('页面可见文本摘要:')[1] || '').split('## 已执行动作历史')[0] || '';
+if (bodySection.includes('报名成功: zhangsan')) {
+  console.log('\`\`\`json\\n' + JSON.stringify({
+    done: true,
+    passed: true,
+    checkpointTitle: 'H5 内部员工报名成功最终核验',
+    serviceId: '${h5SvcId}',
+    thought: '内部员工 zhangsan 已报名成功，全链路验证完毕',
+    summary: '管理端创建活动、H5 访客权限拦截及内部员工报名均验证通过',
+    actions: [
+      { serviceId: '${h5SvcId}', kind: 'assert_text', value: '报名成功: zhangsan' }
+    ]
+  }) + '\\n\`\`\`');
+  process.exit(0);
+}
+
+if (bodySection.includes('活动已发布: 技术内推专场')) {
+  console.log('\`\`\`json\\n' + JSON.stringify({
+    done: false,
+    passed: true,
+    checkpointTitle: '切换 H5 校验访客拦截与员工报名',
+    serviceId: '${h5SvcId}',
+    thought: '管理端已发布活动，现切换至 H5 端先测 guest 拦截再测 employee 成功',
+    actions: [
+      { serviceId: '${h5SvcId}', kind: 'goto', url: 'http://127.0.0.1:${h5Port}/' },
+      { serviceId: '${h5SvcId}', kind: 'fill', selector: '#roleInput', value: 'guest' },
+      { serviceId: '${h5SvcId}', kind: 'click', selector: '#signupBtn' },
+      { serviceId: '${h5SvcId}', kind: 'assert_text', value: '仅限内部员工报名' },
+      { serviceId: '${h5SvcId}', kind: 'screenshot', label: 'H5外部访客越权拦截截图' },
+      { serviceId: '${h5SvcId}', kind: 'fill', selector: '#roleInput', value: 'employee' },
+      { serviceId: '${h5SvcId}', kind: 'fill', selector: '#userInput', value: 'zhangsan' },
+      { serviceId: '${h5SvcId}', kind: 'click', selector: '#signupBtn' },
+      { serviceId: '${h5SvcId}', kind: 'assert_text', value: '报名成功: zhangsan' }
+    ]
+  }) + '\\n\`\`\`');
+  process.exit(0);
+}
+
+console.log('\`\`\`json\\n' + JSON.stringify({
+  done: false,
+  passed: true,
+  checkpointTitle: '管理端创建内部限定活动',
+  serviceId: '${adminSvcId}',
+  thought: '在管理端输入活动名称并点击发布',
+  actions: [
+    { serviceId: '${adminSvcId}', kind: 'fill', selector: '#actTitle', value: '技术内推专场' },
+    { serviceId: '${adminSvcId}', kind: 'click', selector: '#createBtn' },
+    { serviceId: '${adminSvcId}', kind: 'assert_text', value: '活动已发布: 技术内推专场' }
+  ]
+}) + '\\n\`\`\`');
+`,
+            'utf-8'
+          );
+
+          await apiJson(baseUrl, token, 'PUT', '/api/ai-cli/config', {
+            provider: 'custom',
+            command: process.execPath,
+            customArgsTemplate: `"${mockGroupCli}" "{prompt_file}"`,
+            timeoutSec: 60,
+          });
+
+          // 13a. Run AI Preflight on the Group
+          const pfRes = await apiJson(
+            baseUrl,
+            token,
+            'POST',
+            `/api/groups/${grpId}/scenarios/preflight`,
+            {
+              goal: '我想测试一下用户报名及权限范围控制的场景',
+            }
+          );
+          assert.equal(pfRes.status, 200, JSON.stringify(pfRes.json));
+          assert.equal(pfRes.json.suggestedName, '用户报名及权限范围控制');
+          const pf = pfRes.json.preflight;
+          assert.equal(pf.services.length, 3);
+          const apiPlan = pf.services.find((s) => s.serviceId === apiSvcId);
+          const h5Plan = pf.services.find((s) => s.serviceId === h5SvcId);
+          assert.equal(apiPlan.alreadyRunning, true, 'activity-api should be detected as already running');
+          assert.equal(h5Plan.alreadyRunning, false, 'h5-mobile should be detected as stopped');
+
+          // Verify .env port mismatch detection (19999 vs apiPort)
+          const mismatch = pf.connectivityChecks.find((c) => c.status === 'warn');
+          assert.ok(mismatch, `Expected port mismatch warning in ${JSON.stringify(pf.connectivityChecks)}`);
+          assert.equal(mismatch.suggestedEnvOverride.serviceId, h5SvcId);
+          assert.equal(mismatch.suggestedEnvOverride.key, 'VITE_API_URL');
+          assert.equal(mismatch.suggestedEnvOverride.value, `http://127.0.0.1:${apiPort}`);
+
+          // Save scenario onto group
+          const scnId = 'gscn-signup-acl';
+          const failScnId = 'gscn-signup-crash';
+          const saveGrp = await apiJson(baseUrl, token, 'PUT', `/api/groups/${grpId}`, {
+            scenarios: [
+              {
+                id: scnId,
+                name: pfRes.json.suggestedName,
+                goal: '我想测试一下用户报名及权限范围控制的场景',
+                preflight: pf,
+                inputValues: { emp_name: 'zhangsan' },
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+              },
+              {
+                id: failScnId,
+                name: '异常配额空指针故障归因验证',
+                goal: 'CRASH_TEST_GOAL 验证失败原因记录与后端错误堆栈关联',
+                preflight: pf,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+              },
+            ],
+          });
+          assert.equal(saveGrp.status, 200);
+
+          // 13b. Execute full AI cross-service scenario (reuses api, starts admin+h5 with envOverride)
+          const startRunRes = await apiJson(
+            baseUrl,
+            token,
+            'POST',
+            `/api/groups/${grpId}/scenarios/${scnId}/run`,
+            {
+              mode: 'ai',
+              headed: false,
+              inputValues: { emp_name: 'zhangsan' },
+              envOverrides: [mismatch.suggestedEnvOverride],
+            }
+          );
+          assert.equal(startRunRes.status, 200, JSON.stringify(startRunRes.json));
+          const passRunId = startRunRes.json.run.runId;
+
+          let passRun = null;
+          for (let i = 0; i < 120; i++) {
+            await new Promise((r) => setTimeout(r, 250));
+            const lr = await apiJson(baseUrl, token, 'GET', `/api/groups/${grpId}/scenarios/runs`);
+            passRun = (lr.json.runs || []).find((r) => r.runId === passRunId);
+            if (passRun && passRun.status !== 'running') break;
+          }
+          assert.ok(passRun, 'Group scenario run must exist');
+          assert.equal(passRun.status, 'passed', JSON.stringify(passRun));
+          assert.ok(
+            !passRun.startedServiceIds.includes(apiSvcId),
+            'Already-running activity-api must be reused without restart'
+          );
+          assert.ok(
+            passRun.startedServiceIds.includes(adminSvcId) &&
+              passRun.startedServiceIds.includes(h5SvcId),
+            'Stopped admin-web and h5-mobile must be auto-started'
+          );
+          assert.ok(
+            passRun.screenshots.length >= 3,
+            `Expected real UI screenshots for each checkpoint, got ${passRun.screenshots.length}`
+          );
+
+          // Verify real PNG binary artifact is served properly
+          const shotResp = await fetch(`${baseUrl}${passRun.screenshots[0].url}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          assert.equal(shotResp.status, 200);
+          const shotBuf = Buffer.from(await shotResp.arrayBuffer());
+          assert.equal(shotBuf[0], 0x89);
+          assert.equal(shotBuf[1], 0x50);
+          assert.equal(shotBuf[2], 0x4e);
+          assert.equal(shotBuf[3], 0x47);
+
+          // 13c. Freeze recordedActions and run 0-token deterministic replay (with broken AI CLI to prove 0 CLI calls)
+          await apiJson(baseUrl, token, 'PUT', `/api/groups/${grpId}`, {
+            scenarios: saveGrp.json.scenarios.map((s) =>
+              s.id === scnId ? { ...s, frozenActions: passRun.recordedActions } : s
+            ),
+          });
+          await apiJson(baseUrl, token, 'PUT', '/api/ai-cli/config', {
+            provider: 'custom',
+            command: 'nonexistent-cli-should-not-be-called',
+            timeoutSec: 15,
+          });
+
+          const replayStart = await apiJson(
+            baseUrl,
+            token,
+            'POST',
+            `/api/groups/${grpId}/scenarios/${scnId}/run`,
+            { mode: 'frozen_replay', headed: false }
+          );
+          assert.equal(replayStart.status, 200);
+          let replayRun = null;
+          for (let i = 0; i < 90; i++) {
+            await new Promise((r) => setTimeout(r, 250));
+            const lr = await apiJson(baseUrl, token, 'GET', `/api/groups/${grpId}/scenarios/runs`);
+            replayRun = (lr.json.runs || []).find((r) => r.runId === replayStart.json.run.runId);
+            if (replayRun && replayRun.status !== 'running') break;
+          }
+          assert.ok(replayRun);
+          assert.equal(replayRun.status, 'passed', JSON.stringify(replayRun));
+          assert.ok(replayRun.screenshots.length >= 2, 'Frozen replay must also capture UI screenshots');
+
+          // 13d. Failure Case: verify failureReason, expected/actual, failure screenshot, HTTP 500 & correlated backend stacktrace!
+          await apiJson(baseUrl, token, 'PUT', '/api/ai-cli/config', {
+            provider: 'custom',
+            command: process.execPath,
+            customArgsTemplate: `"${mockGroupCli}" "{prompt_file}"`,
+            timeoutSec: 60,
+          });
+
+          const failStart = await apiJson(
+            baseUrl,
+            token,
+            'POST',
+            `/api/groups/${grpId}/scenarios/${failScnId}/run`,
+            { mode: 'ai', headed: false }
+          );
+          assert.equal(failStart.status, 200);
+          let failRun = null;
+          for (let i = 0; i < 100; i++) {
+            await new Promise((r) => setTimeout(r, 250));
+            const lr = await apiJson(baseUrl, token, 'GET', `/api/groups/${grpId}/scenarios/runs`);
+            failRun = (lr.json.runs || []).find((r) => r.runId === failStart.json.run.runId);
+            if (failRun && failRun.status !== 'running') break;
+          }
+          assert.ok(failRun);
+          assert.equal(failRun.status, 'failed', JSON.stringify(failRun));
+          assert.match(failRun.failureReason || '', /NullPointerException/);
+          assert.ok(failRun.expectedBehavior, 'Expected expectedBehavior to be recorded');
+          assert.ok(failRun.actualBehavior, 'Expected actualBehavior to be recorded');
+          assert.ok(failRun.rootCauseAnalysis, 'Expected rootCauseAnalysis to be recorded');
+          assert.ok(failRun.screenshots.length >= 1, 'Failure run must capture failure-moment screenshot');
+          assert.ok(
+            failRun.browserNetworkErrors.some((e) => e.includes('500')),
+            `Expected HTTP 500 in browserNetworkErrors: ${JSON.stringify(failRun.browserNetworkErrors)}`
+          );
+          assert.ok(
+            failRun.correlatedBackendErrors.some(
+              (e) => e.serviceId === apiSvcId && e.line.includes('SignupService.java:88')
+            ),
+            `Expected correlated backend stacktrace from activity-api: ${JSON.stringify(failRun.correlatedBackendErrors)}`
+          );
+        } finally {
+          await apiJson(baseUrl, token, 'POST', `/api/groups/${grpId}/stop`, {}).catch(() => {});
+          await apiJson(baseUrl, token, 'DELETE', `/api/groups/${grpId}`).catch(() => {});
+        }
+      },
+      results
+    );
   } finally {
     // Cleanup temporary services & restore MCP mode when targeting external server
     if (baseUrl && token) {

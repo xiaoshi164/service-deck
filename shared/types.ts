@@ -275,6 +275,136 @@ export interface ServiceGroup {
   launchMode: 'sequential' | 'parallel';
   items: ServiceGroupItem[];
   vars?: EnvVarItem[];
+  scenarios?: GroupScenario[];
+}
+
+export interface GroupScenarioInputField {
+  key: string;
+  label: string;
+  description?: string;
+  defaultValue?: string;
+  value?: string;
+  required?: boolean;
+}
+
+export interface GroupScenarioServicePlan {
+  serviceId: string;
+  serviceName: string;
+  needed: boolean;
+  reason: string;
+  role?: string;
+  alreadyRunning?: boolean;
+  activePort?: number;
+  baseUrl?: string;
+  startOrder?: number;
+}
+
+export interface GroupScenarioConnectivityCheck {
+  id: string;
+  status: 'ok' | 'warn' | 'error';
+  title: string;
+  detail: string;
+  suggestedEnvOverride?: {
+    serviceId: string;
+    key: string;
+    value: string;
+  };
+  applyOverride?: boolean;
+}
+
+export interface GroupScenarioPreflight {
+  summary: string;
+  services: GroupScenarioServicePlan[];
+  connectivityChecks: GroupScenarioConnectivityCheck[];
+  inputs: GroupScenarioInputField[];
+  suggestedStartServiceId?: string;
+  suggestedStartUrl?: string;
+  analyzedAt: number;
+  cliUsed?: string;
+}
+
+export interface GroupScenarioFrozenAction {
+  id: string;
+  serviceId?: string;
+  kind: BrowserActionKind;
+  label?: string;
+  url?: string;
+  selector?: string;
+  value?: string;
+  timeoutMs?: number;
+  delayMs?: number;
+}
+
+export interface GroupScenario {
+  id: string;
+  name: string;
+  goal: string;
+  presetName?: string;
+  preflight?: GroupScenarioPreflight;
+  inputValues?: Record<string, string>;
+  frozenActions?: GroupScenarioFrozenAction[];
+  stopStartedServicesAfterRun?: boolean;
+  headed?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface GroupScenarioCheckpoint {
+  id: string;
+  title: string;
+  serviceId?: string;
+  serviceName?: string;
+  status: 'pending' | 'running' | 'passed' | 'failed';
+  detail?: string;
+  expected?: string;
+  actual?: string;
+  screenshotUrl?: string;
+  screenshotLabel?: string;
+  durationMs?: number;
+}
+
+export interface CorrelatedServiceError {
+  serviceId: string;
+  serviceName: string;
+  ts: number;
+  level: string;
+  line: string;
+}
+
+export interface GroupScenarioRunRecord {
+  runId: string;
+  groupId: string;
+  groupName: string;
+  scenarioId: string;
+  scenarioName: string;
+  goal: string;
+  mode: 'ai' | 'frozen_replay';
+  status: ScenarioRunStatus;
+  phaseLabel?: string;
+  startedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+  startedServiceIds: string[];
+  activeServices: Array<{
+    serviceId: string;
+    serviceName: string;
+    port?: number;
+    baseUrl?: string;
+  }>;
+  checkpoints: GroupScenarioCheckpoint[];
+  recordedActions: GroupScenarioFrozenAction[];
+  screenshots: BrowserScreenshotArtifact[];
+  browserConsoleErrors: string[];
+  browserNetworkErrors: string[];
+  correlatedBackendErrors: CorrelatedServiceError[];
+  summary?: string;
+  failureReason?: string;
+  expectedBehavior?: string;
+  actualBehavior?: string;
+  rootCauseAnalysis?: string;
+  log: string;
+  cliUsed?: string;
+  error?: string;
 }
 
 export interface McpConfig {
@@ -484,4 +614,5 @@ export type WsServerMessage =
   | { type: 'config_updated'; config: AppConfig }
   | { type: 'runtime_download'; task: RuntimeDownloadTask }
   | { type: 'app_update'; task: UpdateDownloadTask }
-  | { type: 'scenario_run'; run: ScenarioRunRecord };
+  | { type: 'scenario_run'; run: ScenarioRunRecord }
+  | { type: 'group_scenario_run'; run: GroupScenarioRunRecord };

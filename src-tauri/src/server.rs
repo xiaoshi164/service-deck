@@ -9,6 +9,10 @@ use crate::dependency_manager::{
     start_service_setup, update_npm_registry, RunSetupOptions,
 };
 use crate::env_resolver::resolve_service_execution;
+use crate::group_scenario_runner::{
+    cancel_group_scenario_run, list_group_scenario_runs, preflight_group_scenario_handler,
+    run_group_scenario, GroupScenarioRunner,
+};
 use crate::mcp::{
     get_mcp_status, install_mcp_client, list_mcp_clients, mcp_delete_handler, mcp_get_handler,
     mcp_post_handler, uninstall_mcp_client, update_mcp_config,
@@ -94,6 +98,7 @@ pub struct AppState {
     pub auth_token: String,
     pub pm: Arc<ProcessManager>,
     pub scenario_runner: Arc<ScenarioRunner>,
+    pub group_scenario_runner: Arc<GroupScenarioRunner>,
     pub ws_tx: broadcast::Sender<String>,
     pub download_tasks: RwLock<HashMap<String, RuntimeDownloadTask>>,
     pub mcp_calls: RwLock<VecDeque<McpCallRecord>>,
@@ -109,6 +114,7 @@ impl AppState {
         let (ws_tx, _) = broadcast::channel::<String>(4096);
         let pm = ProcessManager::new(ws_tx.clone());
         let scenario_runner = ScenarioRunner::new(Arc::clone(&pm), ws_tx.clone());
+        let group_scenario_runner = GroupScenarioRunner::new(Arc::clone(&pm), ws_tx.clone());
         let loaded = load_config_detailed();
         let auth_token = load_or_create_auth_token().unwrap_or_else(|e| {
             eprintln!("[ServiceDeck] auth token init fallback: {}", e);
@@ -121,6 +127,7 @@ impl AppState {
             auth_token,
             pm,
             scenario_runner,
+            group_scenario_runner,
             ws_tx,
             download_tasks: RwLock::new(HashMap::new()),
             mcp_calls: RwLock::new(VecDeque::new()),
@@ -506,6 +513,10 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/groups/{id}/start", post(start_group))
         .route("/api/groups/{id}/stop", post(stop_group))
         .route("/api/groups/{id}/restart", post(restart_group))
+        .route("/api/groups/{id}/scenarios/preflight", post(preflight_group_scenario_handler))
+        .route("/api/groups/{id}/scenarios/runs", get(list_group_scenario_runs))
+        .route("/api/groups/{id}/scenarios/{scenarioId}/run", post(run_group_scenario))
+        .route("/api/groups/{id}/scenarios/runs/{runId}/cancel", post(cancel_group_scenario_run))
         // Scanner & System
         .route("/api/scan", post(scan_directory))
         .route("/api/system/pick-folder", post(pick_folder))
@@ -1640,6 +1651,10 @@ async fn create_group(State(state): State<Arc<AppState>>, Json(body): Json<Value
             .cloned()
             .and_then(|x| serde_json::from_value(x).ok())
             .unwrap_or_default(),
+        scenarios: body
+            .get("scenarios")
+            .cloned()
+            .and_then(|x| serde_json::from_value(x).ok()),
     };
     match state
         .commit_config(|cfg| {

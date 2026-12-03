@@ -241,7 +241,7 @@ async function waitForSelectorOnClient(
   throw new Error(`等待元素超时: ${selector}`);
 }
 
-async function execSingleAction(
+export async function execSingleAction(
   client: CdpClient,
   act: BrowserAction,
   baseUrl: string | undefined,

@@ -31,6 +31,7 @@ import {
   startServiceSetup,
 } from './dependencyManager.js';
 import { ScenarioRunner, suggestScenarioCommands } from './scenarioRunner.js';
+import { GroupScenarioRunner, preflightGroupScenario } from './groupScenarioRunner.js';
 import { resolveArtifactFilePath } from './browserRunner.js';
 import { aiExploreBrowserPage } from './aiBrowserExplorer.js';
 import {
@@ -292,6 +293,8 @@ const scenarioRunner = new ScenarioRunner({
   pm,
   onRunUpdate: (run) => broadcast({ type: 'scenario_run', run }),
 });
+
+const groupScenarioRunner = new GroupScenarioRunner(pm, broadcast);
 
 wss.on('connection', (ws) => {
   const snapshot: WsServerMessage = {
@@ -1273,6 +1276,7 @@ app.post('/api/groups', async (req, res) => {
     launchMode: body.launchMode || 'sequential',
     items: body.items || [],
     vars: body.vars || [],
+    scenarios: Array.isArray(body.scenarios) ? body.scenarios : undefined,
   };
   try {
     await commitConfig((draft) => {
@@ -1351,6 +1355,69 @@ app.post('/api/groups/:id/restart', async (req, res) => {
   }
   void pm.startGroup(group, config, presetName);
   res.json({ ok: true });
+});
+
+app.post('/api/groups/:id/scenarios/preflight', async (req, res) => {
+  const group = config.groups.find((g) => g.id === req.params.id);
+  if (!group) {
+    res.status(404).json({ error: '未找到编排组' });
+    return;
+  }
+  try {
+    const result = await preflightGroupScenario(pm, group, config, {
+      goal: String(req.body?.goal || ''),
+      name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+      presetName: typeof req.body?.presetName === 'string' ? req.body.presetName : undefined,
+      provider: req.body?.provider as AiCliProviderId | undefined,
+    });
+    res.json(result);
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.get('/api/groups/:id/scenarios/runs', (req, res) => {
+  const group = config.groups.find((g) => g.id === req.params.id);
+  if (!group) {
+    res.status(404).json({ error: '未找到编排组' });
+    return;
+  }
+  res.json({ runs: groupScenarioRunner.getRuns(group.id) });
+});
+
+app.post('/api/groups/:id/scenarios/:scenarioId/run', (req, res) => {
+  const group = config.groups.find((g) => g.id === req.params.id);
+  if (!group) {
+    res.status(404).json({ error: '未找到编排组' });
+    return;
+  }
+  const scenario = (group.scenarios || []).find((s) => s.id === req.params.scenarioId);
+  if (!scenario) {
+    res.status(404).json({ error: '未找到该分组测试场景，请先保存场景配置' });
+    return;
+  }
+  const run = groupScenarioRunner.startRun(group, config, scenario, {
+    mode: req.body?.mode === 'frozen_replay' ? 'frozen_replay' : 'ai',
+    presetName: typeof req.body?.presetName === 'string' ? req.body.presetName : undefined,
+    headed: req.body?.headed === true,
+    inputValues:
+      req.body?.inputValues && typeof req.body.inputValues === 'object'
+        ? (req.body.inputValues as Record<string, string>)
+        : undefined,
+    requiredServiceIds: Array.isArray(req.body?.requiredServiceIds)
+      ? (req.body.requiredServiceIds as string[])
+      : undefined,
+    envOverrides: Array.isArray(req.body?.envOverrides)
+      ? (req.body.envOverrides as Array<{ serviceId: string; key: string; value: string }>)
+      : undefined,
+    stopStartedServicesAfterRun: req.body?.stopStartedServicesAfterRun === true,
+    provider: req.body?.provider as AiCliProviderId | undefined,
+  });
+  res.json({ run });
+});
+
+app.post('/api/groups/:id/scenarios/runs/:runId/cancel', (req, res) => {
+  res.json({ ok: groupScenarioRunner.cancelRun(req.params.runId) });
 });
 
 // --- Workspace Auto-Scanner & Folder Picker ---

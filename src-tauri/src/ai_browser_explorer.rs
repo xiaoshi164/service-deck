@@ -302,7 +302,7 @@ fn parse_ai_round_plan(raw_output: &str, round: usize) -> Result<AiRoundPlan, St
     ))
 }
 
-async fn exec_single_action(
+pub(crate) async fn exec_single_action(
     cdp: &mut CdpSession,
     act: &BrowserAction,
     base_url: Option<&str>,

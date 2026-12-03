@@ -1,0 +1,1428 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  BookmarkCheck,
+  Camera,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Eye,
+  FlaskConical,
+  FolderPlus,
+  Layers,
+  Loader2,
+  Maximize2,
+  Play,
+  Plus,
+  RefreshCw,
+  Rocket,
+  Save,
+  Settings,
+  Sparkles,
+  Square,
+  Terminal,
+  Trash2,
+  X,
+  XCircle,
+  Zap,
+} from 'lucide-react';
+import type {
+  BrowserScreenshotArtifact,
+  GroupScenario,
+  GroupScenarioConnectivityCheck,
+  GroupScenarioPreflight,
+  GroupScenarioRunRecord,
+  LogEntry,
+  ServiceConfig,
+  ServiceGroup,
+  ServiceRuntime,
+} from '../../shared/types';
+import { api } from '../lib/api';
+
+interface GroupScenariosPanelProps {
+  groups: ServiceGroup[];
+  selectedGroup: ServiceGroup | null;
+  services: ServiceConfig[];
+  runtimes: Record<string, ServiceRuntime>;
+  logsByService: Record<string, LogEntry[]>;
+  runsByGroup: Record<string, GroupScenarioRunRecord[]>;
+  aiCliLabel: string | null;
+  onSelectGroup: (groupId: string) => void;
+  onCreateGroup: () => void;
+  onAddServiceToGroup: (groupId: string) => void;
+  onOpenAiCliSettings: () => void;
+  onSaveGroupScenarios: (groupId: string, scenarios: GroupScenario[]) => Promise<void>;
+  onRunStarted: (run: GroupScenarioRunRecord) => void;
+  onJumpToConsole: (groupId: string) => void;
+  onShowToast: (msg: string, isError?: boolean) => void;
+}
+
+function formatDuration(ms?: number): string {
+  if (ms === undefined || ms < 0) return '';
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
+  groups,
+  selectedGroup,
+  services,
+  runtimes,
+  logsByService,
+  runsByGroup,
+  aiCliLabel,
+  onSelectGroup,
+  onCreateGroup,
+  onAddServiceToGroup,
+  onOpenAiCliSettings,
+  onSaveGroupScenarios,
+  onRunStarted,
+  onJumpToConsole,
+  onShowToast,
+}) => {
+  const scenarios = useMemo(() => selectedGroup?.scenarios || [], [selectedGroup]);
+  const groupRuns = useMemo(
+    () => (selectedGroup ? runsByGroup[selectedGroup.id] || [] : []),
+    [selectedGroup, runsByGroup]
+  );
+
+  const [selectedScenarioId, setSelectedScenarioId] = useState<string | null>(null);
+  const [isCreatingNew, setIsCreatingNew] = useState(false);
+  const [viewMode, setViewMode] = useState<'setup' | 'report'>('setup');
+
+  // Draft form state
+  const [draftName, setDraftName] = useState('');
+  const [draftGoal, setDraftGoal] = useState('');
+  const [draftPreflight, setDraftPreflight] = useState<GroupScenarioPreflight | null>(null);
+  const [selectedServiceIds, setSelectedServiceIds] = useState<Set<string>>(new Set());
+  const [overrideToggleMap, setOverrideToggleMap] = useState<Record<string, boolean>>({});
+  const [inputValues, setInputValues] = useState<Record<string, string>>({});
+  const [headed, setHeaded] = useState(false);
+  const [stopAfterRun, setStopAfterRun] = useState(false);
+
+  const [analyzing, setAnalyzing] = useState(false);
+  const [startingRun, setStartingRun] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [showRawLog, setShowRawLog] = useState(false);
+  const [lightboxShot, setLightboxShot] = useState<BrowserScreenshotArtifact | null>(null);
+
+  const serviceMap = useMemo(() => new Map(services.map((s) => [s.id, s])), [services]);
+
+  const groupMemberServices = useMemo(() => {
+    if (!selectedGroup) return [];
+    return selectedGroup.items
+      .map((it) => serviceMap.get(it.serviceId))
+      .filter((s): s is ServiceConfig => Boolean(s));
+  }, [selectedGroup, serviceMap]);
+
+  // Sync selection when switching groups
+  useEffect(() => {
+    if (!selectedGroup) return;
+    const list = selectedGroup.scenarios || [];
+    if (list.length === 0) {
+      setIsCreatingNew(true);
+      setSelectedScenarioId(null);
+      setDraftName('');
+      setDraftGoal('');
+      setDraftPreflight(null);
+      setSelectedServiceIds(new Set(selectedGroup.items.map((it) => it.serviceId)));
+      setOverrideToggleMap({});
+      setInputValues({});
+      setViewMode('setup');
+      return;
+    }
+    if (!isCreatingNew && (!selectedScenarioId || !list.some((s) => s.id === selectedScenarioId))) {
+      const first = list[0];
+      loadScenarioIntoDraft(first, selectedGroup.id);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedGroup?.id]);
+
+  const loadScenarioIntoDraft = (scn: GroupScenario, gid?: string) => {
+    setIsCreatingNew(false);
+    setSelectedScenarioId(scn.id);
+    setDraftName(scn.name);
+    setDraftGoal(scn.goal);
+    setDraftPreflight(scn.preflight || null);
+    setHeaded(Boolean(scn.headed));
+    setStopAfterRun(Boolean(scn.stopStartedServicesAfterRun));
+
+    if (scn.preflight?.services?.length) {
+      setSelectedServiceIds(
+        new Set(scn.preflight.services.filter((s) => s.needed).map((s) => s.serviceId))
+      );
+    } else if (selectedGroup) {
+      setSelectedServiceIds(new Set(selectedGroup.items.map((it) => it.serviceId)));
+    }
+
+    const ovMap: Record<string, boolean> = {};
+    for (const c of scn.preflight?.connectivityChecks || []) {
+      if (c.suggestedEnvOverride) {
+        ovMap[c.id] = c.applyOverride !== false;
+      }
+    }
+    setOverrideToggleMap(ovMap);
+
+    const iv: Record<string, string> = {};
+    for (const f of scn.preflight?.inputs || []) {
+      iv[f.key] = scn.inputValues?.[f.key] ?? f.value ?? f.defaultValue ?? '';
+    }
+    if (scn.inputValues) {
+      for (const [k, v] of Object.entries(scn.inputValues)) {
+        iv[k] = v;
+      }
+    }
+    setInputValues(iv);
+
+    const runsForGid = runsByGroup[gid || selectedGroup?.id || ''] || [];
+    const hasRunForScn = runsForGid.some((r) => r.scenarioId === scn.id);
+    setViewMode(hasRunForScn ? 'report' : 'setup');
+  };
+
+  const handleStartCreateNew = () => {
+    setIsCreatingNew(true);
+    setSelectedScenarioId(null);
+    setDraftName('');
+    setDraftGoal('');
+    setDraftPreflight(null);
+    setSelectedServiceIds(
+      new Set((selectedGroup?.items || []).map((it) => it.serviceId))
+    );
+    setOverrideToggleMap({});
+    setInputValues({});
+    setViewMode('setup');
+  };
+
+  const activeScenario = useMemo(
+    () => (isCreatingNew ? null : scenarios.find((s) => s.id === selectedScenarioId) || null),
+    [isCreatingNew, scenarios, selectedScenarioId]
+  );
+
+  const runsForActiveScenario = useMemo(() => {
+    if (!activeScenario) return [];
+    return groupRuns.filter((r) => r.scenarioId === activeScenario.id);
+  }, [activeScenario, groupRuns]);
+
+  const latestRun = runsForActiveScenario[0] || null;
+  const isRunningNow = latestRun?.status === 'running';
+
+  // Automatically switch to live report view when a run starts
+  useEffect(() => {
+    if (isRunningNow) {
+      setViewMode('report');
+    }
+  }, [isRunningNow, latestRun?.runId]);
+
+  const handlePreflight = async () => {
+    if (!selectedGroup) return;
+    if (!draftGoal.trim()) {
+      onShowToast('请先输入自然语言业务测试需求', true);
+      return;
+    }
+    if (groupMemberServices.length === 0) {
+      onShowToast('当前分组内还没有服务，请先向分组添加服务', true);
+      return;
+    }
+    setAnalyzing(true);
+    try {
+      const res = await api.preflightGroupScenario(selectedGroup.id, {
+        goal: draftGoal.trim(),
+        name: draftName.trim() || undefined,
+      });
+      if (!draftName.trim() && res.suggestedName) {
+        setDraftName(res.suggestedName);
+      }
+      setDraftPreflight(res.preflight);
+      setSelectedServiceIds(
+        new Set(res.preflight.services.filter((s) => s.needed).map((s) => s.serviceId))
+      );
+      const ovMap: Record<string, boolean> = {};
+      for (const c of res.preflight.connectivityChecks) {
+        if (c.suggestedEnvOverride) {
+          ovMap[c.id] = c.applyOverride !== false;
+        }
+      }
+      setOverrideToggleMap(ovMap);
+      const nextInputs: Record<string, string> = {};
+      for (const f of res.preflight.inputs) {
+        nextInputs[f.key] = inputValues[f.key] ?? f.value ?? f.defaultValue ?? '';
+      }
+      setInputValues(nextInputs);
+      onShowToast('AI 分组环境与依赖前置分析完成');
+    } catch (err: unknown) {
+      onShowToast(
+        `前置分析失败: ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const persistCurrentScenario = async (): Promise<GroupScenario | null> => {
+    if (!selectedGroup) return null;
+    const goal = draftGoal.trim();
+    if (!goal) {
+      onShowToast('请输入业务测试需求描述', true);
+      return null;
+    }
+    const now = Date.now();
+    const syncedPreflight: GroupScenarioPreflight | undefined = draftPreflight
+      ? {
+          ...draftPreflight,
+          services: draftPreflight.services.map((s) => ({
+            ...s,
+            needed: selectedServiceIds.has(s.serviceId),
+          })),
+          connectivityChecks: draftPreflight.connectivityChecks.map((c) =>
+            c.suggestedEnvOverride
+              ? { ...c, applyOverride: overrideToggleMap[c.id] !== false }
+              : c
+          ),
+          inputs: draftPreflight.inputs.map((f) => ({
+            ...f,
+            value: inputValues[f.key] ?? f.defaultValue ?? '',
+          })),
+        }
+      : undefined;
+
+    const id =
+      activeScenario?.id || `gscn-${now}-${Math.random().toString(36).slice(2, 6)}`;
+    const nextScenario: GroupScenario = {
+      id,
+      name: (draftName.trim() || goal.slice(0, 22)).trim(),
+      goal,
+      presetName: activeScenario?.presetName,
+      preflight: syncedPreflight,
+      inputValues,
+      frozenActions: activeScenario?.frozenActions,
+      headed,
+      stopStartedServicesAfterRun: stopAfterRun,
+      createdAt: activeScenario?.createdAt || now,
+      updatedAt: now,
+    };
+
+    const existing = selectedGroup.scenarios || [];
+    const nextList = existing.some((s) => s.id === id)
+      ? existing.map((s) => (s.id === id ? nextScenario : s))
+      : [nextScenario, ...existing];
+
+    setSaving(true);
+    try {
+      await onSaveGroupScenarios(selectedGroup.id, nextList);
+      setIsCreatingNew(false);
+      setSelectedScenarioId(id);
+      return nextScenario;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleLaunchRun = async (mode: 'ai' | 'frozen_replay') => {
+    if (!selectedGroup) return;
+    if (groupMemberServices.length === 0) {
+      onShowToast('当前分组内没有可运行的服务', true);
+      return;
+    }
+    setStartingRun(true);
+    try {
+      const saved = await persistCurrentScenario();
+      if (!saved) return;
+
+      const envOverrides = (saved.preflight?.connectivityChecks || [])
+        .filter((c) => c.suggestedEnvOverride && overrideToggleMap[c.id] !== false)
+        .map((c) => c.suggestedEnvOverride!);
+
+      const reqIds = Array.from(selectedServiceIds);
+      const { run } = await api.runGroupScenario(selectedGroup.id, saved.id, {
+        mode,
+        headed,
+        inputValues,
+        requiredServiceIds: reqIds.length > 0 ? reqIds : undefined,
+        envOverrides: envOverrides.length > 0 ? envOverrides : undefined,
+        stopStartedServicesAfterRun: stopAfterRun,
+      });
+      onRunStarted(run);
+      setViewMode('report');
+    } catch (err: unknown) {
+      onShowToast(
+        `启动场景测试失败: ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+    } finally {
+      setStartingRun(false);
+    }
+  };
+
+  const handleFreezeRunActions = async () => {
+    if (!selectedGroup || !activeScenario || !latestRun) return;
+    if (!latestRun.recordedActions.length) {
+      onShowToast('本次运行没有可固化的浏览器动作记录', true);
+      return;
+    }
+    const updated: GroupScenario = {
+      ...activeScenario,
+      frozenActions: latestRun.recordedActions,
+      updatedAt: Date.now(),
+    };
+    const nextList = scenarios.map((s) => (s.id === updated.id ? updated : s));
+    await onSaveGroupScenarios(selectedGroup.id, nextList);
+    onShowToast(`已固化 ${latestRun.recordedActions.length} 个跨端动作，下次可零追问一键回归！`);
+  };
+
+  const handleDeleteScenario = async (scn: GroupScenario) => {
+    if (!selectedGroup) return;
+    if (!window.confirm(`确定删除测试场景「${scn.name}」吗？`)) return;
+    const nextList = scenarios.filter((s) => s.id !== scn.id);
+    await onSaveGroupScenarios(selectedGroup.id, nextList);
+    if (selectedScenarioId === scn.id) {
+      if (nextList[0]) {
+        loadScenarioIntoDraft(nextList[0]);
+      } else {
+        handleStartCreateNew();
+      }
+    }
+  };
+
+  const handleCopyFailureBundle = (run: GroupScenarioRunRecord) => {
+    const failedCp = run.checkpoints.find((c) => c.status === 'failed');
+    const lines = [
+      `# ServiceDeck 跨服务场景测试故障诊断包`,
+      `- 所属分组：${run.groupName}`,
+      `- 测试场景：${run.scenarioName}`,
+      `- 业务需求：${run.goal}`,
+      `- 失败节点：${failedCp?.title || run.phaseLabel || '未知节点'}`,
+      `- 失败原因：${run.failureReason || run.error || '未知异常'}`,
+      ``,
+      `## 预期表现 vs 实际现象`,
+      `- 预期表现：${run.expectedBehavior || '符合业务测试需求'}`,
+      `- 实际发生：${run.actualBehavior || run.failureReason || '未通过断言'}`,
+      ``,
+      `## AI 跨端根因分析`,
+      run.rootCauseAnalysis || '无额外分析',
+      ``,
+      run.browserNetworkErrors.length > 0
+        ? `## 浏览器失败接口请求\n${run.browserNetworkErrors.map((e) => `- ${e}`).join('\n')}`
+        : '',
+      run.browserConsoleErrors.length > 0
+        ? `## 浏览器 Console 报错\n${run.browserConsoleErrors.map((e) => `- ${e}`).join('\n')}`
+        : '',
+      run.correlatedBackendErrors.length > 0
+        ? `## 同一时刻组内后端服务异常日志\n${run.correlatedBackendErrors
+            .map((e) => `[${e.serviceName}] ${e.level}: ${e.line}`)
+            .join('\n')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    void navigator.clipboard.writeText(lines);
+    onShowToast('已复制完整跨端故障诊断包，可直接粘贴给 AI 修复代码');
+  };
+
+  const liveMergedGroupLogs = useMemo(() => {
+    if (!selectedGroup) return [];
+    const merged = selectedGroup.items.flatMap((it) => logsByService[it.serviceId] || []);
+    merged.sort((a, b) => a.ts - b.ts || a.id - b.id);
+    return merged.slice(-60);
+  }, [selectedGroup, logsByService]);
+
+  // Empty state if user has no groups yet
+  if (groups.length === 0 || !selectedGroup) {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-[#141518]">
+        <div className="w-14 h-14 rounded-2xl bg-[#3574f0]/15 border border-[#3574f0]/35 flex items-center justify-center mb-4">
+          <FlaskConical className="w-7 h-7 text-[#70b8ff]" />
+        </div>
+        <h2 className="text-base font-semibold text-white mb-2">
+          分组级 AI 全链路场景测试
+        </h2>
+        <p className="text-xs text-[#9aa0ae] max-w-md mb-6 leading-relaxed">
+          将同一业务下的后端 API、管理端、H5 端等服务归入同一个分组，直接用自然语言描述测试需求（例如「测试用户报名及权限范围控制」），AI 将自动分析依赖、检查连通性、拉起缺失服务并驱动真实浏览器完成跨端验收与截图留证。
+        </p>
+        <button
+          type="button"
+          onClick={onCreateGroup}
+          className="px-4 h-9 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-lg shadow-[#3574f0]/25"
+        >
+          <FolderPlus className="w-4 h-4" />
+          新建服务分组并开始创建场景
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex-1 flex min-h-0 overflow-hidden bg-[#141518]">
+      {/* Left Scenario List Sub-Sidebar */}
+      <div className="w-[264px] shrink-0 bg-[#191b22] border-r border-white/[0.07] flex flex-col min-h-0">
+        <div className="p-3 border-b border-white/[0.07] space-y-2.5">
+          {/* Group Selector */}
+          <div>
+            <div className="text-[10px] uppercase tracking-wider text-[#7c8393] font-semibold mb-1">
+              当前测试服务分组
+            </div>
+            <div className="relative">
+              <select
+                value={selectedGroup.id}
+                onChange={(e) => onSelectGroup(e.target.value)}
+                className="w-full h-8 pl-2.5 pr-7 rounded-lg bg-[#12141a] border border-white/[0.1] text-xs font-medium text-white outline-none focus:border-[#3574f0] appearance-none cursor-pointer"
+              >
+                {groups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}（{g.items.length} 个服务）
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-3.5 h-3.5 text-[#8d94a3] absolute right-2.5 top-2.5 pointer-events-none" />
+            </div>
+          </div>
+
+          {/* AI CLI Readiness Pill */}
+          <button
+            type="button"
+            onClick={onOpenAiCliSettings}
+            className={`w-full px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
+              aiCliLabel
+                ? 'bg-[#4ade80]/10 border-[#4ade80]/28 text-[#86efac] hover:bg-[#4ade80]/16'
+                : 'bg-[#f0c674]/12 border-[#f0c674]/35 text-[#f0c674] hover:bg-[#f0c674]/20'
+            }`}
+          >
+            <span className="truncate flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">
+                {aiCliLabel
+                  ? `CLI: ${aiCliLabel} · 关联 ${groupMemberServices.length} 服务`
+                  : '未配置 AI CLI · 点击配置'}
+              </span>
+            </span>
+            <Settings className="w-3 h-3 shrink-0 opacity-75" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleStartCreateNew}
+            className="w-full h-8 rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            新建业务需求场景
+          </button>
+        </div>
+
+        {/* Scenario Items */}
+        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          {isCreatingNew && (
+            <div className="p-2.5 rounded-lg bg-[#3574f0]/20 border border-[#3574f0]/45 text-white">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Sparkles className="w-3.5 h-3.5 text-[#70b8ff]" />
+                <span className="truncate">{draftName.trim() || '新建需求测试场景...'}</span>
+              </div>
+              <div className="text-[11px] text-[#b4bfd6] mt-1 line-clamp-2">
+                {draftGoal.trim() || '输入业务需求后由 AI 自动分析需要拉起哪些服务并执行全链路测试'}
+              </div>
+            </div>
+          )}
+
+          {scenarios.map((scn) => {
+            const isSelected = !isCreatingNew && selectedScenarioId === scn.id;
+            const scnRun = groupRuns.find((r) => r.scenarioId === scn.id);
+            const hasFrozen = Boolean(scn.frozenActions && scn.frozenActions.length > 0);
+
+            return (
+              <div
+                key={scn.id}
+                onClick={() => loadScenarioIntoDraft(scn)}
+                className={`group p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                  isSelected
+                    ? 'bg-[#3574f0]/20 border-[#3574f0]/45 text-white'
+                    : 'bg-white/[0.02] border-white/[0.05] text-[#d5d8e0] hover:bg-white/[0.05]'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-1.5">
+                  <span className="text-xs font-medium leading-snug line-clamp-1">
+                    {scn.name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDeleteScenario(scn);
+                    }}
+                    title="删除该场景"
+                    className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+                <div className="text-[11px] text-[#8d94a3] mt-1 line-clamp-2 leading-relaxed">
+                  {scn.goal}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                  {scnRun?.status === 'running' && (
+                    <span className="px-1.5 py-[1px] rounded bg-[#3574f0]/25 text-[#70b8ff] text-[10px] inline-flex items-center gap-1">
+                      <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                      执行中
+                    </span>
+                  )}
+                  {scnRun?.status === 'passed' && (
+                    <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/15 text-[#4ade80] text-[10px] font-medium">
+                      ✓ 通过
+                    </span>
+                  )}
+                  {scnRun?.status === 'failed' && (
+                    <span className="px-1.5 py-[1px] rounded bg-[#f75464]/20 text-[#ff8b96] text-[10px] font-medium">
+                      ✕ 未通过
+                    </span>
+                  )}
+                  {hasFrozen && (
+                    <span className="px-1.5 py-[1px] rounded bg-[#a855f7]/18 text-[#d8b4fe] text-[10px]">
+                      💾 已固化({scn.frozenActions!.length}步)
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Right Main Area */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        {/* Top Sub-Header */}
+        <div className="shrink-0 px-5 py-2.5 bg-[#1b1e26] border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Layers className="w-4 h-4 text-[#c77dbb] shrink-0" />
+            <span className="text-xs font-semibold text-white truncate">
+              {selectedGroup.name}
+            </span>
+            <span className="text-white/15">/</span>
+            <span className="text-xs text-[#b4bfd6] truncate">
+              {isCreatingNew ? '新建业务需求测试' : activeScenario?.name || '场景详情'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {latestRun && !isCreatingNew && (
+              <div className="flex items-center bg-[#12141a] p-0.5 rounded-lg border border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('setup')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] cursor-pointer transition-colors ${
+                    viewMode === 'setup'
+                      ? 'bg-[#3574f0]/30 text-white font-medium'
+                      : 'text-[#8d94a3] hover:text-white'
+                  }`}
+                >
+                  需求与前置检查
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('report')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                    viewMode === 'report'
+                      ? 'bg-[#3574f0]/30 text-white font-medium'
+                      : 'text-[#8d94a3] hover:text-white'
+                  }`}
+                >
+                  <span>测试过程与截图报告</span>
+                  {latestRun.screenshots.length > 0 && (
+                    <span className="px-1 rounded bg-white/10 text-[10px] font-mono">
+                      📸{latestRun.screenshots.length}
+                    </span>
+                  )}
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => onJumpToConsole(selectedGroup.id)}
+              className="h-7 px-2.5 rounded-lg bg-[#252832] hover:bg-[#2f3340] border border-white/[0.08] text-[#c8cdd8] text-[11px] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              分组控制台
+            </button>
+          </div>
+        </div>
+
+        {/* Warning if group has 0 services */}
+        {groupMemberServices.length === 0 ? (
+          <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+            <AlertTriangle className="w-8 h-8 text-[#f0c674] mb-3" />
+            <div className="text-sm font-semibold text-white mb-1">
+              分组「{selectedGroup.name}」内还没有添加服务
+            </div>
+            <p className="text-xs text-[#8d94a3] max-w-md mb-4">
+              请先把后端 API、管理端或 H5 前端等服务添加到当前分组，AI 才能自动读取组内服务目录与端口配置。
+            </p>
+            <button
+              type="button"
+              onClick={() => onAddServiceToGroup(selectedGroup.id)}
+              className="px-4 h-8 rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              添加服务到此分组
+            </button>
+          </div>
+        ) : viewMode === 'setup' || !latestRun ? (
+          /* ================================================================
+             VIEW 1: REQUIREMENT INPUT & AI PREFLIGHT READINESS WORKBENCH
+             ================================================================ */
+          <div className="flex-1 overflow-y-auto p-5 space-y-4">
+            {/* Goal & Name Card */}
+            <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[#70b8ff]" />
+                  <span>描述业务测试需求（AI 自动读取组内 {groupMemberServices.length} 个服务）</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {groupMemberServices.map((svc) => {
+                    const rt = runtimes[svc.id];
+                    const running = rt?.status === 'running';
+                    return (
+                      <span
+                        key={svc.id}
+                        className={`px-2 py-0.5 rounded-full text-[10.5px] border inline-flex items-center gap-1 ${
+                          running
+                            ? 'bg-[#4ade80]/10 border-[#4ade80]/30 text-[#86efac]'
+                            : 'bg-white/[0.04] border-white/[0.08] text-[#9aa0ae]'
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            running ? 'bg-[#4ade80]' : 'bg-[#666c7a]'
+                          }`}
+                        />
+                        {svc.name}
+                        {(rt?.detectedPort || svc.port) && (
+                          <span className="font-mono opacity-75">
+                            :{rt?.detectedPort || svc.port}
+                          </span>
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="md:col-span-1">
+                  <label className="block text-[11px] text-[#8d94a3] mb-1">
+                    场景名称（留空可由 AI 自动提炼）
+                  </label>
+                  <input
+                    value={draftName}
+                    onChange={(e) => setDraftName(e.target.value)}
+                    placeholder="例如：用户报名及权限范围控制"
+                    className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white outline-none"
+                  />
+                </div>
+                <div className="md:col-span-2 flex items-end justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={saving || !draftGoal.trim()}
+                    onClick={() =>
+                      void persistCurrentScenario().then((s) => {
+                        if (s) onShowToast('场景已保存到当前分组');
+                      })
+                    }
+                    className="h-8 px-3 rounded-lg bg-[#252832] hover:bg-[#2f3340] disabled:opacity-40 border border-white/[0.09] text-xs text-[#dfe1e5] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    保存草稿
+                  </button>
+                  <button
+                    type="button"
+                    disabled={analyzing || !draftGoal.trim()}
+                    onClick={() => void handlePreflight()}
+                    className="h-8 px-3.5 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-md shadow-[#3574f0]/20"
+                  >
+                    {analyzing ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        AI 正在读取组内代码与分析前置条件...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        {draftPreflight ? '重新 AI 前置分析' : 'AI 分析所需服务与前置检查'}
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <textarea
+                  rows={3}
+                  value={draftGoal}
+                  onChange={(e) => setDraftGoal(e.target.value)}
+                  placeholder="直接用自然语言描述你想验证的跨端业务场景。例如：我想测试用户报名及权限范围控制的场景——先在管理端创建一个仅限内部员工报名的活动，再到 H5 端分别验证外部访客被拦截、内部员工报名成功，并在管理端核对报名名单。"
+                  className="w-full p-3 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white leading-relaxed outline-none resize-y"
+                />
+                {!draftGoal.trim() && (
+                  <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                    <span className="text-[11px] text-[#7c8393]">快捷示例：</span>
+                    {[
+                      '测试用户报名及权限范围控制：管理端建内部活动 → H5 校验访客拦截与员工报名成功',
+                      '检查组内各前端页面能否正常打开、核心列表接口无 500 报错并留存首屏截图',
+                    ].map((sample) => (
+                      <button
+                        key={sample}
+                        type="button"
+                        onClick={() => setDraftGoal(sample)}
+                        className="px-2 py-0.5 rounded-md bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.07] text-[11px] text-[#9aa0ae] hover:text-white cursor-pointer"
+                      >
+                        {sample.slice(0, 28)}...
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Preflight Results Cards (① Services, ② Connectivity, ③ Inputs) */}
+            {draftPreflight && (
+              <div className="space-y-4">
+                {/* Summary Strip */}
+                <div className="px-4 py-2.5 rounded-xl bg-[#3574f0]/12 border border-[#3574f0]/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="text-[#dbe7ff] leading-relaxed">
+                    <strong className="text-white font-semibold mr-1.5">AI 链路规划：</strong>
+                    {draftPreflight.summary}
+                  </div>
+                  {draftPreflight.cliUsed && (
+                    <span className="px-2 py-0.5 rounded bg-white/10 text-[10.5px] font-mono text-[#b4bfd6]">
+                      {draftPreflight.cliUsed}
+                    </span>
+                  )}
+                </div>
+
+                {/* Card ①: Needed Services & Live Status */}
+                <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
+                  <div className="text-xs font-semibold text-white flex items-center justify-between">
+                    <span>① 服务依赖与启动计划（自动复用已运行服务，按序拉起未启动服务）</span>
+                    <span className="text-[11px] font-normal text-[#8d94a3]">
+                      已勾选 {selectedServiceIds.size} / {draftPreflight.services.length} 个服务
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {draftPreflight.services.map((sp) => {
+                      const liveRt = runtimes[sp.serviceId];
+                      const isLive = liveRt?.status === 'running';
+                      const checked = selectedServiceIds.has(sp.serviceId);
+                      const port = liveRt?.detectedPort || sp.activePort;
+
+                      return (
+                        <label
+                          key={sp.serviceId}
+                          className={`p-3 rounded-lg border flex items-start gap-2.5 cursor-pointer transition-colors ${
+                            checked
+                              ? 'bg-[#13161d] border-[#3574f0]/40'
+                              : 'bg-[#13161d]/50 border-white/[0.06] opacity-65'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setSelectedServiceIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(sp.serviceId)) next.delete(sp.serviceId);
+                                else next.add(sp.serviceId);
+                                return next;
+                              });
+                            }}
+                            className="mt-0.5 accent-[#3574f0] cursor-pointer"
+                          />
+                          <div className="flex-1 min-w-0">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="text-xs font-semibold text-white truncate">
+                                {sp.serviceName}
+                                {port ? (
+                                  <span className="ml-1 font-mono text-[11px] text-[#70b8ff]">
+                                    :{port}
+                                  </span>
+                                ) : null}
+                              </span>
+                              {isLive ? (
+                                <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/15 text-[#4ade80] text-[10px] font-medium">
+                                  ✓ 已在运行（直接复用）
+                                </span>
+                              ) : checked ? (
+                                <span className="px-1.5 py-[1px] rounded bg-[#f0c674]/15 text-[#f0c674] text-[10px] font-medium">
+                                  ⚡ 待按序拉起 (#{sp.startOrder || 1})
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-[1px] rounded bg-white/[0.06] text-[#8d94a3] text-[10px]">
+                                  — 本次跳过
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[#9aa0ae] mt-1 leading-relaxed">
+                              {sp.reason}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Card ②: Service Connectivity & Env Self-Check */}
+                {draftPreflight.connectivityChecks.length > 0 && (
+                  <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-2.5">
+                    <div className="text-xs font-semibold text-white">
+                      ② 服务间连接与环境配置自检
+                    </div>
+                    <div className="space-y-2">
+                      {draftPreflight.connectivityChecks.map((chk: GroupScenarioConnectivityCheck) => (
+                        <div
+                          key={chk.id}
+                          className={`p-3 rounded-lg border text-xs flex flex-wrap items-start justify-between gap-3 ${
+                            chk.status === 'warn'
+                              ? 'bg-[#f0c674]/10 border-[#f0c674]/35'
+                              : chk.status === 'error'
+                                ? 'bg-[#f75464]/12 border-[#f75464]/35'
+                                : 'bg-[#4ade80]/08 border-[#4ade80]/25'
+                          }`}
+                        >
+                          <div className="space-y-0.5 min-w-0 flex-1">
+                            <div className="font-medium text-white flex items-center gap-1.5">
+                              {chk.status === 'ok' ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-[#4ade80] shrink-0" />
+                              ) : (
+                                <AlertTriangle className="w-3.5 h-3.5 text-[#f0c674] shrink-0" />
+                              )}
+                              <span>{chk.title}</span>
+                            </div>
+                            <div className="text-[11px] text-[#b4bfd6] pl-5">{chk.detail}</div>
+                          </div>
+
+                          {chk.suggestedEnvOverride && (
+                            <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#12141a] border border-white/[0.12] text-[11px] text-[#f0c674] cursor-pointer shrink-0">
+                              <input
+                                type="checkbox"
+                                checked={overrideToggleMap[chk.id] !== false}
+                                onChange={(e) =>
+                                  setOverrideToggleMap((prev) => ({
+                                    ...prev,
+                                    [chk.id]: e.target.checked,
+                                  }))
+                                }
+                                className="accent-[#3574f0]"
+                              />
+                              <span className="font-mono">
+                                临时覆盖 {chk.suggestedEnvOverride.key}={chk.suggestedEnvOverride.value}
+                              </span>
+                            </label>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Card ③: Required Test Info / AI Clarifications */}
+                <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
+                  <div className="text-xs font-semibold text-white">
+                    ③ 执行测试所需补充信息与运行选项
+                  </div>
+                  {draftPreflight.inputs.length > 0 ? (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {draftPreflight.inputs.map((inp) => (
+                        <div key={inp.key} className="space-y-1">
+                          <label className="block text-[11px] font-medium text-[#d5d8e0]">
+                            {inp.label}
+                            {inp.required && <span className="text-[#ff8b96] ml-1">*</span>}
+                          </label>
+                          <input
+                            value={inputValues[inp.key] ?? ''}
+                            onChange={(e) =>
+                              setInputValues((prev) => ({ ...prev, [inp.key]: e.target.value }))
+                            }
+                            placeholder={inp.defaultValue || inp.description || '请输入...'}
+                            className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white outline-none"
+                          />
+                          {inp.description && (
+                            <div className="text-[10.5px] text-[#7c8393]">{inp.description}</div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-[#8d94a3]">
+                      ✓ 当前需求无需手工补充额外账号或参数，可直接开始全链路自动化测试。
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-5 text-xs text-[#b4bfd6]">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={headed}
+                        onChange={(e) => setHeaded(e.target.checked)}
+                        className="accent-[#3574f0]"
+                      />
+                      <Eye className="w-3.5 h-3.5 text-[#70b8ff]" />
+                      <span>弹出真实浏览器可视窗口（方便肉眼观察点击过程）</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={stopAfterRun}
+                        onChange={(e) => setStopAfterRun(e.target.checked)}
+                        className="accent-[#3574f0]"
+                      />
+                      <span>测试完成后自动关闭本次新拉起的服务</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Launch Action Footer */}
+            <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-[11.5px] text-[#9aa0ae]">
+                {draftPreflight
+                  ? '前置检查已就绪：点击右侧按钮将按序准备服务、驱动内置浏览器跨端验证并在每个节点自动留存真实界面截图。'
+                  : '提示：建议先点上方「AI 分析所需服务与前置检查」，也可以直接一键启动全链路测试。'}
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                {activeScenario?.frozenActions && activeScenario.frozenActions.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={startingRun || isRunningNow}
+                    onClick={() => void handleLaunchRun('frozen_replay')}
+                    className="h-9 px-4 rounded-lg bg-[#3b2554] hover:bg-[#4c2f6d] disabled:opacity-45 border border-[#a855f7]/45 text-[#e9d5ff] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Zap className="w-3.5 h-3.5 text-[#d8b4fe]" />
+                    按已固化动作快速回归 ({activeScenario.frozenActions.length}步)
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={startingRun || isRunningNow || !draftGoal.trim()}
+                  onClick={() => void handleLaunchRun('ai')}
+                  className="h-9 px-5 rounded-lg bg-gradient-to-b from-[#2f8853] to-[#236b40] hover:from-[#379b60] hover:to-[#2a7d4b] disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer shadow-lg shadow-[#2f8853]/25"
+                >
+                  {startingRun ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      正在启动测试...
+                    </>
+                  ) : (
+                    <>
+                      <Rocket className="w-4 h-4" />
+                      确认无误 · 拉起服务并开始全链路测试
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          /* ================================================================
+             VIEW 2 & 3: LIVE EXECUTION + SCREENSHOT GALLERY + PASS/FAIL REPORT
+             ================================================================ */
+          <div className="flex-1 overflow-y-auto p-5 space-y-4">
+            {/* Verdict / Live Progress Banner */}
+            {latestRun.status === 'running' ? (
+              <div className="rounded-xl bg-[#1a2438] border border-[#3574f0]/45 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1.5 min-w-0 flex-1">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                    <Loader2 className="w-4 h-4 text-[#70b8ff] animate-spin shrink-0" />
+                    <span>{latestRun.phaseLabel || '正在执行跨服务全链路测试...'}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {latestRun.activeServices.map((ep) => (
+                      <span
+                        key={ep.serviceId}
+                        className="px-2 py-0.5 rounded bg-white/10 text-[11px] text-[#dbe7ff] font-mono"
+                      >
+                        ✓ {ep.serviceName} {ep.baseUrl || ''}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void api.cancelGroupScenarioRun(selectedGroup.id, latestRun.runId)
+                  }
+                  className="h-8 px-3.5 rounded-lg bg-[#5e2a34] hover:bg-[#783440] border border-[#f75464]/40 text-[#ffd6da] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  终止本次测试
+                </button>
+              </div>
+            ) : latestRun.status === 'passed' ? (
+              <div className="rounded-xl bg-[#162b22] border border-[#4ade80]/40 p-4 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-1 flex-1 min-w-0">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-[#86efac]">
+                      <CheckCircle2 className="w-5 h-5 text-[#4ade80] shrink-0" />
+                      <span>
+                        全链路需求验收通过（耗时 {formatDuration(latestRun.durationMs)} · 留存{' '}
+                        {latestRun.screenshots.length} 张真实界面截图）
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#d5f5e3] leading-relaxed pl-7">
+                      {latestRun.summary || `场景「${latestRun.scenarioName}」全部业务节点验证通过。`}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {latestRun.recordedActions.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleFreezeRunActions()}
+                        className="h-8 px-3 rounded-lg bg-[#3b2554] hover:bg-[#4e3170] border border-[#a855f7]/45 text-[#f3e8ff] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <BookmarkCheck className="w-3.5 h-3.5 text-[#d8b4fe]" />
+                        {activeScenario?.frozenActions?.length
+                          ? `更新固化链路 (${latestRun.recordedActions.length}步)`
+                          : `固化此链路（下次一键回归）`}
+                      </button>
+                    )}
+                    {activeScenario?.frozenActions && activeScenario.frozenActions.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleLaunchRun('frozen_replay')}
+                        className="h-8 px-3 rounded-lg bg-[#252832] hover:bg-[#303543] border border-white/[0.1] text-[#e6e8ee] text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Zap className="w-3.5 h-3.5 text-[#d8b4fe]" />
+                        快速回放
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleLaunchRun('ai')}
+                      className="h-8 px-3 rounded-lg bg-[#2f8853] hover:bg-[#389d61] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      重新测试
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              /* FAILURE VERDICT & FULL ROOT-CAUSE ATTRIBUTION CARD (ARTBOARD ④) */
+              <div className="rounded-xl bg-[#2c1920] border border-[#f75464]/45 p-4 space-y-3.5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-1 flex-1 min-w-0">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-[#ff9aa4]">
+                      <XCircle className="w-5 h-5 text-[#f75464] shrink-0" />
+                      <span>
+                        {latestRun.status === 'cancelled' ? '测试已手动终止' : '场景测试未通过'}：
+                        {latestRun.failureReason || latestRun.error || '断言未满足'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[#f3b6bd] pl-7">
+                      耗时 {formatDuration(latestRun.durationMs)} · 已自动定格失败瞬间界面截图与同一时刻组内后端错误日志
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyFailureBundle(latestRun)}
+                      className="h-8 px-3 rounded-lg bg-[#d93f4c] hover:bg-[#eb4e5b] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      复制完整故障包给 AI 修复
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleLaunchRun('ai')}
+                      className="h-8 px-3 rounded-lg bg-[#282c35] hover:bg-[#333846] border border-white/[0.12] text-white text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      修复后重新测试
+                    </button>
+                  </div>
+                </div>
+
+                {/* Expected vs Actual Side-by-Side */}
+                {(latestRun.expectedBehavior || latestRun.actualBehavior) && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                    <div className="p-3 rounded-lg bg-[#14171f]/85 border border-[#4ade80]/25">
+                      <div className="text-[10.5px] font-semibold text-[#86efac] mb-1">
+                        预期业务表现 (Expected)
+                      </div>
+                      <div className="text-xs text-[#e6e8ee] leading-relaxed">
+                        {latestRun.expectedBehavior || `满足需求：${latestRun.goal}`}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#14171f]/85 border border-[#f75464]/35">
+                      <div className="text-[10.5px] font-semibold text-[#ff9aa4] mb-1">
+                        实际发生现象 (Actual)
+                      </div>
+                      <div className="text-xs text-[#ffd6da] leading-relaxed">
+                        {latestRun.actualBehavior || latestRun.failureReason}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* AI Cross-End Root Cause Conclusion */}
+                {latestRun.rootCauseAnalysis && (
+                  <div className="p-3 rounded-lg bg-[#14171f]/90 border border-white/[0.1] space-y-1">
+                    <div className="text-[11px] font-semibold text-[#f0c674] flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>AI 跨端联动根因定位（前端现象 + 接口报文 + 后端日志）</span>
+                    </div>
+                    <pre className="text-xs text-[#e6e8ee] whitespace-pre-wrap font-sans leading-relaxed">
+                      {latestRun.rootCauseAnalysis}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* MANDATORY FRONT-AND-CENTER REAL UI SCREENSHOT GALLERY */}
+            <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="text-xs font-semibold text-white flex items-center gap-2">
+                  <Camera className="w-4 h-4 text-[#70b8ff]" />
+                  <span>
+                    真实浏览器界面截图留存（{latestRun.screenshots.length} 张 · 点击可放大查看原图）
+                  </span>
+                </div>
+                <span className="text-[11px] text-[#8d94a3]">
+                  每个关键业务节点与异常瞬间均自动截取真实渲染画面，杜绝白屏/错位漏检
+                </span>
+              </div>
+
+              {latestRun.screenshots.length === 0 ? (
+                <div className="py-8 rounded-lg bg-[#12141a] border border-dashed border-white/[0.08] text-center text-xs text-[#7c8393]">
+                  {latestRun.status === 'running'
+                    ? '正在等待首个页面加载完成后自动截取真实界面画面...'
+                    : '本次运行未生成界面截图（可能在服务启动准备阶段即已中断）'}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {latestRun.screenshots.map((shot, idx) => (
+                    <div
+                      key={`${shot.url}-${idx}`}
+                      onClick={() => setLightboxShot(shot)}
+                      className="group rounded-xl overflow-hidden bg-[#111319] border border-white/[0.12] hover:border-[#3574f0]/70 cursor-pointer transition-all shadow-md"
+                    >
+                      {/* Browser Chrome Top Bar */}
+                      <div className="px-3 py-1.5 bg-[#20242e] border-b border-white/[0.08] flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="w-2 h-2 rounded-full bg-[#f75464]/80" />
+                          <span className="w-2 h-2 rounded-full bg-[#f0c674]/80" />
+                          <span className="w-2 h-2 rounded-full bg-[#4ade80]/80" />
+                          <span className="ml-1.5 text-[10.5px] font-mono text-[#9aa0ae] truncate">
+                            {shot.pageUrl || 'about:blank'}
+                          </span>
+                        </div>
+                        <Maximize2 className="w-3 h-3 text-[#8d94a3] group-hover:text-white shrink-0" />
+                      </div>
+                      <div className="aspect-[16/10] bg-[#0c0e12] overflow-hidden relative">
+                        <img
+                          src={shot.url}
+                          alt={shot.label}
+                          className="w-full h-full object-contain"
+                          loading="lazy"
+                        />
+                      </div>
+                      <div className="px-3 py-2 flex items-center justify-between gap-2 bg-[#161922]">
+                        <span className="text-xs font-medium text-[#e6e8ee] truncate">
+                          #{idx + 1} · {shot.label}
+                        </span>
+                        <span className="text-[10.5px] font-mono text-[#7c8393] shrink-0">
+                          {new Date(shot.ts).toLocaleTimeString()}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Checkpoints + Correlated Multi-Service Errors Split */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Checkpoints Timeline */}
+              <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-2.5">
+                <div className="text-xs font-semibold text-white">
+                  业务验收节点明细 ({latestRun.checkpoints.length})
+                </div>
+                <div className="space-y-2">
+                  {latestRun.checkpoints.map((cp, i) => (
+                    <div
+                      key={cp.id}
+                      className={`p-3 rounded-lg border text-xs ${
+                        cp.status === 'failed'
+                          ? 'bg-[#2c1920]/70 border-[#f75464]/40'
+                          : cp.status === 'running'
+                            ? 'bg-[#1a2438]/70 border-[#3574f0]/40'
+                            : 'bg-[#12141a] border-white/[0.07]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-medium text-white flex items-center gap-1.5 min-w-0">
+                          {cp.status === 'passed' ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[#4ade80] shrink-0" />
+                          ) : cp.status === 'failed' ? (
+                            <XCircle className="w-3.5 h-3.5 text-[#f75464] shrink-0" />
+                          ) : (
+                            <Loader2 className="w-3.5 h-3.5 text-[#70b8ff] animate-spin shrink-0" />
+                          )}
+                          <span className="truncate">
+                            {i + 1}. {cp.title}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {cp.serviceName && (
+                            <span className="px-1.5 py-[1px] rounded bg-white/[0.06] text-[10px] text-[#b4bfd6]">
+                              {cp.serviceName}
+                            </span>
+                          )}
+                          {cp.durationMs !== undefined && (
+                            <span className="text-[10.5px] font-mono text-[#7c8393]">
+                              {formatDuration(cp.durationMs)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {cp.detail && (
+                        <div className="text-[11px] text-[#9aa0ae] mt-1 pl-5 leading-relaxed">
+                          {cp.detail}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Correlated Backend Stacktraces & Browser Network/Console Errors */}
+              <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
+                <div className="text-xs font-semibold text-white flex items-center justify-between">
+                  <span>跨端异常监控（网络请求 · Console · 组内后端报错堆栈）</span>
+                  <span className="text-[10.5px] font-mono text-[#8d94a3]">
+                    后端异常 {latestRun.correlatedBackendErrors.length} · 接口异常{' '}
+                    {latestRun.browserNetworkErrors.length}
+                  </span>
+                </div>
+
+                {latestRun.correlatedBackendErrors.length === 0 &&
+                latestRun.browserNetworkErrors.length === 0 &&
+                latestRun.browserConsoleErrors.length === 0 ? (
+                  <div className="p-3 rounded-lg bg-[#12141a] border border-white/[0.06] text-[11.5px] text-[#86efac]">
+                    ✓ 测试期间浏览器无 Console/HTTP 5xx 报错，组内后端服务无 ERROR 异常日志。
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-[280px] overflow-y-auto">
+                    {latestRun.browserNetworkErrors.map((ne, idx) => (
+                      <div
+                        key={`net-${idx}`}
+                        className="p-2 rounded bg-[#2a1a1f] border border-[#f75464]/30 font-mono text-[11px] text-[#ffb4bc] break-all"
+                      >
+                        [前端网络请求] {ne}
+                      </div>
+                    ))}
+                    {latestRun.browserConsoleErrors.map((ce, idx) => (
+                      <div
+                        key={`con-${idx}`}
+                        className="p-2 rounded bg-[#2a2218] border border-[#f0c674]/30 font-mono text-[11px] text-[#f5d58e] break-all"
+                      >
+                        [浏览器 Console] {ce}
+                      </div>
+                    ))}
+                    {latestRun.correlatedBackendErrors.map((be, idx) => (
+                      <div
+                        key={`back-${idx}`}
+                        className="p-2 rounded bg-[#2a161c] border border-[#f75464]/35 font-mono text-[11px] text-[#ffd6da] break-all"
+                      >
+                        <span className="text-[#ff8b96] font-semibold">[{be.serviceName}]</span>{' '}
+                        {be.line}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Live Group Log Tail while running OR Expandable Execution Trace */}
+                {latestRun.status === 'running' && liveMergedGroupLogs.length > 0 && (
+                  <div className="pt-2 border-t border-white/[0.06]">
+                    <div className="text-[10.5px] text-[#8d94a3] mb-1">
+                      组内服务实时日志流（最新 {Math.min(10, liveMergedGroupLogs.length)} 行）：
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-[#0f1116] font-mono text-[10.5px] text-[#b4bfd6] max-h-[150px] overflow-y-auto space-y-0.5">
+                      {liveMergedGroupLogs.slice(-10).map((entry) => (
+                        <div key={entry.id} className="truncate">
+                          <span className="text-[#70b8ff]">
+                            [{serviceMap.get(entry.serviceId)?.name || entry.serviceId}]
+                          </span>{' '}
+                          {entry.plain}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowRawLog((v) => !v)}
+                  className="text-[11px] text-[#70b8ff] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {showRawLog ? (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  )}
+                  <span>{showRawLog ? '收起详细自动化执行轨迹' : '展开详细自动化执行轨迹'}</span>
+                </button>
+                {showRawLog && (
+                  <pre className="p-3 rounded-lg bg-[#0f1116] border border-white/[0.07] font-mono text-[11px] text-[#c8cdd8] whitespace-pre-wrap max-h-[240px] overflow-y-auto">
+                    {latestRun.log || '(暂无输出)'}
+                  </pre>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Full-Resolution Screenshot Lightbox Modal */}
+      {lightboxShot && (
+        <div
+          onClick={() => setLightboxShot(null)}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-5xl w-full rounded-2xl overflow-hidden bg-[#181b22] border border-white/15 shadow-2xl flex flex-col max-h-[90vh]"
+          >
+            <div className="px-4 py-2.5 bg-[#20242e] border-b border-white/10 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-white truncate">
+                  {lightboxShot.label}
+                </div>
+                <div className="text-[11px] font-mono text-[#9aa0ae] truncate">
+                  {lightboxShot.pageUrl || ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLightboxShot(null)}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-[#9aa0ae] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto bg-[#0b0d12] p-3 flex items-center justify-center">
+              <img
+                src={lightboxShot.url}
+                alt={lightboxShot.label}
+                className="max-w-full max-h-[78vh] object-contain rounded"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

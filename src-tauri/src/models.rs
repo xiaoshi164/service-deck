@@ -486,6 +486,221 @@ pub struct ServiceGroup {
     pub items: Vec<ServiceGroupItem>,
     #[serde(default)]
     pub vars: Vec<EnvVarItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenarios: Option<Vec<GroupScenario>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupScenarioInputField {
+    pub key: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupScenarioServicePlan {
+    pub service_id: String,
+    pub service_name: String,
+    pub needed: bool,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub already_running: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_order: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupScenarioEnvOverride {
+    pub service_id: String,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupScenarioConnectivityCheck {
+    pub id: String,
+    pub status: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_env_override: Option<GroupScenarioEnvOverride>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply_override: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupScenarioPreflight {
+    pub summary: String,
+    #[serde(default)]
+    pub services: Vec<GroupScenarioServicePlan>,
+    #[serde(default)]
+    pub connectivity_checks: Vec<GroupScenarioConnectivityCheck>,
+    #[serde(default)]
+    pub inputs: Vec<GroupScenarioInputField>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_start_service_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_start_url: Option<String>,
+    pub analyzed_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_used: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupScenarioFrozenAction {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    pub kind: BrowserActionKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupScenario {
+    pub id: String,
+    pub name: String,
+    pub goal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<GroupScenarioPreflight>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_values: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frozen_actions: Option<Vec<GroupScenarioFrozenAction>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_started_services_after_run: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headed: Option<bool>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupScenarioCheckpoint {
+    pub id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrelatedServiceError {
+    pub service_id: String,
+    pub service_name: String,
+    pub ts: u64,
+    pub level: String,
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupActiveServiceEndpoint {
+    pub service_id: String,
+    pub service_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupScenarioRunRecord {
+    pub run_id: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub scenario_id: String,
+    pub scenario_name: String,
+    pub goal: String,
+    pub mode: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_label: Option<String>,
+    pub started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub started_service_ids: Vec<String>,
+    #[serde(default)]
+    pub active_services: Vec<GroupActiveServiceEndpoint>,
+    #[serde(default)]
+    pub checkpoints: Vec<GroupScenarioCheckpoint>,
+    #[serde(default)]
+    pub recorded_actions: Vec<GroupScenarioFrozenAction>,
+    #[serde(default)]
+    pub screenshots: Vec<BrowserScreenshotArtifact>,
+    #[serde(default)]
+    pub browser_console_errors: Vec<String>,
+    #[serde(default)]
+    pub browser_network_errors: Vec<String>,
+    #[serde(default)]
+    pub correlated_backend_errors: Vec<CorrelatedServiceError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_behavior: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_behavior: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_cause_analysis: Option<String>,
+    pub log: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_used: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 fn default_launch_mode() -> String {
@@ -893,6 +1108,9 @@ pub enum WsServerMessage {
     },
     ScenarioRun {
         run: ScenarioRunRecord,
+    },
+    GroupScenarioRun {
+        run: GroupScenarioRunRecord,
     },
 }
 

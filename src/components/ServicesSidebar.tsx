@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Coffee,
   Cpu,
+  FlaskConical,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -45,6 +46,7 @@ interface ServicesSidebarProps {
   onRemoveServiceFromGroup: (group: ServiceGroup, serviceId: string) => void;
   onStartGroup: (group: ServiceGroup) => void;
   onStopGroup: (group: ServiceGroup) => void;
+  onOpenGroupScenarios: (group: ServiceGroup) => void;
   onEditGroup: (group: ServiceGroup) => void;
   onDeleteGroup: (group: ServiceGroup) => void;
   onBatchAction: (action: 'start' | 'stop' | 'restart', ids: string[]) => void;
@@ -109,6 +111,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
   onRemoveServiceFromGroup,
   onStartGroup,
   onStopGroup,
+  onOpenGroupScenarios,
   onEditGroup,
   onDeleteGroup,
   onBatchAction,
@@ -602,6 +605,14 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                             ENV:{envCount}
                           </span>
                         )}
+                        {(grp.scenarios?.length || 0) > 0 && (
+                          <span
+                            title={`已配置 ${grp.scenarios!.length} 个跨服务测试场景`}
+                            className="group-hover:hidden px-1 py-[0.5px] rounded bg-[#c77dbb]/18 text-[#e5a8db] text-[9.5px] font-mono"
+                          >
+                            🧪{grp.scenarios!.length}
+                          </span>
+                        )}
                         <span className="group-hover:hidden text-[10px] tabular-nums px-1.5 py-[0.5px] rounded-md bg-white/[0.05] text-[#9aa0ae]">
                           {runningInGrp}/{grpServices.length}
                         </span>
@@ -609,6 +620,14 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                           className="hidden group-hover:flex items-center gap-0.5 shrink-0"
                           onClick={(e) => e.stopPropagation()}
                         >
+                          <button
+                            type="button"
+                            onClick={() => onOpenGroupScenarios(grp)}
+                            title="在此分组上创建 / 运行跨服务场景测试"
+                            className="p-1 rounded-md hover:bg-[#3574f0]/30 text-[#e5a8db] hover:text-white cursor-pointer"
+                          >
+                            <FlaskConical className="w-3 h-3" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => {

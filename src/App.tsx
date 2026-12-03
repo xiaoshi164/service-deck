@@ -30,18 +30,18 @@ import type {
   AppConfig,
   ConfigLoadWarning,
   DetectedAiCli,
+  GroupScenario,
+  GroupScenarioRunRecord,
   LogEntry,
   PortInfo,
   RuntimeCatalogItem,
   RuntimeDownloadTask,
   RuntimeInstall,
   RuntimeKind,
-  ScenarioRunRecord,
   ServiceConfig,
   ServiceDependencyStatus,
   ServiceGroup,
   ServiceRuntime,
-  ServiceScenario,
   UpdateCheckResult,
   UpdateDownloadTask,
   WsServerMessage,
@@ -60,7 +60,7 @@ import {
 import { TopRunBar, type ActiveTarget } from './components/TopRunBar';
 import { ServicesSidebar } from './components/ServicesSidebar';
 import { LogConsole } from './components/LogConsole';
-import { ServiceScenariosPanel } from './components/ServiceScenariosPanel';
+import { GroupScenariosPanel } from './components/GroupScenariosPanel';
 import { GroupConfigPanel } from './components/GroupConfigPanel';
 import { AddServiceQuickModal, type AddServicePrefill } from './components/AddServiceQuickModal';
 import { ServiceEditorModal } from './components/ServiceEditorModal';
@@ -92,8 +92,8 @@ export function App() {
   });
   const [runtimes, setRuntimes] = useState<Record<string, ServiceRuntime>>({});
   const [logsByService, setLogsByService] = useState<Record<string, LogEntry[]>>({});
-  const [scenarioRunsByService, setScenarioRunsByService] = useState<
-    Record<string, ScenarioRunRecord[]>
+  const [groupScenarioRunsByGroup, setGroupScenarioRunsByGroup] = useState<
+    Record<string, GroupScenarioRunRecord[]>
   >({});
   const [ports, setPorts] = useState<PortInfo[]>([]);
   const [installedRuntimes, setInstalledRuntimes] = useState<RuntimeInstall[]>([]);
@@ -338,15 +338,15 @@ export function App() {
             } else if (msg.task.status === 'error') {
               showToast(msg.task.message, true);
             }
-          } else if (msg.type === 'scenario_run') {
+          } else if (msg.type === 'group_scenario_run') {
             const incoming = msg.run;
-            setScenarioRunsByService((prev) => {
-              const cur = prev[incoming.serviceId] || [];
+            setGroupScenarioRunsByGroup((prev) => {
+              const cur = prev[incoming.groupId] || [];
               const exists = cur.some((r) => r.runId === incoming.runId);
               const next = exists
                 ? cur.map((r) => (r.runId === incoming.runId ? incoming : r))
                 : [incoming, ...cur].slice(0, 20);
-              return { ...prev, [incoming.serviceId]: next };
+              return { ...prev, [incoming.groupId]: next };
             });
           }
         } catch {
@@ -382,16 +382,16 @@ export function App() {
           setLogsByService((prev) => ({ ...prev, [target.id]: res.entries }));
         });
       }
-      void api
-        .listScenarioRuns(target.id)
-        .then((res) => {
-          setScenarioRunsByService((prev) => ({ ...prev, [target.id]: res.runs }));
-        })
-        .catch(() => {});
     } else if (target.kind === 'group') {
       const grp = config.groups.find((g) => g.id === target.id);
       if (grp) {
         setSelectedGroupPresetName(grp.defaultPresetName || '');
+        void api
+          .listGroupScenarioRuns(grp.id)
+          .then((res) => {
+            setGroupScenarioRunsByGroup((prev) => ({ ...prev, [grp.id]: res.runs }));
+          })
+          .catch(() => {});
         for (const it of grp.items) {
           if (!fetchedIdsRef.current.has(it.serviceId)) {
             fetchedIdsRef.current.add(it.serviceId);
@@ -429,6 +429,32 @@ export function App() {
     target?.kind === 'service' ? serviceNameMap.get(target.id) : undefined;
   const activeGroup =
     target?.kind === 'group' ? config.groups.find((g) => g.id === target.id) : undefined;
+
+  const activeScenarioGroup = useMemo(() => {
+    if (target?.kind === 'group') {
+      return config.groups.find((g) => g.id === target.id) || config.groups[0] || null;
+    }
+    if (target?.kind === 'service') {
+      const owning = config.groups.find((g) =>
+        g.items.some((it) => it.serviceId === target.id)
+      );
+      return owning || config.groups[0] || null;
+    }
+    return config.groups[0] || null;
+  }, [target, config.groups]);
+
+  useEffect(() => {
+    if (!activeScenarioGroup) return;
+    void api
+      .listGroupScenarioRuns(activeScenarioGroup.id)
+      .then((res) => {
+        setGroupScenarioRunsByGroup((prev) => ({
+          ...prev,
+          [activeScenarioGroup.id]: res.runs,
+        }));
+      })
+      .catch(() => {});
+  }, [activeScenarioGroup?.id]);
 
   const conflictByServiceId = useMemo(() => {
     const map = new Map<string, PortInfo>();
@@ -743,8 +769,7 @@ export function App() {
     }
   };
 
-  const effectiveRailTab: 'console' | 'scenarios' =
-    activeService && activeTab === 'scenarios' ? 'scenarios' : 'console';
+  const effectiveRailTab: 'console' | 'scenarios' = activeTab;
   const hasSettingsNotice =
     Boolean(updateCheck?.hasUpdate) ||
     conflictByServiceId.size > 0 ||
@@ -842,16 +867,12 @@ export function App() {
             <button
               type="button"
               onClick={() => {
-                if (!activeService) {
-                  const fallbackId =
-                    activeGroup?.items[0]?.serviceId || config.services[0]?.id;
-                  if (fallbackId) {
-                    setTarget({ kind: 'service', id: fallbackId });
-                  }
+                if (activeScenarioGroup && target?.kind !== 'group') {
+                  setTarget({ kind: 'group', id: activeScenarioGroup.id });
                 }
                 setActiveTab('scenarios');
               }}
-              title={tr('项目场景测试 · 内置浏览器自动化与 AI 探索', 'Scenario Testing')}
+              title={tr('分组级 AI 需求驱动跨端场景测试', 'Group Scenario Testing')}
               className={`relative w-full py-2 px-1 rounded-lg border flex flex-col items-center gap-1 text-[10px] cursor-pointer transition-colors ${
                 effectiveRailTab === 'scenarios'
                   ? 'bg-[#3574f0]/20 border-[#3574f0]/45 text-white font-semibold'
@@ -860,9 +881,9 @@ export function App() {
             >
               <FlaskConical className="w-4 h-4" />
               <span>{tr('场景测试', 'Tests')}</span>
-              {(activeService?.scenarios?.length || 0) > 0 && (
+              {(activeScenarioGroup?.scenarios?.length || 0) > 0 && (
                 <span className="absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-[#3574f0] text-white font-mono text-[9.5px] inline-flex items-center justify-center">
-                  {activeService!.scenarios!.length}
+                  {activeScenarioGroup!.scenarios!.length}
                 </span>
               )}
             </button>
@@ -943,7 +964,7 @@ export function App() {
           width={sidebarWidth}
           onSelectTarget={(t) => {
             setTarget(t);
-            if (t?.kind === 'group') setActiveTab('console');
+            if (t?.kind === 'service') setActiveTab('console');
             setGroupTab('console');
           }}
           onStartService={(id) => void handleStartService(id)}
@@ -1004,6 +1025,10 @@ export function App() {
                 showToast(`停止分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
               )
           }
+          onOpenGroupScenarios={(grp) => {
+            setTarget({ kind: 'group', id: grp.id });
+            setActiveTab('scenarios');
+          }}
           onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
           onDeleteGroup={(grp) => {
             if (window.confirm(`确定删除分组「${grp.name}」吗？（不会删除里面的服务本身）`)) {
@@ -1043,7 +1068,45 @@ export function App() {
 
         {/* Right Detail & Log Console Area */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#141518]">
-          {activeService ? (
+          {activeTab === 'scenarios' ? (
+            <GroupScenariosPanel
+              groups={config.groups}
+              selectedGroup={activeScenarioGroup}
+              services={config.services}
+              runtimes={runtimes}
+              logsByService={logsByService}
+              runsByGroup={groupScenarioRunsByGroup}
+              aiCliLabel={configuredAiCliLabel}
+              onSelectGroup={(gid) => setTarget({ kind: 'group', id: gid })}
+              onCreateGroup={() => setGroupModal({ open: true, editing: null })}
+              onAddServiceToGroup={(gid) =>
+                setAddQuickModal({ open: true, defaultGroupId: gid })
+              }
+              onOpenAiCliSettings={() => setSettingsModal({ open: true, tab: 'ai_cli' })}
+              onSaveGroupScenarios={async (gid: string, nextScenarios: GroupScenario[]) => {
+                const updated = await api.updateGroup(gid, { scenarios: nextScenarios });
+                setConfig((prev) => ({
+                  ...prev,
+                  groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                }));
+              }}
+              onRunStarted={(run) => {
+                setGroupScenarioRunsByGroup((prev) => {
+                  const cur = prev[run.groupId] || [];
+                  const exists = cur.some((r) => r.runId === run.runId);
+                  const next = exists
+                    ? cur.map((r) => (r.runId === run.runId ? run : r))
+                    : [run, ...cur].slice(0, 20);
+                  return { ...prev, [run.groupId]: next };
+                });
+              }}
+              onJumpToConsole={(gid) => {
+                setTarget({ kind: 'group', id: gid });
+                setActiveTab('console');
+              }}
+              onShowToast={showToast}
+            />
+          ) : activeService ? (
             <>
               {/* Service Status & Tab Header */}
               <div className="shrink-0 bg-[#1f222a] border-b border-white/[0.07] px-4 py-2 flex flex-wrap items-center justify-between gap-2">
@@ -1264,82 +1327,44 @@ export function App() {
                 </div>
               </div>
 
-              {/* Body: Console OR Scenarios */}
+              {/* Body: Console */}
               <div className="flex-1 min-h-0">
-                {activeTab === 'console' ? (
-                  <LogConsole
-                    entries={displayedLogs}
-                    mode="single"
-                    serviceNameMap={serviceNameMap}
-                    activeServiceIds={[activeService.id]}
-                    canSendStdin={activeServiceRunning}
-                    onSendStdin={(txt) => void api.sendStdin(activeService.id, txt)}
-                    onClear={() => void api.clearLogs(activeService.id)}
-                    exportFileName={activeService.name}
-                    fontSize={typography.logFontSize}
-                    onChangeFontSize={(next) =>
-                      setTypography((prev) => ({ ...prev, logFontSize: next }))
-                    }
-                    diagnosis={activeDiagnosis}
-                    diagnosisKey={`${activeService.id}:${activeRuntime?.stoppedAt || 0}`}
-                    aiCliLabel={configuredAiCliLabel}
-                    onOpenAiCliSettings={() =>
-                      setSettingsModal({
-                        open: true,
-                        tab: 'ai_cli',
-                        runtimeTab: 'installed',
-                        runtimeKind: 'all',
-                        runtimeServiceId: activeService.id,
-                      })
-                    }
-                    onAiDiagnose={(diagnosisText) =>
-                      api.aiDiagnoseService(activeService.id, { diagnosisText })
-                    }
-                    onOpenPortConflict={(port) =>
-                      setSettingsModal({
-                        open: true,
-                        tab: 'ports',
-                        filterPort: port,
-                      })
-                    }
-                  />
-                ) : (
-                  <ServiceScenariosPanel
-                    service={activeService}
-                    runtime={activeRuntime}
-                    runs={scenarioRunsByService[activeService.id] || []}
-                    aiCliConfig={config.aiCli}
-                    onOpenAiCliSettings={() => setSettingsModal({ open: true, tab: 'ai_cli' })}
-                    onSaveScenarios={async (sid: string, nextScenarios: ServiceScenario[]) => {
-                      try {
-                        const updated = await api.updateService(sid, { scenarios: nextScenarios });
-                        setConfig((prev) => ({
-                          ...prev,
-                          services: prev.services.map((s) => (s.id === updated.id ? updated : s)),
-                        }));
-                        showToast('测试场景已保存');
-                      } catch (err: unknown) {
-                        showToast(
-                          `保存场景失败: ${err instanceof Error ? err.message : String(err)}`,
-                          true
-                        );
-                        throw err;
-                      }
-                    }}
-                    onRunStarted={(run) => {
-                      setScenarioRunsByService((prev) => {
-                        const cur = prev[run.serviceId] || [];
-                        const exists = cur.some((r) => r.runId === run.runId);
-                        const next = exists
-                          ? cur.map((r) => (r.runId === run.runId ? run : r))
-                          : [run, ...cur].slice(0, 20);
-                        return { ...prev, [run.serviceId]: next };
-                      });
-                    }}
-                    onJumpToConsole={() => setActiveTab('console')}
-                    onShowToast={showToast}
-                  />
-                )}
+                <LogConsole
+                  entries={displayedLogs}
+                  mode="single"
+                  serviceNameMap={serviceNameMap}
+                  activeServiceIds={[activeService.id]}
+                  canSendStdin={activeServiceRunning}
+                  onSendStdin={(txt) => void api.sendStdin(activeService.id, txt)}
+                  onClear={() => void api.clearLogs(activeService.id)}
+                  exportFileName={activeService.name}
+                  fontSize={typography.logFontSize}
+                  onChangeFontSize={(next) =>
+                    setTypography((prev) => ({ ...prev, logFontSize: next }))
+                  }
+                  diagnosis={activeDiagnosis}
+                  diagnosisKey={`${activeService.id}:${activeRuntime?.stoppedAt || 0}`}
+                  aiCliLabel={configuredAiCliLabel}
+                  onOpenAiCliSettings={() =>
+                    setSettingsModal({
+                      open: true,
+                      tab: 'ai_cli',
+                      runtimeTab: 'installed',
+                      runtimeKind: 'all',
+                      runtimeServiceId: activeService.id,
+                    })
+                  }
+                  onAiDiagnose={(diagnosisText) =>
+                    api.aiDiagnoseService(activeService.id, { diagnosisText })
+                  }
+                  onOpenPortConflict={(port) =>
+                    setSettingsModal({
+                      open: true,
+                      tab: 'ports',
+                      filterPort: port,
+                    })
+                  }
+                />
               </div>
             </>
           ) : activeGroup ? (
@@ -1454,6 +1479,19 @@ export function App() {
                     >
                       <SlidersHorizontal className="w-3.5 h-3.5" />
                       分组变量与成员
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('scenarios')}
+                      className="px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors text-[#e5a8db] hover:text-white hover:bg-[#c77dbb]/18"
+                    >
+                      <FlaskConical className="w-3.5 h-3.5" />
+                      <span>场景测试</span>
+                      {(activeGroup.scenarios?.length || 0) > 0 && (
+                        <span className="px-1 rounded bg-[#c77dbb]/25 text-[10px] font-mono">
+                          {activeGroup.scenarios!.length}
+                        </span>
+                      )}
                     </button>
                   </div>
                   <button

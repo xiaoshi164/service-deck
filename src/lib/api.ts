@@ -6,6 +6,8 @@ import type {
   ConfigLoadWarning,
   DetectedAiCli,
   EnvGroup,
+  GroupScenarioPreflight,
+  GroupScenarioRunRecord,
   LaunchOption,
   LogEntry,
   McpCallRecord,
@@ -360,6 +362,57 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ presetName }),
     }),
+
+  // Group AI Goal-Driven Scenarios
+  preflightGroupScenario: (
+    groupId: string,
+    body: {
+      name?: string;
+      goal: string;
+      presetName?: string;
+      provider?: AiCliProviderId;
+    }
+  ) =>
+    request<{
+      suggestedName: string;
+      preflight: GroupScenarioPreflight;
+    }>(`/api/groups/${encodeURIComponent(groupId)}/scenarios/preflight`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  listGroupScenarioRuns: (groupId: string) =>
+    request<{ runs: GroupScenarioRunRecord[] }>(
+      `/api/groups/${encodeURIComponent(groupId)}/scenarios/runs`
+    ),
+
+  runGroupScenario: (
+    groupId: string,
+    scenarioId: string,
+    body?: {
+      mode?: 'ai' | 'frozen_replay';
+      presetName?: string;
+      headed?: boolean;
+      inputValues?: Record<string, string>;
+      requiredServiceIds?: string[];
+      envOverrides?: Array<{ serviceId: string; key: string; value: string }>;
+      stopStartedServicesAfterRun?: boolean;
+      provider?: AiCliProviderId;
+    }
+  ) =>
+    request<{ run: GroupScenarioRunRecord }>(
+      `/api/groups/${encodeURIComponent(groupId)}/scenarios/${encodeURIComponent(scenarioId)}/run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body || {}),
+      }
+    ),
+
+  cancelGroupScenarioRun: (groupId: string, runId: string) =>
+    request<{ ok: boolean }>(
+      `/api/groups/${encodeURIComponent(groupId)}/scenarios/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST' }
+    ),
 
   // Scanner & System
   scanDirectory: (path: string) =>

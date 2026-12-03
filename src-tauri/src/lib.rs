@@ -4,6 +4,7 @@ mod browser_runner;
 mod dependency_manager;
 pub mod diagnosis;
 mod env_resolver;
+mod group_scenario_runner;
 mod mcp;
 pub mod models;
 mod port_manager;
