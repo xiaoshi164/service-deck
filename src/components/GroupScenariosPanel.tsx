@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Download,
   Eye,
   FlaskConical,
   FolderPlus,
@@ -39,6 +40,7 @@ import type {
   ServiceRuntime,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { exportGroupScenarioReportHtml } from '../lib/exportGroupScenarioReport';
 
 interface GroupScenariosPanelProps {
   groups: ServiceGroup[];
@@ -104,6 +106,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   const [analyzing, setAnalyzing] = useState(false);
   const [startingRun, setStartingRun] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [exportingReport, setExportingReport] = useState(false);
   const [showRawLog, setShowRawLog] = useState(false);
   const [lightboxShot, setLightboxShot] = useState<BrowserScreenshotArtifact | null>(null);
 
@@ -419,6 +422,23 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
     void navigator.clipboard.writeText(lines);
     onShowToast('已复制完整跨端故障诊断包，可直接粘贴给 AI 修复代码');
+  };
+
+  const handleExportHtmlReport = async (run: GroupScenarioRunRecord) => {
+    setExportingReport(true);
+    try {
+      const res = await exportGroupScenarioReportHtml(run);
+      onShowToast(
+        `已导出离线 HTML 图文报告（内嵌 ${res.embeddedCount}/${res.totalShots} 张高清截图）：${res.fileName}`
+      );
+    } catch (err: unknown) {
+      onShowToast(
+        `导出图文报告失败: ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+    } finally {
+      setExportingReport(false);
+    }
   };
 
   const liveMergedGroupLogs = useMemo(() => {
@@ -1074,6 +1094,20 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={exportingReport}
+                      onClick={() => void handleExportHtmlReport(latestRun)}
+                      title="导出单文件离线 HTML 验收报告（内嵌全部真实浏览器截图，可直接发送给产品/测试/客户双击打开）"
+                      className="h-8 px-3 rounded-lg bg-[#1d3557] hover:bg-[#274775] disabled:opacity-50 border border-[#60a5fa]/45 text-[#dbeafe] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {exportingReport ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5 text-[#93c5fd]" />
+                      )}
+                      {exportingReport ? '正在打包截图...' : '导出图文报告 (.html)'}
+                    </button>
                     {latestRun.recordedActions.length > 0 && (
                       <button
                         type="button"
@@ -1125,6 +1159,20 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={exportingReport}
+                      onClick={() => void handleExportHtmlReport(latestRun)}
+                      title="导出单文件离线 HTML 故障验收报告（内嵌失败瞬间截图与后端异常堆栈）"
+                      className="h-8 px-3 rounded-lg bg-[#1d3557] hover:bg-[#274775] disabled:opacity-50 border border-[#60a5fa]/45 text-[#dbeafe] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {exportingReport ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5 text-[#93c5fd]" />
+                      )}
+                      {exportingReport ? '正在打包截图...' : '导出图文报告 (.html)'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => handleCopyFailureBundle(latestRun)}

@@ -4,6 +4,10 @@ import {
   diagnoseLatestFailure,
   formatStartupDuration,
 } from '../../dist-server/shared/errorDiagnosis.js';
+import {
+  buildReportFileName,
+  renderGroupScenarioReportHtml,
+} from '../../dist-server/shared/groupScenarioReportHtml.js';
 
 function mkEntry(id, stream, level, plain) {
   return {
@@ -133,4 +137,78 @@ test('formatStartupDuration formats ms and seconds cleanly', () => {
   assert.equal(formatStartupDuration(0), null);
   assert.equal(formatStartupDuration(640), '640ms');
   assert.equal(formatStartupDuration(3840), '3.8s');
+});
+
+test('renderGroupScenarioReportHtml generates self-contained HTML with embedded screenshots and XSS escaping', () => {
+  const sampleRun = {
+    runId: 'grun-test-1',
+    groupId: 'grp-1',
+    groupName: '活动报名组 <demo>',
+    scenarioId: 'scn-1',
+    scenarioName: '用户报名及权限校验 <script>alert(1)</script>',
+    goal: '管理端建活动并验证 H5 权限',
+    mode: 'ai',
+    status: 'failed',
+    startedAt: 1_700_000_000_000,
+    finishedAt: 1_700_000_012_500,
+    durationMs: 12500,
+    startedServiceIds: ['s1'],
+    activeServices: [
+      { serviceId: 's1', serviceName: 'activity-api', port: 4001, baseUrl: 'http://127.0.0.1:4001' },
+    ],
+    checkpoints: [
+      {
+        id: 'cp-1',
+        title: 'H5 外部访客越权校验',
+        serviceId: 's2',
+        serviceName: 'h5-mobile',
+        status: 'failed',
+        detail: '返回 HTTP 500',
+        expected: '返回 403 提示仅限内部员工',
+        actual: '页面报错 500',
+        screenshotUrl: '/api/scenarios/artifacts/grun-test-1/shot-1.png',
+        durationMs: 1200,
+      },
+    ],
+    recordedActions: [],
+    screenshots: [
+      {
+        label: '失败瞬间截图',
+        url: '/api/scenarios/artifacts/grun-test-1/shot-1.png',
+        ts: 1_700_000_010_000,
+        pageUrl: 'http://127.0.0.1:5174/signup',
+      },
+    ],
+    browserConsoleErrors: ['console.error: boom'],
+    browserNetworkErrors: ['HTTP 500 http://127.0.0.1:4001/api/signup'],
+    correlatedBackendErrors: [
+      {
+        serviceId: 's1',
+        serviceName: 'activity-api',
+        ts: 1_700_000_009_900,
+        level: 'ERROR',
+        line: 'NullPointerException at SignupService.java:88',
+      },
+    ],
+    expectedBehavior: '返回 403 拦截提示',
+    actualBehavior: '返回 500 空指针异常',
+    failureReason: 'SignupService.java:88 空指针',
+    rootCauseAnalysis: '后端未判空用户角色字段',
+    log: '[Round 1] failed',
+    cliUsed: 'codex',
+  };
+
+  const fakePngDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const html = renderGroupScenarioReportHtml(sampleRun, {
+    '/api/scenarios/artifacts/grun-test-1/shot-1.png': fakePngDataUrl,
+  });
+
+  assert.ok(html.startsWith('<!doctype html>'));
+  assert.ok(html.includes(fakePngDataUrl), 'Screenshot data URL must be embedded inline');
+  assert.ok(!html.includes('<script>alert(1)</script>'), 'XSS script tag must be escaped');
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(html.includes('预期业务表现 (Expected)'));
+  assert.ok(html.includes('SignupService.java:88'));
+  assert.ok(html.includes('openLightbox(0)'));
+  assert.match(buildReportFileName(sampleRun), /^ServiceDeck-测试报告-.*\.html$/);
 });
