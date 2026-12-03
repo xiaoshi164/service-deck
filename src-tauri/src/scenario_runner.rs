@@ -1,4 +1,5 @@
 use crate::ai_cli::{get_effective_ai_cli_config, invoke_ai_cli};
+use crate::browser_runner::run_browser_scenario_step;
 use crate::env_resolver::resolve_service_execution;
 use crate::models::{
     now_ms, AppConfig, ScenarioCommandSuggestion, ScenarioRunRecord, ScenarioStep,
@@ -294,6 +295,9 @@ impl ScenarioRunner {
                 output: None,
                 matched_log_line: None,
                 matched_log_entry_id: None,
+                screenshots: None,
+                browser_console_errors: None,
+                browser_network_errors: None,
                 error: None,
             })
             .collect();
@@ -509,6 +513,16 @@ impl ScenarioRunner {
                 ScenarioStepKind::AiCli => {
                     self.run_ai_cli_step(&mut run, idx, &step, &ctrl, &service.cwd, &step_env, &config)
                         .await
+                }
+                ScenarioStepKind::Browser => {
+                    self.run_browser_step(
+                        &mut run,
+                        idx,
+                        &step,
+                        &ctrl,
+                        step_env.get("SERVICEDECK_SERVICE_URL").map(String::as_str),
+                    )
+                    .await
                 }
                 ScenarioStepKind::LogAssert => {
                     self.run_log_assert_step(&mut run.steps[idx], &step, &ctrl, &service.id, run_start_log_id)
@@ -943,6 +957,54 @@ impl ScenarioRunner {
             }
         }
 
+        run.steps[idx].status = "passed".into();
+        true
+    }
+
+    async fn run_browser_step(
+        &self,
+        run: &mut ScenarioRunRecord,
+        idx: usize,
+        step: &ScenarioStep,
+        ctrl: &ActiveRunControl,
+        base_url: Option<&str>,
+    ) -> bool {
+        let res = run_browser_scenario_step(
+            &run.run_id,
+            step,
+            base_url,
+            &ctrl.cancelled,
+            &ctrl.active_child_pid,
+        )
+        .await;
+
+        run.steps[idx].output = Some(trim_output_tail(&res.output));
+        run.steps[idx].screenshots = if res.screenshots.is_empty() {
+            None
+        } else {
+            Some(res.screenshots)
+        };
+        run.steps[idx].browser_console_errors = if res.browser_console_errors.is_empty() {
+            None
+        } else {
+            Some(res.browser_console_errors)
+        };
+        run.steps[idx].browser_network_errors = if res.browser_network_errors.is_empty() {
+            None
+        } else {
+            Some(res.browser_network_errors)
+        };
+
+        if res.cancelled || ctrl.is_cancelled() {
+            run.steps[idx].status = "cancelled".into();
+            run.steps[idx].error = res.error.or_else(|| Some("已手动终止浏览器测试".into()));
+            return false;
+        }
+        if !res.ok {
+            run.steps[idx].status = "failed".into();
+            run.steps[idx].error = res.error.or_else(|| Some("浏览器页面测试失败".into()));
+            return false;
+        }
         run.steps[idx].status = "passed".into();
         true
     }

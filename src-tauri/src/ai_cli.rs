@@ -1,7 +1,8 @@
 use crate::env_resolver::resolve_service_execution;
 use crate::models::{
-    now_ms, AiCliConfig, AiCliProviderId, AppConfig, DetectedAiCli, ScenarioCommandSuggestion,
-    ScenarioStep, ScenarioStepKind, ServiceConfig, ServiceScenario,
+    now_ms, AiCliConfig, AiCliProviderId, AppConfig, BrowserAction, BrowserActionKind,
+    DetectedAiCli, ScenarioCommandSuggestion, ScenarioStep, ScenarioStepKind, ServiceConfig,
+    ServiceScenario,
 };
 use crate::port_manager::{hide_window, terminate_process_tree_verified};
 use crate::process_manager::strip_ansi;
@@ -675,7 +676,7 @@ fn build_project_analysis_prompt(
   ]
 }"#.into());
     lines.push("```".into());
-    lines.push("步骤 kind 仅允许: \"command\" | \"log_assert\" | \"delay\" | \"ai_cli\"。命令必须适配 Windows 环境。".into());
+    lines.push("步骤 kind 仅允许: \"command\" | \"log_assert\" | \"delay\" | \"ai_cli\" | \"browser\"。前端/Web 项目优先生成 \"browser\" 页面自动化步骤（含 browserActions，动作支持 goto/wait_selector/fill/click/press/wait/assert_text/assert_url/screenshot，goto 的 url 可用相对路径如 \"/\" 或 \"/login\"）。命令必须适配 Windows 环境。".into());
     lines.join("\n")
 }
 
@@ -717,6 +718,7 @@ fn normalize_step(raw: &Value, idx: usize, now: u64) -> Option<ScenarioStep> {
         "log_assert" => ScenarioStepKind::LogAssert,
         "delay" => ScenarioStepKind::Delay,
         "ai_cli" => ScenarioStepKind::AiCli,
+        "browser" => ScenarioStepKind::Browser,
         _ => ScenarioStepKind::Command,
     };
     let name = raw
@@ -768,6 +770,10 @@ fn normalize_step(raw: &Value, idx: usize, now: u64) -> Option<ScenarioStep> {
                 delay_ms: None,
                 ai_prompt: None,
                 ai_provider: None,
+                browser_actions: None,
+                browser_headed: None,
+                browser_fail_on_console_error: None,
+                browser_fail_on_network_error: None,
             })
         }
         ScenarioStepKind::LogAssert => {
@@ -801,6 +807,10 @@ fn normalize_step(raw: &Value, idx: usize, now: u64) -> Option<ScenarioStep> {
                 delay_ms: None,
                 ai_prompt: None,
                 ai_provider: None,
+                browser_actions: None,
+                browser_headed: None,
+                browser_fail_on_console_error: None,
+                browser_fail_on_network_error: None,
             })
         }
         ScenarioStepKind::AiCli => {
@@ -836,6 +846,86 @@ fn normalize_step(raw: &Value, idx: usize, now: u64) -> Option<ScenarioStep> {
                 delay_ms: None,
                 ai_prompt: Some(prompt),
                 ai_provider: None,
+                browser_actions: None,
+                browser_headed: None,
+                browser_fail_on_console_error: None,
+                browser_fail_on_network_error: None,
+            })
+        }
+        ScenarioStepKind::Browser => {
+            let arr = raw.get("browserActions").and_then(|v| v.as_array())?;
+            let mut actions = Vec::new();
+            for (ai, item) in arr.iter().enumerate() {
+                let Some(ak) = item
+                    .get("kind")
+                    .and_then(|v| serde_json::from_value::<BrowserActionKind>(v.clone()).ok())
+                else {
+                    continue;
+                };
+                let aseq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                actions.push(BrowserAction {
+                    id: format!("act-{}-{}-{}-{}", now, idx, ai, aseq),
+                    kind: ak,
+                    label: item
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    url: item
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    selector: item
+                        .get("selector")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    value: item
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    timeout_ms: item.get("timeoutMs").and_then(|v| v.as_u64()).filter(|t| *t > 0),
+                    delay_ms: item.get("delayMs").and_then(|v| v.as_u64()),
+                });
+            }
+            if actions.is_empty() {
+                return None;
+            }
+            Some(ScenarioStep {
+                id,
+                name,
+                kind: ScenarioStepKind::Browser,
+                enabled: Some(enabled),
+                command: None,
+                cwd: None,
+                timeout_ms: None,
+                expect_output_contains: None,
+                pattern: None,
+                use_regex: None,
+                since_step_start: None,
+                delay_ms: None,
+                ai_prompt: None,
+                ai_provider: None,
+                browser_actions: Some(actions),
+                browser_headed: Some(
+                    raw.get("browserHeaded")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                ),
+                browser_fail_on_console_error: Some(
+                    raw.get("browserFailOnConsoleError")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                ),
+                browser_fail_on_network_error: Some(
+                    raw.get("browserFailOnNetworkError")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                ),
             })
         }
         ScenarioStepKind::Delay => Some(ScenarioStep {
@@ -853,6 +943,10 @@ fn normalize_step(raw: &Value, idx: usize, now: u64) -> Option<ScenarioStep> {
             delay_ms: Some(raw.get("delayMs").and_then(|v| v.as_u64()).unwrap_or(2000)),
             ai_prompt: None,
             ai_provider: None,
+            browser_actions: None,
+            browser_headed: None,
+            browser_fail_on_console_error: None,
+            browser_fail_on_network_error: None,
         }),
     }
 }

@@ -7,10 +7,12 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Compass,
   Copy,
   Database,
   FileSearch,
   FlaskConical,
+  Globe,
   Loader2,
   Play,
   Plus,
@@ -20,11 +22,13 @@ import {
   Square,
   Terminal,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
   AiCliConfig,
   AiCliProviderId,
+  BrowserScreenshotArtifact,
   ScenarioCommandSuggestion,
   ScenarioRunRecord,
   ScenarioStep,
@@ -34,6 +38,8 @@ import type {
   ServiceScenario,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { AiBrowserExploreModal } from './AiBrowserExploreModal';
+import { BrowserStepEditor } from './BrowserStepEditor';
 import { ScenarioAiModal } from './ScenarioAiModal';
 
 interface ServiceScenariosPanelProps {
@@ -77,6 +83,12 @@ function buildAiReport(service: ServiceConfig, run: ScenarioRunRecord): string {
     );
     if (st.command) lines.push(`  - 命令: \`${st.command}\``);
     if (st.matchedLogLine) lines.push(`  - 命中日志: \`${st.matchedLogLine}\``);
+    if (st.browserConsoleErrors && st.browserConsoleErrors.length > 0) {
+      lines.push('  - 浏览器 Console 报错:', ...st.browserConsoleErrors.map((e) => `    - ${e}`));
+    }
+    if (st.browserNetworkErrors && st.browserNetworkErrors.length > 0) {
+      lines.push('  - 浏览器失败网络请求:', ...st.browserNetworkErrors.map((e) => `    - ${e}`));
+    }
     if (st.status === 'failed' && st.output) {
       const tail = st.output.split('\n').slice(-40).join('\n');
       lines.push('```text\n' + tail + '\n```');
@@ -112,6 +124,23 @@ function makeStep(kind: ScenarioStepKind, presetCmd?: { label: string; command: 
       useRegex: false,
       sinceStepStart: true,
       timeoutMs: 30_000,
+    };
+  }
+  if (kind === 'browser') {
+    const now = Date.now();
+    return {
+      id,
+      name: '浏览器页面验证',
+      kind: 'browser',
+      enabled: true,
+      browserHeaded: false,
+      browserFailOnConsoleError: false,
+      browserFailOnNetworkError: false,
+      browserActions: [
+        { id: `act-${now}-1`, kind: 'goto', url: '/' },
+        { id: `act-${now}-2`, kind: 'wait', delayMs: 500 },
+        { id: `act-${now}-3`, kind: 'screenshot', label: '首页截图' },
+      ],
     };
   }
   if (kind === 'ai_cli') {
@@ -153,6 +182,11 @@ export const ServiceScenariosPanel: React.FC<ServiceScenariosPanelProps> = ({
   const [startingId, setStartingId] = useState<string | null>(null);
   const [copiedReport, setCopiedReport] = useState(false);
   const [aiModalMode, setAiModalMode] = useState<'analyze' | 'testdata' | null>(null);
+  const [aiExploreState, setAiExploreState] = useState<{
+    open: boolean;
+    targetStepId?: string | null;
+  }>({ open: false });
+  const [lightboxShot, setLightboxShot] = useState<BrowserScreenshotArtifact | null>(null);
   const effectiveAiProvider: AiCliProviderId = aiCliConfig?.provider || 'claude';
 
   useEffect(() => {
@@ -360,6 +394,15 @@ export const ServiceScenariosPanel: React.FC<ServiceScenariosPanelProps> = ({
               <span className="truncate">AI 创建数据</span>
             </button>
           </div>
+          <button
+            type="button"
+            onClick={() => setAiExploreState({ open: true, targetStepId: null })}
+            title="自然语言描述页面目标，AI 自动操作浏览器探索并一键固化为确定性回放步骤"
+            className="w-full px-2 h-7 rounded-md bg-gradient-to-r from-[#0ea5e9]/22 to-[#6d4aff]/22 hover:from-[#0ea5e9]/35 hover:to-[#6d4aff]/35 border border-[#38bdf8]/40 text-[11px] text-white font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <Compass className="w-3.5 h-3.5 text-[#7dd3fc] shrink-0" />
+            <span className="truncate">AI 探索页面并固化步骤</span>
+          </button>
           {onOpenAiCliSettings && (
             <button
               type="button"
@@ -486,11 +529,19 @@ export const ServiceScenariosPanel: React.FC<ServiceScenariosPanelProps> = ({
             <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
-                onClick={() => setAiModalMode('analyze')}
-                className="px-4 h-8 rounded-lg bg-gradient-to-r from-[#6d4aff] to-[#3574f0] hover:from-[#7c5cff] hover:to-[#4682f5] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                onClick={() => setAiExploreState({ open: true, targetStepId: null })}
+                className="px-4 h-8 rounded-lg bg-gradient-to-r from-[#0ea5e9] to-[#6d4aff] hover:from-[#38bdf8] hover:to-[#7c5cff] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer"
               >
-                <Sparkles className="w-3.5 h-3.5" />
-                AI 分析项目自动生成场景
+                <Compass className="w-3.5 h-3.5" />
+                AI 探索页面并固化步骤
+              </button>
+              <button
+                type="button"
+                onClick={() => setAiModalMode('analyze')}
+                className="px-4 h-8 rounded-lg bg-[#6d4aff]/25 hover:bg-[#6d4aff]/40 border border-[#a78bfa]/40 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#a78bfa]" />
+                AI 分析项目生成场景
               </button>
               <button
                 type="button"
@@ -646,6 +697,18 @@ export const ServiceScenariosPanel: React.FC<ServiceScenariosPanelProps> = ({
                     type="button"
                     onClick={() =>
                       patchScenario({
+                        steps: [...currentScenario.steps, makeStep('browser')],
+                      })
+                    }
+                    className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#38bdf8]/22 border border-white/[0.08] text-xs text-[#7dd3fc] hover:text-white flex items-center gap-1 cursor-pointer"
+                  >
+                    <Globe className="w-3.5 h-3.5" />
+                    + 页面自动化
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      patchScenario({
                         steps: [...currentScenario.steps, makeStep('command')],
                       })
                     }
@@ -721,20 +784,24 @@ export const ServiceScenariosPanel: React.FC<ServiceScenariosPanelProps> = ({
                           className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
                             st.kind === 'command'
                               ? 'bg-[#3574f0]/20 text-[#70b8ff]'
-                              : st.kind === 'log_assert'
-                                ? 'bg-[#4ade80]/15 text-[#4ade80]'
-                                : st.kind === 'ai_cli'
-                                  ? 'bg-[#a78bfa]/20 text-[#c4b5fd]'
-                                  : 'bg-white/[0.08] text-[#c8cdd8]'
+                              : st.kind === 'browser'
+                                ? 'bg-[#38bdf8]/20 text-[#7dd3fc]'
+                                : st.kind === 'log_assert'
+                                  ? 'bg-[#4ade80]/15 text-[#4ade80]'
+                                  : st.kind === 'ai_cli'
+                                    ? 'bg-[#a78bfa]/20 text-[#c4b5fd]'
+                                    : 'bg-white/[0.08] text-[#c8cdd8]'
                           }`}
                         >
                           {st.kind === 'command'
                             ? '命令测试'
-                            : st.kind === 'log_assert'
-                              ? '日志断言'
-                              : st.kind === 'ai_cli'
-                                ? 'AI CLI'
-                                : '等待延时'}
+                            : st.kind === 'browser'
+                              ? '页面自动化'
+                              : st.kind === 'log_assert'
+                                ? '日志断言'
+                                : st.kind === 'ai_cli'
+                                  ? 'AI CLI'
+                                  : '等待延时'}
                         </span>
                         <input
                           value={st.name}
@@ -908,6 +975,16 @@ export const ServiceScenariosPanel: React.FC<ServiceScenariosPanelProps> = ({
                             </label>
                           </div>
                         </div>
+                      )}
+
+                      {st.kind === 'browser' && (
+                        <BrowserStepEditor
+                          step={st}
+                          onPatchStep={(patch) => patchStep(st.id, patch)}
+                          onOpenAiExplore={() =>
+                            setAiExploreState({ open: true, targetStepId: st.id })
+                          }
+                        />
                       )}
 
                       {st.kind === 'ai_cli' && (
@@ -1125,6 +1202,52 @@ export const ServiceScenariosPanel: React.FC<ServiceScenariosPanelProps> = ({
                         </div>
                       )}
 
+                      {st.screenshots && st.screenshots.length > 0 && (
+                        <div className="ml-5 grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
+                          {st.screenshots.map((shot, si) => (
+                            <button
+                              key={`${shot.url}-${si}`}
+                              type="button"
+                              onClick={() => setLightboxShot(shot)}
+                              className="group rounded-lg overflow-hidden bg-[#0e1013] border border-white/[0.1] hover:border-[#38bdf8] text-left cursor-pointer transition-colors"
+                            >
+                              <div className="aspect-video bg-black/50 overflow-hidden">
+                                <img
+                                  src={shot.url}
+                                  alt={shot.label}
+                                  className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
+                                />
+                              </div>
+                              <div className="px-2 py-1 text-[10.5px] text-[#d5d8e0] truncate">
+                                📸 {shot.label}
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {st.browserConsoleErrors && st.browserConsoleErrors.length > 0 && (
+                        <div className="ml-5 p-2 rounded bg-[#f75464]/10 border border-[#f75464]/30 space-y-1">
+                          <div className="text-[11px] font-medium text-[#ff8b96]">
+                            浏览器 Console / JS 报错 ({st.browserConsoleErrors.length})
+                          </div>
+                          <pre className="text-[10.5px] font-mono-log text-[#ffd6da] max-h-32 overflow-auto whitespace-pre-wrap break-all">
+                            {st.browserConsoleErrors.join('\n')}
+                          </pre>
+                        </div>
+                      )}
+
+                      {st.browserNetworkErrors && st.browserNetworkErrors.length > 0 && (
+                        <div className="ml-5 p-2 rounded bg-[#f0c674]/10 border border-[#f0c674]/30 space-y-1">
+                          <div className="text-[11px] font-medium text-[#f0c674]">
+                            浏览器失败网络请求 ({st.browserNetworkErrors.length})
+                          </div>
+                          <pre className="text-[10.5px] font-mono-log text-[#fde68a] max-h-32 overflow-auto whitespace-pre-wrap break-all">
+                            {st.browserNetworkErrors.join('\n')}
+                          </pre>
+                        </div>
+                      )}
+
                       {st.output && (
                         <pre className="ml-5 p-2 rounded bg-[#0e1013] border border-white/[0.06] text-[11px] font-mono-log text-[#d5d8e0] max-h-56 overflow-auto whitespace-pre-wrap break-all">
                           {st.output}
@@ -1214,6 +1337,102 @@ export const ServiceScenariosPanel: React.FC<ServiceScenariosPanelProps> = ({
           onOpenAiCliSettings={() => onOpenAiCliSettings?.()}
           onClose={() => setAiModalMode(null)}
         />
+      )}
+      {aiExploreState.open && (
+        <AiBrowserExploreModal
+          service={service}
+          defaultProvider={effectiveAiProvider}
+          hasActiveScenario={Boolean(currentScenario)}
+          targetStepId={aiExploreState.targetStepId}
+          onFreezeToTargetStep={(stepId, actions) => {
+            patchStep(stepId, { browserActions: actions });
+            onShowToast(`已将 ${actions.length} 个确定性动作固化到当前步骤，记得保存场景`);
+          }}
+          onFreezeAsNewStep={(name, actions) => {
+            if (!currentScenario) return;
+            const newStep: ScenarioStep = {
+              id: `step-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name,
+              kind: 'browser',
+              enabled: true,
+              browserActions: actions,
+              browserHeaded: false,
+              browserFailOnConsoleError: false,
+              browserFailOnNetworkError: false,
+            };
+            patchScenario({ steps: [...currentScenario.steps, newStep] });
+            onShowToast(`已固化 ${actions.length} 个确定性页面动作到当前场景`);
+          }}
+          onFreezeAsNewScenario={async (name, summary, actions) => {
+            const now = Date.now();
+            const newSc: ServiceScenario = {
+              id: `sc-explore-${now}-${Math.random().toString(36).slice(2, 6)}`,
+              name,
+              description: summary,
+              autoStartService: true,
+              stopAfterRun: false,
+              readyTimeoutMs: 45_000,
+              steps: [
+                {
+                  id: `step-${now}-${Math.random().toString(36).slice(2, 6)}`,
+                  name: 'AI 固化页面回放步骤',
+                  kind: 'browser',
+                  enabled: true,
+                  browserActions: actions,
+                  browserHeaded: false,
+                  browserFailOnConsoleError: false,
+                  browserFailOnNetworkError: false,
+                },
+              ],
+              createdAt: now,
+              updatedAt: now,
+            };
+            const next = [...scenarios, newSc];
+            setScenarios(next);
+            setSelectedId(newSc.id);
+            setSelectedRunId('');
+            await handleSave(next);
+          }}
+          onOpenAiCliSettings={() => onOpenAiCliSettings?.()}
+          onClose={() => setAiExploreState({ open: false, targetStepId: null })}
+        />
+      )}
+
+      {lightboxShot && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6"
+          onClick={() => setLightboxShot(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-5xl max-h-[90vh] bg-[#1b1e25] border border-white/[0.15] rounded-xl overflow-hidden flex flex-col shadow-2xl"
+          >
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/[0.08] text-xs">
+              <div className="min-w-0">
+                <span className="font-semibold text-white">📸 {lightboxShot.label}</span>
+                {lightboxShot.pageUrl && (
+                  <span className="ml-2 font-mono text-[11px] text-[#8d94a3]">
+                    {lightboxShot.pageUrl}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setLightboxShot(null)}
+                className="p-1 rounded hover:bg-white/[0.1] text-[#9aa0ae] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="overflow-auto p-3 bg-black/40">
+              <img
+                src={lightboxShot.url}
+                alt={lightboxShot.label}
+                className="max-w-full max-h-[78vh] rounded border border-white/[0.08] mx-auto"
+              />
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

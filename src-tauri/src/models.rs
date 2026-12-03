@@ -167,6 +167,50 @@ pub enum ScenarioStepKind {
     LogAssert,
     Delay,
     AiCli,
+    Browser,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserActionKind {
+    Goto,
+    WaitSelector,
+    Fill,
+    Click,
+    Press,
+    Wait,
+    AssertText,
+    AssertUrl,
+    Screenshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserAction {
+    pub id: String,
+    pub kind: BrowserActionKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserScreenshotArtifact {
+    pub label: String,
+    pub url: String,
+    pub ts: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,6 +299,14 @@ pub struct ScenarioStep {
     pub ai_prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_provider: Option<AiCliProviderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_actions: Option<Vec<BrowserAction>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_headed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_fail_on_console_error: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_fail_on_network_error: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +355,12 @@ pub struct ScenarioStepResult {
     pub matched_log_line: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_log_entry_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshots: Option<Vec<BrowserScreenshotArtifact>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_console_errors: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_network_errors: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

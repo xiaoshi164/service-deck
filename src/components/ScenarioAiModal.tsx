@@ -445,30 +445,36 @@ export const ScenarioAiModal: React.FC<ScenarioAiModalProps> = ({
                                 className={`px-1.5 py-[1px] rounded text-[10px] font-semibold shrink-0 ${
                                   st.kind === 'command'
                                     ? 'bg-[#3574f0]/20 text-[#70b8ff]'
-                                    : st.kind === 'log_assert'
-                                      ? 'bg-[#4ade80]/15 text-[#4ade80]'
-                                      : st.kind === 'ai_cli'
-                                        ? 'bg-[#a78bfa]/20 text-[#c4b5fd]'
-                                        : 'bg-white/[0.08] text-[#c8cdd8]'
+                                    : st.kind === 'browser'
+                                      ? 'bg-[#38bdf8]/20 text-[#7dd3fc]'
+                                      : st.kind === 'log_assert'
+                                        ? 'bg-[#4ade80]/15 text-[#4ade80]'
+                                        : st.kind === 'ai_cli'
+                                          ? 'bg-[#a78bfa]/20 text-[#c4b5fd]'
+                                          : 'bg-white/[0.08] text-[#c8cdd8]'
                                 }`}
                               >
                                 {st.kind === 'command'
                                   ? '命令'
-                                  : st.kind === 'log_assert'
-                                    ? '日志断言'
-                                    : st.kind === 'ai_cli'
-                                      ? 'AI CLI'
-                                      : '等待'}
+                                  : st.kind === 'browser'
+                                    ? '页面自动化'
+                                    : st.kind === 'log_assert'
+                                      ? '日志断言'
+                                      : st.kind === 'ai_cli'
+                                        ? 'AI CLI'
+                                        : '等待'}
                               </span>
                               <span className="text-white font-medium shrink-0">{st.name}</span>
                               <span className="font-mono text-[#8d94a3] truncate">
                                 {st.kind === 'command'
                                   ? st.command
-                                  : st.kind === 'log_assert'
-                                    ? st.pattern
-                                    : st.kind === 'ai_cli'
-                                      ? st.aiPrompt
-                                      : `${st.delayMs ?? 2000}ms`}
+                                  : st.kind === 'browser'
+                                    ? `${st.browserActions?.length || 0} 个浏览器动作`
+                                    : st.kind === 'log_assert'
+                                      ? st.pattern
+                                      : st.kind === 'ai_cli'
+                                        ? st.aiPrompt
+                                        : `${st.delayMs ?? 2000}ms`}
                               </span>
                             </div>
                           ))}

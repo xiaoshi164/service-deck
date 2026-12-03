@@ -1,4 +1,6 @@
+mod ai_browser_explorer;
 mod ai_cli;
+mod browser_runner;
 mod dependency_manager;
 pub mod diagnosis;
 mod env_resolver;

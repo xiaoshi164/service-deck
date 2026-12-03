@@ -7,6 +7,8 @@ import type {
   AiCliConfig,
   AiCliProviderId,
   AppConfig,
+  BrowserAction,
+  BrowserActionKind,
   DetectedAiCli,
   ScenarioCommandSuggestion,
   ScenarioStep,
@@ -502,7 +504,7 @@ export function buildProjectScenarioAnalysisPrompt(
     `  ]`,
     `}`,
     '```',
-    `步骤 kind 仅允许: "command" | "log_assert" | "delay" | "ai_cli"。命令必须适配 Windows 环境。`,
+    `步骤 kind 仅允许: "command" | "log_assert" | "delay" | "ai_cli" | "browser"。前端/Web 项目优先生成 "browser" 页面自动化步骤（含 browserActions，动作支持 goto/wait_selector/fill/click/press/wait/assert_text/assert_url/screenshot，goto 的 url 可用相对路径如 "/" 或 "/login"）。命令必须适配 Windows 环境。`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -535,12 +537,56 @@ export function buildTestDataGenerationPrompt(
 
 function normalizeStep(raw: Record<string, unknown>, idx: number, now: number): ScenarioStep | null {
   const kindRaw = String(raw.kind || 'command').trim();
-  const validKinds: ScenarioStepKind[] = ['command', 'log_assert', 'delay', 'ai_cli'];
+  const validKinds: ScenarioStepKind[] = ['command', 'log_assert', 'delay', 'ai_cli', 'browser'];
   const kind: ScenarioStepKind = validKinds.includes(kindRaw as ScenarioStepKind)
     ? (kindRaw as ScenarioStepKind)
     : 'command';
   const name = String(raw.name || `步骤 ${idx + 1}`).trim();
   const id = `step-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+
+  if (kind === 'browser') {
+    const rawActions = Array.isArray(raw.browserActions) ? raw.browserActions : [];
+    const validActionKinds: BrowserActionKind[] = [
+      'goto',
+      'wait_selector',
+      'fill',
+      'click',
+      'press',
+      'wait',
+      'assert_text',
+      'assert_url',
+      'screenshot',
+    ];
+    const browserActions: BrowserAction[] = rawActions
+      .map((a, ai) => {
+        const rec = (a && typeof a === 'object' ? a : {}) as Record<string, unknown>;
+        const ak = String(rec.kind || 'goto').trim() as BrowserActionKind;
+        if (!validActionKinds.includes(ak)) return null;
+        return {
+          id: `act-${now}-${idx}-${ai}-${Math.random().toString(36).slice(2, 5)}`,
+          kind: ak,
+          label: typeof rec.label === 'string' && rec.label.trim() ? rec.label.trim() : undefined,
+          url: typeof rec.url === 'string' && rec.url.trim() ? rec.url.trim() : undefined,
+          selector:
+            typeof rec.selector === 'string' && rec.selector.trim() ? rec.selector.trim() : undefined,
+          value: typeof rec.value === 'string' ? rec.value : undefined,
+          timeoutMs: typeof rec.timeoutMs === 'number' && rec.timeoutMs > 0 ? rec.timeoutMs : undefined,
+          delayMs: typeof rec.delayMs === 'number' && rec.delayMs >= 0 ? rec.delayMs : undefined,
+        } as BrowserAction;
+      })
+      .filter((x): x is BrowserAction => x !== null);
+    if (browserActions.length === 0) return null;
+    return {
+      id,
+      name,
+      kind: 'browser',
+      enabled: raw.enabled !== false,
+      browserActions,
+      browserHeaded: raw.browserHeaded === true,
+      browserFailOnConsoleError: raw.browserFailOnConsoleError === true,
+      browserFailOnNetworkError: raw.browserFailOnNetworkError === true,
+    };
+  }
 
   if (kind === 'command') {
     const command = String(raw.command || '').trim();

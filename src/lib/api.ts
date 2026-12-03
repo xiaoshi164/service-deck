@@ -1,4 +1,5 @@
 import type {
+  AiBrowserExploreResult,
   AiCliConfig,
   AiCliProviderId,
   AppConfig,
@@ -249,6 +250,25 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+
+  aiExploreServiceBrowser: (
+    serviceId: string,
+    body: {
+      goal: string;
+      startUrl?: string;
+      provider?: AiCliProviderId;
+      headed?: boolean;
+      maxRounds?: number;
+      autoStartService?: boolean;
+    }
+  ) =>
+    request<AiBrowserExploreResult>(
+      `/api/services/${encodeURIComponent(serviceId)}/scenarios/ai-explore`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
 
   getMultiLogs: (serviceIds: string[]) =>
     request<{ entries: LogEntry[] }>('/api/logs/multi', {

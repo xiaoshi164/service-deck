@@ -1,7 +1,9 @@
+use crate::ai_browser_explorer::ai_explore_service_browser;
 use crate::ai_cli::{
     ai_analyze_service_scenarios, ai_generate_service_testdata, get_ai_cli_status, test_ai_cli,
     update_ai_cli_config,
 };
+use crate::browser_runner::get_scenario_artifact;
 use crate::dependency_manager::{
     cancel_service_setup, get_service_deps, inspect_service_dependencies, run_service_setup,
     start_service_setup, update_npm_registry, RunSetupOptions,
@@ -469,12 +471,20 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
             post(cancel_scenario_run),
         )
         .route(
+            "/api/scenarios/artifacts/{runId}/{file}",
+            get(get_scenario_artifact),
+        )
+        .route(
             "/api/services/{id}/scenarios/ai-analyze",
             post(ai_analyze_service_scenarios),
         )
         .route(
             "/api/services/{id}/scenarios/ai-testdata",
             post(ai_generate_service_testdata),
+        )
+        .route(
+            "/api/services/{id}/scenarios/ai-explore",
+            post(ai_explore_service_browser),
         )
         // AI CLI Settings
         .route("/api/ai-cli/status", get(get_ai_cli_status))

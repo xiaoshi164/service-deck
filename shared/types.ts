@@ -77,7 +77,51 @@ export interface EnvPreset {
   vars?: EnvVarItem[];
 }
 
-export type ScenarioStepKind = 'command' | 'log_assert' | 'delay' | 'ai_cli';
+export type ScenarioStepKind = 'command' | 'log_assert' | 'delay' | 'ai_cli' | 'browser';
+
+export type BrowserActionKind =
+  | 'goto'
+  | 'wait_selector'
+  | 'fill'
+  | 'click'
+  | 'press'
+  | 'wait'
+  | 'assert_text'
+  | 'assert_url'
+  | 'screenshot';
+
+export interface BrowserAction {
+  id: string;
+  kind: BrowserActionKind;
+  label?: string;
+  url?: string;
+  selector?: string;
+  value?: string;
+  timeoutMs?: number;
+  delayMs?: number;
+}
+
+export interface BrowserScreenshotArtifact {
+  label: string;
+  url: string;
+  ts: number;
+  pageUrl?: string;
+}
+
+export interface AiBrowserExploreResult {
+  ok: boolean;
+  passed: boolean;
+  summary: string;
+  recordedActions: BrowserAction[];
+  screenshots: BrowserScreenshotArtifact[];
+  browserConsoleErrors: string[];
+  browserNetworkErrors: string[];
+  rounds: number;
+  log: string;
+  cliUsed: string;
+  durationMs: number;
+  error?: string;
+}
 
 export type AiCliProviderId = 'claude' | 'codex' | 'gemini' | 'opencode' | 'qoder' | 'custom';
 
@@ -114,6 +158,10 @@ export interface ScenarioStep {
   delayMs?: number;
   aiPrompt?: string;
   aiProvider?: AiCliProviderId;
+  browserActions?: BrowserAction[];
+  browserHeaded?: boolean;
+  browserFailOnConsoleError?: boolean;
+  browserFailOnNetworkError?: boolean;
 }
 
 export interface ServiceScenario {
@@ -151,6 +199,9 @@ export interface ScenarioStepResult {
   output?: string;
   matchedLogLine?: string;
   matchedLogEntryId?: number;
+  screenshots?: BrowserScreenshotArtifact[];
+  browserConsoleErrors?: string[];
+  browserNetworkErrors?: string[];
   error?: string;
 }
 

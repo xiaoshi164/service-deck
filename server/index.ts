@@ -31,6 +31,8 @@ import {
   startServiceSetup,
 } from './dependencyManager.js';
 import { ScenarioRunner, suggestScenarioCommands } from './scenarioRunner.js';
+import { resolveArtifactFilePath } from './browserRunner.js';
+import { aiExploreBrowserPage } from './aiBrowserExplorer.js';
 import {
   buildProjectScenarioAnalysisPrompt,
   buildTestDataGenerationPrompt,
@@ -931,6 +933,17 @@ app.post('/api/services/:id/scenarios/runs/:runId/cancel', (req, res) => {
   res.json({ ok });
 });
 
+app.get('/api/scenarios/artifacts/:runId/:file', (req, res) => {
+  const fullPath = resolveArtifactFilePath(req.params.runId, req.params.file);
+  if (!fullPath) {
+    res.status(404).json({ error: '未找到截图产物' });
+    return;
+  }
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  res.sendFile(fullPath);
+});
+
 // --- AI CLI Settings & Scenario Assistant ---
 app.get('/api/ai-cli/status', async (_req, res) => {
   const detected = await detectInstalledAiClis();
@@ -1084,6 +1097,28 @@ app.post('/api/services/:id/scenarios/ai-testdata', async (req, res) => {
     prompt,
     cwd: svc.cwd,
     env,
+  });
+  res.json(result);
+});
+
+app.post('/api/services/:id/scenarios/ai-explore', async (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  const goal = String(req.body?.goal || '').trim();
+  if (!goal) {
+    res.status(400).json({ error: '请输入自然语言页面测试目标' });
+    return;
+  }
+  const result = await aiExploreBrowserPage(pm, svc, config, {
+    goal,
+    startUrl: typeof req.body?.startUrl === 'string' ? req.body.startUrl : undefined,
+    provider: req.body?.provider as AiCliProviderId | undefined,
+    headed: Boolean(req.body?.headed),
+    maxRounds: typeof req.body?.maxRounds === 'number' ? req.body.maxRounds : undefined,
+    autoStartService: req.body?.autoStartService !== false,
   });
   res.json(result);
 });

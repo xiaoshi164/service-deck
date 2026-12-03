@@ -13,6 +13,7 @@ import type {
 } from '../shared/types.js';
 import { resolveServiceExecution } from './envResolver.js';
 import { getEffectiveAiCliConfig, invokeAiCli } from './aiCli.js';
+import { runBrowserScenarioStep } from './browserRunner.js';
 import { terminateProcessTreeVerified } from './portManager.js';
 import { stripAnsi, type ProcessManager } from './processManager.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
@@ -325,6 +326,8 @@ export class ScenarioRunner {
           ok = await this.runCommandStep(run, step, stepRes, ctrl, service.cwd, stepEnv);
         } else if (step.kind === 'ai_cli') {
           ok = await this.runAiCliStep(run, step, stepRes, ctrl, service.cwd, stepEnv, config);
+        } else if (step.kind === 'browser') {
+          ok = await this.runBrowserStep(run, step, stepRes, ctrl, stepEnv.SERVICEDECK_SERVICE_URL);
         } else if (step.kind === 'log_assert') {
           ok = await this.runLogAssertStep(step, stepRes, ctrl, service.id, runStartLogId);
         } else if (step.kind === 'delay') {
@@ -662,6 +665,50 @@ export class ScenarioRunner {
       return false;
     }
 
+    stepRes.status = 'passed';
+    return true;
+  }
+
+  private async runBrowserStep(
+    run: ScenarioRunRecord,
+    step: ScenarioStep,
+    stepRes: ScenarioStepResult,
+    ctrl: ActiveRunControl,
+    baseUrl?: string
+  ): Promise<boolean> {
+    const res = await runBrowserScenarioStep({
+      runId: run.runId,
+      step,
+      baseUrl,
+      onPid: (pid) => {
+        ctrl.activeChildPid = pid;
+      },
+      isCancelled: () => ctrl.cancelled,
+      onLogUpdate: (accumulated, shots) => {
+        stepRes.output = trimOutputTail(accumulated);
+        stepRes.screenshots = shots;
+        this.emit(run);
+      },
+    });
+    ctrl.activeChildPid = undefined;
+
+    stepRes.output = trimOutputTail(res.output);
+    stepRes.screenshots = res.screenshots.length > 0 ? res.screenshots : undefined;
+    stepRes.browserConsoleErrors =
+      res.browserConsoleErrors.length > 0 ? res.browserConsoleErrors : undefined;
+    stepRes.browserNetworkErrors =
+      res.browserNetworkErrors.length > 0 ? res.browserNetworkErrors : undefined;
+
+    if (res.cancelled || ctrl.cancelled) {
+      stepRes.status = 'cancelled';
+      stepRes.error = res.error || '已手动终止浏览器测试';
+      return false;
+    }
+    if (!res.ok) {
+      stepRes.status = 'failed';
+      stepRes.error = res.error || '浏览器页面测试失败';
+      return false;
+    }
     stepRes.status = 'passed';
     return true;
   }

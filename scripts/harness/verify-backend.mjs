@@ -1008,6 +1008,324 @@ setTimeout(() => process.exit(0), 10000);
       },
       results
     );
+
+    // 11. Built-in CDP Browser Page Automation: goto -> fill -> click -> assert_text -> screenshot PNG -> log_assert
+    await runTest(
+      'Built-in CDP browser automation fills form, clicks button, asserts DOM text, saves PNG screenshot, and passes backend log_assert',
+      async () => {
+        const webDir = path.join(tmpRoot, 'browser-e2e-web');
+        fs.mkdirSync(webDir, { recursive: true });
+        const webScript = path.join(webDir, 'webapp.cjs');
+        fs.writeFileSync(
+          webScript,
+          `const http = require('node:http');
+const port = Number(process.env.PORT || 18970);
+const html = \`<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Demo Login</title></head>
+<body>
+  <h1>ServiceDeck 页面测试示例</h1>
+  <input id="user" placeholder="用户名" />
+  <button id="btn" type="button">登录</button>
+  <div id="result"></div>
+  <script>
+    document.getElementById('btn').addEventListener('click', async () => {
+      const name = document.getElementById('user').value;
+      const resp = await fetch('/api/login?user=' + encodeURIComponent(name));
+      const data = await resp.json();
+      document.getElementById('result').textContent = '欢迎, ' + data.user;
+    });
+  </script>
+</body>
+</html>\`;
+const server = http.createServer((req, res) => {
+  if (req.url && req.url.startsWith('/api/login')) {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const user = u.searchParams.get('user') || 'guest';
+    console.log('UI_LOGIN_SUCCESS user=' + user);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, user }));
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(html);
+});
+server.listen(port, '127.0.0.1', () => {
+  console.log('ready in 60 ms — Local: http://127.0.0.1:' + port + '/');
+});
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+`,
+          'utf-8'
+        );
+
+        const webPort = await getFreePort();
+        const scId = 'sc-browser-ui-e2e';
+        const createRes = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-browser-web',
+          type: 'node',
+          cwd: webDir,
+          command: `"${process.execPath}" "${webScript}"`,
+          port: webPort,
+          vars: [{ key: 'PORT', value: String(webPort), enabled: true }],
+          scenarios: [
+            {
+              id: scId,
+              name: '页面表单填写 + 点击 + 截图 + 后端日志联动断言',
+              autoStartService: true,
+              stopAfterRun: true,
+              readyTimeoutMs: 15000,
+              steps: [
+                {
+                  id: 'st-browser-1',
+                  name: '浏览器页面登录流程',
+                  kind: 'browser',
+                  enabled: true,
+                  browserHeaded: false,
+                  browserFailOnConsoleError: true,
+                  browserFailOnNetworkError: true,
+                  browserActions: [
+                    { id: 'a1', kind: 'goto', url: '/' },
+                    { id: 'a2', kind: 'fill', selector: 'placeholder=用户名', value: 'alice' },
+                    { id: 'a3', kind: 'click', selector: 'text=登录' },
+                    { id: 'a4', kind: 'assert_text', value: '欢迎, alice', timeoutMs: 8000 },
+                    { id: 'a5', kind: 'screenshot', label: '登录成功截图' },
+                  ],
+                },
+                {
+                  id: 'st-log-2',
+                  name: '断言后端登录日志',
+                  kind: 'log_assert',
+                  enabled: true,
+                  pattern: 'UI_LOGIN_SUCCESS user=alice',
+                  sinceStepStart: true,
+                  timeoutMs: 8000,
+                },
+              ],
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            },
+          ],
+        });
+        assert.ok(createRes.status === 200 || createRes.status === 201);
+        const svcId = createRes.json.id;
+        createdServiceIds.push(svcId);
+
+        const runRes = await apiJson(
+          baseUrl,
+          token,
+          'POST',
+          `/api/services/${svcId}/scenarios/${scId}/run`,
+          {}
+        );
+        assert.equal(runRes.status, 200, JSON.stringify(runRes.json));
+        const runId = runRes.json.run.runId;
+
+        let finalRun = null;
+        for (let i = 0; i < 90; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          const listRes = await apiJson(baseUrl, token, 'GET', `/api/services/${svcId}/scenarios/runs`);
+          finalRun = (listRes.json.runs || []).find((r) => r.runId === runId);
+          if (finalRun && finalRun.status !== 'running') break;
+        }
+        assert.ok(finalRun, 'Browser scenario run record must exist');
+        assert.equal(finalRun.status, 'passed', JSON.stringify(finalRun));
+        assert.equal(finalRun.steps[0].status, 'passed');
+        assert.equal(finalRun.steps[1].status, 'passed');
+        assert.ok(
+          Array.isArray(finalRun.steps[0].screenshots) && finalRun.steps[0].screenshots.length === 1,
+          `Expected 1 screenshot artifact: ${JSON.stringify(finalRun.steps[0])}`
+        );
+
+        // Fetch PNG screenshot artifact via authenticated API and verify PNG magic bytes
+        const shotUrl = finalRun.steps[0].screenshots[0].url;
+        const shotResp = await fetch(`${baseUrl}${shotUrl}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        assert.equal(shotResp.status, 200, `Expected 200 for ${shotUrl}`);
+        assert.match(shotResp.headers.get('content-type') || '', /image\/png/i);
+        const buf = Buffer.from(await shotResp.arrayBuffer());
+        assert.ok(buf.length > 500, 'Screenshot PNG should be non-trivial');
+        assert.equal(buf[0], 0x89);
+        assert.equal(buf[1], 0x50);
+        assert.equal(buf[2], 0x4e);
+        assert.equal(buf[3], 0x47);
+      },
+      results
+    );
+
+    // 12. AI Page Exploration (Observe DOM -> Plan -> Act -> Freeze -> 0-token Deterministic Replay)
+    await runTest(
+      'AI page explorer observes live DOM, completes multi-round goal, freezes actions, and replays deterministically with 0 AI calls',
+      async () => {
+        const expDir = path.join(tmpRoot, 'ai-explore-e2e');
+        fs.mkdirSync(expDir, { recursive: true });
+
+        const webScript = path.join(expDir, 'app.cjs');
+        fs.writeFileSync(
+          webScript,
+          `const http = require('node:http');
+const port = Number(process.env.PORT || 18980);
+const html = \`<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>AI Explore Demo</title></head>
+<body>
+  <h1>探索测试页</h1>
+  <input id="user" placeholder="用户名" />
+  <button id="btn" type="button">登录</button>
+  <div id="result">未登录</div>
+  <script>
+    document.getElementById('btn').addEventListener('click', () => {
+      const name = document.getElementById('user').value;
+      document.getElementById('result').textContent = '欢迎, ' + name;
+    });
+  </script>
+</body>
+</html>\`;
+const server = http.createServer((_req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(html);
+});
+server.listen(port, '127.0.0.1', () => {
+  console.log('ready in 50 ms — Local: http://127.0.0.1:' + port + '/');
+});
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+`,
+          'utf-8'
+        );
+
+        const mockExploreCli = path.join(expDir, 'mock-explore-cli.cjs');
+        fs.writeFileSync(
+          mockExploreCli,
+          `const fs = require('node:fs');
+const promptFile = process.argv[2] || process.env.SERVICEDECK_PROMPT_FILE;
+const prompt = fs.readFileSync(promptFile, 'utf-8');
+
+const bodySection = (prompt.split('页面可见文本摘要:')[1] || '').split('## 已执行动作历史')[0] || '';
+if (bodySection.includes('欢迎, bob')) {
+  console.log('\`\`\`json\\n' + JSON.stringify({
+    done: true,
+    passed: true,
+    thought: '已观察到页面显示 欢迎, bob，补充最终断言并截图',
+    summary: '成功输入 bob 并点击登录，验证页面展示欢迎语',
+    actions: [
+      { kind: 'assert_text', value: '欢迎, bob' },
+      { kind: 'screenshot', label: 'AI探索验证通过截图' }
+    ]
+  }) + '\\n\`\`\`');
+  process.exit(0);
+}
+
+if (!prompt.includes('#user') || !prompt.includes('#btn')) {
+  console.error('Expected DOM snapshot to contain #user and #btn selectors');
+  process.exit(2);
+}
+
+console.log('\`\`\`json\\n' + JSON.stringify({
+  done: false,
+  passed: true,
+  thought: '发现用户名输入框 #user 和登录按钮 #btn，本轮批量填入并点击',
+  actions: [
+    { kind: 'fill', selector: '#user', value: 'bob' },
+    { kind: 'click', selector: '#btn' }
+  ]
+}) + '\\n\`\`\`');
+`,
+          'utf-8'
+        );
+
+        // Configure mock AI CLI for exploration
+        const cfgRes = await apiJson(baseUrl, token, 'PUT', '/api/ai-cli/config', {
+          provider: 'custom',
+          command: process.execPath,
+          customArgsTemplate: `"${mockExploreCli}" "{prompt_file}"`,
+          timeoutSec: 60,
+        });
+        assert.equal(cfgRes.status, 200);
+
+        const expPort = await getFreePort();
+        const createRes = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-ai-explore-web',
+          type: 'node',
+          cwd: expDir,
+          command: `"${process.execPath}" "${webScript}"`,
+          port: expPort,
+          vars: [{ key: 'PORT', value: String(expPort), enabled: true }],
+        });
+        assert.ok(createRes.status === 200 || createRes.status === 201);
+        const svcId = createRes.json.id;
+        createdServiceIds.push(svcId);
+
+        // 12a. Run AI Exploration (auto-starts stopped service, observes live DOM, runs 2 rounds)
+        const expRes = await apiJson(
+          baseUrl,
+          token,
+          'POST',
+          `/api/services/${svcId}/scenarios/ai-explore`,
+          {
+            goal: '填入用户名 bob 并点击登录，确认页面显示 欢迎, bob',
+            startUrl: '/',
+            headed: false,
+            maxRounds: 4,
+            autoStartService: true,
+          }
+        );
+        assert.equal(expRes.status, 200, JSON.stringify(expRes.json));
+        assert.equal(expRes.json.ok, true, JSON.stringify(expRes.json));
+        assert.equal(expRes.json.passed, true, JSON.stringify(expRes.json));
+        assert.equal(expRes.json.rounds, 2, JSON.stringify(expRes.json));
+        assert.equal(expRes.json.recordedActions.length, 5, JSON.stringify(expRes.json.recordedActions));
+        assert.ok(expRes.json.screenshots.length >= 1, 'Expected exploration screenshot');
+
+        // 12b. Freeze recordedActions into a standard browser scenario & replay with 0 AI CLI calls
+        const frozenScenarioId = 'sc-frozen-replay';
+        const updRes = await apiJson(baseUrl, token, 'PUT', `/api/services/${svcId}`, {
+          scenarios: [
+            {
+              id: frozenScenarioId,
+              name: 'AI 固化零 Token 确定性回放',
+              autoStartService: true,
+              stopAfterRun: true,
+              steps: [
+                {
+                  id: 'st-frozen-1',
+                  name: '回放固化动作',
+                  kind: 'browser',
+                  enabled: true,
+                  browserHeaded: false,
+                  browserActions: expRes.json.recordedActions,
+                },
+              ],
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            },
+          ],
+        });
+        assert.equal(updRes.status, 200);
+
+        const runRes = await apiJson(
+          baseUrl,
+          token,
+          'POST',
+          `/api/services/${svcId}/scenarios/${frozenScenarioId}/run`,
+          {}
+        );
+        assert.equal(runRes.status, 200);
+        const runId = runRes.json.run.runId;
+
+        let finalRun = null;
+        for (let i = 0; i < 90; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          const listRes = await apiJson(baseUrl, token, 'GET', `/api/services/${svcId}/scenarios/runs`);
+          finalRun = (listRes.json.runs || []).find((r) => r.runId === runId);
+          if (finalRun && finalRun.status !== 'running') break;
+        }
+        assert.ok(finalRun, 'Frozen replay run record must exist');
+        assert.equal(finalRun.status, 'passed', JSON.stringify(finalRun));
+        assert.equal(finalRun.steps[0].status, 'passed');
+        assert.ok(finalRun.steps[0].screenshots?.length >= 1, 'Frozen replay must also save screenshot');
+      },
+      results
+    );
   } finally {
     // Cleanup temporary services & restore MCP mode when targeting external server
     if (baseUrl && token) {
