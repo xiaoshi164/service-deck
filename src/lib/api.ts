@@ -456,7 +456,8 @@ export const api = {
     request<{ ok: boolean }>('/api/window/start-dragging', { method: 'POST' }),
 
   // Ports
-  listPorts: () => request<{ ports: PortInfo[] }>('/api/ports'),
+  listPorts: () =>
+    request<{ ports: PortInfo[]; effectivePorts?: Record<string, number> }>('/api/ports'),
 
   killPortPid: (pid: number) =>
     request<{ ok: boolean }>('/api/ports/kill', {

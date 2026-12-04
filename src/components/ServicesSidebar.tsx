@@ -32,6 +32,7 @@ import { useI18n } from '../lib/i18n';
 interface ServicesSidebarProps {
   config: AppConfig;
   runtimes: Record<string, ServiceRuntime>;
+  effectivePorts?: Record<string, number>;
   target: ActiveTarget;
   width: number;
   onSelectTarget: (t: ActiveTarget) => void;
@@ -97,6 +98,7 @@ function ServiceTypeIcon({ type }: { type: ServiceConfig['type'] }) {
 export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
   config,
   runtimes,
+  effectivePorts,
   target,
   width,
   onSelectTarget,
@@ -232,6 +234,15 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
               className="px-1.5 py-[0.5px] rounded-full bg-[#f0c674]/15 border border-[#f0c674]/30 text-[#f0c674] text-[10px] tabular-nums shrink-0"
             >
               W:{rt.warnCount}
+            </span>
+          )}
+
+          {isRunning && (rt?.detectedPort || effectivePorts?.[svc.id]) && (
+            <span
+              title={`监听端口 :${rt?.detectedPort || effectivePorts?.[svc.id]}`}
+              className="group-hover:hidden px-1.5 py-[0.5px] rounded-md bg-[#3574f0]/15 border border-[#3574f0]/30 font-mono text-[10px] text-[#70b8ff] shrink-0"
+            >
+              :{rt?.detectedPort || effectivePorts?.[svc.id]}
             </span>
           )}
 

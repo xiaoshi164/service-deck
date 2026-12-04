@@ -261,7 +261,6 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
             color: PRESET_COLORS[i % PRESET_COLORS.length],
             envFiles:
               ef === '.env' ? ['.env'] : ['.env', ef].filter((x) => nextEnvFiles.includes(x)),
-            port: basePort,
             vars: [],
           }));
           setPresets(seeded);

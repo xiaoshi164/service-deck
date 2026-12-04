@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { PortInfo, ServiceConfig } from '../shared/types.js';
+import type { PortInfo, ServiceConfig, ServiceRuntime } from '../shared/types.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -100,7 +100,12 @@ export async function listDescendantPids(rootPids: number[]): Promise<number[]> 
   }
 }
 
-export async function listListeningPorts(services: ServiceConfig[]): Promise<PortInfo[]> {
+export async function listListeningPorts(
+  services: ServiceConfig[],
+  runtimes?: Record<string, ServiceRuntime>,
+  trackedPidsByService?: Map<string, Set<number>>,
+  effectivePorts?: Record<string, number>
+): Promise<PortInfo[]> {
   const [netstatRes, procMap] = await Promise.all([
     execFileAsync('netstat', ['-ano', '-p', 'TCP'], {
       timeout: 8000,
@@ -109,17 +114,50 @@ export async function listListeningPorts(services: ServiceConfig[]): Promise<Por
     getProcessNameMap(),
   ]);
 
-  const servicePortMap = new Map<number, string[]>();
-  for (const s of services) {
-    const ports = new Set<number>();
-    if (s.port) ports.add(s.port);
-    for (const p of s.presets || []) {
-      if (p.port) ports.add(p.port);
+  const servicePortMap = new Map<number, Set<string>>();
+  const pidToServiceIds = new Map<number, Set<string>>();
+  const addPortMapping = (port: number, sid: string) => {
+    if (!Number.isFinite(port) || port <= 0) return;
+    let set = servicePortMap.get(port);
+    if (!set) {
+      set = new Set<string>();
+      servicePortMap.set(port, set);
     }
-    for (const port of ports) {
-      const list = servicePortMap.get(port) || [];
-      list.push(s.id);
-      servicePortMap.set(port, list);
+    set.add(sid);
+  };
+  const addPidMapping = (pid: number, sid: string) => {
+    if (!Number.isFinite(pid) || pid <= 0) return;
+    let set = pidToServiceIds.get(pid);
+    if (!set) {
+      set = new Set<string>();
+      pidToServiceIds.set(pid, set);
+    }
+    set.add(sid);
+  };
+
+  for (const s of services) {
+    const rt = runtimes?.[s.id];
+    const isLive = rt && (rt.status === 'running' || rt.status === 'starting');
+    if (isLive) {
+      if (rt.pid) addPidMapping(rt.pid, s.id);
+      const tracked = trackedPidsByService?.get(s.id);
+      if (tracked) {
+        for (const tpid of tracked) addPidMapping(tpid, s.id);
+      }
+      if (rt.detectedPort) {
+        addPortMapping(rt.detectedPort, s.id);
+      } else {
+        const eff = effectivePorts?.[s.id] ?? s.port;
+        if (eff) addPortMapping(eff, s.id);
+      }
+    } else if (effectivePorts) {
+      const eff = effectivePorts[s.id];
+      if (eff) addPortMapping(eff, s.id);
+    } else {
+      if (s.port) addPortMapping(s.port, s.id);
+      for (const p of s.presets || []) {
+        if (p.port) addPortMapping(p.port, s.id);
+      }
     }
   }
 
@@ -144,6 +182,16 @@ export async function listListeningPorts(services: ServiceConfig[]): Promise<Por
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
 
+    const matchedSet = new Set<string>();
+    const byPid = pidToServiceIds.get(pid);
+    if (byPid) {
+      for (const id of byPid) matchedSet.add(id);
+    }
+    const byPort = servicePortMap.get(port);
+    if (byPort) {
+      for (const id of byPort) matchedSet.add(id);
+    }
+
     results.push({
       port,
       protocol,
@@ -151,7 +199,7 @@ export async function listListeningPorts(services: ServiceConfig[]): Promise<Por
       pid,
       processName: procMap.get(pid) || 'unknown',
       state,
-      matchedServiceIds: servicePortMap.get(port) || [],
+      matchedServiceIds: Array.from(matchedSet),
     });
   }
 

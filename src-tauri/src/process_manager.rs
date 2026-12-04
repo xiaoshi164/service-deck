@@ -173,7 +173,10 @@ fn extract_urls_and_port(plain: &str) -> (Vec<String>, Option<u16>) {
             Regex::new(r"(?i)Tomcat started on port\(s\):\s*(\d{2,5})").unwrap(),
             Regex::new(r"(?i)Netty started on port\s*(\d{2,5})").unwrap(),
             Regex::new(r"(?i)Undertow started on port\(s\)\s*(\d{2,5})").unwrap(),
-            Regex::new(r"(?i)listening on (?:port\s*|.*:)(\d{2,5})").unwrap(),
+            Regex::new(
+                r"(?i)(?:listening|started|running|serving|ready)\s+(?:on|at)\s+(?:port\s*|https?://[^:\s]+:|.*:)(\d{2,5})",
+            )
+            .unwrap(),
             Regex::new(r"(?i)Local:\s*https?://[^:\s]+:(\d{2,5})").unwrap(),
         ]
     });
@@ -181,8 +184,34 @@ fn extract_urls_and_port(plain: &str) -> (Vec<String>, Option<u16>) {
     for re in port_res {
         if let Some(caps) = re.captures(plain) {
             if let Ok(p) = caps[1].parse::<u16>() {
-                port = Some(p);
-                break;
+                if p > 0 {
+                    port = Some(p);
+                    break;
+                }
+            }
+        }
+    }
+    if port.is_none() && !urls.is_empty() {
+        static IGNORE_LINE_RE: OnceLock<Regex> = OnceLock::new();
+        static LOOPBACK_PORT_RE: OnceLock<Regex> = OnceLock::new();
+        let ignore_re = IGNORE_LINE_RE.get_or_init(|| {
+            Regex::new(r"(?i)(?:ECONNREFUSED|ECONNRESET|connect\s+to|upstream|proxy|_URL=|target=)")
+                .unwrap()
+        });
+        let lb_re = LOOPBACK_PORT_RE.get_or_init(|| {
+            Regex::new(r"(?i)^https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):(\d{2,5})")
+                .unwrap()
+        });
+        if !ignore_re.is_match(plain) {
+            for u in &urls {
+                if let Some(caps) = lb_re.captures(u) {
+                    if let Ok(p) = caps[1].parse::<u16>() {
+                        if p > 0 {
+                            port = Some(p);
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -336,6 +365,14 @@ impl ProcessManager {
         out
     }
 
+    pub async fn get_tracked_pids_by_service(&self) -> HashMap<String, Vec<u32>> {
+        let procs = self.procs.read().await;
+        procs
+            .iter()
+            .map(|(sid, p)| (sid.clone(), p.tracked_pids.iter().copied().collect()))
+            .collect()
+    }
+
     pub async fn get_logs(&self, service_id: &str, limit: Option<usize>) -> Vec<LogEntry> {
         let logs = self.logs.read().await;
         let Some(deque) = logs.get(service_id) else {
@@ -484,7 +521,7 @@ impl ProcessManager {
                         } else {
                             static DEFAULT_READY: OnceLock<Regex> = OnceLock::new();
                             let re = DEFAULT_READY.get_or_init(|| {
-                                Regex::new(r"(?i)Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|Local:\s*https?://").unwrap()
+                                Regex::new(r"(?i)Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|started on https?://|running (?:on|at) https?://|SERVICE_READY|Local:\s*https?://").unwrap()
                             });
                             re.is_match(&plain)
                         };

@@ -347,7 +347,18 @@ pub fn resolve_service_execution(
         }
     }
 
-    let effective_port = preset.as_ref().and_then(|p| p.port).or(service.port);
+    let env_port = real_values
+        .get("PORT")
+        .or_else(|| real_values.get("VITE_PORT"))
+        .or_else(|| real_values.get("SERVER_PORT"))
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0);
+    let configured_port = preset.as_ref().and_then(|p| p.port).or(service.port);
+    let effective_port = if service.r#type == ServiceType::Spring {
+        configured_port.or(env_port)
+    } else {
+        env_port.or(configured_port)
+    };
     let spring_profile = preset
         .as_ref()
         .and_then(|p| p.spring_profile.as_deref())
@@ -715,5 +726,96 @@ pub fn resolve_service_execution(
         },
         spawn_env,
         preset,
+    }
+}
+
+pub fn resolve_service_effective_port(
+    service: &ServiceConfig,
+    config: &AppConfig,
+    preset_id: Option<&str>,
+) -> Option<u16> {
+    let target_preset_id = preset_id.or(service.active_preset_id.as_deref());
+    let preset = target_preset_id.and_then(|pid| service.presets.iter().find(|p| p.id == pid));
+
+    let group_map: HashMap<&str, &crate::models::EnvGroup> = config
+        .env_groups
+        .iter()
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+    let mut vals: HashMap<String, String> = HashMap::new();
+    let mut set_val = |key: &str, value: &str| {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            vals.insert(trimmed.to_string(), value.to_string());
+        }
+    };
+
+    for grp in &config.groups {
+        if grp.items.iter().any(|it| it.service_id == service.id) {
+            for v in &grp.vars {
+                if v.enabled != Some(false) {
+                    set_val(&v.key, &v.value);
+                }
+            }
+        }
+    }
+    for gid in &service.env_group_ids {
+        if let Some(group) = group_map.get(gid.as_str()) {
+            for v in &group.vars {
+                if v.enabled != Some(false) {
+                    set_val(&v.key, &v.value);
+                }
+            }
+        }
+    }
+    for v in &service.vars {
+        if v.enabled != Some(false) {
+            set_val(&v.key, &v.value);
+        }
+    }
+    if let Some(p) = preset {
+        if let Some(ref gids) = p.env_group_ids {
+            for gid in gids {
+                if let Some(group) = group_map.get(gid.as_str()) {
+                    for v in &group.vars {
+                        if v.enabled != Some(false) {
+                            set_val(&v.key, &v.value);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref files) = p.env_files {
+            for ef in files {
+                let ef_t = ef.trim();
+                if ef_t.is_empty() {
+                    continue;
+                }
+                let (_, env_vars) = read_env_file_safe(&service.cwd, ef_t);
+                for (k, val) in env_vars {
+                    set_val(&k, &val);
+                }
+            }
+        }
+        if let Some(ref pvars) = p.vars {
+            for v in pvars {
+                if v.enabled != Some(false) {
+                    set_val(&v.key, &v.value);
+                }
+            }
+        }
+    }
+
+    let env_port = vals
+        .get("PORT")
+        .or_else(|| vals.get("VITE_PORT"))
+        .or_else(|| vals.get("SERVER_PORT"))
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0);
+    let configured_port = preset.and_then(|p| p.port).or(service.port);
+    if service.r#type == ServiceType::Spring {
+        configured_port.or(env_port)
+    } else {
+        env_port.or(configured_port)
     }
 }

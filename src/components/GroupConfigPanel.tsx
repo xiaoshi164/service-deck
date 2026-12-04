@@ -1,17 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import { Folder, GitBranch, Plus, Save, SlidersHorizontal } from 'lucide-react';
-import type { EnvVarItem, ServiceConfig, ServiceGroup } from '../../shared/types';
+import type { EnvVarItem, ServiceConfig, ServiceGroup, ServiceRuntime } from '../../shared/types';
 import { EnvVarRow } from './EnvVarRow';
 
 interface GroupConfigPanelProps {
   group: ServiceGroup;
   services: ServiceConfig[];
+  runtimes?: Record<string, ServiceRuntime>;
+  effectivePorts?: Record<string, number>;
   onSaveGroup: (id: string, patch: Partial<ServiceGroup>) => Promise<void>;
 }
 
 export const GroupConfigPanel: React.FC<GroupConfigPanelProps> = ({
   group,
   services,
+  runtimes,
+  effectivePorts,
   onSaveGroup,
 }) => {
   const [vars, setVars] = useState<EnvVarItem[]>(group.vars || []);
@@ -174,11 +178,19 @@ export const GroupConfigPanel: React.FC<GroupConfigPanelProps> = ({
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-[#7c8393] font-mono w-5">{idx + 1}.</span>
                       <span className="font-medium text-white truncate">{svc.name}</span>
-                      {svc.port && (
-                        <span className="px-1.5 py-[1px] rounded bg-white/[0.06] font-mono text-[10.5px] text-[#70b8ff]">
-                          :{svc.port}
-                        </span>
-                      )}
+                      {(() => {
+                        const rt = runtimes?.[svc.id];
+                        const isLive = rt?.status === 'running' || rt?.status === 'starting';
+                        const shownPort =
+                          (isLive ? rt?.detectedPort : undefined) ??
+                          effectivePorts?.[svc.id] ??
+                          svc.port;
+                        return shownPort ? (
+                          <span className="px-1.5 py-[1px] rounded bg-white/[0.06] font-mono text-[10.5px] text-[#70b8ff]">
+                            :{shownPort}
+                          </span>
+                        ) : null;
+                      })()}
                       <span className="text-[11px] font-mono text-[#7c8393] truncate">
                         {svc.command}
                       </span>

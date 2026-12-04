@@ -1,19 +1,21 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Network, RefreshCw, Search, Skull, X } from 'lucide-react';
-import type { PortInfo, ServiceConfig } from '../../shared/types';
+import { AlertTriangle, CheckCircle2, Network, RefreshCw, Search, Skull, X } from 'lucide-react';
+import type { PortInfo, ServiceConfig, ServiceRuntime } from '../../shared/types';
 import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 
 interface PortManagerDrawerProps {
   services: ServiceConfig[];
+  runtimes?: Record<string, ServiceRuntime>;
   initialFilterPort?: number;
   embedded?: boolean;
   onClose: () => void;
-  onPortsChanged?: (ports: PortInfo[]) => void;
+  onPortsChanged?: (ports: PortInfo[], effectivePorts?: Record<string, number>) => void;
 }
 
 export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
   services,
+  runtimes,
   initialFilterPort,
   embedded = false,
   onClose,
@@ -38,7 +40,7 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
     try {
       const res = await api.listPorts();
       setPorts(res.ports);
-      onPortsChanged?.(res.ports);
+      onPortsChanged?.(res.ports, res.effectivePorts);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -154,16 +156,29 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
                 <th className="py-2 px-3 font-medium text-right">操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#2e3036]">
+            <tbody className="divide-y divide-white/[0.06]">
               {filtered.map((p) => {
-                const matchedNames = p.matchedServiceIds
-                  .map((id) => serviceMap.get(id)?.name)
-                  .filter(Boolean);
+                const matchedServices = p.matchedServiceIds
+                  .map((id) => {
+                    const svc = serviceMap.get(id);
+                    if (!svc) return null;
+                    const rt = runtimes?.[id];
+                    const isOwnedRunning =
+                      rt?.status === 'running' || rt?.status === 'starting';
+                    return { id, name: svc.name, isOwnedRunning };
+                  })
+                  .filter(Boolean) as { id: string; name: string; isOwnedRunning: boolean }[];
+                const hasConflict = matchedServices.some((m) => !m.isOwnedRunning);
+                const hasRunning = matchedServices.some((m) => m.isOwnedRunning);
                 return (
                   <tr
                     key={`${p.port}-${p.pid}`}
-                    className={`hover:bg-[#2d2f35] ${
-                      matchedNames.length > 0 ? 'bg-[#e5c07b]/[0.05]' : ''
+                    className={`hover:bg-white/[0.04] ${
+                      hasConflict
+                        ? 'bg-[#e5c07b]/[0.06]'
+                        : hasRunning
+                          ? 'bg-[#4ade80]/[0.04]'
+                          : ''
                     }`}
                   >
                     <td className="py-2 px-3 font-mono font-semibold text-[#56a8f5]">
@@ -172,17 +187,29 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
                     <td className="py-2 px-3 font-mono text-[#9da0a8]">{p.pid}</td>
                     <td className="py-2 px-3 font-mono text-[#dfe1e5]">{p.processName}</td>
                     <td className="py-2 px-3">
-                      {matchedNames.length > 0 ? (
+                      {matchedServices.length > 0 ? (
                         <div className="flex flex-wrap gap-1">
-                          {matchedNames.map((n) => (
-                            <span
-                              key={n}
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#e5c07b]/20 text-[#e5c07b] text-[10px]"
-                            >
-                              <AlertTriangle className="w-3 h-3" />
-                              {n}
-                            </span>
-                          ))}
+                          {matchedServices.map((m) =>
+                            m.isOwnedRunning ? (
+                              <span
+                                key={m.id}
+                                title={tr('ServiceDeck 正在运行此服务', 'Running via ServiceDeck')}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#4ade80]/15 border border-[#4ade80]/35 text-[#4ade80] text-[10px]"
+                              >
+                                <CheckCircle2 className="w-3 h-3" />
+                                {tr('运行中', 'Running')} · {m.name}
+                              </span>
+                            ) : (
+                              <span
+                                key={m.id}
+                                title={tr('此服务尚未启动，但端口已被占用', 'Port occupied while service is stopped')}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#e5c07b]/20 text-[#e5c07b] text-[10px]"
+                              >
+                                <AlertTriangle className="w-3 h-3" />
+                                {tr('冲突', 'Conflict')} · {m.name}
+                              </span>
+                            )
+                          )}
                         </div>
                       ) : (
                         <span className="text-[#5e626b]">—</span>
@@ -205,7 +232,19 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
               {!loading && filtered.length === 0 && (
                 <tr>
                   <td colSpan={5} className="py-10 text-center text-[#6f737a]">
-                    没有匹配的监听端口
+                    <div>{tr('没有匹配的监听端口', 'No matching listening ports')}</div>
+                    {onlyMatched && ports.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setOnlyMatched(false)}
+                        className="mt-2.5 px-3 py-1 rounded-md bg-[#3574f0]/15 hover:bg-[#3574f0]/25 border border-[#3574f0]/35 text-[#70b8ff] text-xs cursor-pointer transition-colors"
+                      >
+                        {tr(
+                          `显示全部 ${ports.length} 个本机监听端口`,
+                          `Show all ${ports.length} listening ports`
+                        )}
+                      </button>
+                    )}
                   </td>
                 </tr>
               )}

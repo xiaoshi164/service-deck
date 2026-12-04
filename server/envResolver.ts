@@ -248,8 +248,23 @@ export function resolveServiceExecution(
     }
   }
 
-  // Effective port & Spring profile
-  const effectivePort = preset?.port ?? service.port;
+  // Effective port & Spring profile: prefer real PORT / VITE_PORT / SERVER_PORT from .env & vars for Node/Custom
+  const rawEnvPort =
+    mergedMap.get('PORT')?.value ||
+    mergedMap.get('VITE_PORT')?.value ||
+    mergedMap.get('SERVER_PORT')?.value;
+  const parsedEnvPort =
+    rawEnvPort && /^\d{2,5}$/.test(rawEnvPort.trim())
+      ? (() => {
+          const n = Number(rawEnvPort.trim());
+          return n > 0 && n <= 65535 ? n : undefined;
+        })()
+      : undefined;
+  const configuredPort = preset?.port ?? service.port;
+  const effectivePort =
+    service.type === 'spring'
+      ? (configuredPort ?? parsedEnvPort)
+      : (parsedEnvPort ?? configuredPort);
   const springProfile = preset?.springProfile?.trim() || undefined;
 
   if (effectivePort) {
@@ -540,4 +555,77 @@ function replaceLeadingWrapper(command: string, prefixes: string[], replacementE
     }
   }
   return trimmed;
+}
+
+export function resolveServiceEffectivePort(
+  service: ServiceConfig,
+  config: Pick<AppConfig, 'envGroups' | 'groups'>,
+  presetId?: string
+): number | undefined {
+  let preset: EnvPreset | undefined;
+  const targetPresetId = presetId ?? service.activePresetId;
+  if (targetPresetId) {
+    preset = service.presets.find((p) => p.id === targetPresetId);
+  }
+
+  const groupMap = new Map((config.envGroups || []).map((g) => [g.id, g]));
+  const vals = new Map<string, string>();
+  const setVal = (key: string, value: string) => {
+    const trimmed = key.trim();
+    if (trimmed) vals.set(trimmed, value);
+  };
+
+  for (const grp of config.groups || []) {
+    if (grp.items?.some((it) => it.serviceId === service.id)) {
+      for (const v of grp.vars || []) {
+        if (v.enabled !== false) setVal(v.key, v.value);
+      }
+    }
+  }
+  for (const gid of service.envGroupIds || []) {
+    const group = groupMap.get(gid);
+    if (!group) continue;
+    for (const v of group.vars) {
+      if (v.enabled !== false) setVal(v.key, v.value);
+    }
+  }
+  for (const v of service.vars || []) {
+    if (v.enabled !== false) setVal(v.key, v.value);
+  }
+  if (preset?.envGroupIds) {
+    for (const gid of preset.envGroupIds) {
+      const group = groupMap.get(gid);
+      if (!group) continue;
+      for (const v of group.vars) {
+        if (v.enabled !== false) setVal(v.key, v.value);
+      }
+    }
+  }
+  if (preset?.envFiles) {
+    for (const ef of preset.envFiles) {
+      if (!ef.trim()) continue;
+      const { vars } = readEnvFileSafe(service.cwd, ef.trim());
+      for (const [k, val] of Object.entries(vars)) {
+        setVal(k, val);
+      }
+    }
+  }
+  if (preset?.vars) {
+    for (const v of preset.vars) {
+      if (v.enabled !== false) setVal(v.key, v.value);
+    }
+  }
+
+  const rawEnvPort = vals.get('PORT') || vals.get('VITE_PORT') || vals.get('SERVER_PORT');
+  const parsedEnvPort =
+    rawEnvPort && /^\d{2,5}$/.test(rawEnvPort.trim())
+      ? (() => {
+          const n = Number(rawEnvPort.trim());
+          return n > 0 && n <= 65535 ? n : undefined;
+        })()
+      : undefined;
+  const configuredPort = preset?.port ?? service.port;
+  return service.type === 'spring'
+    ? (configuredPort ?? parsedEnvPort)
+    : (parsedEnvPort ?? configuredPort);
 }

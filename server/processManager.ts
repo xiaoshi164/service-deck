@@ -78,14 +78,33 @@ function extractUrlsAndPort(plain: string): { urls: string[]; port?: number } {
     /Tomcat started on port\(s\):\s*(\d{2,5})/i,
     /Netty started on port\s*(\d{2,5})/i,
     /Undertow started on port\(s\)\s*(\d{2,5})/i,
-    /listening on (?:port\s*|.*:)(\d{2,5})/i,
+    /(?:listening|started|running|serving|ready)\s+(?:on|at)\s+(?:port\s*|https?:\/\/[^:\s]+:|.*:)(\d{2,5})/i,
     /Local:\s*https?:\/\/[^:\s]+:(\d{2,5})/i,
   ];
   for (const re of strongPortPatterns) {
     const m = plain.match(re);
     if (m) {
-      port = Number(m[1]);
-      break;
+      const p = Number(m[1]);
+      if (p > 0 && p <= 65535) {
+        port = p;
+        break;
+      }
+    }
+  }
+  if (
+    port === undefined &&
+    urls.length > 0 &&
+    !/(?:ECONNREFUSED|ECONNRESET|connect\s+to|upstream|proxy|_URL=|target=)/i.test(plain)
+  ) {
+    for (const u of urls) {
+      const lm = u.match(/^https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):(\d{2,5})/i);
+      if (lm) {
+        const p = Number(lm[1]);
+        if (p > 0 && p <= 65535) {
+          port = p;
+          break;
+        }
+      }
     }
   }
   return { urls, port };
@@ -179,6 +198,16 @@ export class ProcessManager {
     }
     for (const [id, rt] of this.runtimes.entries()) {
       if (!out[id]) out[id] = { ...rt };
+    }
+    return out;
+  }
+
+  public getTrackedPidsByService(): Map<string, Set<number>> {
+    const out = new Map<string, Set<number>>();
+    for (const [sid, managed] of this.processes.entries()) {
+      const pids = new Set<number>(managed.trackedPids);
+      if (managed.child.pid) pids.add(managed.child.pid);
+      out.set(sid, pids);
     }
     return out;
   }
@@ -301,7 +330,7 @@ export class ProcessManager {
         if (rt.status === 'starting') {
           const readyRe = service?.readyPattern
             ? safeRegExp(service.readyPattern)
-            : /(Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|Local:\s*https?:\/\/)/i;
+            : /(Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|started on https?:\/\/|running (?:on|at) https?:\/\/|SERVICE_READY|Local:\s*https?:\/\/)/i;
           if ((readyRe && readyRe.test(plain)) || port !== undefined) {
             rt.status = 'running';
             immediateDirty = true;

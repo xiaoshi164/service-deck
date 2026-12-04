@@ -1,4 +1,5 @@
-use crate::models::{PortInfo, ServiceConfig};
+use crate::env_resolver::resolve_service_effective_port;
+use crate::models::{AppConfig, PortInfo, ServiceConfig, ServiceRuntime, ServiceRuntimeStatus};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use tokio::process::Command;
@@ -107,6 +108,36 @@ pub async fn list_descendant_pids(root_pids: &[u32]) -> Vec<u32> {
 }
 
 pub async fn list_listening_ports(services: &[ServiceConfig]) -> Result<Vec<PortInfo>, String> {
+    list_listening_ports_inner(services, None, None, None).await
+}
+
+pub async fn list_listening_ports_with_context(
+    config: &AppConfig,
+    runtimes: &HashMap<String, ServiceRuntime>,
+    tracked_pids: &HashMap<String, Vec<u32>>,
+) -> Result<(Vec<PortInfo>, HashMap<String, u16>), String> {
+    let mut effective_ports: HashMap<String, u16> = HashMap::new();
+    for s in &config.services {
+        if let Some(p) = resolve_service_effective_port(s, config, None) {
+            effective_ports.insert(s.id.clone(), p);
+        }
+    }
+    let ports = list_listening_ports_inner(
+        &config.services,
+        Some(runtimes),
+        Some(tracked_pids),
+        Some(&effective_ports),
+    )
+    .await?;
+    Ok((ports, effective_ports))
+}
+
+async fn list_listening_ports_inner(
+    services: &[ServiceConfig],
+    runtimes: Option<&HashMap<String, ServiceRuntime>>,
+    tracked_pids: Option<&HashMap<String, Vec<u32>>>,
+    effective_ports: Option<&HashMap<String, u16>>,
+) -> Result<Vec<PortInfo>, String> {
     let mut netstat_cmd = Command::new("netstat");
     netstat_cmd.args(["-ano", "-p", "TCP"]);
     hide_window(&mut netstat_cmd);
@@ -116,18 +147,63 @@ pub async fn list_listening_ports(services: &[ServiceConfig]) -> Result<Vec<Port
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     let mut service_port_map: HashMap<u16, Vec<String>> = HashMap::new();
+    let mut pid_to_service_ids: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut add_port = |port: u16, sid: &str| {
+        if port == 0 {
+            return;
+        }
+        let list = service_port_map.entry(port).or_default();
+        if !list.iter().any(|x| x == sid) {
+            list.push(sid.to_string());
+        }
+    };
+    let mut add_pid = |pid: u32, sid: &str| {
+        if pid == 0 {
+            return;
+        }
+        let list = pid_to_service_ids.entry(pid).or_default();
+        if !list.iter().any(|x| x == sid) {
+            list.push(sid.to_string());
+        }
+    };
+
     for s in services {
-        let mut ports = HashSet::new();
-        if let Some(p) = s.port {
-            ports.insert(p);
-        }
-        for preset in &s.presets {
-            if let Some(p) = preset.port {
-                ports.insert(p);
+        let rt = runtimes.and_then(|m| m.get(&s.id));
+        let is_live = rt
+            .map(|r| matches!(r.status, ServiceRuntimeStatus::Running | ServiceRuntimeStatus::Starting))
+            .unwrap_or(false);
+        if is_live {
+            if let Some(r) = rt {
+                if let Some(pid) = r.pid {
+                    add_pid(pid, &s.id);
+                }
+                if let Some(tpids) = tracked_pids.and_then(|m| m.get(&s.id)) {
+                    for &tp in tpids {
+                        add_pid(tp, &s.id);
+                    }
+                }
+                if let Some(dp) = r.detected_port {
+                    add_port(dp, &s.id);
+                } else if let Some(ep) = effective_ports
+                    .and_then(|m| m.get(&s.id).copied())
+                    .or(s.port)
+                {
+                    add_port(ep, &s.id);
+                }
             }
-        }
-        for p in ports {
-            service_port_map.entry(p).or_default().push(s.id.clone());
+        } else if let Some(eff_map) = effective_ports {
+            if let Some(&ep) = eff_map.get(&s.id) {
+                add_port(ep, &s.id);
+            }
+        } else {
+            if let Some(p) = s.port {
+                add_port(p, &s.id);
+            }
+            for preset in &s.presets {
+                if let Some(p) = preset.port {
+                    add_port(p, &s.id);
+                }
+            }
         }
     }
 
@@ -163,6 +239,22 @@ pub async fn list_listening_ports(services: &[ServiceConfig]) -> Result<Vec<Port
             continue;
         }
 
+        let mut matched_service_ids: Vec<String> = Vec::new();
+        if let Some(by_pid) = pid_to_service_ids.get(&pid) {
+            for id in by_pid {
+                if !matched_service_ids.contains(id) {
+                    matched_service_ids.push(id.clone());
+                }
+            }
+        }
+        if let Some(by_port) = service_port_map.get(&port) {
+            for id in by_port {
+                if !matched_service_ids.contains(id) {
+                    matched_service_ids.push(id.clone());
+                }
+            }
+        }
+
         results.push(PortInfo {
             port,
             protocol: protocol.to_string(),
@@ -173,7 +265,7 @@ pub async fn list_listening_ports(services: &[ServiceConfig]) -> Result<Vec<Port
                 .cloned()
                 .unwrap_or_else(|| "unknown".into()),
             state: state.to_string(),
-            matched_service_ids: service_port_map.get(&port).cloned().unwrap_or_default(),
+            matched_service_ids,
         });
     }
 

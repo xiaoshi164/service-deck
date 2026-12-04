@@ -26,7 +26,7 @@ use crate::updater::{
     apply_downloaded_update, check_for_updates, current_version, open_updates_folder,
     start_update_download,
 };
-use crate::port_manager::{kill_process_tree, list_listening_ports};
+use crate::port_manager::{kill_process_tree, list_listening_ports_with_context};
 use crate::process_manager::ProcessManager;
 use crate::runtime_manager::{
     detect_project_runtime_requirement, discover_all_runtimes, download_and_install_runtime,
@@ -2216,9 +2216,11 @@ async fn download_runtime(
 }
 
 async fn list_ports(State(state): State<Arc<AppState>>) -> Response {
-    let services = state.config.read().await.services.clone();
-    match list_listening_ports(&services).await {
-        Ok(ports) => Json(json!({ "ports": ports })).into_response(),
+    let cfg = state.config.read().await.clone();
+    let runtimes = state.pm.get_all_runtimes(&cfg.services).await;
+    let tracked = state.pm.get_tracked_pids_by_service().await;
+    match list_listening_ports_with_context(&cfg, &runtimes, &tracked).await {
+        Ok((ports, effective_ports)) => Json(json!({ "ports": ports, "effectivePorts": effective_ports })).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

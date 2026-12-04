@@ -34,6 +34,7 @@ export type ActiveTarget =
 interface TopRunBarProps {
   config: AppConfig;
   runtimes: Record<string, ServiceRuntime>;
+  effectivePorts?: Record<string, number>;
   target: ActiveTarget;
   selectedGroupPresetName: string;
   isDesktop?: boolean;
@@ -71,6 +72,7 @@ function SmallStatusDot({ status }: { status?: ServiceRuntime['status'] }) {
 export const TopRunBar: React.FC<TopRunBarProps> = ({
   config,
   runtimes,
+  effectivePorts,
   target,
   selectedGroupPresetName,
   isDesktop = false,
@@ -372,6 +374,11 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                     {filteredServices.map((s) => {
                       const sel = target?.kind === 'service' && target.id === s.id;
                       const rt = runtimes[s.id];
+                      const livePort =
+                        rt?.status === 'running' || rt?.status === 'starting'
+                          ? rt.detectedPort
+                          : undefined;
+                      const shownPort = livePort ?? effectivePorts?.[s.id] ?? s.port;
                       return (
                         <button
                           key={s.id}
@@ -386,8 +393,14 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                         >
                           <SmallStatusDot status={rt?.status} />
                           <span className="truncate flex-1">{s.name}</span>
-                          {s.port && (
-                            <span className="text-[10px] font-mono text-[#7c8393]">:{s.port}</span>
+                          {shownPort && (
+                            <span
+                              className={`text-[10px] font-mono ${
+                                livePort ? 'text-[#70b8ff]' : 'text-[#7c8393]'
+                              }`}
+                            >
+                              :{shownPort}
+                            </span>
                           )}
                           {sel && <Check className="w-3.5 h-3.5 text-[#56a8f5]" />}
                         </button>
@@ -429,11 +442,24 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                   ? activePreset?.name || '默认'
                   : selectedGroupPresetName || '各自默认'}
               </span>
-              {activeService && activePreset?.port && (
-                <span className="text-[10.5px] font-mono text-[#7c8393]">
-                  :{activePreset.port}
-                </span>
-              )}
+              {activeService &&
+                (() => {
+                  const livePort =
+                    targetState.isRunning || targetState.isStarting
+                      ? runtimes[activeService.id]?.detectedPort
+                      : undefined;
+                  const shownPresetPort =
+                    livePort ?? effectivePorts?.[activeService.id] ?? activePreset?.port;
+                  return shownPresetPort ? (
+                    <span
+                      className={`text-[10.5px] font-mono ${
+                        livePort ? 'text-[#70b8ff]' : 'text-[#7c8393]'
+                      }`}
+                    >
+                      :{shownPresetPort}
+                    </span>
+                  ) : null;
+                })()}
               <ChevronDown className="w-3.5 h-3.5 text-[#7c8393]" />
             </button>
 
@@ -490,9 +516,24 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                               </div>
                             )}
                           </div>
-                          {p.port && (
-                            <span className="text-[10px] font-mono text-[#7c8393]">:{p.port}</span>
-                          )}
+                          {(() => {
+                            const livePort = isPresetLive
+                              ? runtimes[activeService.id]?.detectedPort
+                              : undefined;
+                            const shownPPort =
+                              livePort ??
+                              (sel ? effectivePorts?.[activeService.id] : undefined) ??
+                              p.port;
+                            return shownPPort ? (
+                              <span
+                                className={`text-[10px] font-mono ${
+                                  livePort ? 'text-[#70b8ff]' : 'text-[#7c8393]'
+                                }`}
+                              >
+                                :{shownPPort}
+                              </span>
+                            ) : null;
+                          })()}
                           {sel && <Check className="w-3.5 h-3.5 text-[#4ade80]" />}
                         </button>
                       );

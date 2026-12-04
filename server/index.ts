@@ -44,7 +44,7 @@ import {
   invokeAiCli,
   parseProjectAnalysisOutput,
 } from './aiCli.js';
-import { resolveServiceExecution } from './envResolver.js';
+import { resolveServiceEffectivePort, resolveServiceExecution } from './envResolver.js';
 import {
   inspectProjectEnvironments,
   inspectProjectLaunchOptions,
@@ -1664,8 +1664,19 @@ app.post('/api/runtimes/download', async (req, res) => {
 // --- Port Manager ---
 app.get('/api/ports', async (_req, res) => {
   try {
-    const ports = await listListeningPorts(config.services);
-    res.json({ ports });
+    const runtimes = pm.getAllRuntimes(config.services);
+    const effectivePorts: Record<string, number> = {};
+    for (const s of config.services) {
+      const p = resolveServiceEffectivePort(s, config);
+      if (p) effectivePorts[s.id] = p;
+    }
+    const ports = await listListeningPorts(
+      config.services,
+      runtimes,
+      pm.getTrackedPidsByService(),
+      effectivePorts
+    );
+    res.json({ ports, effectivePorts });
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }

@@ -47,6 +47,7 @@ interface GroupScenariosPanelProps {
   selectedGroup: ServiceGroup | null;
   services: ServiceConfig[];
   runtimes: Record<string, ServiceRuntime>;
+  effectivePorts?: Record<string, number>;
   logsByService: Record<string, LogEntry[]>;
   runsByGroup: Record<string, GroupScenarioRunRecord[]>;
   aiCliLabel: string | null;
@@ -71,6 +72,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   selectedGroup,
   services,
   runtimes,
+  effectivePorts,
   logsByService,
   runsByGroup,
   aiCliLabel,
@@ -716,11 +718,16 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                           }`}
                         />
                         {svc.name}
-                        {(rt?.detectedPort || svc.port) && (
-                          <span className="font-mono opacity-75">
-                            :{rt?.detectedPort || svc.port}
-                          </span>
-                        )}
+                        {(() => {
+                          const isLive = rt?.status === 'running' || rt?.status === 'starting';
+                          const shownPort =
+                            (isLive ? rt?.detectedPort : undefined) ??
+                            effectivePorts?.[svc.id] ??
+                            svc.port;
+                          return shownPort ? (
+                            <span className="font-mono opacity-75">:{shownPort}</span>
+                          ) : null;
+                        })()}
                       </span>
                     );
                   })}

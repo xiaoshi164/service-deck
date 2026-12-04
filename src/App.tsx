@@ -96,6 +96,16 @@ export function App() {
     Record<string, GroupScenarioRunRecord[]>
   >({});
   const [ports, setPorts] = useState<PortInfo[]>([]);
+  const [effectivePorts, setEffectivePorts] = useState<Record<string, number>>({});
+  const refreshPorts = useCallback(() => {
+    void api
+      .listPorts()
+      .then((r) => {
+        setPorts(r.ports);
+        if (r.effectivePorts) setEffectivePorts(r.effectivePorts);
+      })
+      .catch(() => {});
+  }, []);
   const [installedRuntimes, setInstalledRuntimes] = useState<RuntimeInstall[]>([]);
   const [runtimeCatalog, setRuntimeCatalog] = useState<RuntimeCatalogItem[]>([]);
   const [runtimeStorageDir, setRuntimeStorageDir] = useState('');
@@ -246,7 +256,7 @@ export function App() {
       .getAiCliStatus()
       .then((res) => setDetectedAiClis(res.detected || []))
       .catch(() => {});
-    void api.listPorts().then((r) => setPorts(r.ports)).catch(() => {});
+    refreshPorts();
     void api
       .getWindowState()
       .then((ws) => {
@@ -309,7 +319,18 @@ export function App() {
           if (msg.type === 'snapshot') {
             setRuntimes(msg.runtimes);
           } else if (msg.type === 'status') {
-            setRuntimes((prev) => ({ ...prev, [msg.runtime.serviceId]: msg.runtime }));
+            setRuntimes((prev) => {
+              const prevStatus = prev[msg.runtime.serviceId]?.status;
+              if (
+                prevStatus !== msg.runtime.status &&
+                (msg.runtime.status === 'running' ||
+                  msg.runtime.status === 'stopped' ||
+                  msg.runtime.status === 'error')
+              ) {
+                setTimeout(() => refreshPorts(), 500);
+              }
+              return { ...prev, [msg.runtime.serviceId]: msg.runtime };
+            });
           } else if (msg.type === 'logs') {
             setLogsByService((prev) => {
               const cur = prev[msg.serviceId] || [];
@@ -323,6 +344,7 @@ export function App() {
             setLogsByService((prev) => ({ ...prev, [msg.serviceId]: [] }));
           } else if (msg.type === 'config_updated') {
             setConfig(msg.config);
+            setTimeout(() => refreshPorts(), 250);
           } else if (msg.type === 'runtime_download') {
             setRuntimeDownloads((prev) => ({ ...prev, [msg.task.taskId]: msg.task }));
             if (msg.task.status === 'completed') {
@@ -461,10 +483,7 @@ export function App() {
     for (const s of config.services) {
       const rt = runtimes[s.id];
       if (rt?.status === 'running' || rt?.status === 'starting') continue;
-      const preset = s.presets.find((p) => p.id === s.activePresetId);
-      const wantedPort = preset?.port ?? s.port;
-      if (!wantedPort) continue;
-      const hit = ports.find((p) => p.port === wantedPort);
+      const hit = ports.find((p) => p.matchedServiceIds.includes(s.id));
       if (hit) map.set(s.id, hit);
     }
     return map;
@@ -492,6 +511,7 @@ export function App() {
         ...prev,
         services: prev.services.map((s) => (s.id === updated.id ? updated : s)),
       }));
+      refreshPorts();
     } catch (err: unknown) {
       showToast(`切换环境保存失败: ${err instanceof Error ? err.message : String(err)}`, true);
     }
@@ -543,7 +563,7 @@ export function App() {
       }
       setTarget({ kind: 'service', id: serviceId });
       setActiveTab('console');
-      void api.listPorts().then((r) => setPorts(r.ports)).catch(() => {});
+      refreshPorts();
     } catch (err: unknown) {
       showToast(`启动失败: ${err instanceof Error ? err.message : String(err)}`, true);
     }
@@ -553,7 +573,7 @@ export function App() {
     try {
       const rt = await api.stopService(serviceId);
       setRuntimes((prev) => ({ ...prev, [rt.serviceId]: rt }));
-      setTimeout(() => void api.listPorts().then((r) => setPorts(r.ports)).catch(() => {}), 500);
+      setTimeout(() => refreshPorts(), 500);
     } catch (err: unknown) {
       showToast(`停止失败（可重试）: ${err instanceof Error ? err.message : String(err)}`, true);
     }
@@ -781,6 +801,7 @@ export function App() {
       <TopRunBar
         config={config}
         runtimes={runtimes}
+        effectivePorts={effectivePorts}
         target={target}
         selectedGroupPresetName={selectedGroupPresetName}
         isDesktop={isDesktop}
@@ -960,6 +981,7 @@ export function App() {
         <ServicesSidebar
           config={config}
           runtimes={runtimes}
+          effectivePorts={effectivePorts}
           target={target}
           width={sidebarWidth}
           onSelectTarget={(t) => {
@@ -1074,6 +1096,7 @@ export function App() {
               selectedGroup={activeScenarioGroup}
               services={config.services}
               runtimes={runtimes}
+              effectivePorts={effectivePorts}
               logsByService={logsByService}
               runsByGroup={groupScenarioRunsByGroup}
               aiCliLabel={configuredAiCliLabel}
@@ -1197,12 +1220,17 @@ export function App() {
                           {activeRuntime.memoryMb} MB
                         </span>
                       )}
-                      {activeRuntime.detectedPort && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#3574f0]/15 text-[#70b8ff]">
-                          :{activeRuntime.detectedPort}
-                        </span>
-                      )}
                     </div>
+                  )}
+
+                  {/* Always-Visible Live Listening Port Chip */}
+                  {activeServiceRunning && activeRuntime?.detectedPort && (
+                    <span
+                      title={`当前监听端口 :${activeRuntime.detectedPort}`}
+                      className="px-1.5 py-0.5 rounded bg-[#3574f0]/15 border border-[#3574f0]/30 text-[#70b8ff] text-[11px] font-mono shrink-0"
+                    >
+                      :{activeRuntime.detectedPort}
+                    </span>
                   )}
 
                   {/* Clickable Detected URLs */}
@@ -1540,6 +1568,8 @@ export function App() {
                   <GroupConfigPanel
                     group={activeGroup}
                     services={config.services}
+                    runtimes={runtimes}
+                    effectivePorts={effectivePorts}
                     onSaveGroup={async (gid, patch) => {
                       const updated = await api.updateGroup(gid, patch);
                       setConfig((prev) => ({
@@ -1880,6 +1910,7 @@ export function App() {
           runtimeStorageDir={runtimeStorageDir}
           runtimeDownloads={runtimeDownloads}
           services={config.services}
+          runtimes={runtimes}
           initialRuntimeTab={settingsModal.runtimeTab}
           initialRuntimeKind={settingsModal.runtimeKind}
           initialRuntimeServiceId={settingsModal.runtimeServiceId}
@@ -1918,7 +1949,10 @@ export function App() {
           }}
           initialFilterPort={settingsModal.filterPort}
           conflictPortCount={conflictByServiceId.size}
-          onPortsChanged={setPorts}
+          onPortsChanged={(nextPorts, nextEffectivePorts) => {
+            setPorts(nextPorts);
+            if (nextEffectivePorts) setEffectivePorts(nextEffectivePorts);
+          }}
           mcpEnabled={config.mcp?.enabled !== false}
           onMcpConfigChanged={(mcp) => setConfig((prev) => ({ ...prev, mcp }))}
           aiCliConfig={config.aiCli}

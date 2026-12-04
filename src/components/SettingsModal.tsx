@@ -23,6 +23,7 @@ import type {
   RuntimeInstall,
   RuntimeKind,
   ServiceConfig,
+  ServiceRuntime,
   UpdateCheckResult,
   UpdateDownloadTask,
 } from '../../shared/types';
@@ -62,9 +63,10 @@ interface SettingsModalProps {
   onBindRuntimeToService: (serviceId: string, runtime: RuntimeInstall) => Promise<void>;
   onUnbindRuntimeFromService: (serviceId: string, kind: RuntimeKind) => Promise<void>;
   // Ports
+  runtimes?: Record<string, ServiceRuntime>;
   initialFilterPort?: number;
   conflictPortCount: number;
-  onPortsChanged: (ports: PortInfo[]) => void;
+  onPortsChanged: (ports: PortInfo[], effectivePorts?: Record<string, number>) => void;
   // MCP
   mcpEnabled: boolean;
   onMcpConfigChanged: (cfg: McpConfig) => void;
@@ -94,6 +96,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   runtimeStorageDir,
   runtimeDownloads,
   services,
+  runtimes,
   initialRuntimeTab = 'installed',
   initialRuntimeKind = 'all',
   initialRuntimeServiceId = null,
@@ -778,6 +781,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <PortManagerDrawer
                 embedded
                 services={services}
+                runtimes={runtimes}
                 initialFilterPort={initialFilterPort}
                 onClose={onClose}
                 onPortsChanged={onPortsChanged}
