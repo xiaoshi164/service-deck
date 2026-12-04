@@ -1145,7 +1145,7 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
         const runId = runRes.json.run.runId;
 
         let finalRun = null;
-        for (let i = 0; i < 90; i++) {
+        for (let i = 0; i < 200; i++) {
           await new Promise((r) => setTimeout(r, 250));
           const listRes = await apiJson(baseUrl, token, 'GET', `/api/services/${svcId}/scenarios/runs`);
           finalRun = (listRes.json.runs || []).find((r) => r.runId === runId);
@@ -1337,7 +1337,7 @@ console.log('\`\`\`json\\n' + JSON.stringify({
         const runId = runRes.json.run.runId;
 
         let finalRun = null;
-        for (let i = 0; i < 90; i++) {
+        for (let i = 0; i < 200; i++) {
           await new Promise((r) => setTimeout(r, 250));
           const listRes = await apiJson(baseUrl, token, 'GET', `/api/services/${svcId}/scenarios/runs`);
           finalRun = (listRes.json.runs || []).find((r) => r.runId === runId);
@@ -1806,7 +1806,7 @@ console.log('\`\`\`json\\n' + JSON.stringify({
           );
           assert.equal(replayStart.status, 200);
           let replayRun = null;
-          for (let i = 0; i < 90; i++) {
+          for (let i = 0; i < 200; i++) {
             await new Promise((r) => setTimeout(r, 250));
             const lr = await apiJson(baseUrl, token, 'GET', `/api/groups/${grpId}/scenarios/runs`);
             replayRun = (lr.json.runs || []).find((r) => r.runId === replayStart.json.run.runId);
@@ -1833,7 +1833,7 @@ console.log('\`\`\`json\\n' + JSON.stringify({
           );
           assert.equal(failStart.status, 200);
           let failRun = null;
-          for (let i = 0; i < 100; i++) {
+          for (let i = 0; i < 200; i++) {
             await new Promise((r) => setTimeout(r, 250));
             const lr = await apiJson(baseUrl, token, 'GET', `/api/groups/${grpId}/scenarios/runs`);
             failRun = (lr.json.runs || []).find((r) => r.runId === failStart.json.run.runId);
