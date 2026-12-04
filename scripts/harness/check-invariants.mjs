@@ -252,6 +252,41 @@ function checkFileHotspots() {
 }
 
 // ---------------------------------------------------------------------------
+// 6. Playwright Runner embedded JS helper/reporter/sandbox parity (Node vs Rust)
+// ---------------------------------------------------------------------------
+function checkPlaywrightHelperParity() {
+  const tsText = readText('server/playwrightRunner.ts');
+  const rsText = readText('src-tauri/src/playwright_runner.rs');
+  const names = [
+    'SD_HELPERS_SOURCE',
+    'SD_REPORTER_SOURCE',
+    'SD_LOADER_HOOKS_SOURCE',
+    'SD_REGISTER_SOURCE',
+  ];
+  for (const name of names) {
+    const tsMatch = tsText.match(new RegExp(`export const ${name}\\s*=\\s*\`([\\s\\S]*?\\r?\\n)\`;`));
+    const rsMatch = rsText.match(
+      new RegExp(`pub\\(crate\\)\\s+const\\s+${name}:\\s*&str\\s*=\\s*r###"([\\s\\S]*?)"###;`)
+    );
+    if (!tsMatch || !rsMatch) {
+      fail(`Missing ${name} in server/playwrightRunner.ts or src-tauri/src/playwright_runner.rs`);
+      return;
+    }
+    const tsDecoded = tsMatch[1]
+      .replace(/\r\n/g, '\n')
+      .replace(/\\`/g, '`')
+      .replace(/\\\$\{/g, '${')
+      .replace(/\\\\/g, '\\');
+    const rsDecoded = rsMatch[1].replace(/\r\n/g, '\n');
+    if (tsDecoded !== rsDecoded) {
+      fail(`${name} drifted between server/playwrightRunner.ts and src-tauri/src/playwright_runner.rs`);
+      return;
+    }
+  }
+  ok(`Playwright embedded JS parity OK (${names.length} runtime modules identical in Node and Rust)`);
+}
+
+// ---------------------------------------------------------------------------
 // Execute all invariant checks
 // ---------------------------------------------------------------------------
 checkVersionParity();
@@ -259,6 +294,7 @@ checkMcpParity();
 checkDiagnosisParity();
 checkRouteParity();
 checkFileHotspots();
+checkPlaywrightHelperParity();
 
 console.log('\n=== ServiceDeck Harness: Static Invariants ===');
 for (const p of passed) console.log(`  [PASS] ${p}`);

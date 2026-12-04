@@ -49,7 +49,18 @@ export function renderGroupScenarioReportHtml(
   const totalCp = run.checkpoints.length;
   const passedCp = run.checkpoints.filter((c) => c.status === 'passed').length;
   const failedCp = run.checkpoints.filter((c) => c.status === 'failed').length;
-  const modeLabel = run.mode === 'frozen_replay' ? '固化链路回放（0 Token）' : 'AI 跨端全链路验证';
+  const modeLabel =
+    run.mode === 'playwright_replay'
+      ? `Playwright 确定性脚本回归（0 Token${
+          run.playwrightAssertionsCount ? ` · 实测 ${run.playwrightAssertionsCount} 条硬断言` : ''
+        }）`
+      : run.mode === 'playwright_ai'
+        ? `Playwright 确定性测试（AI 生成${
+            run.playwrightAssertionsCount ? ` · 实测 ${run.playwrightAssertionsCount} 条硬断言` : ''
+          }${run.playwrightHealAttempts ? ` · 自愈 ${run.playwrightHealAttempts} 次` : ''}）`
+        : run.mode === 'frozen_replay'
+          ? '固化链路回放（0 Token）'
+          : 'AI 跨端全链路验证';
 
   const activeServicesHtml =
     run.activeServices.length > 0

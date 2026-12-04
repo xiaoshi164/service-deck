@@ -15,6 +15,7 @@ import type {
   GroupScenarioFrozenAction,
   GroupScenarioInputField,
   GroupScenarioPreflight,
+  GroupScenarioRunMode,
   GroupScenarioRunRecord,
   GroupScenarioServicePlan,
   ServiceConfig,
@@ -23,6 +24,12 @@ import type {
 } from '../shared/types.js';
 import { execSingleAction } from './aiBrowserExplorer.js';
 import { getEffectiveAiCliConfig, invokeAiCli } from './aiCli.js';
+import {
+  extractLastJsonObject,
+  isNegativeAuthGoal,
+  pickSmartDefaultStartService,
+  runPlaywrightGroupScenario,
+} from './playwrightRunner.js';
 import {
   CdpClient,
   DOM_SNAPSHOT_SCRIPT,
@@ -95,26 +102,7 @@ function inferDefaultRole(svc: ServiceConfig): string {
 }
 
 function extractFirstJsonObject(rawOutput: string): Record<string, unknown> | null {
-  const candidates: string[] = [];
-  for (const m of rawOutput.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
-    if (m[1]) candidates.push(m[1].trim());
-  }
-  const first = rawOutput.indexOf('{');
-  const last = rawOutput.lastIndexOf('}');
-  if (first !== -1 && last > first) {
-    candidates.push(rawOutput.slice(first, last + 1));
-  }
-  for (const cand of candidates) {
-    try {
-      const parsed = JSON.parse(cand);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      // try next
-    }
-  }
-  return null;
+  return extractLastJsonObject(rawOutput);
 }
 
 async function quickHttpReachable(port: number): Promise<{ ok: boolean; status?: number }> {
@@ -352,10 +340,7 @@ export async function preflightGroupScenario(
       };
     });
 
-  const defaultFrontSvc =
-    servicesPlan.find((s) => s.needed && (s.role === 'admin' || s.role === 'frontend' || s.role === 'h5')) ||
-    servicesPlan.find((s) => s.needed) ||
-    servicesPlan[0];
+  const defaultFrontSvc = pickSmartDefaultStartService(goal, servicesPlan);
 
   const suggestedStartServiceId =
     typeof parsed?.suggestedStartServiceId === 'string' &&
@@ -445,7 +430,7 @@ export class GroupScenarioRunner {
     config: AppConfig,
     scenario: GroupScenario,
     opts?: {
-      mode?: 'ai' | 'frozen_replay';
+      mode?: GroupScenarioRunMode;
       presetName?: string;
       headed?: boolean;
       inputValues?: Record<string, string>;
@@ -453,13 +438,19 @@ export class GroupScenarioRunner {
       envOverrides?: Array<{ serviceId: string; key: string; value: string }>;
       stopStartedServicesAfterRun?: boolean;
       provider?: AiCliProviderId;
+      playwrightSpecOverride?: string;
     }
   ): GroupScenarioRunRecord {
     const now = Date.now();
     const runId = `grun-${now}-${Math.random().toString(36).slice(2, 6)}`;
-    const hasFrozen = Boolean(scenario.frozenActions && scenario.frozenActions.length > 0);
-    const mode: 'ai' | 'frozen_replay' =
-      opts?.mode === 'frozen_replay' && hasFrozen ? 'frozen_replay' : 'ai';
+    const reqMode = opts?.mode;
+    const mode: GroupScenarioRunMode =
+      reqMode === 'playwright_replay' ||
+      reqMode === 'playwright_ai' ||
+      reqMode === 'frozen_replay' ||
+      reqMode === 'ai'
+        ? reqMode
+        : 'playwright_ai';
 
     const run: GroupScenarioRunRecord = {
       runId,
@@ -530,7 +521,7 @@ export class GroupScenarioRunner {
     config: AppConfig,
     scenario: GroupScenario,
     opts?: {
-      mode?: 'ai' | 'frozen_replay';
+      mode?: GroupScenarioRunMode;
       presetName?: string;
       headed?: boolean;
       inputValues?: Record<string, string>;
@@ -538,6 +529,7 @@ export class GroupScenarioRunner {
       envOverrides?: Array<{ serviceId: string; key: string; value: string }>;
       stopStartedServicesAfterRun?: boolean;
       provider?: AiCliProviderId;
+      playwrightSpecOverride?: string;
     }
   ): Promise<void> {
     const logs: string[] = [];
@@ -545,6 +537,37 @@ export class GroupScenarioRunner {
       logs.push(line);
       run.log = logs.join('\n');
     };
+
+    if (run.mode === 'playwright_replay') {
+      const hasPwSpec = Boolean(
+        (opts?.playwrightSpecOverride && opts.playwrightSpecOverride.trim()) ||
+          (scenario.playwrightSpec && scenario.playwrightSpec.trim())
+      );
+      if (!hasPwSpec) {
+        const msg = '当前场景尚未保存 Playwright 确定性脚本，无法执行 0-Token 脚本回归';
+        run.status = 'failed';
+        run.phaseLabel = '缺少 Playwright 回归脚本';
+        run.failureReason = msg;
+        run.error = msg;
+        run.finishedAt = Date.now();
+        run.durationMs = run.finishedAt - run.startedAt;
+        appendLog(`✖ ${msg}`);
+        this.emit(run);
+        return;
+      }
+    }
+    if (run.mode === 'frozen_replay' && !(scenario.frozenActions && scenario.frozenActions.length > 0)) {
+      const msg = '当前场景尚未保存 CDP 固化浏览器动作，无法执行固化回放';
+      run.status = 'failed';
+      run.phaseLabel = '缺少固化回放动作';
+      run.failureReason = msg;
+      run.error = msg;
+      run.finishedAt = Date.now();
+      run.durationMs = run.finishedAt - run.startedAt;
+      appendLog(`✖ ${msg}`);
+      this.emit(run);
+      return;
+    }
 
     const presetName =
       opts?.presetName?.trim() ||
@@ -688,6 +711,72 @@ export class GroupScenarioRunner {
       return;
     }
 
+    // Option 1 Engine: Playwright Deterministic Test Framework (+ AI Generation & Self-Healing)
+    if (run.mode === 'playwright_ai' || run.mode === 'playwright_replay') {
+      const smartStartId =
+        scenario.startServiceId ||
+        scenario.preflight?.suggestedStartServiceId ||
+        pickSmartDefaultStartService(
+          scenario.goal,
+          selectedServices.map((svc) => ({
+            serviceId: svc.id,
+            serviceName: svc.name,
+            needed: true,
+            role: inferDefaultRole(svc),
+          }))
+        )?.serviceId;
+      const effectiveStartUrl =
+        scenario.startUrl?.trim() || scenario.preflight?.suggestedStartUrl || '/';
+
+      try {
+        await runPlaywrightGroupScenario({
+          run,
+          config,
+          scenario,
+          serviceMap,
+          inferRole: inferDefaultRole,
+          startServiceId: smartStartId,
+          startUrl: effectiveStartUrl,
+          inputValues,
+          headed,
+          replayOnly: run.mode === 'playwright_replay',
+          specOverride: opts?.playwrightSpecOverride,
+          provider: opts?.provider,
+          appendLog,
+          emit: () => this.emit(run),
+          collectCorrelatedErrors: () => this.collectCorrelatedErrors(serviceMap, baselineLogIds),
+          onChildPid: (pid) => {
+            ctx.browserPid = pid;
+          },
+          isCancelled: () => ctx.cancelled,
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        run.correlatedBackendErrors = this.collectCorrelatedErrors(serviceMap, baselineLogIds);
+        run.status = ctx.cancelled ? 'cancelled' : 'failed';
+        run.phaseLabel = ctx.cancelled ? '已手动终止' : 'Playwright 执行异常中断';
+        run.failureReason = msg;
+        run.actualBehavior = msg;
+        run.rootCauseAnalysis = msg;
+        run.error = msg;
+        run.finishedAt = Date.now();
+        run.durationMs = run.finishedAt - run.startedAt;
+        appendLog(`✖ Playwright 执行中断: ${msg}`);
+        this.emit(run);
+      } finally {
+        if (stopAfter && run.startedServiceIds.length > 0) {
+          for (const sid of run.startedServiceIds) {
+            try {
+              await this.pm.stopService(sid);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+      return;
+    }
+
     // Launch Built-in Browser via CDP for Multi-Service Execution
     const browserExe = findLocalBrowserExecutable();
     if (!browserExe) {
@@ -759,7 +848,7 @@ export class GroupScenarioRunner {
         const hit = run.activeServices.find((s) => s.serviceId === serviceId);
         if (hit?.baseUrl) return hit.baseUrl;
       }
-      const startId = scenario.preflight?.suggestedStartServiceId;
+      const startId = scenario.startServiceId || scenario.preflight?.suggestedStartServiceId;
       if (startId) {
         const hit = run.activeServices.find((s) => s.serviceId === startId);
         if (hit?.baseUrl) return hit.baseUrl;
@@ -841,14 +930,20 @@ export class GroupScenarioRunner {
       const aiCfg = getEffectiveAiCliConfig(config, opts?.provider);
       run.cliUsed = aiCfg.provider;
       let currentServiceId =
+        scenario.startServiceId ||
         scenario.preflight?.suggestedStartServiceId ||
-        run.activeServices.find((s) => {
-          const svc = serviceMap.get(s.serviceId);
-          return svc && inferDefaultRole(svc) !== 'backend' && s.baseUrl;
-        })?.serviceId ||
+        pickSmartDefaultStartService(
+          scenario.goal,
+          selectedServices.map((svc) => ({
+            serviceId: svc.id,
+            serviceName: svc.name,
+            needed: true,
+            role: inferDefaultRole(svc),
+          }))
+        )?.serviceId ||
         run.activeServices[0]?.serviceId;
 
-      const startUrl = scenario.preflight?.suggestedStartUrl || '/';
+      const startUrl = scenario.startUrl?.trim() || scenario.preflight?.suggestedStartUrl || '/';
       const initBaseUrl = resolveBaseUrlForService(currentServiceId);
       if (initBaseUrl) {
         const initAct: GroupScenarioFrozenAction = {
@@ -1027,7 +1122,12 @@ export class GroupScenarioRunner {
           if (!rAct || typeof rAct !== 'object') continue;
           const rec = rAct as Record<string, unknown>;
           const kind = String(rec.kind || '').trim() as BrowserActionKind;
-          if (!VALID_ACTION_KINDS.includes(kind)) continue;
+          if (!VALID_ACTION_KINDS.includes(kind)) {
+            actionErr = `不支持的浏览器动作类型: "${String(rec.kind || '')}"（仅允许 ${VALID_ACTION_KINDS.join(' / ')}）`;
+            appendLog(`  ⚠ ${actionErr}`);
+            lastActionError = actionErr;
+            break;
+          }
           const actSvcId =
             typeof rec.serviceId === 'string' && serviceMap.has(rec.serviceId)
               ? rec.serviceId
@@ -1090,6 +1190,53 @@ export class GroupScenarioRunner {
           run.browserNetworkErrors = [...client.networkErrors];
 
           if (passed && !actionErr) {
+            // Hard gates for legacy CDP mode too: must execute at least 1 real assertion and not stay stuck on a login gate
+            const executedAssertions = run.recordedActions.filter(
+              (a) => a.kind === 'assert_text' || a.kind === 'assert_url'
+            ).length;
+            let onLoginGateNow = false;
+            try {
+              onLoginGateNow = await client.evalValue<boolean>(
+                `(() => {
+                  const vis = (el) => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const st = window.getComputedStyle(el);
+                    return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity) !== 0;
+                  };
+                  const pwds = Array.from(document.querySelectorAll('input[type="password"]')).filter(vis);
+                  const txt = String(document.body?.innerText || '');
+                  return pwds.length > 0 && /(登录|sign\\s*in|log\\s*in|账号|密码)/i.test(txt);
+                })()`,
+                4000
+              );
+            } catch {
+              onLoginGateNow = false;
+            }
+            const allowAuthGate = isNegativeAuthGoal(scenario.goal, scenario.expectedOutcome);
+            if (executedAssertions < 1 || (onLoginGateNow && !allowAuthGate)) {
+              const gateMsg =
+                onLoginGateNow && !allowAuthGate
+                  ? '硬门禁拦截：页面仍停留在权限/登录页，未进入实际业务页面'
+                  : '硬门禁拦截：未执行任何 assert_text / assert_url 浏览器断言，拒绝直接判通过';
+              appendLog(`  ⚠ ${gateMsg}`);
+              lastActionError = gateMsg;
+              cp.status = 'failed';
+              cp.detail = gateMsg;
+              this.emit(run);
+              if (round < maxRounds) {
+                continue;
+              }
+              run.status = 'failed';
+              run.phaseLabel = '硬门禁拦截：未满足验收条件';
+              run.failureReason = gateMsg;
+              run.actualBehavior = gateMsg;
+              run.error = gateMsg;
+              run.finishedAt = Date.now();
+              run.durationMs = run.finishedAt - run.startedAt;
+              this.emit(run);
+              return;
+            }
             cp.status = 'passed';
             run.status = 'passed';
             run.phaseLabel = '全链路验收通过';

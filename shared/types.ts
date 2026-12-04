@@ -335,14 +335,23 @@ export interface GroupScenarioFrozenAction {
   delayMs?: number;
 }
 
+export type GroupScenarioRunMode = 'playwright_ai' | 'playwright_replay' | 'ai' | 'frozen_replay';
+
+export type GroupScenarioExpectedOutcome = 'positive' | 'auth_denial' | 'fault_injection';
+
 export interface GroupScenario {
   id: string;
   name: string;
   goal: string;
+  expectedOutcome?: GroupScenarioExpectedOutcome;
   presetName?: string;
+  startServiceId?: string;
+  startUrl?: string;
   preflight?: GroupScenarioPreflight;
   inputValues?: Record<string, string>;
   frozenActions?: GroupScenarioFrozenAction[];
+  playwrightSpec?: string;
+  playwrightSpecUpdatedAt?: number;
   stopStartedServicesAfterRun?: boolean;
   headed?: boolean;
   createdAt: number;
@@ -378,7 +387,7 @@ export interface GroupScenarioRunRecord {
   scenarioId: string;
   scenarioName: string;
   goal: string;
-  mode: 'ai' | 'frozen_replay';
+  mode: GroupScenarioRunMode;
   status: ScenarioRunStatus;
   phaseLabel?: string;
   startedAt: number;
@@ -397,6 +406,10 @@ export interface GroupScenarioRunRecord {
   browserConsoleErrors: string[];
   browserNetworkErrors: string[];
   correlatedBackendErrors: CorrelatedServiceError[];
+  playwrightSpec?: string;
+  playwrightAssertionsCount?: number;
+  playwrightHealAttempts?: number;
+  authStateRoles?: string[];
   summary?: string;
   failureReason?: string;
   expectedBehavior?: string;

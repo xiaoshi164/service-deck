@@ -592,13 +592,23 @@ pub struct GroupScenario {
     pub name: String,
     pub goal: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preset_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_service_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preflight: Option<GroupScenarioPreflight>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_values: Option<HashMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen_actions: Option<Vec<GroupScenarioFrozenAction>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playwright_spec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playwright_spec_updated_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_started_services_after_run: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -686,6 +696,14 @@ pub struct GroupScenarioRunRecord {
     pub browser_network_errors: Vec<String>,
     #[serde(default)]
     pub correlated_backend_errors: Vec<CorrelatedServiceError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playwright_spec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playwright_assertions_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playwright_heal_attempts: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_state_roles: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

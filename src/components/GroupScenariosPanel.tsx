@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Code2,
   Download,
   Eye,
   FlaskConical,
@@ -32,7 +33,9 @@ import type {
   BrowserScreenshotArtifact,
   GroupScenario,
   GroupScenarioConnectivityCheck,
+  GroupScenarioExpectedOutcome,
   GroupScenarioPreflight,
+  GroupScenarioRunMode,
   GroupScenarioRunRecord,
   LogEntry,
   ServiceConfig,
@@ -98,6 +101,13 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   // Draft form state
   const [draftName, setDraftName] = useState('');
   const [draftGoal, setDraftGoal] = useState('');
+  const [draftExpectedOutcome, setDraftExpectedOutcome] = useState<
+    '' | GroupScenarioExpectedOutcome
+  >('');
+  const [draftStartServiceId, setDraftStartServiceId] = useState('');
+  const [draftStartUrl, setDraftStartUrl] = useState('/');
+  const [draftPlaywrightSpec, setDraftPlaywrightSpec] = useState('');
+  const [showSpecEditor, setShowSpecEditor] = useState(false);
   const [draftPreflight, setDraftPreflight] = useState<GroupScenarioPreflight | null>(null);
   const [selectedServiceIds, setSelectedServiceIds] = useState<Set<string>>(new Set());
   const [overrideToggleMap, setOverrideToggleMap] = useState<Record<string, boolean>>({});
@@ -130,6 +140,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       setSelectedScenarioId(null);
       setDraftName('');
       setDraftGoal('');
+      setDraftExpectedOutcome('');
+      setDraftStartServiceId('');
+      setDraftStartUrl('/');
+      setDraftPlaywrightSpec('');
+      setShowSpecEditor(false);
       setDraftPreflight(null);
       setSelectedServiceIds(new Set(selectedGroup.items.map((it) => it.serviceId)));
       setOverrideToggleMap({});
@@ -149,6 +164,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     setSelectedScenarioId(scn.id);
     setDraftName(scn.name);
     setDraftGoal(scn.goal);
+    setDraftExpectedOutcome(scn.expectedOutcome || '');
+    setDraftStartServiceId(scn.startServiceId || scn.preflight?.suggestedStartServiceId || '');
+    setDraftStartUrl(scn.startUrl || scn.preflight?.suggestedStartUrl || '/');
+    setDraftPlaywrightSpec(scn.playwrightSpec || '');
+    setShowSpecEditor(false);
     setDraftPreflight(scn.preflight || null);
     setHeaded(Boolean(scn.headed));
     setStopAfterRun(Boolean(scn.stopStartedServicesAfterRun));
@@ -190,6 +210,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     setSelectedScenarioId(null);
     setDraftName('');
     setDraftGoal('');
+    setDraftExpectedOutcome('');
+    setDraftStartServiceId('');
+    setDraftStartUrl('/');
+    setDraftPlaywrightSpec('');
+    setShowSpecEditor(false);
     setDraftPreflight(null);
     setSelectedServiceIds(
       new Set((selectedGroup?.items || []).map((it) => it.serviceId))
@@ -239,6 +264,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
         setDraftName(res.suggestedName);
       }
       setDraftPreflight(res.preflight);
+      if (res.preflight.suggestedStartServiceId) {
+        setDraftStartServiceId(res.preflight.suggestedStartServiceId);
+      }
+      if (res.preflight.suggestedStartUrl) {
+        setDraftStartUrl(res.preflight.suggestedStartUrl);
+      }
       setSelectedServiceIds(
         new Set(res.preflight.services.filter((s) => s.needed).map((s) => s.serviceId))
       );
@@ -298,10 +329,25 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       id,
       name: (draftName.trim() || goal.slice(0, 22)).trim(),
       goal,
+      expectedOutcome: draftExpectedOutcome || undefined,
       presetName: activeScenario?.presetName,
-      preflight: syncedPreflight,
+      startServiceId: draftStartServiceId || syncedPreflight?.suggestedStartServiceId || undefined,
+      startUrl: draftStartUrl.trim() || '/',
+      preflight: syncedPreflight
+        ? {
+            ...syncedPreflight,
+            suggestedStartServiceId:
+              draftStartServiceId || syncedPreflight.suggestedStartServiceId,
+            suggestedStartUrl: draftStartUrl.trim() || syncedPreflight.suggestedStartUrl || '/',
+          }
+        : undefined,
       inputValues,
       frozenActions: activeScenario?.frozenActions,
+      playwrightSpec: draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec,
+      playwrightSpecUpdatedAt:
+        draftPlaywrightSpec.trim() && draftPlaywrightSpec.trim() !== (activeScenario?.playwrightSpec || '').trim()
+          ? now
+          : activeScenario?.playwrightSpecUpdatedAt,
       headed,
       stopStartedServicesAfterRun: stopAfterRun,
       createdAt: activeScenario?.createdAt || now,
@@ -324,7 +370,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     }
   };
 
-  const handleLaunchRun = async (mode: 'ai' | 'frozen_replay') => {
+  const handleLaunchRun = async (mode: GroupScenarioRunMode, specOverride?: string) => {
     if (!selectedGroup) return;
     if (groupMemberServices.length === 0) {
       onShowToast('当前分组内没有可运行的服务', true);
@@ -347,6 +393,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
         requiredServiceIds: reqIds.length > 0 ? reqIds : undefined,
         envOverrides: envOverrides.length > 0 ? envOverrides : undefined,
         stopStartedServicesAfterRun: stopAfterRun,
+        playwrightSpecOverride: specOverride,
       });
       onRunStarted(run);
       setViewMode('report');
@@ -358,6 +405,26 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     } finally {
       setStartingRun(false);
     }
+  };
+
+  const handleSavePlaywrightSpecFromRun = async (specCode?: string) => {
+    if (!selectedGroup || !activeScenario) return;
+    const code = (specCode ?? latestRun?.playwrightSpec ?? draftPlaywrightSpec).trim();
+    if (!code) {
+      onShowToast('没有可固化的 Playwright 测试脚本', true);
+      return;
+    }
+    const now = Date.now();
+    const updated: GroupScenario = {
+      ...activeScenario,
+      playwrightSpec: code,
+      playwrightSpecUpdatedAt: now,
+      updatedAt: now,
+    };
+    const nextList = scenarios.map((s) => (s.id === updated.id ? updated : s));
+    await onSaveGroupScenarios(selectedGroup.id, nextList);
+    setDraftPlaywrightSpec(code);
+    onShowToast('已固化 Playwright 确定性脚本，下次可直接 0-Token 极速回归！');
   };
 
   const handleFreezeRunActions = async () => {
@@ -550,6 +617,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             const isSelected = !isCreatingNew && selectedScenarioId === scn.id;
             const scnRun = groupRuns.find((r) => r.scenarioId === scn.id);
             const hasFrozen = Boolean(scn.frozenActions && scn.frozenActions.length > 0);
+            const hasPwSpec = Boolean(scn.playwrightSpec && scn.playwrightSpec.trim());
 
             return (
               <div
@@ -595,6 +663,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   {scnRun?.status === 'failed' && (
                     <span className="px-1.5 py-[1px] rounded bg-[#f75464]/20 text-[#ff8b96] text-[10px] font-medium">
                       ✕ 未通过
+                    </span>
+                  )}
+                  {hasPwSpec && (
+                    <span className="px-1.5 py-[1px] rounded bg-[#38bdf8]/18 text-[#7dd3fc] text-[10px]">
+                      Playwright 脚本
                     </span>
                   )}
                   {hasFrozen && (
@@ -950,62 +1023,159 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     </div>
                   </div>
                 )}
+              </div>
+            )}
 
-                {/* Card ③: Required Test Info / AI Clarifications */}
-                <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
-                  <div className="text-xs font-semibold text-white">
-                    ③ 执行测试所需补充信息与运行选项
-                  </div>
-                  {draftPreflight.inputs.length > 0 ? (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      {draftPreflight.inputs.map((inp) => (
-                        <div key={inp.key} className="space-y-1">
-                          <label className="block text-[11px] font-medium text-[#d5d8e0]">
-                            {inp.label}
-                            {inp.required && <span className="text-[#ff8b96] ml-1">*</span>}
-                          </label>
-                          <input
-                            value={inputValues[inp.key] ?? ''}
-                            onChange={(e) =>
-                              setInputValues((prev) => ({ ...prev, [inp.key]: e.target.value }))
-                            }
-                            placeholder={inp.defaultValue || inp.description || '请输入...'}
-                            className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white outline-none"
-                          />
-                          {inp.description && (
-                            <div className="text-[10.5px] text-[#7c8393]">{inp.description}</div>
-                          )}
-                        </div>
-                      ))}
+            {/* Execution Entry, Expected Outcome & Runtime Options Card (Always Accessible) */}
+            <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
+              <div className="text-xs font-semibold text-white">
+                {draftPreflight ? '③ 执行测试所需补充信息与门禁选项' : '测试入口与门禁验收选项'}
+              </div>
+              {draftPreflight && draftPreflight.inputs.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pb-2 border-b border-white/[0.06]">
+                  {draftPreflight.inputs.map((inp) => (
+                    <div key={inp.key} className="space-y-1">
+                      <label className="block text-[11px] font-medium text-[#d5d8e0]">
+                        {inp.label}
+                        {inp.required && <span className="text-[#ff8b96] ml-1">*</span>}
+                      </label>
+                      <input
+                        value={inputValues[inp.key] ?? ''}
+                        onChange={(e) =>
+                          setInputValues((prev) => ({ ...prev, [inp.key]: e.target.value }))
+                        }
+                        placeholder={inp.defaultValue || inp.description || '请输入...'}
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white outline-none"
+                      />
+                      {inp.description && (
+                        <div className="text-[10.5px] text-[#7c8393]">{inp.description}</div>
+                      )}
                     </div>
-                  ) : (
-                    <div className="text-[11px] text-[#8d94a3]">
-                      ✓ 当前需求无需手工补充额外账号或参数，可直接开始全链路自动化测试。
-                    </div>
-                  )}
+                  ))}
+                </div>
+              )}
 
-                  <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-5 text-xs text-[#b4bfd6]">
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={headed}
-                        onChange={(e) => setHeaded(e.target.checked)}
-                        className="accent-[#3574f0]"
-                      />
-                      <Eye className="w-3.5 h-3.5 text-[#70b8ff]" />
-                      <span>弹出真实浏览器可视窗口（方便肉眼观察点击过程）</span>
-                    </label>
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={stopAfterRun}
-                        onChange={(e) => setStopAfterRun(e.target.checked)}
-                        className="accent-[#3574f0]"
-                      />
-                      <span>测试完成后自动关闭本次新拉起的服务</span>
-                    </label>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-medium text-[#d5d8e0]">
+                    测试入口服务（可手动指定）
+                  </label>
+                  <select
+                    value={draftStartServiceId}
+                    onChange={(e) => setDraftStartServiceId(e.target.value)}
+                    className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white outline-none cursor-pointer"
+                  >
+                    <option value="">自动根据业务需求识别前端入口</option>
+                    {groupMemberServices.map((svc) => (
+                      <option key={svc.id} value={svc.id}>
+                        {svc.name}
+                        {effectivePorts?.[svc.id] || svc.port
+                          ? ` (:${effectivePorts?.[svc.id] || svc.port})`
+                          : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-medium text-[#d5d8e0]">
+                    入口路径
+                  </label>
+                  <input
+                    value={draftStartUrl}
+                    onChange={(e) => setDraftStartUrl(e.target.value)}
+                    placeholder="/"
+                    className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white font-mono outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-medium text-[#d5d8e0]">
+                    预期结果门禁类型
+                  </label>
+                  <select
+                    value={draftExpectedOutcome}
+                    onChange={(e) =>
+                      setDraftExpectedOutcome(
+                        (e.target.value || '') as '' | GroupScenarioExpectedOutcome
+                      )
+                    }
+                    className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white outline-none cursor-pointer"
+                  >
+                    <option value="">自动识别（默认要求正向跑通且离开登录页）</option>
+                    <option value="positive">正向业务闭环（终态禁留登录墙 + 禁 5xx/异常）</option>
+                    <option value="auth_denial">权限拦截 / 登录拒绝验证（允许停留在登录墙/403）</option>
+                    <option value="fault_injection">故障注入 / 异常降级验证（允许预期的 5xx）</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-5 text-xs text-[#b4bfd6]">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={headed}
+                    onChange={(e) => setHeaded(e.target.checked)}
+                    className="accent-[#3574f0]"
+                  />
+                  <Eye className="w-3.5 h-3.5 text-[#70b8ff]" />
+                  <span>弹出真实浏览器可视窗口（方便肉眼观察点击过程）</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={stopAfterRun}
+                    onChange={(e) => setStopAfterRun(e.target.checked)}
+                    className="accent-[#3574f0]"
+                  />
+                  <span>测试完成后自动关闭本次新拉起的服务</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Optional Saved Playwright Deterministic Script Drawer */}
+            {(draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec) && (
+              <div className="rounded-xl bg-[#1b1e26] border border-[#38bdf8]/25 p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowSpecEditor((v) => !v)}
+                    className="text-xs font-semibold text-[#7dd3fc] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Code2 className="w-4 h-4" />
+                    <span>
+                      已固化的 Playwright 确定性测试脚本 (.spec.mjs · 0 Token 回归)
+                    </span>
+                    {showSpecEditor ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={startingRun || isRunningNow}
+                      onClick={() =>
+                        void handleLaunchRun(
+                          'playwright_replay',
+                          draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec
+                        )
+                      }
+                      className="h-7 px-3 rounded-lg bg-[#0c4a6e] hover:bg-[#075985] border border-[#38bdf8]/40 text-[#e0f2fe] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Zap className="w-3 h-3 text-[#7dd3fc]" />
+                      直接跑此脚本
+                    </button>
                   </div>
                 </div>
+                {showSpecEditor && (
+                  <textarea
+                    rows={12}
+                    value={draftPlaywrightSpec}
+                    onChange={(e) => setDraftPlaywrightSpec(e.target.value)}
+                    spellCheck={false}
+                    className="w-full p-3 rounded-lg bg-[#0f1116] border border-white/[0.1] focus:border-[#38bdf8] font-mono text-[11px] text-[#dbe7ff] leading-relaxed outline-none resize-y"
+                  />
+                )}
               </div>
             )}
 
@@ -1013,25 +1183,41 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 flex flex-wrap items-center justify-between gap-3">
               <div className="text-[11.5px] text-[#9aa0ae]">
                 {draftPreflight
-                  ? '前置检查已就绪：点击右侧按钮将按序准备服务、驱动内置浏览器跨端验证并在每个节点自动留存真实界面截图。'
-                  : '提示：建议先点上方「AI 分析所需服务与前置检查」，也可以直接一键启动全链路测试。'}
+                  ? '方案 1 确定性引擎已就绪：AI 生成真实 Playwright .spec.mjs 脚本，由硬断言（expect）+ 登录墙防假通过门禁拍板，支持自动自愈与 0-Token 回归。'
+                  : '推荐先点上方「AI 分析所需服务与前置检查」，也可以直接一键启动 Playwright 确定性测试。'}
               </div>
               <div className="flex flex-wrap items-center gap-2.5">
+                {(draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec) && (
+                  <button
+                    type="button"
+                    disabled={startingRun || isRunningNow}
+                    onClick={() =>
+                      void handleLaunchRun(
+                        'playwright_replay',
+                        draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec
+                      )
+                    }
+                    className="h-9 px-4 rounded-lg bg-[#0c4a6e] hover:bg-[#075985] disabled:opacity-45 border border-[#38bdf8]/45 text-[#e0f2fe] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Zap className="w-3.5 h-3.5 text-[#7dd3fc]" />
+                    Playwright 脚本回归 (0 Token)
+                  </button>
+                )}
                 {activeScenario?.frozenActions && activeScenario.frozenActions.length > 0 && (
                   <button
                     type="button"
                     disabled={startingRun || isRunningNow}
                     onClick={() => void handleLaunchRun('frozen_replay')}
-                    className="h-9 px-4 rounded-lg bg-[#3b2554] hover:bg-[#4c2f6d] disabled:opacity-45 border border-[#a855f7]/45 text-[#e9d5ff] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    className="h-9 px-3.5 rounded-lg bg-[#3b2554] hover:bg-[#4c2f6d] disabled:opacity-45 border border-[#a855f7]/45 text-[#e9d5ff] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Zap className="w-3.5 h-3.5 text-[#d8b4fe]" />
-                    按已固化动作快速回归 ({activeScenario.frozenActions.length}步)
+                    CDP 固化回放 ({activeScenario.frozenActions.length}步)
                   </button>
                 )}
                 <button
                   type="button"
                   disabled={startingRun || isRunningNow || !draftGoal.trim()}
-                  onClick={() => void handleLaunchRun('ai')}
+                  onClick={() => void handleLaunchRun('playwright_ai')}
                   className="h-9 px-5 rounded-lg bg-gradient-to-b from-[#2f8853] to-[#236b40] hover:from-[#379b60] hover:to-[#2a7d4b] disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer shadow-lg shadow-[#2f8853]/25"
                 >
                   {startingRun ? (
@@ -1042,7 +1228,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   ) : (
                     <>
                       <Rocket className="w-4 h-4" />
-                      确认无误 · 拉起服务并开始全链路测试
+                      Playwright 确定性测试（AI 生成 + 自愈）
                     </>
                   )}
                 </button>
@@ -1115,6 +1301,18 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       )}
                       {exportingReport ? '正在打包截图...' : '导出图文报告 (.html)'}
                     </button>
+                    {latestRun.playwrightSpec && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSavePlaywrightSpecFromRun(latestRun.playwrightSpec)}
+                        className="h-8 px-3 rounded-lg bg-[#0c4a6e] hover:bg-[#075985] border border-[#38bdf8]/45 text-[#e0f2fe] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <BookmarkCheck className="w-3.5 h-3.5 text-[#7dd3fc]" />
+                        {activeScenario?.playwrightSpec
+                          ? '更新 Playwright 回归脚本'
+                          : '固化 Playwright 脚本（0 Token 回归）'}
+                      </button>
+                    )}
                     {latestRun.recordedActions.length > 0 && (
                       <button
                         type="button"
@@ -1127,23 +1325,28 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                           : `固化此链路（下次一键回归）`}
                       </button>
                     )}
-                    {activeScenario?.frozenActions && activeScenario.frozenActions.length > 0 && (
+                    {(latestRun.playwrightSpec || activeScenario?.playwrightSpec) && (
                       <button
                         type="button"
-                        onClick={() => void handleLaunchRun('frozen_replay')}
+                        onClick={() =>
+                          void handleLaunchRun(
+                            'playwright_replay',
+                            latestRun.playwrightSpec || activeScenario?.playwrightSpec
+                          )
+                        }
                         className="h-8 px-3 rounded-lg bg-[#252832] hover:bg-[#303543] border border-white/[0.1] text-[#e6e8ee] text-xs inline-flex items-center gap-1.5 cursor-pointer"
                       >
-                        <Zap className="w-3.5 h-3.5 text-[#d8b4fe]" />
-                        快速回放
+                        <Zap className="w-3.5 h-3.5 text-[#7dd3fc]" />
+                        0-Token 回归
                       </button>
                     )}
                     <button
                       type="button"
-                      onClick={() => void handleLaunchRun('ai')}
+                      onClick={() => void handleLaunchRun('playwright_ai')}
                       className="h-8 px-3 rounded-lg bg-[#2f8853] hover:bg-[#389d61] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <Play className="w-3.5 h-3.5 fill-current" />
-                      重新测试
+                      重新生成并测试
                     </button>
                   </div>
                 </div>
@@ -1190,7 +1393,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleLaunchRun('ai')}
+                      onClick={() => void handleLaunchRun('playwright_ai')}
                       className="h-8 px-3 rounded-lg bg-[#282c35] hover:bg-[#333846] border border-white/[0.12] text-white text-xs inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
@@ -1415,6 +1618,30 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                         </div>
                       ))}
                     </div>
+                  </div>
+                )}
+
+                {latestRun.playwrightSpec && (
+                  <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowSpecEditor((v) => !v)}
+                      className="text-[11px] text-[#7dd3fc] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Code2 className="w-3.5 h-3.5" />
+                      <span>
+                        {showSpecEditor
+                          ? '收起本次执行的 Playwright 脚本'
+                          : `查看本次执行的 Playwright 确定性脚本（运行期实测 ${
+                              latestRun.playwrightAssertionsCount ?? 0
+                            } 条 expect 硬断言）`}
+                      </span>
+                    </button>
+                    {showSpecEditor && (
+                      <pre className="p-3 rounded-lg bg-[#0f1116] border border-[#38bdf8]/20 font-mono text-[11px] text-[#dbe7ff] whitespace-pre-wrap max-h-[260px] overflow-y-auto">
+                        {latestRun.playwrightSpec}
+                      </pre>
+                    )}
                   </div>
                 )}
 

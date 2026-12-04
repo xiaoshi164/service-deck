@@ -13,6 +13,10 @@ use crate::models::{
     GroupScenarioPreflight, GroupScenarioRunRecord, GroupScenarioServicePlan, ServiceConfig,
     ServiceGroup, ServiceRuntimeStatus, ServiceType, WsServerMessage,
 };
+use crate::playwright_runner::{
+    extract_last_json_object, is_negative_auth_goal, pick_smart_default_start_service_id,
+    run_playwright_group_scenario,
+};
 use crate::port_manager::{hide_window, terminate_process_tree_verified};
 use crate::process_manager::ProcessManager;
 use crate::runtime_manager::discover_all_runtimes;
@@ -89,27 +93,7 @@ fn infer_default_role(svc: &ServiceConfig) -> String {
 }
 
 fn extract_first_json_object(raw: &str) -> Option<Value> {
-    static FENCE_RE: OnceLock<Regex> = OnceLock::new();
-    let re = FENCE_RE.get_or_init(|| Regex::new(r"(?is)```(?:json)?\s*([\s\S]*?)```").unwrap());
-    let mut candidates: Vec<String> = Vec::new();
-    for caps in re.captures_iter(raw) {
-        if let Some(m) = caps.get(1) {
-            candidates.push(m.as_str().trim().to_string());
-        }
-    }
-    if let (Some(first), Some(last)) = (raw.find('{'), raw.rfind('}')) {
-        if last > first {
-            candidates.push(raw[first..=last].to_string());
-        }
-    }
-    for cand in candidates {
-        if let Ok(v) = serde_json::from_str::<Value>(&cand) {
-            if v.is_object() {
-                return Some(v);
-            }
-        }
-    }
-    None
+    extract_last_json_object(raw)
 }
 
 fn to_browser_action(act: &GroupScenarioFrozenAction) -> BrowserAction {
@@ -148,6 +132,7 @@ pub struct GroupRunOptions {
     pub env_overrides: Vec<GroupScenarioEnvOverride>,
     pub stop_started_services_after_run: Option<bool>,
     pub provider: Option<AiCliProviderId>,
+    pub playwright_spec_override: Option<String>,
 }
 
 impl GroupScenarioRunner {
@@ -195,7 +180,7 @@ impl GroupScenarioRunner {
         true
     }
 
-    async fn emit(&self, run: &GroupScenarioRunRecord) {
+    pub(crate) async fn emit(&self, run: &GroupScenarioRunRecord) {
         let snap = run.clone();
         {
             let mut map = self.runs_by_group.write().await;
@@ -214,7 +199,7 @@ impl GroupScenarioRunner {
         }
     }
 
-    async fn collect_correlated_errors(
+    pub(crate) async fn collect_correlated_errors(
         &self,
         service_map: &HashMap<String, ServiceConfig>,
         baseline_log_ids: &HashMap<String, u64>,
@@ -263,15 +248,9 @@ impl GroupScenarioRunner {
         let now = now_ms();
         let seq = TMP_PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let run_id = format!("grun-{}-{}", now, seq);
-        let has_frozen = scenario
-            .frozen_actions
-            .as_ref()
-            .map(|a| !a.is_empty())
-            .unwrap_or(false);
-        let mode = if opts.mode == "frozen_replay" && has_frozen {
-            "frozen_replay".to_string()
-        } else {
-            "ai".to_string()
+        let mode = match opts.mode.as_str() {
+            "playwright_replay" | "playwright_ai" | "frozen_replay" | "ai" => opts.mode.clone(),
+            _ => "playwright_ai".to_string(),
         };
 
         let run = GroupScenarioRunRecord {
@@ -295,6 +274,10 @@ impl GroupScenarioRunner {
             browser_console_errors: Vec::new(),
             browser_network_errors: Vec::new(),
             correlated_backend_errors: Vec::new(),
+            playwright_spec: None,
+            playwright_assertions_count: None,
+            playwright_heal_attempts: None,
+            auth_state_roles: Vec::new(),
             summary: None,
             failure_reason: None,
             expected_behavior: None,
@@ -339,6 +322,53 @@ impl GroupScenarioRunner {
     ) {
         let safe_run_id = run.run_id.clone();
         let mut logs: Vec<String> = Vec::new();
+
+        if run.mode == "playwright_replay" {
+            let has_pw_spec = opts
+                .playwright_spec_override
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || scenario
+                    .playwright_spec
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+            if !has_pw_spec {
+                let msg = "当前场景尚未保存 Playwright 确定性脚本，无法执行 0-Token 脚本回归".to_string();
+                run.status = "failed".into();
+                run.phase_label = Some("缺少 Playwright 回归脚本".into());
+                run.failure_reason = Some(msg.clone());
+                run.error = Some(msg.clone());
+                let fin = now_ms();
+                run.finished_at = Some(fin);
+                run.duration_ms = Some(fin.saturating_sub(run.started_at));
+                logs.push(format!("✖ {}", msg));
+                run.log = logs.join("\n");
+                self.emit(&run).await;
+                return;
+            }
+        }
+        if run.mode == "frozen_replay"
+            && !scenario
+                .frozen_actions
+                .as_ref()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+        {
+            let msg = "当前场景尚未保存 CDP 固化浏览器动作，无法执行固化回放".to_string();
+            run.status = "failed".into();
+            run.phase_label = Some("缺少固化回放动作".into());
+            run.failure_reason = Some(msg.clone());
+            run.error = Some(msg.clone());
+            let fin = now_ms();
+            run.finished_at = Some(fin);
+            run.duration_ms = Some(fin.saturating_sub(run.started_at));
+            logs.push(format!("✖ {}", msg));
+            run.log = logs.join("\n");
+            self.emit(&run).await;
+            return;
+        }
 
         let preset_name = opts
             .preset_name
@@ -568,6 +598,87 @@ impl GroupScenarioRunner {
         }
         self.emit(&run).await;
 
+        // Option 1 Engine: Playwright Deterministic Test Framework (+ AI Generation & Self-Healing)
+        if run.mode == "playwright_ai" || run.mode == "playwright_replay" {
+            let smart_cands: Vec<(String, String, bool, String)> = selected_services
+                .iter()
+                .map(|svc| (svc.id.clone(), svc.name.clone(), true, infer_default_role(svc)))
+                .collect();
+            let start_sid = scenario
+                .start_service_id
+                .clone()
+                .or_else(|| {
+                    scenario
+                        .preflight
+                        .as_ref()
+                        .and_then(|p| p.suggested_start_service_id.clone())
+                })
+                .or_else(|| pick_smart_default_start_service_id(&scenario.goal, &smart_cands));
+            let eff_start_url = scenario
+                .start_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    scenario
+                        .preflight
+                        .as_ref()
+                        .and_then(|p| p.suggested_start_url.clone())
+                })
+                .unwrap_or_else(|| "/".into());
+
+            let is_replay_only = run.mode == "playwright_replay";
+            if let Err(err_msg) = run_playwright_group_scenario(
+                self,
+                &mut run,
+                &mut logs,
+                &ctrl,
+                &config,
+                &scenario,
+                &service_map,
+                &baseline_log_ids,
+                infer_default_role,
+                start_sid,
+                eff_start_url,
+                &input_values,
+                headed,
+                is_replay_only,
+                opts.playwright_spec_override.clone(),
+                opts.provider.as_ref(),
+            )
+            .await
+            {
+                run.correlated_backend_errors = self
+                    .collect_correlated_errors(&service_map, &baseline_log_ids)
+                    .await;
+                let cancelled = ctrl.cancel_flag.load(Ordering::SeqCst);
+                run.status = if cancelled { "cancelled" } else { "failed" }.into();
+                run.phase_label = Some(
+                    if cancelled {
+                        "已手动终止"
+                    } else {
+                        "Playwright 执行异常中断"
+                    }
+                    .into(),
+                );
+                run.failure_reason = Some(err_msg.clone());
+                run.actual_behavior = Some(err_msg.clone());
+                run.root_cause_analysis = Some(err_msg.clone());
+                run.error = Some(err_msg.clone());
+                let fin = now_ms();
+                run.finished_at = Some(fin);
+                run.duration_ms = Some(fin.saturating_sub(run.started_at));
+                logs.push(format!("✖ Playwright 执行中断: {}", err_msg));
+                run.log = logs.join("\n");
+                self.emit(&run).await;
+            }
+            if stop_after && !run.started_service_ids.is_empty() {
+                for sid in &run.started_service_ids {
+                    let _ = self.pm.stop_service(sid).await;
+                }
+            }
+            return;
+        }
+
         let Some(browser_exe) = find_local_browser_executable() else {
             let msg = "未在本机找到 Microsoft Edge 或 Google Chrome 浏览器".to_string();
             run.status = "failed".into();
@@ -642,10 +753,12 @@ impl GroupScenarioRunner {
 
         let mut session: Option<CdpSession> = None;
         let mut shot_seq: usize = 1;
-        let suggested_start_sid = scenario
-            .preflight
-            .as_ref()
-            .and_then(|p| p.suggested_start_service_id.clone());
+        let suggested_start_sid = scenario.start_service_id.clone().or_else(|| {
+            scenario
+                .preflight
+                .as_ref()
+                .and_then(|p| p.suggested_start_service_id.clone())
+        });
 
         let resolve_base_url = |target_sid: Option<&str>,
                                 endpoints: &[GroupActiveServiceEndpoint]|
@@ -798,9 +911,15 @@ impl GroupScenarioRunner {
                 .or_else(|| run.active_services.first().map(|s| s.service_id.clone()));
 
             let start_url = scenario
-                .preflight
-                .as_ref()
-                .and_then(|p| p.suggested_start_url.clone())
+                .start_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    scenario
+                        .preflight
+                        .as_ref()
+                        .and_then(|p| p.suggested_start_url.clone())
+                })
                 .unwrap_or_else(|| "/".into());
 
             if let Some(init_base) =
@@ -1051,7 +1170,7 @@ impl GroupScenarioRunner {
   "failureReason": "当 passed=false 时必填：一句话概括失败原因",
   "rootCauseAnalysis": "当 passed=false 时必填：结合前端现象、接口状态码与后端报错日志定位具体代码/逻辑根因",
   "actions": [
-    { "serviceId": "可选，切换服务时填写", "kind": "goto", "url": "/...", "selector": "...", "value": "...", "label": "截图说明" }
+    { "serviceId": "可选，切换服务时填写", "kind": "goto | wait_selector | fill | click | press | wait | assert_text | assert_url | screenshot", "url": "/...", "selector": "...", "value": "...", "label": "截图说明" }
   ]
 }
 ```
@@ -1152,7 +1271,19 @@ impl GroupScenarioRunner {
                             .get("kind")
                             .and_then(|v| serde_json::from_value::<BrowserActionKind>(v.clone()).ok())
                         else {
-                            continue;
+                            let bad_kind = item
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let e = format!(
+                                "不支持的浏览器动作类型: \"{}\"（仅允许 goto / wait_selector / fill / click / press / wait / assert_text / assert_url / screenshot）",
+                                bad_kind
+                            );
+                            logs.push(format!("  ⚠ {}", e));
+                            run.log = logs.join("\n");
+                            action_err = Some(e.clone());
+                            last_action_error = Some(e);
+                            break;
                         };
                         let act_sid = item
                             .get("serviceId")
@@ -1270,6 +1401,69 @@ impl GroupScenarioRunner {
                     }
 
                     if passed && action_err.is_none() {
+                        let executed_assertions = run
+                            .recorded_actions
+                            .iter()
+                            .filter(|a| {
+                                matches!(
+                                    a.kind,
+                                    BrowserActionKind::AssertText | BrowserActionKind::AssertUrl
+                                )
+                            })
+                            .count();
+                        let on_login_gate = session
+                            .as_mut()
+                            .unwrap()
+                            .eval_value(
+                                r#"(() => {
+                                    const vis = (el) => {
+                                        const r = el.getBoundingClientRect();
+                                        if (r.width <= 0 || r.height <= 0) return false;
+                                        const st = window.getComputedStyle(el);
+                                        return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity) !== 0;
+                                    };
+                                    const pwds = Array.from(document.querySelectorAll('input[type="password"]')).filter(vis);
+                                    const txt = String(document.body?.innerText || '');
+                                    return pwds.length > 0 && /(登录|sign\s*in|log\s*in|账号|密码)/i.test(txt);
+                                })()"#,
+                                4000,
+                            )
+                            .await
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let allow_auth_gate = is_negative_auth_goal(
+                            &scenario.goal,
+                            scenario.expected_outcome.as_deref(),
+                        );
+                        if executed_assertions < 1 || (on_login_gate && !allow_auth_gate) {
+                            let gate_msg = if on_login_gate && !allow_auth_gate {
+                                "硬门禁拦截：页面仍停留在权限/登录页，未进入实际业务页面".to_string()
+                            } else {
+                                "硬门禁拦截：未执行任何 assert_text / assert_url 浏览器断言，拒绝直接判通过".to_string()
+                            };
+                            logs.push(format!("  ⚠ {}", gate_msg));
+                            run.log = logs.join("\n");
+                            last_action_error = Some(gate_msg.clone());
+                            if let Some(cp) = run.checkpoints.last_mut() {
+                                cp.status = "failed".into();
+                                cp.detail = Some(gate_msg.clone());
+                            }
+                            self.emit(&run).await;
+                            if round < max_rounds {
+                                continue;
+                            }
+                            run.status = "failed".into();
+                            run.phase_label = Some("硬门禁拦截：未满足验收条件".into());
+                            run.failure_reason = Some(gate_msg.clone());
+                            run.actual_behavior = Some(gate_msg.clone());
+                            run.error = Some(gate_msg);
+                            let fin = now_ms();
+                            run.finished_at = Some(fin);
+                            run.duration_ms = Some(fin.saturating_sub(run.started_at));
+                            self.emit(&run).await;
+                            return Ok(());
+                        }
                         if let Some(cp) = run.checkpoints.last_mut() {
                             cp.status = "passed".into();
                         }
@@ -1857,17 +2051,18 @@ pub async fn preflight_group_scenario_handler(
         })
         .collect();
 
-    let default_front = services_plan
+    let smart_cands: Vec<(String, String, bool, String)> = services_plan
         .iter()
-        .find(|s| {
-            s.needed
-                && matches!(
-                    s.role.as_deref(),
-                    Some("admin") | Some("frontend") | Some("h5")
-                )
+        .map(|s| {
+            (
+                s.service_id.clone(),
+                s.service_name.clone(),
+                s.needed,
+                s.role.clone().unwrap_or_else(|| "frontend".into()),
+            )
         })
-        .or_else(|| services_plan.iter().find(|s| s.needed))
-        .or_else(|| services_plan.first());
+        .collect();
+    let default_front_id = pick_smart_default_start_service_id(&goal, &smart_cands);
 
     let suggested_start_service_id = parsed
         .as_ref()
@@ -1875,7 +2070,7 @@ pub async fn preflight_group_scenario_handler(
         .and_then(|v| v.as_str())
         .filter(|sid| services_plan.iter().any(|s| s.service_id == *sid))
         .map(str::to_string)
-        .or_else(|| default_front.map(|s| s.service_id.clone()));
+        .or(default_front_id);
 
     let suggested_start_url = parsed
         .as_ref()
@@ -1972,12 +2167,51 @@ pub async fn run_group_scenario(
     };
 
     let b = body.map(|x| x.0).unwrap_or_else(|| json!({}));
+    let raw_mode = b
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("playwright_ai");
+    let run_mode = match raw_mode {
+        "playwright_ai" | "playwright_replay" | "frozen_replay" | "ai" => raw_mode.to_string(),
+        _ => "playwright_ai".to_string(),
+    };
+    let spec_override = b
+        .get("playwrightSpecOverride")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if run_mode == "playwright_replay" {
+        let has_pw_spec = spec_override
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            || scenario
+                .playwright_spec
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+        if !has_pw_spec {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "当前场景尚未保存 Playwright 确定性脚本，无法执行 0-Token 脚本回归" })),
+            )
+                .into_response();
+        }
+    }
+    if run_mode == "frozen_replay"
+        && !scenario
+            .frozen_actions
+            .as_ref()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "当前场景尚未保存 CDP 固化浏览器动作，无法执行固化回放" })),
+        )
+            .into_response();
+    }
     let opts = GroupRunOptions {
-        mode: b
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("ai")
-            .to_string(),
+        mode: run_mode,
         preset_name: b
             .get("presetName")
             .and_then(|v| v.as_str())
@@ -2005,6 +2239,7 @@ pub async fn run_group_scenario(
             .get("provider")
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok()),
+        playwright_spec_override: spec_override,
     };
 
     let run = state

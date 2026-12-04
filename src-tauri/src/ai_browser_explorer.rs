@@ -392,6 +392,9 @@ pub(crate) async fn exec_single_action(
                     const el = __sdFind({sel});
                     if (!el) return false;
                     el.scrollIntoView({{ block: 'center' }});
+                    if (el.tagName === 'A' && el.getAttribute('target') === '_blank') {{
+                      el.setAttribute('target', '_self');
+                    }}
                     el.click();
                     return true;
                 }})()"#,

@@ -1797,6 +1797,32 @@ console.log('\`\`\`json\\n' + JSON.stringify({
             timeoutSec: 15,
           });
 
+          // 13b-guard. Explicit replay modes without saved spec/actions must reject with 400 (never silently switch to AI)
+          const missingPwReplay = await apiJson(
+            baseUrl,
+            token,
+            'POST',
+            `/api/groups/${grpId}/scenarios/${failScnId}/run`,
+            { mode: 'playwright_replay', headed: false }
+          );
+          assert.equal(
+            missingPwReplay.status,
+            400,
+            `Expected 400 when playwright_replay has no spec, got ${missingPwReplay.status}`
+          );
+          const missingFrozenReplay = await apiJson(
+            baseUrl,
+            token,
+            'POST',
+            `/api/groups/${grpId}/scenarios/${failScnId}/run`,
+            { mode: 'frozen_replay', headed: false }
+          );
+          assert.equal(
+            missingFrozenReplay.status,
+            400,
+            `Expected 400 when frozen_replay has no actions, got ${missingFrozenReplay.status}`
+          );
+
           const replayStart = await apiJson(
             baseUrl,
             token,

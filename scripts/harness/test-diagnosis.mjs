@@ -8,6 +8,16 @@ import {
   buildReportFileName,
   renderGroupScenarioReportHtml,
 } from '../../dist-server/shared/groupScenarioReportHtml.js';
+import {
+  buildIsolatedPlaywrightEnv,
+  evaluatePlaywrightHardGates,
+  extractLastJsonObject,
+  extractPlaywrightSpecFromOutput,
+  isNegativeAuthGoal,
+  isNegativeOrChaosGoal,
+  pickSmartDefaultStartService,
+  validatePlaywrightSpec,
+} from '../../dist-server/server/playwrightRunner.js';
 
 function mkEntry(id, stream, level, plain) {
   return {
@@ -211,4 +221,297 @@ test('renderGroupScenarioReportHtml generates self-contained HTML with embedded 
   assert.ok(html.includes('SignupService.java:88'));
   assert.ok(html.includes('openLightbox(0)'));
   assert.match(buildReportFileName(sampleRun), /^ServiceDeck-测试报告-.*\.html$/);
+});
+
+test('validatePlaywrightSpec enforces real test(), non-tautological expect(), and module/process sandbox', () => {
+  assert.equal(validatePlaywrightSpec('').ok, false);
+  assert.equal(validatePlaywrightSpec(`test('empty', async () => {});`).ok, false);
+  assert.equal(
+    validatePlaywrightSpec(`test('fake', async () => { expect(true).toBe(true); });`).ok,
+    false
+  );
+  // Tautology combined with another assertion must also be rejected statically
+  assert.equal(
+    validatePlaywrightSpec(`
+      import { test, expect } from '@playwright/test';
+      function dead(page) { return expect(page).toHaveURL(/ok/); }
+      test('mixed', async () => { expect(true).toBe(true); });
+    `).ok,
+    false
+  );
+  // Forbidden host imports / dynamic execution / process.env access
+  assert.equal(
+    validatePlaywrightSpec(`
+      import fs from 'node:fs';
+      import { test, expect } from '@playwright/test';
+      test('fs import', async ({ page }) => { await expect(page).toHaveURL(/\\//); });
+    `).ok,
+    false
+  );
+  assert.equal(
+    validatePlaywrightSpec(`
+      import { test, expect } from '@playwright/test';
+      test('dyn import', async ({ page }) => {
+        await import('node:child_process');
+        await expect(page).toHaveURL(/\\//);
+      });
+    `).ok,
+    false
+  );
+  assert.equal(
+    validatePlaywrightSpec(`
+      import { test, expect } from '@playwright/test';
+      test('proc env', async ({ page }) => {
+        console.log(process.env.OPENAI_API_KEY);
+        await expect(page).toHaveURL(/\\//);
+      });
+    `).ok,
+    false
+  );
+
+  const good = validatePlaywrightSpec(`
+    import { test, expect } from '@playwright/test';
+    import { createSdHelper } from '../sd-helpers.mjs';
+    const sd = createSdHelper();
+    test('order flow', async ({ page }) => {
+      await expect(page.getByTestId('checkout-result')).toContainText('ORD-');
+      await expect(page).toHaveURL(/5101/);
+    });
+  `);
+  assert.equal(good.ok, true);
+  assert.equal(good.assertionCount, 2);
+});
+
+test('evaluatePlaywrightHardGates blocks final login-gate, negated-error false positives, and zero runtime assertions', () => {
+  const validSpec = { ok: true, assertionCount: 3 };
+  const okReport = { passed: 1, failed: 0, skipped: 0, executedAssertions: 3, errorMessages: [] };
+
+  // 1. Stuck on login gate for positive buyer order flow -> HARD FAIL
+  const loginTrap = evaluatePlaywrightHardGates({
+    goal: '买家完整下单流',
+    specValidation: validSpec,
+    exitCode: 0,
+    reportStats: okReport,
+    evidence: {
+      runId: 'r1',
+      checkpoints: [],
+      screenshots: [
+        { label: 's1', fileName: 'a.png', url: '/a.png', ts: 1, sha256: 'same', onLoginGate: true },
+        { label: 's2', fileName: 'b.png', url: '/b.png', ts: 2, sha256: 'same', onLoginGate: true },
+      ],
+      browserConsoleErrors: [],
+      browserNetworkErrors: [],
+      apiCalls: [],
+      authStateRoles: [],
+    },
+    correlatedBackendErrors: [],
+  });
+  assert.equal(loginTrap.passed, false);
+  assert.match(loginTrap.failureReason || '', /登录页面/);
+
+  // 1b. Public homepage screenshot FIRST, then redirected to login gate at end -> MUST HARD FAIL
+  const kickedToLogin = evaluatePlaywrightHardGates({
+    goal: '买家完整下单流',
+    specValidation: validSpec,
+    exitCode: 0,
+    reportStats: okReport,
+    evidence: {
+      runId: 'r1b',
+      checkpoints: [],
+      screenshots: [
+        { label: 'home', fileName: '1.png', url: '/1.png', ts: 1, sha256: 'h1', onLoginGate: false },
+        { label: 'kicked-to-login', fileName: '2.png', url: '/2.png', ts: 2, sha256: 'h2', onLoginGate: true },
+      ],
+      browserConsoleErrors: [],
+      browserNetworkErrors: [],
+      apiCalls: [],
+      authStateRoles: [],
+      finalOnLoginGate: true,
+    },
+    correlatedBackendErrors: [],
+  });
+  assert.equal(kickedToLogin.passed, false);
+  assert.match(kickedToLogin.failureReason || '', /登录页面/);
+
+  // 1c. Teardown finalOnLoginGate=true even if no second screenshot was manually taken -> MUST HARD FAIL
+  const silentRedirectToLogin = evaluatePlaywrightHardGates({
+    goal: '验证登录后能下单且没有报错或失败',
+    specValidation: validSpec,
+    exitCode: 0,
+    reportStats: okReport,
+    evidence: {
+      runId: 'r1c',
+      checkpoints: [],
+      screenshots: [
+        { label: 'home', fileName: '1.png', url: '/1.png', ts: 1, sha256: 'h1', onLoginGate: false },
+      ],
+      browserConsoleErrors: [],
+      browserNetworkErrors: [],
+      apiCalls: [],
+      authStateRoles: [],
+      finalOnLoginGate: true,
+    },
+    correlatedBackendErrors: [],
+  });
+  assert.equal(silentRedirectToLogin.passed, false);
+  assert.match(silentRedirectToLogin.failureReason || '', /登录页面/);
+
+  // 1d. Unexecuted / dead-code assertions (source has 3, runtime executedAssertions=0) -> MUST HARD FAIL
+  const deadAssertions = evaluatePlaywrightHardGates({
+    goal: '买家完整下单流',
+    specValidation: validSpec,
+    exitCode: 0,
+    reportStats: { passed: 1, failed: 0, skipped: 0, executedAssertions: 0, errorMessages: [] },
+    evidence: {
+      runId: 'r1d',
+      checkpoints: [],
+      screenshots: [
+        { label: 'order', fileName: '2.png', url: '/2.png', ts: 2, sha256: 'h2', onLoginGate: false },
+      ],
+      browserConsoleErrors: [],
+      browserNetworkErrors: [],
+      apiCalls: [],
+      authStateRoles: [],
+    },
+    correlatedBackendErrors: [],
+  });
+  assert.equal(deadAssertions.passed, false);
+  assert.match(deadAssertions.failureReason || '', /实际执行的 expect 硬断言数为 0/);
+
+  // 2. Negative RBAC denial goal on login gate with 403 -> ALLOWED to pass, but 500 still fails!
+  const negativeRbac = evaluatePlaywrightHardGates({
+    goal: '验证普通买家登录运营后台被 RBAC 策略拒绝拦截',
+    specValidation: validSpec,
+    exitCode: 0,
+    reportStats: okReport,
+    evidence: {
+      runId: 'r2',
+      checkpoints: [],
+      screenshots: [
+        { label: 'rbac', fileName: 'r.png', url: '/r.png', ts: 1, sha256: 'h1', onLoginGate: true },
+      ],
+      browserConsoleErrors: [],
+      browserNetworkErrors: ['HTTP 403 POST http://127.0.0.1:4005/api/auth/login'],
+      apiCalls: [],
+      authStateRoles: [],
+    },
+    correlatedBackendErrors: [],
+  });
+  assert.equal(negativeRbac.passed, true);
+
+  const negativeRbacWith500 = evaluatePlaywrightHardGates({
+    goal: '验证普通买家登录运营后台被 RBAC 策略拒绝拦截',
+    specValidation: validSpec,
+    exitCode: 0,
+    reportStats: okReport,
+    evidence: {
+      runId: 'r2-500',
+      checkpoints: [],
+      screenshots: [
+        { label: 'rbac', fileName: 'r.png', url: '/r.png', ts: 1, sha256: 'h1', onLoginGate: true },
+      ],
+      browserConsoleErrors: [],
+      browserNetworkErrors: ['HTTP 500 POST http://127.0.0.1:4005/api/auth/login'],
+      apiCalls: [],
+      authStateRoles: [],
+    },
+    correlatedBackendErrors: [],
+  });
+  assert.equal(negativeRbacWith500.passed, false);
+
+  // 3. Positive flow with real progression & no errors -> PASS
+  const realPass = evaluatePlaywrightHardGates({
+    goal: '买家完整下单流',
+    specValidation: validSpec,
+    exitCode: 0,
+    reportStats: okReport,
+    evidence: {
+      runId: 'r3',
+      checkpoints: [],
+      screenshots: [
+        { label: 'login', fileName: '1.png', url: '/1.png', ts: 1, sha256: 'h1', onLoginGate: true },
+        { label: 'order', fileName: '2.png', url: '/2.png', ts: 2, sha256: 'h2', onLoginGate: false },
+      ],
+      browserConsoleErrors: [],
+      browserNetworkErrors: [],
+      apiCalls: [],
+      authStateRoles: ['buyer'],
+      finalOnLoginGate: false,
+    },
+    correlatedBackendErrors: [],
+  });
+  assert.equal(realPass.passed, true);
+
+  // 4. Positive flow mentioning "无 500 报错" or "没有报错或失败" with HTTP 500 -> MUST HARD FAIL
+  assert.equal(isNegativeAuthGoal('验证登录后能下单且没有报错或失败'), false);
+  assert.equal(isNegativeOrChaosGoal('验证登录后能下单且没有报错或失败'), false);
+  assert.equal(isNegativeOrChaosGoal('检查组内各前端页面能否正常打开、核心列表接口无 500 报错'), false);
+  assert.equal(isNegativeAuthGoal('随便写一段描述', 'auth_denial'), true);
+  assert.equal(isNegativeOrChaosGoal('随便写一段描述', 'fault_injection'), true);
+
+  const http500 = evaluatePlaywrightHardGates({
+    goal: '验证登录后能下单且没有报错或失败，核心列表接口无 500 报错',
+    specValidation: validSpec,
+    exitCode: 0,
+    reportStats: okReport,
+    evidence: {
+      runId: 'r4',
+      checkpoints: [],
+      screenshots: [
+        { label: 'order', fileName: '2.png', url: '/2.png', ts: 2, sha256: 'h2', onLoginGate: false },
+      ],
+      browserConsoleErrors: [],
+      browserNetworkErrors: ['HTTP 500 POST http://127.0.0.1:4005/api/orders'],
+      apiCalls: [],
+      authStateRoles: [],
+    },
+    correlatedBackendErrors: [],
+  });
+  assert.equal(http500.passed, false);
+  assert.match(http500.failureReason || '', /5xx/);
+});
+
+test('buildIsolatedPlaywrightEnv strips host secrets and tokens from child runner env', () => {
+  const prevSecret = process.env.OPENAI_API_KEY;
+  const prevToken = process.env.SERVICEDECK_AUTH_TOKEN;
+  process.env.OPENAI_API_KEY = 'sk-test-secret-do-not-leak';
+  process.env.SERVICEDECK_AUTH_TOKEN = 'sd-admin-token-do-not-leak';
+  try {
+    const childEnv = buildIsolatedPlaywrightEnv({ SERVICEDECK_PW_CONTEXT_FILE: '/tmp/ctx.json' });
+    assert.equal(childEnv.OPENAI_API_KEY, undefined);
+    assert.equal(childEnv.SERVICEDECK_AUTH_TOKEN, undefined);
+    assert.equal(childEnv.SERVICEDECK_PW_CONTEXT_FILE, '/tmp/ctx.json');
+    assert.ok(childEnv.PATH || childEnv.Path, 'OS PATH must be preserved');
+  } finally {
+    if (prevSecret === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevSecret;
+    if (prevToken === undefined) delete process.env.SERVICEDECK_AUTH_TOKEN;
+    else process.env.SERVICEDECK_AUTH_TOKEN = prevToken;
+  }
+});
+
+test('pickSmartDefaultStartService selects web-storefront for buyer flow and web-admin for admin flow', () => {
+  const plan = [
+    { serviceId: 's-api', serviceName: 'api-gateway', needed: true, role: 'backend' },
+    { serviceId: 's-admin', serviceName: 'web-admin', needed: true, role: 'admin' },
+    { serviceId: 's-ops', serviceName: 'web-ops-monitor', needed: true, role: 'frontend' },
+    { serviceId: 's-store', serviceName: 'web-storefront', needed: true, role: 'frontend' },
+  ];
+  assert.equal(pickSmartDefaultStartService('买家完整下单流', plan)?.serviceId, 's-store');
+  assert.equal(pickSmartDefaultStartService('运营后台审核高额风控订单', plan)?.serviceId, 's-admin');
+  assert.equal(pickSmartDefaultStartService('混沌监控台注入故障', plan)?.serviceId, 's-ops');
+});
+
+test('extractPlaywrightSpecFromOutput and extractLastJsonObject pick final valid blocks', () => {
+  const rawSpec = [
+    'Thinking...',
+    '```json\n{"ignored": true}\n```',
+    '```javascript\nimport { test, expect } from "@playwright/test";\ntest("ok", async ({ page }) => { await expect(page).toHaveURL(/\\//); });\n```',
+  ].join('\n');
+  const spec = extractPlaywrightSpecFromOutput(rawSpec);
+  assert.ok(spec && spec.includes('@playwright/test'));
+
+  const rawJson = '```json\n{"step": 1}\n```\nfinal:\n```json\n{"suggestedStartServiceId": "s-store"}\n```';
+  const obj = extractLastJsonObject(rawJson);
+  assert.equal(obj?.suggestedStartServiceId, 's-store');
 });

@@ -390,7 +390,7 @@ export const api = {
     groupId: string,
     scenarioId: string,
     body?: {
-      mode?: 'ai' | 'frozen_replay';
+      mode?: 'playwright_ai' | 'playwright_replay' | 'ai' | 'frozen_replay';
       presetName?: string;
       headed?: boolean;
       inputValues?: Record<string, string>;
@@ -398,6 +398,7 @@ export const api = {
       envOverrides?: Array<{ serviceId: string; key: string; value: string }>;
       stopStartedServicesAfterRun?: boolean;
       provider?: AiCliProviderId;
+      playwrightSpecOverride?: string;
     }
   ) =>
     request<{ run: GroupScenarioRunRecord }>(

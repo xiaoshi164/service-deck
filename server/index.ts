@@ -1396,8 +1396,38 @@ app.post('/api/groups/:id/scenarios/:scenarioId/run', (req, res) => {
     res.status(404).json({ error: '未找到该分组测试场景，请先保存场景配置' });
     return;
   }
+  const rawMode = String(req.body?.mode || 'playwright_ai');
+  const runMode =
+    rawMode === 'playwright_ai' ||
+    rawMode === 'playwright_replay' ||
+    rawMode === 'frozen_replay' ||
+    rawMode === 'ai'
+      ? rawMode
+      : 'playwright_ai';
+  const specOverride =
+    typeof req.body?.playwrightSpecOverride === 'string'
+      ? req.body.playwrightSpecOverride
+      : undefined;
+  if (runMode === 'playwright_replay') {
+    const hasPwSpec = Boolean(
+      (specOverride && specOverride.trim()) ||
+        (scenario.playwrightSpec && scenario.playwrightSpec.trim())
+    );
+    if (!hasPwSpec) {
+      res.status(400).json({
+        error: '当前场景尚未保存 Playwright 确定性脚本，无法执行 0-Token 脚本回归',
+      });
+      return;
+    }
+  }
+  if (runMode === 'frozen_replay' && !(scenario.frozenActions && scenario.frozenActions.length > 0)) {
+    res.status(400).json({
+      error: '当前场景尚未保存 CDP 固化浏览器动作，无法执行固化回放',
+    });
+    return;
+  }
   const run = groupScenarioRunner.startRun(group, config, scenario, {
-    mode: req.body?.mode === 'frozen_replay' ? 'frozen_replay' : 'ai',
+    mode: runMode,
     presetName: typeof req.body?.presetName === 'string' ? req.body.presetName : undefined,
     headed: req.body?.headed === true,
     inputValues:
@@ -1412,6 +1442,7 @@ app.post('/api/groups/:id/scenarios/:scenarioId/run', (req, res) => {
       : undefined,
     stopStartedServicesAfterRun: req.body?.stopStartedServicesAfterRun === true,
     provider: req.body?.provider as AiCliProviderId | undefined,
+    playwrightSpecOverride: specOverride,
   });
   res.json({ run });
 });

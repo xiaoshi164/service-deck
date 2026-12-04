@@ -310,6 +310,9 @@ export async function execSingleAction(
         const el = __sdFind(${JSON.stringify(sel)});
         if (!el) return false;
         el.scrollIntoView({ block: 'center' });
+        if (el.tagName === 'A' && el.getAttribute('target') === '_blank') {
+          el.setAttribute('target', '_self');
+        }
         el.click();
         return true;
       })()`
