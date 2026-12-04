@@ -848,7 +848,7 @@ export function App() {
       <div className="flex-1 flex min-h-0 overflow-hidden">
         <nav
           aria-label="主工作区导航"
-          className="w-[58px] shrink-0 bg-[#12141a] border-r border-white/[0.07] py-2.5 px-1.5 flex flex-col items-center justify-between gap-2 select-none"
+          className="sd-activity-rail w-[58px] shrink-0 bg-[#12141a] border-r border-white/[0.07] py-2.5 px-1.5 flex flex-col items-center justify-between gap-2 select-none"
         >
           <div className="w-full flex flex-col items-center gap-1.5">
             <button

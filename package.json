@@ -1,6 +1,6 @@
 {
   "name": "service-launcher",
-  "version": "2.13.0",
+  "version": "2.13.1",
   "private": true,
   "author": "ServiceDeck",
   "main": "electron/main.cjs",
