@@ -220,23 +220,6 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
             </span>
           )}
 
-          {rt && rt.errorCount > 0 && (
-            <span
-              title={`${rt.errorCount} 条 ERROR 日志`}
-              className="px-1.5 py-[0.5px] rounded-full bg-[#f75464]/20 border border-[#f75464]/35 text-[#ff8b96] text-[10px] font-semibold tabular-nums shrink-0"
-            >
-              E:{rt.errorCount}
-            </span>
-          )}
-          {rt && rt.warnCount > 0 && rt.errorCount === 0 && (
-            <span
-              title={`${rt.warnCount} 条 WARN 日志`}
-              className="px-1.5 py-[0.5px] rounded-full bg-[#f0c674]/15 border border-[#f0c674]/30 text-[#f0c674] text-[10px] tabular-nums shrink-0"
-            >
-              W:{rt.warnCount}
-            </span>
-          )}
-
           {isRunning && (rt?.detectedPort || effectivePorts?.[svc.id]) && (
             <span
               title={`监听端口 :${rt?.detectedPort || effectivePorts?.[svc.id]}`}
