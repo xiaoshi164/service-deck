@@ -38,6 +38,162 @@ function formatDate(iso?: string): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const tokens: React.ReactNode[] = [];
+  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s)]+)/g;
+  let lastIndex = 0;
+  let idx = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      tokens.push(text.slice(lastIndex, match.index));
+    }
+    const raw = match[0];
+    if (raw.startsWith('**') && raw.endsWith('**')) {
+      tokens.push(
+        <strong key={idx++} className="font-semibold text-white">
+          {raw.slice(2, -2)}
+        </strong>
+      );
+    } else if (raw.startsWith('`') && raw.endsWith('`')) {
+      tokens.push(
+        <code
+          key={idx++}
+          className="px-1.5 py-[1px] mx-0.5 rounded bg-white/[0.08] border border-white/[0.08] font-mono text-[10.5px] text-[#93c5fd]"
+        >
+          {raw.slice(1, -1)}
+        </code>
+      );
+    } else if (raw.startsWith('[')) {
+      const m = raw.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+      if (m) {
+        tokens.push(
+          <a
+            key={idx++}
+            href={m[2]}
+            target="_blank"
+            rel="noreferrer"
+            className="text-[#70b8ff] hover:underline inline-flex items-center gap-0.5"
+          >
+            {m[1]}
+            <ExternalLink className="w-2.5 h-2.5 inline" />
+          </a>
+        );
+      } else {
+        tokens.push(raw);
+      }
+    } else {
+      tokens.push(
+        <a
+          key={idx++}
+          href={raw}
+          target="_blank"
+          rel="noreferrer"
+          className="text-[#70b8ff] hover:underline break-all"
+        >
+          {raw}
+        </a>
+      );
+    }
+    lastIndex = pattern.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    tokens.push(text.slice(lastIndex));
+  }
+  return tokens;
+}
+
+const ReleaseNotesView: React.FC<{ notes: string }> = ({ notes }) => {
+  const lines = notes.replace(/\r\n/g, '\n').split('\n');
+  let compareInfo: { url: string; rangeLabel: string } | null = null;
+  const bodyBlocks: Array<
+    { kind: 'heading'; text: string } | { kind: 'bullet'; text: string } | { kind: 'paragraph'; text: string }
+  > = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const compareMatch = line.match(
+      /^(?:\*\*)?Full Changelog(?:\*\*)?:\s*(https?:\/\/github\.com\/[^\s]+\/compare\/([^\s]+))$/i
+    );
+    if (compareMatch) {
+      compareInfo = {
+        url: compareMatch[1],
+        rangeLabel: compareMatch[2].replace('...', ' → '),
+      };
+      continue;
+    }
+    const headingMatch = line.match(/^#{1,4}\s+(.+)$/);
+    if (headingMatch) {
+      bodyBlocks.push({ kind: 'heading', text: headingMatch[1].trim() });
+      continue;
+    }
+    const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (bulletMatch) {
+      bodyBlocks.push({ kind: 'bullet', text: bulletMatch[1].trim() });
+      continue;
+    }
+    bodyBlocks.push({ kind: 'paragraph', text: line });
+  }
+
+  return (
+    <div className="space-y-2.5">
+      {bodyBlocks.length > 0 ? (
+        <div className="max-h-48 overflow-y-auto pr-1 space-y-1.5">
+          {bodyBlocks.map((blk, i) => {
+            if (blk.kind === 'heading') {
+              return (
+                <div
+                  key={i}
+                  className="text-[11.5px] font-semibold text-[#e6edf7] pt-1.5 first:pt-0 flex items-center gap-1.5"
+                >
+                  <span className="w-1 h-3 rounded-full bg-[#3574f0]" />
+                  <span>{renderInlineMarkdown(blk.text)}</span>
+                </div>
+              );
+            }
+            if (blk.kind === 'bullet') {
+              return (
+                <div
+                  key={i}
+                  className="flex items-start gap-2 pl-2 text-[11.5px] text-[#c3cad8] leading-relaxed"
+                >
+                  <span className="mt-[7px] w-1.5 h-1.5 rounded-full bg-[#70b8ff]/75 shrink-0" />
+                  <span className="min-w-0 flex-1">{renderInlineMarkdown(blk.text)}</span>
+                </div>
+              );
+            }
+            return (
+              <p key={i} className="text-[11.5px] text-[#b7bcc8] leading-relaxed m-0">
+                {renderInlineMarkdown(blk.text)}
+              </p>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="text-[11.5px] text-[#8d94a3]">
+          该版本包含功能升级与体验优化，点击下方链接可查看完整代码对比。
+        </div>
+      )}
+
+      {compareInfo && (
+        <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <span className="text-[#8d94a3]">完整代码变更对比</span>
+          <a
+            href={compareInfo.url}
+            target="_blank"
+            rel="noreferrer"
+            className="px-2 py-0.5 rounded-md bg-[#3574f0]/15 hover:bg-[#3574f0]/25 border border-[#3574f0]/35 text-[#8cc4ff] font-mono inline-flex items-center gap-1 transition-colors"
+          >
+            <span>{compareInfo.rangeLabel}</span>
+            <ExternalLink className="w-3 h-3" />
+          </a>
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const UpdateModal: React.FC<UpdateModalProps> = ({
   currentVersion,
   checkResult,
@@ -366,13 +522,22 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
           {/* Release Notes */}
           {checkResult?.releaseNotes && (
-            <div className="p-3.5 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-1.5">
-              <div className="text-xs font-semibold text-white">
-                更新内容 ({checkResult.releaseName})
+            <div className="p-3.5 rounded-xl bg-gradient-to-b from-[#1a1d24] to-[#15171d] border border-white/[0.09] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+                <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-[#70b8ff]" />
+                  <span>更新内容</span>
+                  <span className="px-1.5 py-[1px] rounded bg-[#3574f0]/20 border border-[#3574f0]/35 text-[10.5px] font-mono text-[#93c5fd]">
+                    {checkResult.releaseName}
+                  </span>
+                </div>
+                {checkResult.publishedAt && (
+                  <span className="text-[10.5px] font-mono text-[#7c8393]">
+                    {formatDate(checkResult.publishedAt)}
+                  </span>
+                )}
               </div>
-              <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[11.5px] text-[#b7bcc8] leading-relaxed m-0">
-                {checkResult.releaseNotes}
-              </pre>
+              <ReleaseNotesView notes={checkResult.releaseNotes} />
             </div>
           )}
         </div>
