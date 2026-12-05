@@ -654,6 +654,7 @@ setInterval(() => {
             ],
             vars: Vec::new(),
             scenarios: None,
+            scenario_params: None,
         });
     }
 
