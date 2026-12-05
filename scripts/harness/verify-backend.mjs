@@ -1797,6 +1797,35 @@ console.log('\`\`\`json\\n' + JSON.stringify({
             timeoutSec: 15,
           });
 
+          // 13b-guard. Auth states API & group shared scenarioParams persistence
+          const authListRes = await apiJson(
+            baseUrl,
+            token,
+            'GET',
+            `/api/groups/${grpId}/scenarios/auth-states`
+          );
+          assert.equal(authListRes.status, 200, JSON.stringify(authListRes.json));
+          assert.ok(Array.isArray(authListRes.json.roles));
+          assert.equal(authListRes.json.activeCapture, null);
+
+          const authDelRes = await apiJson(
+            baseUrl,
+            token,
+            'DELETE',
+            `/api/groups/${grpId}/scenarios/auth-states/nonexistent_role`
+          );
+          assert.equal(authDelRes.status, 200);
+          assert.equal(authDelRes.json.ok, false);
+
+          const saveGrpParamsRes = await apiJson(baseUrl, token, 'PUT', `/api/groups/${grpId}`, {
+            scenarioParams: [
+              { key: 'buyer_user', label: '买家', value: 'qa_user', secret: false },
+              { key: 'buyer_pass', label: '密码', value: 'qa_secret_123', secret: true },
+            ],
+          });
+          assert.equal(saveGrpParamsRes.status, 200);
+          assert.equal(saveGrpParamsRes.json.scenarioParams?.length, 2);
+
           // 13b-guard. Explicit replay modes without saved spec/actions must reject with 400 (never silently switch to AI)
           const missingPwReplay = await apiJson(
             baseUrl,

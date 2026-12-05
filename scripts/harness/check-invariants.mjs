@@ -257,19 +257,22 @@ function checkFileHotspots() {
 function checkPlaywrightHelperParity() {
   const tsText = readText('server/playwrightRunner.ts');
   const rsText = readText('src-tauri/src/playwright_runner.rs');
-  const names = [
-    'SD_HELPERS_SOURCE',
-    'SD_REPORTER_SOURCE',
-    'SD_LOADER_HOOKS_SOURCE',
-    'SD_REGISTER_SOURCE',
+  const tsVault = readText('server/playwrightAuthVault.ts');
+  const rsVault = readText('src-tauri/src/playwright_auth_vault.rs');
+  const pairs = [
+    ['SD_HELPERS_SOURCE', tsText, rsText],
+    ['SD_REPORTER_SOURCE', tsText, rsText],
+    ['SD_LOADER_HOOKS_SOURCE', tsText, rsText],
+    ['SD_REGISTER_SOURCE', tsText, rsText],
+    ['SD_AUTH_CAPTURE_SCRIPT', tsVault, rsVault],
   ];
-  for (const name of names) {
-    const tsMatch = tsText.match(new RegExp(`export const ${name}\\s*=\\s*\`([\\s\\S]*?\\r?\\n)\`;`));
-    const rsMatch = rsText.match(
+  for (const [name, tsSrc, rsSrc] of pairs) {
+    const tsMatch = tsSrc.match(new RegExp(`export const ${name}\\s*=\\s*\`([\\s\\S]*?\\r?\\n)\`;`));
+    const rsMatch = rsSrc.match(
       new RegExp(`pub\\(crate\\)\\s+const\\s+${name}:\\s*&str\\s*=\\s*r###"([\\s\\S]*?)"###;`)
     );
     if (!tsMatch || !rsMatch) {
-      fail(`Missing ${name} in server/playwrightRunner.ts or src-tauri/src/playwright_runner.rs`);
+      fail(`Missing ${name} in Node TS or Rust source`);
       return;
     }
     const tsDecoded = tsMatch[1]
@@ -279,11 +282,11 @@ function checkPlaywrightHelperParity() {
       .replace(/\\\\/g, '\\');
     const rsDecoded = rsMatch[1].replace(/\r\n/g, '\n');
     if (tsDecoded !== rsDecoded) {
-      fail(`${name} drifted between server/playwrightRunner.ts and src-tauri/src/playwright_runner.rs`);
+      fail(`${name} drifted between Node TS and Rust`);
       return;
     }
   }
-  ok(`Playwright embedded JS parity OK (${names.length} runtime modules identical in Node and Rust)`);
+  ok(`Playwright embedded JS parity OK (${pairs.length} runtime modules identical in Node and Rust)`);
 }
 
 // ---------------------------------------------------------------------------

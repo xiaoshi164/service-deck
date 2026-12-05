@@ -9,6 +9,10 @@ import {
   renderGroupScenarioReportHtml,
 } from '../../dist-server/shared/groupScenarioReportHtml.js';
 import {
+  formatPromptInputLines,
+  resolveEffectiveScenarioInputs,
+} from '../../dist-server/server/playwrightAuthVault.js';
+import {
   buildIsolatedPlaywrightEnv,
   evaluatePlaywrightHardGates,
   extractLastJsonObject,
@@ -538,4 +542,49 @@ test('withFastSingleShotAiCfg adds low-reasoning read-only defaults for codex wi
 
   const claudeCfg = withFastSingleShotAiCfg({ provider: 'claude', timeoutSec: 180 });
   assert.equal(claudeCfg.extraArgs, undefined);
+});
+
+test('resolveEffectiveScenarioInputs merges group/scenario/runtime params and redacts secrets in AI prompts', () => {
+  const resolved = resolveEffectiveScenarioInputs({
+    group: {
+      id: 'g1',
+      name: 'Mall',
+      launchMode: 'sequential',
+      items: [],
+      scenarioParams: [
+        { key: 'buyer_user', label: '买家账号', value: 'group_alice', secret: false },
+        { key: 'buyer_pass', label: '买家密码', value: 'SuperSecret#123', secret: true },
+        { key: 'tenant_id', label: '租户', value: 'T-001', secret: false },
+      ],
+    },
+    scenario: {
+      id: 's1',
+      name: '下单',
+      goal: '下单',
+      createdAt: 1,
+      updatedAt: 1,
+      inputValues: { buyer_user: 'preflight_bob' },
+      customParams: [
+        { key: 'buyer_user', label: '覆盖买家', value: 'custom_charlie', secret: false },
+        { key: 'api_token', label: '自定义令牌', value: 'tok_live_xyz999', secret: false },
+      ],
+    },
+    runtimeOverrides: { coupon_code: 'VIP200' },
+  });
+
+  // Precedence: customParams overrides preflight inputValues & group scenarioParams
+  assert.equal(resolved.values.buyer_user, 'custom_charlie');
+  assert.equal(resolved.values.buyer_pass, 'SuperSecret#123');
+  assert.equal(resolved.values.tenant_id, 'T-001');
+  assert.equal(resolved.values.coupon_code, 'VIP200');
+  assert.equal(resolved.values.api_token, 'tok_live_xyz999');
+
+  // Prompt formatting must NEVER expose secret values or token-like keys in plaintext
+  const promptLines = formatPromptInputLines(resolved);
+  assert.ok(!promptLines.includes('SuperSecret#123'), 'Secret password must be redacted in AI prompt');
+  assert.ok(!promptLines.includes('tok_live_xyz999'), 'Token key value must be redacted in AI prompt');
+  assert.ok(promptLines.includes('sd.inputs["buyer_pass"]'));
+  assert.ok(promptLines.includes('sd.inputs["api_token"]'));
+  assert.ok(promptLines.includes('custom_charlie'));
+  assert.ok(promptLines.includes('VIP200'));
 });

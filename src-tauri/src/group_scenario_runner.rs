@@ -13,6 +13,7 @@ use crate::models::{
     GroupScenarioPreflight, GroupScenarioRunRecord, GroupScenarioServicePlan, ServiceConfig,
     ServiceGroup, ServiceRuntimeStatus, ServiceType, WsServerMessage,
 };
+use crate::playwright_auth_vault::{format_prompt_input_lines, resolve_effective_scenario_inputs};
 use crate::playwright_runner::{
     extract_last_json_object, is_negative_auth_goal, pick_smart_default_start_service_id,
     run_playwright_group_scenario, with_fast_single_shot_ai_cfg,
@@ -113,6 +114,16 @@ pub struct ActiveGroupRunCtrl {
     pub cancel_flag: AtomicBool,
     pub browser_pid: AtomicU32,
     pub cli_pid: AtomicU32,
+}
+
+impl ActiveGroupRunCtrl {
+    pub(crate) fn new_inactive() -> Self {
+        Self {
+            cancel_flag: AtomicBool::new(false),
+            browser_pid: AtomicU32::new(0),
+            cli_pid: AtomicU32::new(0),
+        }
+    }
 }
 
 pub struct GroupScenarioRunner {
@@ -382,10 +393,9 @@ impl GroupScenarioRunner {
             .or(scenario.stop_started_services_after_run)
             .unwrap_or(false);
 
-        let mut input_values = scenario.input_values.clone().unwrap_or_default();
-        for (k, v) in &opts.input_values {
-            input_values.insert(k.clone(), v.clone());
-        }
+        let resolved_inputs =
+            resolve_effective_scenario_inputs(Some(&group), &scenario, &opts.input_values);
+        let input_values = resolved_inputs.values.clone();
 
         let member_services: Vec<ServiceConfig> = group
             .items
@@ -633,6 +643,7 @@ impl GroupScenarioRunner {
                 &mut logs,
                 &ctrl,
                 &config,
+                Some(&group),
                 &scenario,
                 &service_map,
                 &baseline_log_ids,
@@ -1051,12 +1062,7 @@ impl GroupScenarioRunner {
                     .collect::<Vec<_>>()
                     .join("\n");
 
-                let inputs_text: String = input_values
-                    .iter()
-                    .filter(|(_, v)| !v.trim().is_empty())
-                    .map(|(k, v)| format!("- {}: {}", k, v))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let inputs_text = format_prompt_input_lines(&resolved_inputs);
 
                 let backend_err_text: String = run
                     .correlated_backend_errors

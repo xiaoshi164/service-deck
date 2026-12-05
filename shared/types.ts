@@ -266,6 +266,31 @@ export interface ServiceGroupItem {
   dependsOn?: string[];
 }
 
+export interface GroupScenarioParamItem {
+  key: string;
+  label?: string;
+  value: string;
+  secret?: boolean;
+  description?: string;
+}
+
+export interface PlaywrightAuthRoleInfo {
+  role: string;
+  filePath?: string;
+  updatedAt: number;
+  cookieCount: number;
+  originCount: number;
+  bytes: number;
+}
+
+export interface ActiveAuthCaptureInfo {
+  sessionId: string;
+  groupId: string;
+  role: string;
+  targetUrl: string;
+  startedAt: number;
+}
+
 export interface ServiceGroup {
   id: string;
   name: string;
@@ -276,6 +301,7 @@ export interface ServiceGroup {
   items: ServiceGroupItem[];
   vars?: EnvVarItem[];
   scenarios?: GroupScenario[];
+  scenarioParams?: GroupScenarioParamItem[];
 }
 
 export interface GroupScenarioInputField {
@@ -349,6 +375,7 @@ export interface GroupScenario {
   startUrl?: string;
   preflight?: GroupScenarioPreflight;
   inputValues?: Record<string, string>;
+  customParams?: GroupScenarioParamItem[];
   frozenActions?: GroupScenarioFrozenAction[];
   playwrightSpec?: string;
   playwrightSpecUpdatedAt?: number;

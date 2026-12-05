@@ -22,6 +22,11 @@ import {
   pruneOldArtifactDirs,
   resolveTargetUrl,
 } from './browserRunner.js';
+import {
+  type ResolvedScenarioInputs,
+  formatPromptInputLines,
+  resolveEffectiveScenarioInputs,
+} from './playwrightAuthVault.js';
 import { terminateProcessTreeVerified } from './portManager.js';
 import { DATA_DIR, PROJECT_ROOT } from './storage.js';
 
@@ -323,6 +328,14 @@ export function createSdHelper() {
     return undefined;
   }
 
+  async function createAuthenticatedContext(browser, role = 'default', options = {}) {
+    const statePath = getAuthStatePath(role);
+    const ctxOpts = statePath ? { ...options, storageState: statePath } : { ...options };
+    const context = await browser.newContext(ctxOpts);
+    await installLoopbackGuard(context);
+    return context;
+  }
+
   if (typeof test?.beforeEach === 'function') {
     test.beforeEach(async ({ context, page }) => {
       if (context) await installLoopbackGuard(context);
@@ -372,6 +385,7 @@ export function createSdHelper() {
     checkpoint,
     saveAuthState,
     getAuthStatePath,
+    createAuthenticatedContext,
     flush,
   };
 }
@@ -1206,10 +1220,10 @@ function buildPlaywrightGeneratePrompt(params: {
     uiHints: string;
   }>;
   startUrl: string;
-  inputValues: Record<string, string>;
+  resolvedInputs: ResolvedScenarioInputs;
   existingRoles: string[];
 }): string {
-  const { scenario, activeServices, startUrl, inputValues, existingRoles } = params;
+  const { scenario, activeServices, startUrl, resolvedInputs, existingRoles } = params;
   const svcLines = activeServices
     .map(
       (s) =>
@@ -1219,10 +1233,7 @@ function buildPlaywrightGeneratePrompt(params: {
     )
     .join('\n');
 
-  const inputsText = Object.entries(inputValues)
-    .filter(([, v]) => String(v).trim())
-    .map(([k, v]) => `- ${k}: ${v}`)
-    .join('\n');
+  const inputsText = formatPromptInputLines(resolvedInputs);
 
   return [
     `你是 ServiceDeck 的「Playwright 确定性 E2E 测试专家」。`,
@@ -1239,18 +1250,20 @@ function buildPlaywrightGeneratePrompt(params: {
     `## 入口页面`,
     `- 默认入口地址 (sd.startUrl): ${startUrl}`,
     existingRoles.length > 0
-      ? `- 已缓存的 Playwright storageState 角色: ${existingRoles.join(', ')}（可用 sd.getAuthStatePath(role) 获取）`
+      ? `- 已录制/缓存的 Playwright storageState 角色: [${existingRoles.join(', ')}]。若测试涉及上述角色，**请优先直接复用已录制的登录态**（用 \`const ctx = await sd.createAuthenticatedContext(browser, '角色名'); const page = await ctx.newPage();\` 或 \`sd.getAuthStatePath('角色名')\`），跳过繁琐登录与验证码；仅当检测到仍停留在登录页（会话过期）时再回退执行表单登录！`
       : `- 暂无缓存 storageState；如业务需要登录，请先在浏览器中完成登录并调用 await sd.saveAuthState(context, '角色名') 持久化身份态`,
     ``,
     `## ServiceDeck 内置 Helper 约定 (必须使用 '../sd-helpers.mjs')`,
     `- \`import { test, expect } from '@playwright/test';\``,
     `- \`import { createSdHelper } from '../sd-helpers.mjs';\``,
     `- \`const sd = createSdHelper();\``,
+    `- \`sd.inputs\`：获取用户在分组账号库或场景参数中配置的测试账号/凭据（**严禁把密码/Token 明文写死在脚本里，必须读取 \`sd.inputs["key"]\`**）`,
     `- \`sd.attachMonitors(page)\`：开启页面 Console / Network 报错监控`,
     `- \`sd.urlOf('服务名', '/路径')\`：拼接任意组内服务的 URL（例如 \`sd.urlOf('web-storefront', '/')\`）`,
     `- \`await sd.checkpoint('中文验收节点标题', page, async () => { ... })\`：每个关键业务阶段包裹为一个 checkpoint，执行完会自动截取真实界面截图`,
     `- \`await sd.assertNotOnLoginGate(page)\`：正向业务用例登录后断言已离开登录墙`,
     `- \`await sd.saveAuthState(context, 'buyer')\`：登录成功后保存 Playwright storageState`,
+    `- \`await sd.createAuthenticatedContext(browser, 'buyer')\`：直接加载已录制/缓存的角色登录态创建隔离浏览器上下文`,
     ``,
     `## 编写强约束`,
     `1. 必须在真实浏览器中走完完整业务链路，严禁只停留在登录页或空跑。`,
@@ -1551,6 +1564,7 @@ export default defineConfig({
 export interface RunPlaywrightGroupParams {
   run: GroupScenarioRunRecord;
   config: AppConfig;
+  group?: import('../shared/types.js').ServiceGroup;
   scenario: GroupScenario;
   serviceMap: Map<string, ServiceConfig>;
   inferRole: (svc: ServiceConfig) => string;
@@ -1572,6 +1586,7 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
   const {
     run,
     config,
+    group,
     scenario,
     serviceMap,
     inferRole,
@@ -1634,6 +1649,11 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
 
   const aiCfg = withFastSingleShotAiCfg(getEffectiveAiCliConfig(config, provider));
   const aiTimeoutMs = Math.max(180_000, (aiCfg.timeoutSec || 180) * 1000);
+  const resolvedInputs = resolveEffectiveScenarioInputs({
+    group,
+    scenario,
+    runtimeOverrides: inputValues,
+  });
 
   let currentSpec = (specOverride || scenario.playwrightSpec || '').trim();
 
@@ -1666,7 +1686,7 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
       scenario,
       activeServices: activeMeta,
       startUrl: resolvedStartUrl,
-      inputValues,
+      resolvedInputs,
       existingRoles,
     });
 
@@ -1761,7 +1781,7 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
         servicesById,
         startBaseUrl,
         startUrl: resolvedStartUrl,
-        inputValues,
+        inputValues: resolvedInputs.values,
         headed,
         onPid: onChildPid,
         isCancelled,

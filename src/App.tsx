@@ -31,6 +31,7 @@ import type {
   ConfigLoadWarning,
   DetectedAiCli,
   GroupScenario,
+  GroupScenarioParamItem,
   GroupScenarioRunRecord,
   LogEntry,
   PortInfo,
@@ -1108,6 +1109,13 @@ export function App() {
               onOpenAiCliSettings={() => setSettingsModal({ open: true, tab: 'ai_cli' })}
               onSaveGroupScenarios={async (gid: string, nextScenarios: GroupScenario[]) => {
                 const updated = await api.updateGroup(gid, { scenarios: nextScenarios });
+                setConfig((prev) => ({
+                  ...prev,
+                  groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                }));
+              }}
+              onSaveGroupScenarioParams={async (gid: string, nextParams: GroupScenarioParamItem[]) => {
+                const updated = await api.updateGroup(gid, { scenarioParams: nextParams });
                 setConfig((prev) => ({
                   ...prev,
                   groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),

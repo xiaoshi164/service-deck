@@ -6,8 +6,9 @@ use crate::group_scenario_runner::{ActiveGroupRunCtrl, GroupScenarioRunner};
 use crate::models::{
     now_ms, AiCliConfig, AiCliProviderId, AppConfig, BrowserScreenshotArtifact,
     CorrelatedServiceError, GroupScenario, GroupScenarioCheckpoint, GroupScenarioRunRecord,
-    ServiceConfig,
+    ServiceConfig, ServiceGroup,
 };
+use crate::playwright_auth_vault::{format_prompt_input_lines, resolve_effective_scenario_inputs};
 use crate::port_manager::{hide_window, terminate_process_tree_verified};
 use crate::storage::data_dir;
 use regex::Regex;
@@ -318,6 +319,14 @@ export function createSdHelper() {
     return undefined;
   }
 
+  async function createAuthenticatedContext(browser, role = 'default', options = {}) {
+    const statePath = getAuthStatePath(role);
+    const ctxOpts = statePath ? { ...options, storageState: statePath } : { ...options };
+    const context = await browser.newContext(ctxOpts);
+    await installLoopbackGuard(context);
+    return context;
+  }
+
   if (typeof test?.beforeEach === 'function') {
     test.beforeEach(async ({ context, page }) => {
       if (context) await installLoopbackGuard(context);
@@ -367,6 +376,7 @@ export function createSdHelper() {
     checkpoint,
     saveAuthState,
     getAuthStatePath,
+    createAuthenticatedContext,
     flush,
   };
 }
@@ -1278,6 +1288,12 @@ fn collect_frontend_ui_hints(svc: &ServiceConfig, is_primary: bool) -> String {
     out
 }
 
+pub(crate) async fn ensure_playwright_workspace_ready(config: &AppConfig) -> Result<PathBuf, String> {
+    let mut dummy_logs = Vec::new();
+    let dummy_ctrl = ActiveGroupRunCtrl::new_inactive();
+    ensure_playwright_workspace(config, &mut dummy_logs, &dummy_ctrl).await
+}
+
 async fn ensure_playwright_workspace(
     config: &AppConfig,
     logs: &mut Vec<String>,
@@ -1630,6 +1646,7 @@ pub(crate) async fn run_playwright_group_scenario(
     logs: &mut Vec<String>,
     ctrl: &ActiveGroupRunCtrl,
     config: &AppConfig,
+    group: Option<&ServiceGroup>,
     scenario: &GroupScenario,
     service_map: &HashMap<String, ServiceConfig>,
     baseline_log_ids: &HashMap<String, u64>,
@@ -1711,6 +1728,7 @@ pub(crate) async fn run_playwright_group_scenario(
 
     let ai_cfg = with_fast_single_shot_ai_cfg(&get_effective_ai_cli_config(config, provider));
     let ai_timeout_ms = ai_cfg.timeout_sec.unwrap_or(180).max(180) * 1000;
+    let resolved_inputs = resolve_effective_scenario_inputs(group, scenario, input_values);
 
     let mut current_spec = spec_override
         .or_else(|| scenario.playwright_spec.clone())
@@ -1766,18 +1784,13 @@ pub(crate) async fn run_playwright_group_scenario(
             .collect::<Vec<_>>()
             .join("\n");
 
-        let inputs_text: String = input_values
-            .iter()
-            .filter(|(_, v)| !v.trim().is_empty())
-            .map(|(k, v)| format!("- {}: {}", k, v))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let inputs_text = format_prompt_input_lines(&resolved_inputs);
 
         let role_line = if existing_roles.is_empty() {
             "- 暂无缓存 storageState；如业务需要登录，请先在浏览器中完成登录并调用 await sd.saveAuthState(context, '角色名') 持久化身份态".to_string()
         } else {
             format!(
-                "- 已缓存的 Playwright storageState 角色: {}（可用 sd.getAuthStatePath(role) 获取）",
+                "- 已录制/缓存的 Playwright storageState 角色: [{}]。若测试涉及上述角色，**请优先直接复用已录制的登录态**（用 `const ctx = await sd.createAuthenticatedContext(browser, '角色名'); const page = await ctx.newPage();` 或 `sd.getAuthStatePath('角色名')`），跳过繁琐登录与验证码；仅当检测到仍停留在登录页（会话过期）时再回退执行表单登录！",
                 existing_roles.join(", ")
             )
         };
@@ -1801,11 +1814,13 @@ pub(crate) async fn run_playwright_group_scenario(
 - `import { test, expect } from '@playwright/test';`
 - `import { createSdHelper } from '../sd-helpers.mjs';`
 - `const sd = createSdHelper();`
+- `sd.inputs`：获取用户在分组账号库或场景参数中配置的测试账号/凭据（**严禁把密码/Token 明文写死在脚本里，必须读取 `sd.inputs["key"]`**）
 - `sd.attachMonitors(page)`：开启页面 Console / Network 报错监控
 - `sd.urlOf('服务名', '/路径')`：拼接任意组内服务的 URL
 - `await sd.checkpoint('中文验收节点标题', page, async () => { ... })`：每个关键业务阶段包裹为一个 checkpoint，执行完会自动截取真实界面截图
 - `await sd.assertNotOnLoginGate(page)`：正向业务用例登录后断言已离开登录墙
 - `await sd.saveAuthState(context, 'buyer')`：登录成功后保存 Playwright storageState
+- `await sd.createAuthenticatedContext(browser, 'buyer')`：直接加载已录制/缓存的角色登录态创建隔离浏览器上下文
 
 ## 编写强约束
 1. 必须在真实浏览器中走完完整业务链路，严禁只停留在登录页或空跑。
@@ -1949,7 +1964,7 @@ pub(crate) async fn run_playwright_group_scenario(
                 &services_by_id,
                 &start_base_url,
                 &resolved_start_url,
-                input_values,
+                &resolved_inputs.values,
                 headed,
                 ctrl,
             )

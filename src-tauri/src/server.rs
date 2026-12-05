@@ -26,6 +26,10 @@ use crate::updater::{
     apply_downloaded_update, check_for_updates, current_version, open_updates_folder,
     start_update_download,
 };
+use crate::playwright_auth_vault::{
+    delete_group_auth_state_handler, finish_group_auth_capture_handler,
+    list_group_auth_states_handler, start_group_auth_capture_handler, PlaywrightAuthVault,
+};
 use crate::port_manager::{kill_process_tree, list_listening_ports_with_context};
 use crate::process_manager::ProcessManager;
 use crate::runtime_manager::{
@@ -99,6 +103,7 @@ pub struct AppState {
     pub pm: Arc<ProcessManager>,
     pub scenario_runner: Arc<ScenarioRunner>,
     pub group_scenario_runner: Arc<GroupScenarioRunner>,
+    pub auth_vault: Arc<PlaywrightAuthVault>,
     pub ws_tx: broadcast::Sender<String>,
     pub download_tasks: RwLock<HashMap<String, RuntimeDownloadTask>>,
     pub mcp_calls: RwLock<VecDeque<McpCallRecord>>,
@@ -115,6 +120,7 @@ impl AppState {
         let pm = ProcessManager::new(ws_tx.clone());
         let scenario_runner = ScenarioRunner::new(Arc::clone(&pm), ws_tx.clone());
         let group_scenario_runner = GroupScenarioRunner::new(Arc::clone(&pm), ws_tx.clone());
+        let auth_vault = PlaywrightAuthVault::new();
         let loaded = load_config_detailed();
         let auth_token = load_or_create_auth_token().unwrap_or_else(|e| {
             eprintln!("[ServiceDeck] auth token init fallback: {}", e);
@@ -128,6 +134,7 @@ impl AppState {
             pm,
             scenario_runner,
             group_scenario_runner,
+            auth_vault,
             ws_tx,
             download_tasks: RwLock::new(HashMap::new()),
             mcp_calls: RwLock::new(VecDeque::new()),
@@ -517,6 +524,10 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/groups/{id}/scenarios/runs", get(list_group_scenario_runs))
         .route("/api/groups/{id}/scenarios/{scenarioId}/run", post(run_group_scenario))
         .route("/api/groups/{id}/scenarios/runs/{runId}/cancel", post(cancel_group_scenario_run))
+        .route("/api/groups/{id}/scenarios/auth-states", get(list_group_auth_states_handler))
+        .route("/api/groups/{id}/scenarios/auth-states/{role}", delete(delete_group_auth_state_handler))
+        .route("/api/groups/{id}/scenarios/auth-states/capture/start", post(start_group_auth_capture_handler))
+        .route("/api/groups/{id}/scenarios/auth-states/capture/finish", post(finish_group_auth_capture_handler))
         // Scanner & System
         .route("/api/scan", post(scan_directory))
         .route("/api/system/pick-folder", post(pick_folder))
@@ -1653,6 +1664,10 @@ async fn create_group(State(state): State<Arc<AppState>>, Json(body): Json<Value
             .unwrap_or_default(),
         scenarios: body
             .get("scenarios")
+            .cloned()
+            .and_then(|x| serde_json::from_value(x).ok()),
+        scenario_params: body
+            .get("scenarioParams")
             .cloned()
             .and_then(|x| serde_json::from_value(x).ok()),
     };

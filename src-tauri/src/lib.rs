@@ -7,6 +7,7 @@ mod env_resolver;
 mod group_scenario_runner;
 mod mcp;
 pub mod models;
+mod playwright_auth_vault;
 mod playwright_runner;
 mod port_manager;
 mod process_manager;

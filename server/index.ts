@@ -32,6 +32,11 @@ import {
 } from './dependencyManager.js';
 import { ScenarioRunner, suggestScenarioCommands } from './scenarioRunner.js';
 import { GroupScenarioRunner, preflightGroupScenario } from './groupScenarioRunner.js';
+import {
+  PlaywrightAuthVault,
+  deleteGroupAuthRole,
+  listGroupAuthRoles,
+} from './playwrightAuthVault.js';
 import { resolveArtifactFilePath } from './browserRunner.js';
 import { aiExploreBrowserPage } from './aiBrowserExplorer.js';
 import {
@@ -295,6 +300,7 @@ const scenarioRunner = new ScenarioRunner({
 });
 
 const groupScenarioRunner = new GroupScenarioRunner(pm, broadcast);
+const authVault = new PlaywrightAuthVault();
 
 wss.on('connection', (ws) => {
   const snapshot: WsServerMessage = {
@@ -1277,6 +1283,7 @@ app.post('/api/groups', async (req, res) => {
     items: body.items || [],
     vars: body.vars || [],
     scenarios: Array.isArray(body.scenarios) ? body.scenarios : undefined,
+    scenarioParams: Array.isArray(body.scenarioParams) ? body.scenarioParams : undefined,
   };
   try {
     await commitConfig((draft) => {
@@ -1449,6 +1456,69 @@ app.post('/api/groups/:id/scenarios/:scenarioId/run', (req, res) => {
 
 app.post('/api/groups/:id/scenarios/runs/:runId/cancel', (req, res) => {
   res.json({ ok: groupScenarioRunner.cancelRun(req.params.runId) });
+});
+
+app.get('/api/groups/:id/scenarios/auth-states', (req, res) => {
+  const group = config.groups.find((g) => g.id === req.params.id);
+  if (!group) {
+    res.status(404).json({ error: '未找到编排组' });
+    return;
+  }
+  res.json({
+    roles: listGroupAuthRoles(group.id),
+    activeCapture: authVault.getActiveCapture(group.id),
+  });
+});
+
+app.delete('/api/groups/:id/scenarios/auth-states/:role', (req, res) => {
+  const group = config.groups.find((g) => g.id === req.params.id);
+  if (!group) {
+    res.status(404).json({ error: '未找到编排组' });
+    return;
+  }
+  const ok = deleteGroupAuthRole(group.id, req.params.role);
+  res.json({ ok });
+});
+
+app.post('/api/groups/:id/scenarios/auth-states/capture/start', async (req, res) => {
+  const group = config.groups.find((g) => g.id === req.params.id);
+  if (!group) {
+    res.status(404).json({ error: '未找到编排组' });
+    return;
+  }
+  try {
+    const session = await authVault.startCapture({
+      group,
+      config,
+      pm,
+      role: String(req.body?.role || ''),
+      serviceId: typeof req.body?.serviceId === 'string' ? req.body.serviceId : undefined,
+      startUrl: typeof req.body?.startUrl === 'string' ? req.body.startUrl : undefined,
+      presetName: typeof req.body?.presetName === 'string' ? req.body.presetName : undefined,
+    });
+    res.json({ session });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.post('/api/groups/:id/scenarios/auth-states/capture/finish', async (req, res) => {
+  const group = config.groups.find((g) => g.id === req.params.id);
+  if (!group) {
+    res.status(404).json({ error: '未找到编排组' });
+    return;
+  }
+  const action = req.body?.action === 'cancel' ? 'cancel' : 'save';
+  try {
+    const result = await authVault.finishCapture(
+      group.id,
+      String(req.body?.sessionId || ''),
+      action
+    );
+    res.json(result);
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 // --- Workspace Auto-Scanner & Folder Picker ---

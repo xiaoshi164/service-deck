@@ -25,6 +25,10 @@ import type {
 import { execSingleAction } from './aiBrowserExplorer.js';
 import { getEffectiveAiCliConfig, invokeAiCli } from './aiCli.js';
 import {
+  formatPromptInputLines,
+  resolveEffectiveScenarioInputs,
+} from './playwrightAuthVault.js';
+import {
   extractLastJsonObject,
   isNegativeAuthGoal,
   pickSmartDefaultStartService,
@@ -578,10 +582,12 @@ export class GroupScenarioRunner {
     const headed = opts?.headed ?? scenario.headed ?? false;
     const stopAfter =
       opts?.stopStartedServicesAfterRun ?? scenario.stopStartedServicesAfterRun ?? false;
-    const inputValues = {
-      ...(scenario.inputValues || {}),
-      ...(opts?.inputValues || {}),
-    };
+    const resolvedInputs = resolveEffectiveScenarioInputs({
+      group,
+      scenario,
+      runtimeOverrides: opts?.inputValues,
+    });
+    const inputValues = resolvedInputs.values;
 
     // Determine required services in startup order
     const memberServices = group.items
@@ -733,6 +739,7 @@ export class GroupScenarioRunner {
         await runPlaywrightGroupScenario({
           run,
           config,
+          group,
           scenario,
           serviceMap,
           inferRole: inferDefaultRole,
@@ -993,10 +1000,7 @@ export class GroupScenarioRunner {
           })
           .join('\n');
 
-        const inputsText = Object.entries(inputValues)
-          .filter(([, v]) => String(v).trim())
-          .map(([k, v]) => `- ${k}: ${v}`)
-          .join('\n');
+        const inputsText = formatPromptInputLines(resolvedInputs);
 
         const backendErrText = run.correlatedBackendErrors
           .slice(-8)

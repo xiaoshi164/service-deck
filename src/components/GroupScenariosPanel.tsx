@@ -34,6 +34,7 @@ import type {
   GroupScenario,
   GroupScenarioConnectivityCheck,
   GroupScenarioExpectedOutcome,
+  GroupScenarioParamItem,
   GroupScenarioPreflight,
   GroupScenarioRunMode,
   GroupScenarioRunRecord,
@@ -44,6 +45,7 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 import { exportGroupScenarioReportHtml } from '../lib/exportGroupScenarioReport';
+import { ScenarioAuthVaultCard } from './ScenarioAuthVaultCard';
 
 interface GroupScenariosPanelProps {
   groups: ServiceGroup[];
@@ -59,6 +61,7 @@ interface GroupScenariosPanelProps {
   onAddServiceToGroup: (groupId: string) => void;
   onOpenAiCliSettings: () => void;
   onSaveGroupScenarios: (groupId: string, scenarios: GroupScenario[]) => Promise<void>;
+  onSaveGroupScenarioParams: (groupId: string, params: GroupScenarioParamItem[]) => Promise<void>;
   onRunStarted: (run: GroupScenarioRunRecord) => void;
   onJumpToConsole: (groupId: string) => void;
   onShowToast: (msg: string, isError?: boolean) => void;
@@ -84,6 +87,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   onAddServiceToGroup,
   onOpenAiCliSettings,
   onSaveGroupScenarios,
+  onSaveGroupScenarioParams,
   onRunStarted,
   onJumpToConsole,
   onShowToast,
@@ -112,6 +116,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   const [selectedServiceIds, setSelectedServiceIds] = useState<Set<string>>(new Set());
   const [overrideToggleMap, setOverrideToggleMap] = useState<Record<string, boolean>>({});
   const [inputValues, setInputValues] = useState<Record<string, string>>({});
+  const [customParams, setCustomParams] = useState<GroupScenarioParamItem[]>([]);
   const [headed, setHeaded] = useState(false);
   const [stopAfterRun, setStopAfterRun] = useState(false);
 
@@ -149,6 +154,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       setSelectedServiceIds(new Set(selectedGroup.items.map((it) => it.serviceId)));
       setOverrideToggleMap({});
       setInputValues({});
+      setCustomParams([]);
       setViewMode('setup');
       return;
     }
@@ -199,6 +205,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       }
     }
     setInputValues(iv);
+    setCustomParams(scn.customParams || []);
 
     const runsForGid = runsByGroup[gid || selectedGroup?.id || ''] || [];
     const hasRunForScn = runsForGid.some((r) => r.scenarioId === scn.id);
@@ -221,6 +228,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     );
     setOverrideToggleMap({});
     setInputValues({});
+    setCustomParams([]);
     setViewMode('setup');
   };
 
@@ -342,6 +350,14 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
           }
         : undefined,
       inputValues,
+      customParams: customParams
+        .map((p) => ({
+          key: p.key.trim(),
+          label: p.label?.trim() || undefined,
+          value: p.value,
+          secret: Boolean(p.secret),
+        }))
+        .filter((p) => p.key.length > 0),
       frozenActions: activeScenario?.frozenActions,
       playwrightSpec: draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec,
       playwrightSpecUpdatedAt:
@@ -1131,6 +1147,18 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               </div>
             </div>
 
+            {/* Feature 1 + 2 + 3: Group Shared Account Vault, Custom Scenario Secret Params & Manual Auth Capture */}
+            <ScenarioAuthVaultCard
+              group={selectedGroup}
+              groupMemberServices={groupMemberServices}
+              effectivePorts={effectivePorts}
+              defaultServiceId={draftStartServiceId || draftPreflight?.suggestedStartServiceId}
+              customParams={customParams}
+              onChangeCustomParams={setCustomParams}
+              onSaveGroupParams={onSaveGroupScenarioParams}
+              onShowToast={onShowToast}
+            />
+
             {/* Optional Saved Playwright Deterministic Script Drawer */}
             {(draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec) && (
               <div className="rounded-xl bg-[#1b1e26] border border-[#38bdf8]/25 p-4 space-y-2.5">
@@ -1301,30 +1329,36 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       )}
                       {exportingReport ? '正在打包截图...' : '导出图文报告 (.html)'}
                     </button>
-                    {latestRun.playwrightSpec && (
-                      <button
-                        type="button"
-                        onClick={() => void handleSavePlaywrightSpecFromRun(latestRun.playwrightSpec)}
-                        className="h-8 px-3 rounded-lg bg-[#0c4a6e] hover:bg-[#075985] border border-[#38bdf8]/45 text-[#e0f2fe] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <BookmarkCheck className="w-3.5 h-3.5 text-[#7dd3fc]" />
-                        {activeScenario?.playwrightSpec
-                          ? '更新 Playwright 回归脚本'
-                          : '固化 Playwright 脚本（0 Token 回归）'}
-                      </button>
-                    )}
-                    {latestRun.recordedActions.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => void handleFreezeRunActions()}
-                        className="h-8 px-3 rounded-lg bg-[#3b2554] hover:bg-[#4e3170] border border-[#a855f7]/45 text-[#f3e8ff] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <BookmarkCheck className="w-3.5 h-3.5 text-[#d8b4fe]" />
-                        {activeScenario?.frozenActions?.length
-                          ? `更新固化链路 (${latestRun.recordedActions.length}步)`
-                          : `固化此链路（下次一键回归）`}
-                      </button>
-                    )}
+                    {latestRun.playwrightSpec &&
+                      latestRun.playwrightSpec.trim() !==
+                        (activeScenario?.playwrightSpec || '').trim() && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleSavePlaywrightSpecFromRun(latestRun.playwrightSpec)
+                          }
+                          className="h-8 px-3 rounded-lg bg-[#0c4a6e] hover:bg-[#075985] border border-[#38bdf8]/45 text-[#e0f2fe] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <BookmarkCheck className="w-3.5 h-3.5 text-[#7dd3fc]" />
+                          {activeScenario?.playwrightSpec
+                            ? '更新 Playwright 回归脚本'
+                            : '固化 Playwright 脚本（0 Token 回归）'}
+                        </button>
+                      )}
+                    {latestRun.recordedActions.length > 0 &&
+                      JSON.stringify(latestRun.recordedActions) !==
+                        JSON.stringify(activeScenario?.frozenActions || []) && (
+                        <button
+                          type="button"
+                          onClick={() => void handleFreezeRunActions()}
+                          className="h-8 px-3 rounded-lg bg-[#3b2554] hover:bg-[#4e3170] border border-[#a855f7]/45 text-[#f3e8ff] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <BookmarkCheck className="w-3.5 h-3.5 text-[#d8b4fe]" />
+                          {activeScenario?.frozenActions?.length
+                            ? `更新固化链路 (${latestRun.recordedActions.length}步)`
+                            : `固化此链路（下次一键回归）`}
+                        </button>
+                      )}
                     {(latestRun.playwrightSpec || activeScenario?.playwrightSpec) && (
                       <button
                         type="button"

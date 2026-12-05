@@ -471,6 +471,42 @@ pub struct ServiceGroupItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GroupScenarioParamItem {
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaywrightAuthRoleInfo {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    pub updated_at: u64,
+    pub cookie_count: usize,
+    pub origin_count: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveAuthCaptureInfo {
+    pub session_id: String,
+    pub group_id: String,
+    pub role: String,
+    pub target_url: String,
+    pub started_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceGroup {
     pub id: String,
     pub name: String,
@@ -488,6 +524,8 @@ pub struct ServiceGroup {
     pub vars: Vec<EnvVarItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scenarios: Option<Vec<GroupScenario>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_params: Option<Vec<GroupScenarioParamItem>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -603,6 +641,8 @@ pub struct GroupScenario {
     pub preflight: Option<GroupScenarioPreflight>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_values: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_params: Option<Vec<GroupScenarioParamItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen_actions: Option<Vec<GroupScenarioFrozenAction>>,
     #[serde(skip_serializing_if = "Option::is_none")]

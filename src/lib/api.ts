@@ -1,5 +1,6 @@
 import type {
   AiBrowserExploreResult,
+  ActiveAuthCaptureInfo,
   AiCliConfig,
   AiCliProviderId,
   AppConfig,
@@ -13,6 +14,7 @@ import type {
   McpCallRecord,
   McpClientStatus,
   McpConfig,
+  PlaywrightAuthRoleInfo,
   PortInfo,
   ResolvedEnvPreview,
   RuntimeCatalogItem,
@@ -413,6 +415,49 @@ export const api = {
     request<{ ok: boolean }>(
       `/api/groups/${encodeURIComponent(groupId)}/scenarios/runs/${encodeURIComponent(runId)}/cancel`,
       { method: 'POST' }
+    ),
+
+  listGroupAuthStates: (groupId: string) =>
+    request<{ roles: PlaywrightAuthRoleInfo[]; activeCapture: ActiveAuthCaptureInfo | null }>(
+      `/api/groups/${encodeURIComponent(groupId)}/scenarios/auth-states`
+    ),
+
+  deleteGroupAuthState: (groupId: string, role: string) =>
+    request<{ ok: boolean }>(
+      `/api/groups/${encodeURIComponent(groupId)}/scenarios/auth-states/${encodeURIComponent(role)}`,
+      { method: 'DELETE' }
+    ),
+
+  startGroupAuthCapture: (
+    groupId: string,
+    body: {
+      role: string;
+      serviceId?: string;
+      startUrl?: string;
+      presetName?: string;
+    }
+  ) =>
+    request<{ session: ActiveAuthCaptureInfo }>(
+      `/api/groups/${encodeURIComponent(groupId)}/scenarios/auth-states/capture/start`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
+
+  finishGroupAuthCapture: (
+    groupId: string,
+    body: {
+      sessionId: string;
+      action: 'save' | 'cancel';
+    }
+  ) =>
+    request<{ ok: boolean; cancelled?: boolean; role?: PlaywrightAuthRoleInfo }>(
+      `/api/groups/${encodeURIComponent(groupId)}/scenarios/auth-states/capture/finish`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
     ),
 
   // Scanner & System
