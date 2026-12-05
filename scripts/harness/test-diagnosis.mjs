@@ -17,6 +17,7 @@ import {
   isNegativeOrChaosGoal,
   pickSmartDefaultStartService,
   validatePlaywrightSpec,
+  withFastSingleShotAiCfg,
 } from '../../dist-server/server/playwrightRunner.js';
 
 function mkEntry(id, stream, level, plain) {
@@ -514,4 +515,27 @@ test('extractPlaywrightSpecFromOutput and extractLastJsonObject pick final valid
   const rawJson = '```json\n{"step": 1}\n```\nfinal:\n```json\n{"suggestedStartServiceId": "s-store"}\n```';
   const obj = extractLastJsonObject(rawJson);
   assert.equal(obj?.suggestedStartServiceId, 's-store');
+});
+
+test('withFastSingleShotAiCfg adds low-reasoning read-only defaults for codex without overriding user flags', () => {
+  const codexDefault = withFastSingleShotAiCfg({
+    provider: 'codex',
+    extraArgs: '--skip-git-repo-check',
+    timeoutSec: 180,
+  });
+  assert.match(codexDefault.extraArgs || '', /-s read-only/);
+  assert.match(codexDefault.extraArgs || '', /model_reasoning_effort="low"/);
+  assert.match(codexDefault.extraArgs || '', /approval_policy="never"/);
+
+  const codexCustom = withFastSingleShotAiCfg({
+    provider: 'codex',
+    extraArgs: '--sandbox workspace-write -c model_reasoning_effort="high"',
+    timeoutSec: 180,
+  });
+  assert.ok(!codexCustom.extraArgs?.includes('-s read-only'));
+  assert.ok(!codexCustom.extraArgs?.includes('model_reasoning_effort="low"'));
+  assert.match(codexCustom.extraArgs || '', /approval_policy="never"/);
+
+  const claudeCfg = withFastSingleShotAiCfg({ provider: 'claude', timeoutSec: 180 });
+  assert.equal(claudeCfg.extraArgs, undefined);
 });

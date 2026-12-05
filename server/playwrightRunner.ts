@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
+  AiCliConfig,
   AiCliProviderId,
   AppConfig,
   BrowserScreenshotArtifact,
@@ -1078,12 +1079,41 @@ export async function ensurePlaywrightWorkspace(
   return installed;
 }
 
-function collectFrontendUiHints(svc: ServiceConfig): string {
+export function withFastSingleShotAiCfg(aiCfg: AiCliConfig): AiCliConfig {
+  if (aiCfg.provider !== 'codex') return aiCfg;
+  const extra = (aiCfg.extraArgs || '').trim();
+  const additions: string[] = [];
+  if (!/(?:^|\s)(?:-s|--sandbox)\b/.test(extra)) {
+    additions.push('-s read-only');
+  }
+  if (!/\bmodel_reasoning_effort\b/.test(extra)) {
+    additions.push('-c model_reasoning_effort="low"');
+  }
+  if (!/\bapproval_policy\b/.test(extra)) {
+    additions.push('-c approval_policy="never"');
+  }
+  if (additions.length === 0) return aiCfg;
+  return {
+    ...aiCfg,
+    extraArgs: [extra, ...additions].filter(Boolean).join(' '),
+  };
+}
+
+function collectFrontendUiHints(svc: ServiceConfig, isPrimary = false): string {
   if (!svc.cwd || !fs.existsSync(svc.cwd)) return '';
   const htmlCandidates = [
     path.join(svc.cwd, 'public', 'index.html'),
     path.join(svc.cwd, 'index.html'),
   ];
+  const jsCandidates = [
+    path.join(svc.cwd, 'public', 'app.js'),
+    path.join(svc.cwd, 'public', 'main.js'),
+    path.join(svc.cwd, 'src', 'App.tsx'),
+    path.join(svc.cwd, 'src', 'App.jsx'),
+  ];
+  const parts: string[] = [];
+  let primaryHtmlSnippet = '';
+
   for (const f of htmlCandidates) {
     if (!fs.existsSync(f)) continue;
     try {
@@ -1092,20 +1122,77 @@ function collectFrontendUiHints(svc: ServiceConfig): string {
       const title = titleMatch ? titleMatch[1].trim() : '';
       const testIds = [...html.matchAll(/data-testid=["']([^"']+)["']/g)]
         .map((m) => m[1])
-        .slice(0, 35);
-      const quickHints = [...html.matchAll(/data-(?:quick-user|fill)=["']([^"']+)["']/g)]
-        .map((m) => m[1])
-        .slice(0, 8);
-      const parts: string[] = [];
+        .slice(0, 45);
+      const quickAccounts: string[] = [];
+      for (const m of html.matchAll(
+        /data-quick-user=["']([^"']+)["'][^>]*data-quick-pass=["']([^"']+)["']/g
+      )) {
+        quickAccounts.push(`${m[1]}/${m[2]}`);
+      }
+      for (const m of html.matchAll(/data-fill=["']([^"']+)["']/g)) {
+        quickAccounts.push(m[1]);
+      }
       if (title) parts.push(`页面标题="${title}"`);
-      if (testIds.length > 0) parts.push(`data-testid=[${testIds.join(', ')}]`);
-      if (quickHints.length > 0) parts.push(`快捷账号按钮=[${quickHints.join(', ')}]`);
-      return parts.join(' | ');
+      if (testIds.length > 0) parts.push(`静态data-testid=[${testIds.join(', ')}]`);
+      if (quickAccounts.length > 0) {
+        parts.push(`内置测试账号=[${quickAccounts.slice(0, 8).join(', ')}]`);
+      }
+      if (isPrimary) {
+        const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+        const compactBody = (bodyMatch ? bodyMatch[1] : html)
+          .replace(/<script[\s\S]*?<\/script>/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        primaryHtmlSnippet = compactBody.slice(0, 2600);
+      }
+      break;
     } catch {
       // ignore
     }
   }
-  return '';
+
+  let primaryJsSnippet = '';
+  for (const jf of jsCandidates) {
+    if (!fs.existsSync(jf)) continue;
+    try {
+      const js = fs.readFileSync(jf, 'utf-8');
+      const dynTestIds = [...new Set([...js.matchAll(/data-testid=["'`]([^"'`]+)["'`]/g)].map((m) => m[1]))].slice(
+        0,
+        25
+      );
+      const apiRoutes = [...new Set([...js.matchAll(/['"`](\/api\/[a-zA-Z0-9_/${}-]+)['"`]/g)].map((m) => m[1]))].slice(
+        0,
+        20
+      );
+      if (dynTestIds.length > 0) parts.push(`动态data-testid=[${dynTestIds.join(', ')}]`);
+      if (apiRoutes.length > 0) parts.push(`前端接口=[${apiRoutes.join(', ')}]`);
+      if (isPrimary) {
+        const keyLines = js
+          .split(/\r?\n/)
+          .filter((line) =>
+            /(data-testid|addEventListener|api\(|fetch\(|quick-user|data-fill|checkout|order|login|APPROVED|PENDING|showToast)/i.test(
+              line
+            )
+          )
+          .map((l) => l.trim())
+          .slice(0, 75)
+          .join('\n');
+        primaryJsSnippet = keyLines.slice(0, 2600);
+      }
+      break;
+    } catch {
+      // ignore
+    }
+  }
+
+  let summary = parts.join(' | ');
+  if (primaryHtmlSnippet) {
+    summary += `\n  入口HTML结构节选: ${primaryHtmlSnippet}`;
+  }
+  if (primaryJsSnippet) {
+    summary += `\n  入口JS关键交互逻辑:\n${primaryJsSnippet}`;
+  }
+  return summary;
 }
 
 function buildPlaywrightGeneratePrompt(params: {
@@ -1168,7 +1255,7 @@ function buildPlaywrightGeneratePrompt(params: {
     `## 编写强约束`,
     `1. 必须在真实浏览器中走完完整业务链路，严禁只停留在登录页或空跑。`,
     `2. 必须包含充分的 Playwright 硬断言（\`await expect(...).toBeVisible()\`、\`toContainText(...)\`、\`toHaveURL(...)\` 或监听关键接口 \`page.waitForResponse\` 断言状态码 200/201 与业务字段）。`,
-    `3. 优先使用上面 UI 线索里给出的真实 \`data-testid\`（\`page.getByTestId('...')\`），不要猜测不存在的选择器；也可先只读查看服务目录下的前端 HTML/JS 确认准确选择器。`,
+    `3. **禁止调用工具与读取磁盘**：上方已经内联了入口服务的真实 HTML 结构、静态/动态 \`data-testid\`、内置测试账号和关键前端交互逻辑。**严禁执行任何 Shell 命令、严禁遍历或读取文件、严禁自行试跑测试**，请直接根据上方线索一次性输出代码！`,
     `4. 至少包含 2~5 个 \`await sd.checkpoint('...', page, async () => { ... })\` 业务验收节点，让每个关键画面都留存高清截图。`,
     `5. 如果存在跳转其他服务的链接，请直接 \`await page.goto(sd.urlOf('目标服务名', '/'))\`，不要点击 \`target="_blank"\` 打开孤立新标签页。`,
     `6. **安全沙箱约束**：脚本仅允许导入 \`@playwright/test\` 与 \`../sd-helpers.mjs\`，禁止导入 \`fs\`/\`child_process\` 或读取 \`process.env\`（测试参数请通过 \`sd.inputs\` 读取）。`,
@@ -1235,7 +1322,7 @@ function buildPlaywrightHealPrompt(params: {
     currentSpec,
     '```',
     ``,
-    `严禁修改任何业务项目代码！只输出修复后的 \`\`\`javascript 代码块（情况 A）或 \`\`\`json 故障归因块（情况 B）。`,
+    `严禁修改任何业务项目代码、严禁执行 Shell 命令或读取文件！直接一次性输出修复后的 \`\`\`javascript 代码块（情况 A）或 \`\`\`json 故障归因块（情况 B）。`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -1545,7 +1632,8 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
         .map((f) => f.replace(/\.json$/i, ''))
     : [];
 
-  const aiCfg = getEffectiveAiCliConfig(config, provider);
+  const aiCfg = withFastSingleShotAiCfg(getEffectiveAiCliConfig(config, provider));
+  const aiTimeoutMs = Math.max(180_000, (aiCfg.timeoutSec || 180) * 1000);
 
   let currentSpec = (specOverride || scenario.playwrightSpec || '').trim();
 
@@ -1557,19 +1645,20 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
       status: 'running',
     };
     run.checkpoints.push(cpGen);
-    run.phaseLabel = 'AI 正在读取组内代码并生成 Playwright 测试脚本...';
+    run.phaseLabel = 'AI 正在根据前端上下文生成 Playwright 测试脚本...';
     emit();
     const genStart = Date.now();
 
     const activeMeta = run.activeServices.map((ep) => {
       const svc = serviceMap.get(ep.serviceId);
+      const isPrimary = Boolean(startServiceId && ep.serviceId === startServiceId);
       return {
         serviceId: ep.serviceId,
         serviceName: ep.serviceName,
         role: svc ? inferRole(svc) : 'service',
         baseUrl: ep.baseUrl,
         cwd: svc?.cwd || '',
-        uiHints: svc ? collectFrontendUiHints(svc) : '',
+        uiHints: svc ? collectFrontendUiHints(svc, isPrimary) : '',
       };
     });
 
@@ -1590,16 +1679,21 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
       aiCfg,
       prompt: genPrompt,
       cwd: primaryCwd,
-      timeoutMs: 110_000,
+      timeoutMs: aiTimeoutMs,
       isCancelled,
     });
     run.cliUsed = aiRes.cliUsed;
     if (!aiRes.ok) {
+      const errMsg = aiRes.error || 'AI CLI 调用失败';
+      const tail = aiRes.output.trim().slice(-800);
+      if (tail) {
+        appendLog(`[Playwright] AI CLI 失败/超时前输出片段:\n${tail}`);
+      }
       cpGen.status = 'failed';
       cpGen.durationMs = Date.now() - genStart;
-      cpGen.detail = aiRes.error || 'AI CLI 调用失败';
+      cpGen.detail = tail ? `${errMsg}\n${tail.slice(-300)}` : errMsg;
       emit();
-      throw new Error(aiRes.error || 'AI CLI 生成 Playwright 脚本失败');
+      throw new Error(errMsg);
     }
 
     const extracted = extractPlaywrightSpecFromOutput(aiRes.output);
@@ -1799,12 +1893,16 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
       aiCfg,
       prompt: healPrompt,
       cwd: primaryCwd,
-      timeoutMs: 110_000,
+      timeoutMs: aiTimeoutMs,
       isCancelled,
     });
     run.cliUsed = healRes.cliUsed;
 
     if (!healRes.ok) {
+      const tail = healRes.output.trim().slice(-600);
+      if (tail) {
+        appendLog(`[Playwright] AI 自愈失败/超时输出片段:\n${tail}`);
+      }
       cpHeal.status = 'failed';
       cpHeal.durationMs = Date.now() - healStart;
       cpHeal.detail = healRes.error || 'AI 自愈调用失败';

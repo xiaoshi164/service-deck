@@ -29,6 +29,7 @@ import {
   isNegativeAuthGoal,
   pickSmartDefaultStartService,
   runPlaywrightGroupScenario,
+  withFastSingleShotAiCfg,
 } from './playwrightRunner.js';
 import {
   CdpClient,
@@ -268,13 +269,13 @@ export async function preflightGroupScenario(
     '```',
   ].join('\n');
 
-  const aiCfg = getEffectiveAiCliConfig(config, opts.provider);
+  const aiCfg = withFastSingleShotAiCfg(getEffectiveAiCliConfig(config, opts.provider));
   const workCwd = resolvedList[0]?.svc.cwd || process.cwd();
   const aiRes = await invokeAiCli({
     aiCfg,
     prompt,
     cwd: workCwd,
-    timeoutMs: 90_000,
+    timeoutMs: Math.max(120_000, (aiCfg.timeoutSec || 180) * 1000),
   });
 
   const parsed = aiRes.ok ? extractFirstJsonObject(aiRes.output) : null;

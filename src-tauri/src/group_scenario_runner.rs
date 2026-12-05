@@ -15,7 +15,7 @@ use crate::models::{
 };
 use crate::playwright_runner::{
     extract_last_json_object, is_negative_auth_goal, pick_smart_default_start_service_id,
-    run_playwright_group_scenario,
+    run_playwright_group_scenario, with_fast_single_shot_ai_cfg,
 };
 use crate::port_manager::{hide_window, terminate_process_tree_verified};
 use crate::process_manager::ProcessManager;
@@ -1935,12 +1935,25 @@ pub async fn preflight_group_scenario_handler(
         svc_desc_lines.join("\n")
     );
 
-    let ai_cfg = get_effective_ai_cli_config(&cfg, provider_override.as_ref());
+    let ai_cfg = with_fast_single_shot_ai_cfg(&get_effective_ai_cli_config(
+        &cfg,
+        provider_override.as_ref(),
+    ));
     let work_cwd = resolved_list
         .first()
         .map(|r| r.svc.cwd.clone())
         .unwrap_or_else(|| ".".into());
-    let ai_res = invoke_ai_cli(&ai_cfg, &prompt, &work_cwd, None, Some(90_000), None, None).await;
+    let preflight_timeout_ms = ai_cfg.timeout_sec.unwrap_or(180).max(120) * 1000;
+    let ai_res = invoke_ai_cli(
+        &ai_cfg,
+        &prompt,
+        &work_cwd,
+        None,
+        Some(preflight_timeout_ms),
+        None,
+        None,
+    )
+    .await;
     let parsed = if ai_res.ok {
         extract_first_json_object(&ai_res.output)
     } else {

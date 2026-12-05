@@ -4,8 +4,9 @@ use crate::browser_runner::{
 };
 use crate::group_scenario_runner::{ActiveGroupRunCtrl, GroupScenarioRunner};
 use crate::models::{
-    now_ms, AiCliProviderId, AppConfig, BrowserScreenshotArtifact, CorrelatedServiceError,
-    GroupScenario, GroupScenarioCheckpoint, GroupScenarioRunRecord, ServiceConfig,
+    now_ms, AiCliConfig, AiCliProviderId, AppConfig, BrowserScreenshotArtifact,
+    CorrelatedServiceError, GroupScenario, GroupScenarioCheckpoint, GroupScenarioRunRecord,
+    ServiceConfig,
 };
 use crate::port_manager::{hide_window, terminate_process_tree_verified};
 use crate::storage::data_dir;
@@ -1109,24 +1110,84 @@ fn evaluate_playwright_hard_gates(
     Ok(())
 }
 
-fn collect_frontend_ui_hints(svc: &ServiceConfig) -> String {
+pub(crate) fn with_fast_single_shot_ai_cfg(ai_cfg: &AiCliConfig) -> AiCliConfig {
+    if ai_cfg.provider != AiCliProviderId::Codex {
+        return ai_cfg.clone();
+    }
+    let extra = ai_cfg.extra_args.as_deref().map(str::trim).unwrap_or("");
+    let mut additions: Vec<&str> = Vec::new();
+    static SANDBOX_RE: OnceLock<Regex> = OnceLock::new();
+    let has_sandbox = SANDBOX_RE
+        .get_or_init(|| Regex::new(r"(?:^|\s)(?:-s|--sandbox)\b").unwrap())
+        .is_match(extra);
+    if !has_sandbox {
+        additions.push("-s read-only");
+    }
+    if !extra.contains("model_reasoning_effort") {
+        additions.push(r#"-c model_reasoning_effort="low""#);
+    }
+    if !extra.contains("approval_policy") {
+        additions.push(r#"-c approval_policy="never""#);
+    }
+    if additions.is_empty() {
+        return ai_cfg.clone();
+    }
+    let mut next = ai_cfg.clone();
+    let joined = if extra.is_empty() {
+        additions.join(" ")
+    } else {
+        format!("{} {}", extra, additions.join(" "))
+    };
+    next.extra_args = Some(joined);
+    next
+}
+
+fn collect_frontend_ui_hints(svc: &ServiceConfig, is_primary: bool) -> String {
     if svc.cwd.is_empty() {
         return String::new();
     }
     let cwd = Path::new(&svc.cwd);
-    let candidates = [cwd.join("public").join("index.html"), cwd.join("index.html")];
+    let html_candidates = [cwd.join("public").join("index.html"), cwd.join("index.html")];
+    let js_candidates = [
+        cwd.join("public").join("app.js"),
+        cwd.join("public").join("main.js"),
+        cwd.join("src").join("App.tsx"),
+        cwd.join("src").join("App.jsx"),
+    ];
     static TITLE_RE: OnceLock<Regex> = OnceLock::new();
     static TESTID_RE: OnceLock<Regex> = OnceLock::new();
-    static QUICK_RE: OnceLock<Regex> = OnceLock::new();
+    static QUICK_PAIR_RE: OnceLock<Regex> = OnceLock::new();
+    static FILL_RE: OnceLock<Regex> = OnceLock::new();
+    static BODY_RE: OnceLock<Regex> = OnceLock::new();
+    static SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
+    static WS_RE: OnceLock<Regex> = OnceLock::new();
+    static JS_TESTID_RE: OnceLock<Regex> = OnceLock::new();
+    static API_ROUTE_RE: OnceLock<Regex> = OnceLock::new();
+    static KEY_LINE_RE: OnceLock<Regex> = OnceLock::new();
+
     let title_re = TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>([\s\S]*?)</title>").unwrap());
     let testid_re =
         TESTID_RE.get_or_init(|| Regex::new(r#"data-testid=["']([^"']+)["']"#).unwrap());
-    let quick_re = QUICK_RE
-        .get_or_init(|| Regex::new(r#"data-(?:quick-user|fill)=["']([^"']+)["']"#).unwrap());
+    let quick_pair_re = QUICK_PAIR_RE.get_or_init(|| {
+        Regex::new(r#"data-quick-user=["']([^"']+)["'][^>]*data-quick-pass=["']([^"']+)["']"#)
+            .unwrap()
+    });
+    let fill_re = FILL_RE.get_or_init(|| Regex::new(r#"data-fill=["']([^"']+)["']"#).unwrap());
+    let body_re = BODY_RE.get_or_init(|| Regex::new(r"(?is)<body[^>]*>([\s\S]*?)</body>").unwrap());
+    let script_re = SCRIPT_RE.get_or_init(|| Regex::new(r"(?is)<script[\s\S]*?</script>").unwrap());
+    let ws_re = WS_RE.get_or_init(|| Regex::new(r"\s+").unwrap());
+    let js_testid_re =
+        JS_TESTID_RE.get_or_init(|| Regex::new(r#"data-testid=["'`]([^"'`]+)["'`]"#).unwrap());
+    let api_route_re = API_ROUTE_RE
+        .get_or_init(|| Regex::new(r#"['"`](/api/[a-zA-Z0-9_/${}-]+)['"`]"#).unwrap());
+    let key_line_re = KEY_LINE_RE.get_or_init(|| {
+        Regex::new(r"(?i)(data-testid|addEventListener|api\(|fetch\(|quick-user|data-fill|checkout|order|login|APPROVED|PENDING|showToast)").unwrap()
+    });
 
-    for f in candidates {
+    let mut parts = Vec::new();
+    let mut primary_html = String::new();
+    for f in html_candidates {
         if let Ok(html) = fs::read_to_string(&f) {
-            let mut parts = Vec::new();
             if let Some(caps) = title_re.captures(&html) {
                 if let Some(m) = caps.get(1) {
                     let t = m.as_str().trim();
@@ -1138,23 +1199,83 @@ fn collect_frontend_ui_hints(svc: &ServiceConfig) -> String {
             let tids: Vec<String> = testid_re
                 .captures_iter(&html)
                 .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
-                .take(35)
+                .take(45)
                 .collect();
             if !tids.is_empty() {
-                parts.push(format!("data-testid=[{}]", tids.join(", ")));
+                parts.push(format!("静态data-testid=[{}]", tids.join(", ")));
             }
-            let quicks: Vec<String> = quick_re
-                .captures_iter(&html)
-                .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
-                .take(8)
-                .collect();
+            let mut quicks: Vec<String> = Vec::new();
+            for c in quick_pair_re.captures_iter(&html) {
+                if let (Some(u), Some(p)) = (c.get(1), c.get(2)) {
+                    quicks.push(format!("{}/{}", u.as_str(), p.as_str()));
+                }
+            }
+            for c in fill_re.captures_iter(&html) {
+                if let Some(m) = c.get(1) {
+                    quicks.push(m.as_str().to_string());
+                }
+            }
             if !quicks.is_empty() {
-                parts.push(format!("快捷账号按钮=[{}]", quicks.join(", ")));
+                quicks.truncate(8);
+                parts.push(format!("内置测试账号=[{}]", quicks.join(", ")));
             }
-            return parts.join(" | ");
+            if is_primary {
+                let raw_body = body_re
+                    .captures(&html)
+                    .and_then(|c| c.get(1).map(|m| m.as_str()))
+                    .unwrap_or(&html);
+                let no_script = script_re.replace_all(raw_body, "");
+                let compact = ws_re.replace_all(&no_script, " ");
+                primary_html = compact.trim().chars().take(2600).collect();
+            }
+            break;
         }
     }
-    String::new()
+
+    let mut primary_js = String::new();
+    for jf in js_candidates {
+        if let Ok(js) = fs::read_to_string(&jf) {
+            let mut seen_tid = HashSet::new();
+            let dyn_tids: Vec<String> = js_testid_re
+                .captures_iter(&js)
+                .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+                .filter(|x| seen_tid.insert(x.clone()))
+                .take(25)
+                .collect();
+            if !dyn_tids.is_empty() {
+                parts.push(format!("动态data-testid=[{}]", dyn_tids.join(", ")));
+            }
+            let mut seen_api = HashSet::new();
+            let apis: Vec<String> = api_route_re
+                .captures_iter(&js)
+                .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+                .filter(|x| seen_api.insert(x.clone()))
+                .take(20)
+                .collect();
+            if !apis.is_empty() {
+                parts.push(format!("前端接口=[{}]", apis.join(", ")));
+            }
+            if is_primary {
+                let lines: Vec<&str> = js
+                    .lines()
+                    .filter(|l| key_line_re.is_match(l))
+                    .map(str::trim)
+                    .take(75)
+                    .collect();
+                primary_js = lines.join("\n").chars().take(2600).collect();
+            }
+            break;
+        }
+    }
+
+    let mut out = parts.join(" | ");
+    if !primary_html.is_empty() {
+        out.push_str(&format!("\n  入口HTML结构节选: {}", primary_html));
+    }
+    if !primary_js.is_empty() {
+        out.push_str(&format!("\n  入口JS关键交互逻辑:\n{}", primary_js));
+    }
+    out
 }
 
 async fn ensure_playwright_workspace(
@@ -1588,7 +1709,8 @@ pub(crate) async fn run_playwright_group_scenario(
         })
         .unwrap_or_default();
 
-    let ai_cfg = get_effective_ai_cli_config(config, provider);
+    let ai_cfg = with_fast_single_shot_ai_cfg(&get_effective_ai_cli_config(config, provider));
+    let ai_timeout_ms = ai_cfg.timeout_sec.unwrap_or(180).max(180) * 1000;
 
     let mut current_spec = spec_override
         .or_else(|| scenario.playwright_spec.clone())
@@ -1611,7 +1733,7 @@ pub(crate) async fn run_playwright_group_scenario(
             screenshot_label: None,
             duration_ms: None,
         });
-        run.phase_label = Some("AI 正在读取组内代码并生成 Playwright 测试脚本...".into());
+        run.phase_label = Some("AI 正在根据前端上下文生成 Playwright 测试脚本...".into());
         runner.emit(run).await;
         let gen_start = now_ms();
 
@@ -1622,7 +1744,10 @@ pub(crate) async fn run_playwright_group_scenario(
                 let svc = service_map.get(&ep.service_id);
                 let role = svc.map(infer_role).unwrap_or_else(|| "service".into());
                 let cwd = svc.map(|s| s.cwd.as_str()).unwrap_or("");
-                let hints = svc.map(collect_frontend_ui_hints).unwrap_or_default();
+                let is_primary = start_service_id.as_deref() == Some(ep.service_id.as_str());
+                let hints = svc
+                    .map(|s| collect_frontend_ui_hints(s, is_primary))
+                    .unwrap_or_default();
                 let hint_part = if hints.is_empty() {
                     String::new()
                 } else {
@@ -1685,7 +1810,7 @@ pub(crate) async fn run_playwright_group_scenario(
 ## 编写强约束
 1. 必须在真实浏览器中走完完整业务链路，严禁只停留在登录页或空跑。
 2. 必须包含充分的 Playwright 硬断言（`await expect(...).toBeVisible()`、`toContainText(...)`、`toHaveURL(...)` 或监听关键接口 `page.waitForResponse` 断言状态码 200/201）。
-3. 优先使用上面 UI 线索里给出的真实 `data-testid`（`page.getByTestId('...')`）。
+3. **禁止调用工具与读取磁盘**：上方已内联入口服务的真实 HTML 结构、静态/动态 `data-testid`、内置测试账号与核心交互逻辑。**严禁执行任何 Shell 命令、严禁读取文件、严禁自行试跑测试**，请直接一次性输出完整代码块！
 4. 至少包含 2~5 个 `await sd.checkpoint('...', page, async () => { ... })` 业务验收节点，让每个关键画面都留存高清截图。
 5. 跨服务跳转请直接 `await page.goto(sd.urlOf('目标服务名', '/'))`，不要点击 `target="_blank"`。
 6. **安全沙箱约束**：脚本仅允许导入 `@playwright/test` 与 `../sd-helpers.mjs`，禁止导入 `fs`/`child_process` 或读取 `process.env`（测试参数请通过 `sd.inputs` 读取）。
@@ -1708,7 +1833,7 @@ pub(crate) async fn run_playwright_group_scenario(
             &gen_prompt,
             &primary_cwd,
             None,
-            Some(110_000),
+            Some(ai_timeout_ms),
             Some(&ctrl.cancel_flag),
             Some(&ctrl.cli_pid),
         )
@@ -1718,10 +1843,28 @@ pub(crate) async fn run_playwright_group_scenario(
             let msg = ai_res
                 .error
                 .unwrap_or_else(|| "AI CLI 生成 Playwright 脚本失败".into());
+            let tail: String = ai_res
+                .output
+                .trim()
+                .chars()
+                .rev()
+                .take(800)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if !tail.is_empty() {
+                logs.push(format!("[Playwright] AI CLI 失败/超时前输出片段:\n{}", tail));
+                run.log = logs.join("\n");
+            }
             if let Some(cp) = run.checkpoints.last_mut() {
                 cp.status = "failed".into();
                 cp.duration_ms = Some(now_ms().saturating_sub(gen_start));
-                cp.detail = Some(msg.clone());
+                cp.detail = Some(if tail.is_empty() {
+                    msg.clone()
+                } else {
+                    format!("{}\n{}", msg, tail.chars().take(300).collect::<String>())
+                });
             }
             runner.emit(run).await;
             return Err(msg);
@@ -2050,7 +2193,7 @@ pub(crate) async fn run_playwright_group_scenario(
                     if con_errs.is_empty() { String::new() } else { format!("- 浏览器 Console 报错:\n{}", con_errs) },
                     if back_errs.is_empty() { String::new() } else { format!("- 同一时刻后端错误日志:\n{}", back_errs) },
                     format!("\n## 当前 Playwright 脚本\n```javascript\n{}\n```", current_spec),
-                    "\n严禁修改任何业务项目代码！只输出修复后的 ```javascript 代码块或 ```json 故障归因块。".into(),
+                    "\n严禁修改任何业务项目代码、严禁执行 Shell 命令或读取文件！直接一次性输出修复后的 ```javascript 代码块或 ```json 故障归因块。".into(),
                 ]
                 .into_iter()
                 .filter(|s| !s.is_empty())
@@ -2069,7 +2212,7 @@ pub(crate) async fn run_playwright_group_scenario(
                     &heal_prompt,
                     &primary_cwd,
                     None,
-                    Some(110_000),
+                    Some(ai_timeout_ms),
                     Some(&ctrl.cancel_flag),
                     Some(&ctrl.cli_pid),
                 )
@@ -2077,6 +2220,20 @@ pub(crate) async fn run_playwright_group_scenario(
                 run.cli_used = Some(heal_res.cli_used.clone());
 
                 if !heal_res.ok {
+                    let tail: String = heal_res
+                        .output
+                        .trim()
+                        .chars()
+                        .rev()
+                        .take(600)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    if !tail.is_empty() {
+                        logs.push(format!("[Playwright] AI 自愈失败/超时输出片段:\n{}", tail));
+                        run.log = logs.join("\n");
+                    }
                     if let Some(cp) = run.checkpoints.last_mut() {
                         cp.status = "failed".into();
                         cp.duration_ms = Some(now_ms().saturating_sub(heal_start));
