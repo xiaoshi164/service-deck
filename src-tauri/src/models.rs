@@ -818,6 +818,41 @@ pub struct McpCallRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ManagedMcpServer {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub transport: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_client_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpHubConfig {
+    #[serde(default)]
+    pub servers: Vec<ManagedMcpServer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_client_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -837,6 +872,8 @@ pub struct AppConfig {
     pub custom_runtimes: Vec<RuntimeInstall>,
     #[serde(default)]
     pub mcp: Option<McpConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_hub: Option<McpHubConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_cli: Option<AiCliConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

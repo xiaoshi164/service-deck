@@ -6,6 +6,7 @@ pub mod diagnosis;
 mod env_resolver;
 mod group_scenario_runner;
 mod mcp;
+mod mcp_hub;
 pub mod models;
 mod playwright_auth_vault;
 mod playwright_runner;

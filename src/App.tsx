@@ -16,6 +16,7 @@ import {
   Network,
   Pencil,
   Play,
+  Plug,
   Plus,
   RotateCw,
   Settings,
@@ -64,6 +65,7 @@ import { ServicesSidebar } from './components/ServicesSidebar';
 import { LogConsole } from './components/LogConsole';
 import { ServiceFilesPanel } from './components/ServiceFilesPanel';
 import { GroupScenariosPanel } from './components/GroupScenariosPanel';
+import { McpHubPanel } from './components/McpHubPanel';
 import { GroupConfigPanel } from './components/GroupConfigPanel';
 import { AddServiceQuickModal, type AddServicePrefill } from './components/AddServiceQuickModal';
 import { ServiceEditorModal } from './components/ServiceEditorModal';
@@ -116,7 +118,7 @@ export function App() {
   const [wsConnected, setWsConnected] = useState(false);
 
   const [target, setTarget] = useState<ActiveTarget>(null);
-  const [activeTab, setActiveTab] = useState<'console' | 'scenarios'>('console');
+  const [activeTab, setActiveTab] = useState<'console' | 'scenarios' | 'mcp_hub'>('console');
   const [groupTab, setGroupTab] = useState<'console' | 'config'>('console');
   const [serviceTab, setServiceTab] = useState<'console' | 'files'>('console');
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
@@ -793,7 +795,8 @@ export function App() {
     }
   };
 
-  const effectiveRailTab: 'console' | 'scenarios' = activeTab;
+  const effectiveRailTab: 'console' | 'scenarios' | 'mcp_hub' = activeTab;
+  const mcpHubServerCount = config.mcpHub?.servers?.length || 0;
   const hasSettingsNotice =
     Boolean(updateCheck?.hasUpdate) ||
     conflictByServiceId.size > 0 ||
@@ -812,7 +815,7 @@ export function App() {
         isMaximized={isMaximized}
         onSelectTarget={(t) => {
           setTarget(t);
-          if (t?.kind === 'group') setActiveTab('console');
+          if (t?.kind === 'group' || activeTab === 'mcp_hub') setActiveTab('console');
           setGroupTab('console');
         }}
         onSelectServicePreset={(sid, pid) => void handleSelectServicePreset(sid, pid)}
@@ -912,6 +915,24 @@ export function App() {
                 </span>
               )}
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('mcp_hub')}
+              title={tr('统一 MCP 管理中心（多 CLI / IDE 一键同步）', 'Unified MCP Hub (Sync to CLIs & IDEs)')}
+              className={`relative w-full py-2 px-1 rounded-lg border flex flex-col items-center gap-1 text-[10px] cursor-pointer transition-colors ${
+                effectiveRailTab === 'mcp_hub'
+                  ? 'bg-[#3574f0]/20 border-[#3574f0]/45 text-white font-semibold'
+                  : 'border-transparent text-[#9aa0ae] hover:bg-white/[0.05] hover:text-white'
+              }`}
+            >
+              <Plug className="w-4 h-4" />
+              <span>{tr('MCP 管理', 'MCP Hub')}</span>
+              {mcpHubServerCount > 0 && (
+                <span className="absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-[#3574f0] text-white font-mono text-[9.5px] inline-flex items-center justify-center">
+                  {mcpHubServerCount}
+                </span>
+              )}
+            </button>
           </div>
 
           <div className="w-full flex flex-col items-center gap-1.5">
@@ -990,7 +1011,7 @@ export function App() {
           width={sidebarWidth}
           onSelectTarget={(t) => {
             setTarget(t);
-            if (t?.kind === 'service') setActiveTab('console');
+            if (t?.kind === 'service' || activeTab === 'mcp_hub') setActiveTab('console');
             setGroupTab('console');
           }}
           onStartService={(id) => void handleStartService(id)}
@@ -1094,7 +1115,12 @@ export function App() {
 
         {/* Right Detail & Log Console Area */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#141518]">
-          {activeTab === 'scenarios' ? (
+          {activeTab === 'mcp_hub' ? (
+            <McpHubPanel
+              onOpenBuiltinMcpSettings={() => setSettingsModal({ open: true, tab: 'mcp' })}
+              onShowToast={showToast}
+            />
+          ) : activeTab === 'scenarios' ? (
             <GroupScenariosPanel
               groups={config.groups}
               selectedGroup={activeScenarioGroup}

@@ -103,6 +103,7 @@ pub fn create_empty_config() -> AppConfig {
         runtime_storage_dir: Some(default_runtime_storage_dir().to_string_lossy().to_string()),
         custom_runtimes: Vec::new(),
         mcp: Some(McpConfig::default()),
+        mcp_hub: None,
         ai_cli: None,
         npm_registry: None,
     }

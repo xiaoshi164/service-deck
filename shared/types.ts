@@ -470,6 +470,49 @@ export interface McpCallRecord {
   error?: string;
 }
 
+export type McpServerTransport = 'stdio' | 'http';
+
+export interface ManagedMcpServer {
+  id: string;
+  name: string;
+  description?: string;
+  transport: McpServerTransport;
+  enabled: boolean;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  targetClientIds?: string[];
+  updatedAt?: number;
+}
+
+export interface McpHubConfig {
+  servers: ManagedMcpServer[];
+  enabledClientIds?: string[];
+}
+
+export interface McpHubClientInfo {
+  id: string;
+  name: string;
+  category: 'cli' | 'ide';
+  format: 'json_mcpServers' | 'codex_toml' | 'opencode_json';
+  configPath: string;
+  dirExists: boolean;
+  fileExists: boolean;
+  existingServerNames: string[];
+}
+
+export interface McpHubSyncClientResult {
+  clientId: string;
+  clientName: string;
+  configPath: string;
+  ok: boolean;
+  writtenCount: number;
+  removedCount: number;
+  error?: string;
+}
+
 export interface AppConfig {
   version: number;
   services: ServiceConfig[];
@@ -480,6 +523,7 @@ export interface AppConfig {
   runtimeStorageDir?: string;
   customRuntimes: RuntimeInstall[];
   mcp?: McpConfig;
+  mcpHub?: McpHubConfig;
   aiCli?: AiCliConfig;
   npmRegistry?: string;
 }

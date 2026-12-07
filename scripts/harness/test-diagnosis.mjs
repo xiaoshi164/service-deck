@@ -32,6 +32,15 @@ import {
   readWorkspaceFile,
   writeWorkspaceFile,
 } from '../../dist-server/server/workspaceFiles.js';
+import {
+  HUB_CLIENT_SPECS,
+  listHubClients,
+  parseCodexTomlServers,
+  parseJsonMcpServers,
+  resolveHubClientPath,
+  scanHubServersFromClients,
+  syncToHubClientPath,
+} from '../../dist-server/server/mcpHub.js';
 
 function mkEntry(id, stream, level, plain) {
   return {
@@ -695,5 +704,107 @@ test('workspaceFiles builds filtered file tree, reads/writes UTF-8 files, detect
     assert.throws(() => readWorkspaceFile(root, 'C:\\Windows\\win.ini'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('mcpHub syncs and imports non-destructively across JSON mcpServers, Codex TOML, and OpenCode JSON', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-mcphub-node-'));
+  try {
+    const claudeSpec = HUB_CLIENT_SPECS.find((s) => s.id === 'claude');
+    const codexSpec = HUB_CLIENT_SPECS.find((s) => s.id === 'codex');
+    const ocSpec = HUB_CLIENT_SPECS.find((s) => s.id === 'opencode');
+    assert.ok(claudeSpec && codexSpec && ocSpec);
+
+    const claudePath = resolveHubClientPath(claudeSpec, home);
+    fs.writeFileSync(
+      claudePath,
+      JSON.stringify({ numStartups: 42, mcpServers: { manual_keep: { command: 'echo' } } })
+    );
+
+    const codexPath = resolveHubClientPath(codexSpec, home);
+    fs.mkdirSync(path.dirname(codexPath), { recursive: true });
+    fs.writeFileSync(
+      codexPath,
+      'model = "gpt-5"\n\n[mcp_servers.manual_keep]\ncommand = "echo"\n'
+    );
+
+    const ocPath = resolveHubClientPath(ocSpec, home);
+    fs.mkdirSync(path.dirname(ocPath), { recursive: true });
+    fs.writeFileSync(ocPath, JSON.stringify({ theme: 'dark' }));
+
+    const servers = [
+      {
+        id: '1',
+        name: 'context7',
+        transport: 'stdio',
+        enabled: true,
+        command: 'npx',
+        args: ['-y', '@upstash/context7-mcp'],
+        env: { API_KEY: 'secret123' },
+      },
+      {
+        id: '2',
+        name: 'remote_api',
+        transport: 'http',
+        enabled: true,
+        url: 'http://127.0.0.1:19527/mcp',
+        headers: { Authorization: 'Bearer tok' },
+      },
+    ];
+
+    // 1. Claude JSON mcpServers
+    const r1 = syncToHubClientPath(claudePath, claudeSpec, servers, []);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.writtenCount, 2);
+    const claudeJson = JSON.parse(fs.readFileSync(claudePath, 'utf-8'));
+    assert.equal(claudeJson.numStartups, 42);
+    assert.ok(claudeJson.mcpServers.manual_keep);
+    assert.equal(claudeJson.mcpServers.context7.command, 'npx');
+    assert.equal(claudeJson.mcpServers.remote_api.url, 'http://127.0.0.1:19527/mcp');
+
+    // 2. Codex TOML
+    const r2 = syncToHubClientPath(codexPath, codexSpec, servers, []);
+    assert.equal(r2.ok, true);
+    assert.equal(r2.writtenCount, 2);
+    const codexRaw = fs.readFileSync(codexPath, 'utf-8');
+    assert.ok(codexRaw.includes('model = "gpt-5"'));
+    const parsedCodex = parseCodexTomlServers(codexRaw);
+    assert.equal(parsedCodex.length, 3);
+    assert.ok(parsedCodex.some((s) => s.name === 'manual_keep'));
+    assert.ok(parsedCodex.some((s) => s.name === 'context7' && s.command === 'npx' && s.env?.API_KEY === 'secret123'));
+    assert.ok(parsedCodex.some((s) => s.name === 'remote_api' && s.url === 'http://127.0.0.1:19527/mcp'));
+
+    // 3. OpenCode JSON
+    const r3 = syncToHubClientPath(ocPath, ocSpec, servers, []);
+    assert.equal(r3.ok, true);
+    assert.equal(r3.writtenCount, 2);
+    const ocRaw = fs.readFileSync(ocPath, 'utf-8');
+    const ocJson = JSON.parse(ocRaw);
+    assert.equal(ocJson.theme, 'dark');
+    const parsedOc = parseJsonMcpServers(ocRaw, 'opencode_json');
+    assert.equal(parsedOc.length, 2);
+    assert.ok(parsedOc.some((s) => s.name === 'context7' && s.command === 'npx'));
+
+    // 4. Disabling context7 removes ONLY context7 while preserving manual_keep & remote_api
+    const disabledServers = [
+      { ...servers[0], enabled: false },
+      servers[1],
+    ];
+    const r2Prune = syncToHubClientPath(codexPath, codexSpec, disabledServers, []);
+    assert.equal(r2Prune.ok, true);
+    assert.equal(r2Prune.removedCount, 1);
+    const parsedAfter = parseCodexTomlServers(fs.readFileSync(codexPath, 'utf-8'));
+    assert.ok(!parsedAfter.some((s) => s.name === 'context7'));
+    assert.ok(parsedAfter.some((s) => s.name === 'manual_keep'));
+    assert.ok(parsedAfter.some((s) => s.name === 'remote_api'));
+
+    // 5. listHubClients & scanHubServersFromClients work in isolated home
+    const clients = listHubClients(home);
+    assert.equal(clients.length, HUB_CLIENT_SPECS.length);
+    const scanned = scanHubServersFromClients(['claude', 'codex', 'opencode'], home);
+    assert.ok(scanned.some((x) => x.server.name === 'manual_keep'));
+    assert.ok(scanned.some((x) => x.server.name === 'remote_api'));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

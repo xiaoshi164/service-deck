@@ -58,6 +58,14 @@ import {
 } from './scanner.js';
 import { killProcessTree, listListeningPorts } from './portManager.js';
 import { createMcpController } from './mcp.js';
+import {
+  HUB_CLIENT_SPECS,
+  listHubClients,
+  normalizeMcpHubConfig,
+  resolveHubClientPath,
+  scanHubServersFromClients,
+  syncToHubClientPath,
+} from './mcpHub.js';
 import { createUpdaterController, getAppVersion } from './updater.js';
 import {
   WorkspaceFileError,
@@ -414,6 +422,100 @@ app.delete('/mcp', (_req, res) => {
 });
 app.get('/api/mcp/status', (req, res) => mcpController.getStatus(req, res));
 app.put('/api/mcp/config', (req, res) => void mcpController.updateConfig(req, res));
+
+// --- Unified MCP Hub (Multi-CLI Sync) ---
+app.get('/api/mcp-hub', (_req, res) => {
+  const hub = config.mcpHub || { servers: [] };
+  res.json({
+    hub,
+    clients: listHubClients(),
+  });
+});
+
+app.put('/api/mcp-hub', async (req, res) => {
+  try {
+    const normalized = normalizeMcpHubConfig(req.body || {});
+    const savedHub = await commitConfig((draft) => {
+      draft.mcpHub = normalized;
+      return normalized;
+    });
+    res.json({
+      hub: savedHub,
+      clients: listHubClients(),
+    });
+  } catch (err) {
+    sendCommitError(res, err);
+  }
+});
+
+app.post('/api/mcp-hub/import', async (req, res) => {
+  try {
+    const clientIds = Array.isArray(req.body?.clientIds)
+      ? req.body.clientIds.filter((x: unknown): x is string => typeof x === 'string')
+      : undefined;
+    const discovered = scanHubServersFromClients(clientIds);
+    const result = await commitConfig((draft) => {
+      const hub = normalizeMcpHubConfig(draft.mcpHub || { servers: [] });
+      const existingLower = new Set(hub.servers.map((s) => s.name.trim().toLowerCase()));
+      let importedCount = 0;
+      let skippedCount = 0;
+      const now = Date.now();
+      for (const { sourceClient, server } of discovered) {
+        const lower = server.name.trim().toLowerCase();
+        if (!lower || existingLower.has(lower)) {
+          skippedCount++;
+          continue;
+        }
+        existingLower.add(lower);
+        hub.servers.push({
+          ...server,
+          id: `mcp-imp-${now}-${importedCount}`,
+          description: server.description || `从 ${sourceClient} 导入`,
+          updatedAt: now,
+        });
+        importedCount++;
+      }
+      draft.mcpHub = hub;
+      return { importedCount, skippedCount, hub };
+    });
+    res.json({
+      ok: true,
+      importedCount: result.importedCount,
+      skippedCount: result.skippedCount,
+      hub: result.hub,
+      clients: listHubClients(),
+    });
+  } catch (err) {
+    sendCommitError(res, err);
+  }
+});
+
+app.post('/api/mcp-hub/sync', (req, res) => {
+  const hub = config.mcpHub || { servers: [] };
+  const reqIds = Array.isArray(req.body?.clientIds)
+    ? req.body.clientIds.filter((x: unknown): x is string => typeof x === 'string')
+    : [];
+  const targetIds = reqIds.length > 0 ? reqIds : hub.enabledClientIds || [];
+  if (targetIds.length === 0) {
+    res.status(400).json({ error: '请至少勾选一个目标 CLI / IDE 客户端后再同步' });
+    return;
+  }
+  const pruneNames = Array.isArray(req.body?.pruneNames)
+    ? req.body.pruneNames.filter((x: unknown): x is string => typeof x === 'string')
+    : [];
+  const results = [];
+  for (const cid of targetIds) {
+    const spec = HUB_CLIENT_SPECS.find((s) => s.id === cid);
+    if (!spec) continue;
+    const filePath = resolveHubClientPath(spec);
+    results.push(syncToHubClientPath(filePath, spec, hub.servers, pruneNames));
+  }
+  res.json({
+    ok: results.every((r) => r.ok),
+    results,
+    clients: listHubClients(),
+  });
+});
 
 // --- Health & Bootstrap ---
 app.get('/api/health', (_req, res) => {

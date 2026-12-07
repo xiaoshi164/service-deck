@@ -14,6 +14,9 @@ import type {
   McpCallRecord,
   McpClientStatus,
   McpConfig,
+  McpHubClientInfo,
+  McpHubConfig,
+  McpHubSyncClientResult,
   PlaywrightAuthRoleInfo,
   PortInfo,
   ResolvedEnvPreview,
@@ -662,4 +665,36 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+
+  // Unified MCP Hub
+  getMcpHub: () =>
+    request<{ hub: McpHubConfig; clients: McpHubClientInfo[] }>('/api/mcp-hub'),
+
+  updateMcpHub: (hub: McpHubConfig) =>
+    request<{ hub: McpHubConfig; clients: McpHubClientInfo[] }>('/api/mcp-hub', {
+      method: 'PUT',
+      body: JSON.stringify(hub),
+    }),
+
+  importMcpHubFromClients: (clientIds?: string[]) =>
+    request<{
+      ok: boolean;
+      importedCount: number;
+      skippedCount: number;
+      hub: McpHubConfig;
+      clients: McpHubClientInfo[];
+    }>('/api/mcp-hub/import', {
+      method: 'POST',
+      body: JSON.stringify({ clientIds }),
+    }),
+
+  syncMcpHubToClients: (payload?: { clientIds?: string[]; pruneNames?: string[] }) =>
+    request<{
+      ok: boolean;
+      results: McpHubSyncClientResult[];
+      clients: McpHubClientInfo[];
+    }>('/api/mcp-hub/sync', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
 };

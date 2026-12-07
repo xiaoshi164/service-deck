@@ -1,0 +1,656 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  ManagedMcpServer,
+  McpHubClientInfo,
+  McpHubConfig,
+  McpHubSyncClientResult,
+} from '../shared/types.js';
+import { atomicWriteFileSync } from './storage.js';
+
+export type HubClientFormat = 'json_mcpServers' | 'codex_toml' | 'opencode_json';
+
+export interface HubClientSpec {
+  id: string;
+  name: string;
+  category: 'cli' | 'ide';
+  format: HubClientFormat;
+  relPath: string[];
+}
+
+export const HUB_CLIENT_SPECS: HubClientSpec[] = [
+  {
+    id: 'claude',
+    name: 'Claude Code CLI',
+    category: 'cli',
+    format: 'json_mcpServers',
+    relPath: ['.claude.json'],
+  },
+  {
+    id: 'codex',
+    name: 'Codex CLI',
+    category: 'cli',
+    format: 'codex_toml',
+    relPath: ['.codex', 'config.toml'],
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini CLI',
+    category: 'cli',
+    format: 'json_mcpServers',
+    relPath: ['.gemini', 'settings.json'],
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode CLI',
+    category: 'cli',
+    format: 'opencode_json',
+    relPath: ['.config', 'opencode', 'opencode.json'],
+  },
+  {
+    id: 'qoder',
+    name: 'Qoder CLI',
+    category: 'cli',
+    format: 'json_mcpServers',
+    relPath: ['.qoder', 'mcp.json'],
+  },
+  {
+    id: 'cursor',
+    name: 'Cursor',
+    category: 'ide',
+    format: 'json_mcpServers',
+    relPath: ['.cursor', 'mcp.json'],
+  },
+  {
+    id: 'windsurf',
+    name: 'Windsurf',
+    category: 'ide',
+    format: 'json_mcpServers',
+    relPath: ['.codeium', 'windsurf', 'mcp_config.json'],
+  },
+  {
+    id: 'antigravity',
+    name: 'Antigravity',
+    category: 'ide',
+    format: 'json_mcpServers',
+    relPath: ['.gemini', 'antigravity', 'mcp_config.json'],
+  },
+];
+
+function isValidServerName(name: string): boolean {
+  const t = (name || '').trim();
+  return t.length > 0 && t.length <= 80 && !t.includes('\n') && !t.includes('\r');
+}
+
+function escapeTomlStr(s: string): string {
+  return s
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r');
+}
+
+function formatTomlKey(k: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(k) ? k : `"${escapeTomlStr(k)}"`;
+}
+
+function unquoteTomlStr(raw: string): string {
+  const t = raw.trim();
+  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
+    const inner = t.slice(1, -1);
+    let out = '';
+    for (let i = 0; i < inner.length; i++) {
+      if (inner[i] === '\\' && i + 1 < inner.length) {
+        const next = inner[++i];
+        if (next === 'n') out += '\n';
+        else if (next === 'r') out += '\r';
+        else if (next === 't') out += '\t';
+        else if (next === '"') out += '"';
+        else if (next === '\\') out += '\\';
+        else out += '\\' + next;
+      } else {
+        out += inner[i];
+      }
+    }
+    return out;
+  }
+  if (t.length >= 2 && t.startsWith("'") && t.endsWith("'")) {
+    return t.slice(1, -1);
+  }
+  return t;
+}
+
+function parseTomlStringArray(raw: string): string[] {
+  const t = raw.trim();
+  const inner = t.startsWith('[') && t.endsWith(']') ? t.slice(1, -1) : t;
+  const items: string[] = [];
+  let cur = '';
+  let inQuote: string | null = null;
+  let escaped = false;
+  for (const ch of inner) {
+    if (inQuote) {
+      cur += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\' && inQuote === '"') escaped = true;
+      else if (ch === inQuote) inQuote = null;
+    } else if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      cur += ch;
+    } else if (ch === ',') {
+      if (cur.trim()) items.push(unquoteTomlStr(cur));
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) items.push(unquoteTomlStr(cur));
+  return items;
+}
+
+function parseTomlInlineTable(raw: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  const t = raw.trim();
+  if (!t.startsWith('{') || !t.endsWith('}')) return map;
+  const inner = t.slice(1, -1);
+  const parts: string[] = [];
+  let cur = '';
+  let inQuote: string | null = null;
+  let escaped = false;
+  for (const ch of inner) {
+    if (inQuote) {
+      cur += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\' && inQuote === '"') escaped = true;
+      else if (ch === inQuote) inQuote = null;
+    } else if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      cur += ch;
+    } else if (ch === ',') {
+      parts.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur);
+  for (const pair of parts) {
+    const eq = pair.indexOf('=');
+    if (eq === -1) continue;
+    const k = unquoteTomlStr(pair.slice(0, eq));
+    const v = unquoteTomlStr(pair.slice(eq + 1));
+    if (k) map[k] = v;
+  }
+  return map;
+}
+
+function parseCodexSectionHeader(trimmed: string): { name: string; sub?: string } | null {
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return null;
+  const inner = trimmed.slice(1, -1).trim();
+  if (!inner.startsWith('mcp_servers.')) return null;
+  const rest = inner.slice('mcp_servers.'.length);
+  if (!rest) return null;
+  if (rest.startsWith('"')) {
+    let name = '';
+    let escaped = false;
+    let endIdx = -1;
+    for (let i = 1; i < rest.length; i++) {
+      const ch = rest[i];
+      if (escaped) {
+        name += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        endIdx = i;
+        break;
+      } else {
+        name += ch;
+      }
+    }
+    if (endIdx === -1 || !name) return null;
+    const tail = rest.slice(endIdx + 1).trim();
+    const sub = tail.startsWith('.') ? tail.slice(1).trim() : undefined;
+    return { name, sub };
+  }
+  const dot = rest.indexOf('.');
+  if (dot === -1) return { name: rest.trim() };
+  const name = rest.slice(0, dot).trim();
+  const sub = rest.slice(dot + 1).trim();
+  return name ? { name, sub } : null;
+}
+
+export function parseCodexTomlServers(content: string): ManagedMcpServer[] {
+  const order: string[] = [];
+  const map = new Map<string, ManagedMcpServer>();
+  let active: { name: string; sub?: string } | null = null;
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      active = parseCodexSectionHeader(trimmed);
+      if (active && !map.has(active.name)) {
+        order.push(active.name);
+        map.set(active.name, {
+          id: `mcp-codex-${active.name}`,
+          name: active.name,
+          transport: 'stdio',
+          enabled: true,
+          updatedAt: Date.now(),
+        });
+      }
+      continue;
+    }
+    if (!active) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const key = unquoteTomlStr(trimmed.slice(0, eq));
+    const valRaw = trimmed.slice(eq + 1).trim();
+    const entry = map.get(active.name);
+    if (!entry) continue;
+
+    if (active.sub === 'env') {
+      entry.env = { ...(entry.env || {}), [key]: unquoteTomlStr(valRaw) };
+    } else if (active.sub === 'http_headers' || active.sub === 'headers') {
+      entry.headers = { ...(entry.headers || {}), [key]: unquoteTomlStr(valRaw) };
+    } else if (!active.sub) {
+      if (key === 'command') {
+        entry.transport = 'stdio';
+        entry.command = unquoteTomlStr(valRaw);
+      } else if (key === 'args') {
+        const parsed = parseTomlStringArray(valRaw);
+        if (parsed.length > 0) entry.args = parsed;
+      } else if (key === 'url') {
+        entry.transport = 'http';
+        entry.url = unquoteTomlStr(valRaw);
+      } else if (key === 'env') {
+        const parsed = parseTomlInlineTable(valRaw);
+        if (Object.keys(parsed).length > 0) entry.env = parsed;
+      } else if (key === 'http_headers' || key === 'headers') {
+        const parsed = parseTomlInlineTable(valRaw);
+        if (Object.keys(parsed).length > 0) entry.headers = parsed;
+      } else if (key === 'enabled') {
+        entry.enabled = valRaw !== 'false';
+      }
+    }
+  }
+
+  return order
+    .map((n) => map.get(n)!)
+    .filter((s) => Boolean(s.command || s.url));
+}
+
+function removeCodexTomlServers(content: string, namesToRemove: Set<string>): string {
+  const out: string[] = [];
+  let skipping = false;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      const parsed = parseCodexSectionHeader(trimmed);
+      if (parsed && namesToRemove.has(parsed.name)) {
+        skipping = true;
+        continue;
+      }
+      skipping = false;
+    }
+    if (!skipping) out.push(rawLine);
+  }
+  return out.join('\n').trimEnd();
+}
+
+function renderCodexTomlBlock(server: ManagedMcpServer): string {
+  const key = formatTomlKey(server.name.trim());
+  const lines = [`[mcp_servers.${key}]`];
+  if (server.transport === 'http') {
+    if (server.url?.trim()) {
+      lines.push(`url = "${escapeTomlStr(server.url.trim())}"`);
+    }
+    if (server.headers && Object.keys(server.headers).length > 0) {
+      const pairs = Object.keys(server.headers)
+        .sort()
+        .map((k) => `${formatTomlKey(k)} = "${escapeTomlStr(server.headers![k])}"`);
+      lines.push(`http_headers = { ${pairs.join(', ')} }`);
+    }
+  } else {
+    if (server.command?.trim()) {
+      lines.push(`command = "${escapeTomlStr(server.command.trim())}"`);
+    }
+    if (server.args && server.args.length > 0) {
+      const arr = server.args.map((a) => `"${escapeTomlStr(a)}"`);
+      lines.push(`args = [${arr.join(', ')}]`);
+    }
+    if (server.env && Object.keys(server.env).length > 0) {
+      lines.push(`[mcp_servers.${key}.env]`);
+      for (const k of Object.keys(server.env).sort()) {
+        lines.push(`${formatTomlKey(k)} = "${escapeTomlStr(server.env[k])}"`);
+      }
+    }
+  }
+  return lines.join('\n');
+}
+
+function toStringRecord(val: unknown): Record<string, string> | undefined {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (typeof v === 'string') out[k] = v;
+    else if (v !== null && v !== undefined) out[k] = String(v);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function parseJsonMcpServers(
+  content: string,
+  format: HubClientFormat
+): ManagedMcpServer[] {
+  let root: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(content);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    root = parsed as Record<string, unknown>;
+  } catch {
+    return [];
+  }
+  const sectionKey = format === 'opencode_json' ? 'mcp' : 'mcpServers';
+  const section = root[sectionKey];
+  if (!section || typeof section !== 'object' || Array.isArray(section)) return [];
+
+  const out: ManagedMcpServer[] = [];
+  for (const [name, rawVal] of Object.entries(section as Record<string, unknown>)) {
+    if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue;
+    const rec = rawVal as Record<string, unknown>;
+    if (format === 'opencode_json') {
+      const kind = typeof rec.type === 'string' ? rec.type : 'local';
+      const enabled = rec.enabled !== false;
+      if (kind === 'remote' || typeof rec.url === 'string') {
+        const url = typeof rec.url === 'string' ? rec.url.trim() : '';
+        if (!url) continue;
+        out.push({
+          id: `mcp-oc-${name}`,
+          name,
+          transport: 'http',
+          enabled,
+          url,
+          headers: toStringRecord(rec.headers),
+          updatedAt: Date.now(),
+        });
+      } else if (Array.isArray(rec.command) && rec.command.length > 0) {
+        const arr = rec.command.filter((x): x is string => typeof x === 'string');
+        if (arr.length === 0) continue;
+        out.push({
+          id: `mcp-oc-${name}`,
+          name,
+          transport: 'stdio',
+          enabled,
+          command: arr[0],
+          args: arr.length > 1 ? arr.slice(1) : undefined,
+          env: toStringRecord(rec.environment ?? rec.env),
+          updatedAt: Date.now(),
+        });
+      }
+      continue;
+    }
+
+    const command = typeof rec.command === 'string' ? rec.command.trim() : '';
+    const url =
+      (typeof rec.url === 'string' ? rec.url.trim() : '') ||
+      (typeof rec.httpUrl === 'string' ? rec.httpUrl.trim() : '') ||
+      (typeof rec.serverUrl === 'string' ? rec.serverUrl.trim() : '');
+    const enabled = rec.disabled !== true;
+
+    if (command) {
+      const args = Array.isArray(rec.args)
+        ? rec.args.filter((x): x is string => typeof x === 'string')
+        : undefined;
+      out.push({
+        id: `mcp-imp-${name}`,
+        name,
+        transport: 'stdio',
+        enabled,
+        command,
+        args: args && args.length > 0 ? args : undefined,
+        env: toStringRecord(rec.env),
+        updatedAt: Date.now(),
+      });
+    } else if (url) {
+      out.push({
+        id: `mcp-imp-${name}`,
+        name,
+        transport: 'http',
+        enabled,
+        url,
+        headers: toStringRecord(rec.headers),
+        updatedAt: Date.now(),
+      });
+    }
+  }
+  return out;
+}
+
+export function resolveHubClientPath(spec: HubClientSpec, homeDir = os.homedir()): string {
+  return path.join(homeDir, ...spec.relPath);
+}
+
+function readClientServers(filePath: string, format: HubClientFormat): ManagedMcpServer[] {
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const content = fs.readFileSync(filePath, 'utf-8');
+    if (format === 'codex_toml') return parseCodexTomlServers(content);
+    return parseJsonMcpServers(content, format);
+  } catch {
+    return [];
+  }
+}
+
+export function listHubClients(homeDir = os.homedir()): McpHubClientInfo[] {
+  return HUB_CLIENT_SPECS.map((spec) => {
+    const configPath = resolveHubClientPath(spec, homeDir);
+    const dirExists = fs.existsSync(path.dirname(configPath));
+    const fileExists = fs.existsSync(configPath);
+    const existingServerNames = readClientServers(configPath, spec.format)
+      .map((s) => s.name)
+      .sort();
+    return {
+      id: spec.id,
+      name: spec.name,
+      category: spec.category,
+      format: spec.format,
+      configPath,
+      dirExists,
+      fileExists,
+      existingServerNames,
+    };
+  });
+}
+
+function serverAppliesToClient(server: ManagedMcpServer, clientId: string): boolean {
+  if (!server.targetClientIds || server.targetClientIds.length === 0) return true;
+  return server.targetClientIds.includes(clientId);
+}
+
+function buildJsonEntry(server: ManagedMcpServer, format: HubClientFormat): Record<string, unknown> {
+  if (format === 'opencode_json') {
+    if (server.transport === 'http') {
+      const obj: Record<string, unknown> = {
+        type: 'remote',
+        url: (server.url || '').trim(),
+        enabled: true,
+      };
+      if (server.headers && Object.keys(server.headers).length > 0) {
+        obj.headers = server.headers;
+      }
+      return obj;
+    }
+    const cmdVec = [
+      (server.command || '').trim(),
+      ...(server.args || []),
+    ].filter(Boolean);
+    const obj: Record<string, unknown> = {
+      type: 'local',
+      command: cmdVec,
+      enabled: true,
+    };
+    if (server.env && Object.keys(server.env).length > 0) {
+      obj.environment = server.env;
+    }
+    return obj;
+  }
+
+  if (server.transport === 'http') {
+    const obj: Record<string, unknown> = {
+      type: 'http',
+      url: (server.url || '').trim(),
+    };
+    if (server.headers && Object.keys(server.headers).length > 0) {
+      obj.headers = server.headers;
+    }
+    return obj;
+  }
+  const obj: Record<string, unknown> = {
+    command: (server.command || '').trim(),
+  };
+  if (server.args && server.args.length > 0) obj.args = server.args;
+  if (server.env && Object.keys(server.env).length > 0) obj.env = server.env;
+  return obj;
+}
+
+export function syncToHubClientPath(
+  filePath: string,
+  spec: HubClientSpec,
+  servers: ManagedMcpServer[],
+  extraPruneNames: string[] = []
+): McpHubSyncClientResult {
+  const toWrite: ManagedMcpServer[] = [];
+  const toRemove = new Set<string>(
+    extraPruneNames.map((s) => s.trim()).filter(Boolean)
+  );
+
+  for (const srv of servers) {
+    const name = (srv.name || '').trim();
+    if (!isValidServerName(name)) continue;
+    const hasPayload =
+      srv.transport === 'http' ? Boolean(srv.url?.trim()) : Boolean(srv.command?.trim());
+    if (srv.enabled && hasPayload && serverAppliesToClient(srv, spec.id)) {
+      toRemove.delete(name);
+      toWrite.push(srv);
+    } else {
+      toRemove.add(name);
+    }
+  }
+
+  try {
+    if (spec.format === 'codex_toml') {
+      const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf-8') : '';
+      const existingNames = new Set(parseCodexTomlServers(existing).map((s) => s.name));
+      const removedCount = Array.from(toRemove).filter((n) => existingNames.has(n)).length;
+
+      const replaceSet = new Set(toRemove);
+      for (const s of toWrite) replaceSet.add(s.name.trim());
+      let cleaned = removeCodexTomlServers(existing, replaceSet);
+
+      for (const s of toWrite) {
+        const block = renderCodexTomlBlock(s);
+        cleaned = cleaned ? `${cleaned}\n\n${block}` : block;
+      }
+      atomicWriteFileSync(filePath, cleaned ? `${cleaned}\n` : '');
+      return {
+        clientId: spec.id,
+        clientName: spec.name,
+        configPath: filePath,
+        ok: true,
+        writtenCount: toWrite.length,
+        removedCount,
+      };
+    }
+
+    let root: Record<string, unknown> = {};
+    if (fs.existsSync(filePath)) {
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      if (raw.trim()) {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('原配置文件根节点不是 JSON 对象，已中止写入');
+        }
+        root = parsed as Record<string, unknown>;
+      }
+    }
+    const sectionKey = spec.format === 'opencode_json' ? 'mcp' : 'mcpServers';
+    if (!root[sectionKey] || typeof root[sectionKey] !== 'object' || Array.isArray(root[sectionKey])) {
+      root[sectionKey] = {};
+    }
+    const section = root[sectionKey] as Record<string, unknown>;
+    let removedCount = 0;
+    for (const name of toRemove) {
+      if (Object.prototype.hasOwnProperty.call(section, name)) {
+        delete section[name];
+        removedCount++;
+      }
+    }
+    for (const srv of toWrite) {
+      section[srv.name.trim()] = buildJsonEntry(srv, spec.format);
+    }
+    atomicWriteFileSync(filePath, `${JSON.stringify(root, null, 2)}\n`);
+    return {
+      clientId: spec.id,
+      clientName: spec.name,
+      configPath: filePath,
+      ok: true,
+      writtenCount: toWrite.length,
+      removedCount,
+    };
+  } catch (err: unknown) {
+    return {
+      clientId: spec.id,
+      clientName: spec.name,
+      configPath: filePath,
+      ok: false,
+      writtenCount: 0,
+      removedCount: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export function normalizeMcpHubConfig(raw?: Partial<McpHubConfig> | null): McpHubConfig {
+  const seen = new Set<string>();
+  const servers: ManagedMcpServer[] = [];
+  const now = Date.now();
+  const list = Array.isArray(raw?.servers) ? raw!.servers : [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (!item || typeof item !== 'object') continue;
+    const name = String(item.name || '').trim();
+    if (!isValidServerName(name)) continue;
+    const lower = name.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    servers.push({
+      ...item,
+      id: item.id?.trim() || `mcp-${now}-${i}`,
+      name,
+      transport: item.transport === 'http' ? 'http' : 'stdio',
+      enabled: item.enabled !== false,
+      updatedAt: item.updatedAt ?? now,
+    });
+  }
+  const enabledClientIds = Array.isArray(raw?.enabledClientIds)
+    ? raw!.enabledClientIds.filter((x): x is string => typeof x === 'string')
+    : undefined;
+  return { servers, enabledClientIds };
+}
+
+export function scanHubServersFromClients(
+  clientIds?: string[],
+  homeDir = os.homedir()
+): Array<{ sourceClient: string; server: ManagedMcpServer }> {
+  const found: Array<{ sourceClient: string; server: ManagedMcpServer }> = [];
+  for (const spec of HUB_CLIENT_SPECS) {
+    if (clientIds && clientIds.length > 0 && !clientIds.includes(spec.id)) continue;
+    const filePath = resolveHubClientPath(spec, homeDir);
+    for (const server of readClientServers(filePath, spec.format)) {
+      found.push({ sourceClient: spec.name, server });
+    }
+  }
+  return found;
+}

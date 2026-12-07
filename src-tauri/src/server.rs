@@ -17,6 +17,9 @@ use crate::mcp::{
     get_mcp_status, install_mcp_client, list_mcp_clients, mcp_delete_handler, mcp_get_handler,
     mcp_post_handler, uninstall_mcp_client, update_mcp_config,
 };
+use crate::mcp_hub::{
+    get_mcp_hub, import_mcp_hub_from_clients, sync_mcp_hub_to_clients, update_mcp_hub,
+};
 use crate::models::{
     now_ms, AppConfig, ConfigLoadWarning, EnvGroup, McpCallRecord, RuntimeDownloadTask,
     RuntimeKind, ServiceConfig, ServiceGroup, ServiceType, UpdateCheckResult, UpdateDownloadTask,
@@ -438,6 +441,9 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         )
         .route("/api/mcp/status", get(get_mcp_status))
         .route("/api/mcp/config", put(update_mcp_config))
+        .route("/api/mcp-hub", get(get_mcp_hub).put(update_mcp_hub))
+        .route("/api/mcp-hub/import", post(import_mcp_hub_from_clients))
+        .route("/api/mcp-hub/sync", post(sync_mcp_hub_to_clients))
         .route("/api/mcp/clients", get(list_mcp_clients))
         .route("/api/mcp/install-client", post(install_mcp_client))
         .route("/api/mcp/uninstall-client", post(uninstall_mcp_client))
