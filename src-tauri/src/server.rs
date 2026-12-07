@@ -21,14 +21,21 @@ use crate::mcp_hub::{
     get_mcp_hub, import_mcp_hub_from_clients, sync_mcp_hub_to_clients, update_mcp_hub,
 };
 use crate::models::{
-    now_ms, AppConfig, ConfigLoadWarning, EnvGroup, McpCallRecord, RuntimeDownloadTask,
-    RuntimeKind, ServiceConfig, ServiceGroup, ServiceType, UpdateCheckResult, UpdateDownloadTask,
-    WsServerMessage,
+    now_ms, AppConfig, ConfigLoadWarning, McpCallRecord, RuntimeDownloadTask, ServiceConfig,
+    ServiceType, UpdateCheckResult, UpdateDownloadTask, WsServerMessage,
 };
-use crate::updater::{
-    apply_downloaded_update, check_for_updates, current_version, open_updates_folder,
-    start_update_download,
+use crate::server_groups::{
+    create_env_group, create_group, delete_env_group, delete_group, restart_group, start_group,
+    stop_group, update_env_group, update_group,
 };
+use crate::server_ops::{
+    add_runtime_dir, apply_update, check_update, delete_runtime, download_runtime,
+    download_update, get_update_status, get_window_state, inspect_launch_options_handler,
+    kill_port, list_ports, list_runtimes, open_update_folder, pick_folder, rescan_runtimes,
+    reveal_secret, scan_directory, set_storage_dir, window_close, window_minimize,
+    window_start_dragging, window_toggle_maximize,
+};
+use crate::updater::current_version;
 use crate::workspace_files::{
     get_service_file_content, get_service_file_tree, save_service_file_content,
 };
@@ -36,21 +43,13 @@ use crate::playwright_auth_vault::{
     delete_group_auth_state_handler, finish_group_auth_capture_handler,
     list_group_auth_states_handler, start_group_auth_capture_handler, PlaywrightAuthVault,
 };
-use crate::port_manager::{kill_process_tree, list_listening_ports_with_context};
 use crate::process_manager::ProcessManager;
-use crate::runtime_manager::{
-    detect_project_runtime_requirement, discover_all_runtimes, download_and_install_runtime,
-    inspect_runtime_directory, invalidate_runtime_cache, runtime_catalog,
-};
-use crate::scanner::{
-    inspect_project_environments, inspect_project_launch_options, scan_workspace_directory,
-};
+use crate::runtime_manager::{detect_project_runtime_requirement, discover_all_runtimes};
+use crate::scanner::inspect_project_environments;
 use crate::scenario_runner::{suggest_scenario_commands, ScenarioRunner};
-use tauri::Manager;
 use crate::storage::{
-    backup_corrupted_config_and_reset, default_runtime_storage_dir, ensure_demo_services_installed,
-    load_config_detailed, load_or_create_auth_token, save_config, write_instance_info,
-    InstanceInfo,
+    backup_corrupted_config_and_reset, ensure_demo_services_installed, load_config_detailed,
+    load_or_create_auth_token, save_config, write_instance_info, InstanceInfo,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, Request, State};
@@ -64,8 +63,6 @@ use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
@@ -198,7 +195,7 @@ impl AppState {
     }
 }
 
-fn err_json(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn err_json(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
@@ -601,6 +598,8 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
     Ok(actual_port)
 }
 
+const SECURITY_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
 async fn serve_static(uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
     let path = if raw_path.is_empty() {
@@ -613,7 +612,16 @@ async fn serve_static(uri: Uri) -> Response {
     match asset {
         Some(content) => {
             let mime = mime_guess::from_path(path).first_or_octet_stream();
-            ([(header::CONTENT_TYPE, mime.as_ref())], content.data).into_response()
+            (
+                [
+                    (header::CONTENT_TYPE, mime.as_ref()),
+                    (header::CONTENT_SECURITY_POLICY, SECURITY_CSP),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::X_FRAME_OPTIONS, "DENY"),
+                ],
+                content.data,
+            )
+                .into_response()
         }
         None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }
@@ -888,7 +896,7 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
     })
 }
 
-fn rand_suffix() -> String {
+pub(crate) fn rand_suffix() -> String {
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
@@ -1017,10 +1025,10 @@ async fn delete_service(
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct PresetReq {
-    preset_id: Option<String>,
-    preset_name: Option<String>,
-    clear_previous_logs: Option<bool>,
+pub(crate) struct PresetReq {
+    pub(crate) preset_id: Option<String>,
+    pub(crate) preset_name: Option<String>,
+    pub(crate) clear_previous_logs: Option<bool>,
 }
 
 async fn preview_env(
@@ -1529,844 +1537,4 @@ async fn batch_action(
     } else {
         err_json(StatusCode::INTERNAL_SERVER_ERROR, errors.join("; "))
     }
-}
-
-async fn create_env_group(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
-    let name = body
-        .get("name")
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let Some(name) = name else {
-        return err_json(StatusCode::BAD_REQUEST, "环境变量组名称不能为空");
-    };
-    let group = EnvGroup {
-        id: body
-            .get("id")
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("env-grp-{}-{}", now_ms(), rand_suffix())),
-        name: name.to_string(),
-        description: body
-            .get("description")
-            .and_then(|x| x.as_str())
-            .map(str::to_string),
-        color: body
-            .get("color")
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-            .or_else(|| Some("#3574F0".into())),
-        vars: body
-            .get("vars")
-            .cloned()
-            .and_then(|x| serde_json::from_value(x).ok())
-            .unwrap_or_default(),
-    };
-    match state
-        .commit_config(|cfg| {
-            cfg.env_groups.push(group.clone());
-            Ok(group)
-        })
-        .await
-    {
-        Ok((_, g)) => Json(g).into_response(),
-        Err(e) => e.into_response(),
-    }
-}
-
-async fn update_env_group(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    Json(patch): Json<Value>,
-) -> Response {
-    match state
-        .commit_config(|cfg| {
-            let Some(g) = cfg.env_groups.iter_mut().find(|g| g.id == id) else {
-                return Err(CommitError::NotFound("未找到环境变量组".into()));
-            };
-            let mut base = serde_json::to_value(&*g)
-                .map_err(|_| CommitError::BadRequest("环境变量组格式无效".into()))?;
-            if let (Some(bo), Some(po)) = (base.as_object_mut(), patch.as_object()) {
-                for (k, v) in po {
-                    if k != "id" {
-                        bo.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            let merged = serde_json::from_value::<EnvGroup>(base)
-                .map_err(|_| CommitError::BadRequest("环境变量组格式无效".into()))?;
-            *g = merged.clone();
-            Ok(merged)
-        })
-        .await
-    {
-        Ok((_, g)) => Json(g).into_response(),
-        Err(e) => e.into_response(),
-    }
-}
-
-async fn delete_env_group(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    match state
-        .commit_config(|cfg| {
-            cfg.env_groups.retain(|g| g.id != id);
-            for s in &mut cfg.services {
-                s.env_group_ids.retain(|gid| gid != &id);
-                for p in &mut s.presets {
-                    if let Some(ref mut gids) = p.env_group_ids {
-                        gids.retain(|gid| gid != &id);
-                    }
-                }
-            }
-            Ok(())
-        })
-        .await
-    {
-        Ok(_) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => e.into_response(),
-    }
-}
-
-async fn create_group(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
-    let Some(name) = body
-        .get("name")
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return err_json(StatusCode::BAD_REQUEST, "编排组名称不能为空");
-    };
-    let grp = ServiceGroup {
-        id: body
-            .get("id")
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("grp-{}-{}", now_ms(), rand_suffix())),
-        name: name.to_string(),
-        description: body
-            .get("description")
-            .and_then(|x| x.as_str())
-            .map(str::to_string),
-        color: body
-            .get("color")
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-            .or_else(|| Some("#3574F0".into())),
-        default_preset_name: body
-            .get("defaultPresetName")
-            .and_then(|x| x.as_str())
-            .map(str::to_string),
-        launch_mode: body
-            .get("launchMode")
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| "sequential".into()),
-        items: body
-            .get("items")
-            .cloned()
-            .and_then(|x| serde_json::from_value(x).ok())
-            .unwrap_or_default(),
-        vars: body
-            .get("vars")
-            .cloned()
-            .and_then(|x| serde_json::from_value(x).ok())
-            .unwrap_or_default(),
-        scenarios: body
-            .get("scenarios")
-            .cloned()
-            .and_then(|x| serde_json::from_value(x).ok()),
-        scenario_params: body
-            .get("scenarioParams")
-            .cloned()
-            .and_then(|x| serde_json::from_value(x).ok()),
-    };
-    match state
-        .commit_config(|cfg| {
-            let gid = grp.id.clone();
-            cfg.groups.push(grp);
-            Ok(gid)
-        })
-        .await
-    {
-        Ok((cfg, gid)) => {
-            if let Some(sealed) = cfg.groups.into_iter().find(|g| g.id == gid) {
-                Json(sealed).into_response()
-            } else {
-                err_json(StatusCode::INTERNAL_SERVER_ERROR, "创建编排组后未找到记录")
-            }
-        }
-        Err(e) => e.into_response(),
-    }
-}
-
-async fn update_group(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    Json(patch): Json<Value>,
-) -> Response {
-    match state
-        .commit_config(|cfg| {
-            let Some(g) = cfg.groups.iter_mut().find(|g| g.id == id) else {
-                return Err(CommitError::NotFound("未找到编排组".into()));
-            };
-            let mut base = serde_json::to_value(&*g)
-                .map_err(|_| CommitError::BadRequest("编排组格式无效".into()))?;
-            if let (Some(bo), Some(po)) = (base.as_object_mut(), patch.as_object()) {
-                for (k, v) in po {
-                    if k != "id" {
-                        bo.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            let merged = serde_json::from_value::<ServiceGroup>(base)
-                .map_err(|_| CommitError::BadRequest("编排组格式无效".into()))?;
-            let gid = merged.id.clone();
-            *g = merged;
-            Ok(gid)
-        })
-        .await
-    {
-        Ok((cfg, gid)) => {
-            if let Some(sealed) = cfg.groups.into_iter().find(|g| g.id == gid) {
-                Json(sealed).into_response()
-            } else {
-                err_json(StatusCode::NOT_FOUND, "未找到编排组")
-            }
-        }
-        Err(e) => e.into_response(),
-    }
-}
-
-async fn delete_group(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    match state
-        .commit_config(|cfg| {
-            cfg.groups.retain(|g| g.id != id);
-            Ok(())
-        })
-        .await
-    {
-        Ok(_) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => e.into_response(),
-    }
-}
-
-async fn start_group(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    body: Option<Json<PresetReq>>,
-) -> Response {
-    let cfg = state.config.read().await.clone();
-    let Some(group) = cfg.groups.iter().find(|g| g.id == id).cloned() else {
-        return err_json(StatusCode::NOT_FOUND, "未找到编排组");
-    };
-    let pname = body.and_then(|b| b.0.preset_name);
-    let pm = Arc::clone(&state.pm);
-    tokio::spawn(async move {
-        pm.start_group(group, cfg, pname).await;
-    });
-    Json(json!({ "ok": true })).into_response()
-}
-
-async fn stop_group(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    let cfg = state.config.read().await.clone();
-    let Some(group) = cfg.groups.iter().find(|g| g.id == id).cloned() else {
-        return err_json(StatusCode::NOT_FOUND, "未找到编排组");
-    };
-    match state.pm.stop_group(&group).await {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
-
-async fn restart_group(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    body: Option<Json<PresetReq>>,
-) -> Response {
-    let cfg = state.config.read().await.clone();
-    let Some(group) = cfg.groups.iter().find(|g| g.id == id).cloned() else {
-        return err_json(StatusCode::NOT_FOUND, "未找到编排组");
-    };
-    if let Err(e) = state.pm.stop_group(&group).await {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e);
-    }
-    let pname = body.and_then(|b| b.0.preset_name);
-    let pm = Arc::clone(&state.pm);
-    tokio::spawn(async move {
-        pm.start_group(group, cfg, pname).await;
-    });
-    Json(json!({ "ok": true })).into_response()
-}
-
-#[derive(Deserialize)]
-struct PathReq {
-    path: String,
-}
-
-async fn scan_directory(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<PathReq>,
-) -> Response {
-    let dir = body.path.trim().to_string();
-    if dir.is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "请输入要扫描的目录路径");
-    }
-    let existing = state.config.read().await.services.clone();
-    match scan_workspace_directory(&dir, &existing) {
-        Ok(candidates) => {
-            let needs_save = !state.config.read().await.recent_scan_paths.contains(&dir);
-            if needs_save {
-                let dir_clone = dir.clone();
-                if let Err(e) = state
-                    .commit_config(|cfg| {
-                        if !cfg.recent_scan_paths.contains(&dir_clone) {
-                            cfg.recent_scan_paths.insert(0, dir_clone);
-                            cfg.recent_scan_paths.truncate(8);
-                        }
-                        Ok(())
-                    })
-                    .await
-                {
-                    return e.into_response();
-                }
-            }
-            Json(json!({ "candidates": candidates })).into_response()
-        }
-        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
-    }
-}
-
-async fn pick_folder() -> impl IntoResponse {
-    let picked = rfd::AsyncFileDialog::new()
-        .set_title("选择目录")
-        .pick_folder()
-        .await
-        .map(|h| h.path().to_string_lossy().to_string());
-    Json(json!({ "path": picked }))
-}
-
-async fn inspect_launch_options_handler(Json(body): Json<Value>) -> impl IntoResponse {
-    let dir = body
-        .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let command = body
-        .get("command")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let (options, spring_profiles, env_files, port) = tokio::task::spawn_blocking(move || {
-        let opts = inspect_project_launch_options(&dir);
-        let (sp, ef, p) = inspect_project_environments(&dir, command.as_deref());
-        (opts, sp, ef, p)
-    })
-    .await
-    .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new(), None));
-    Json(json!({
-        "options": options,
-        "springProfiles": spring_profiles,
-        "envFiles": env_files,
-        "port": port,
-    }))
-}
-
-async fn get_window_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let handle = state.app_handle.read().await.clone();
-    if let Some(app) = handle {
-        if let Some(w) = app.get_webview_window("main") {
-            let maximized = w.is_maximized().unwrap_or(false);
-            return Json(json!({ "isDesktop": true, "isMaximized": maximized }));
-        }
-    }
-    Json(json!({ "isDesktop": false, "isMaximized": false }))
-}
-
-async fn window_minimize(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if let Some(app) = state.app_handle.read().await.clone() {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.minimize();
-        }
-    }
-    Json(json!({ "ok": true }))
-}
-
-async fn window_toggle_maximize(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut is_maximized = false;
-    if let Some(app) = state.app_handle.read().await.clone() {
-        if let Some(w) = app.get_webview_window("main") {
-            if w.is_maximized().unwrap_or(false) {
-                let _ = w.unmaximize();
-                is_maximized = false;
-            } else {
-                let _ = w.maximize();
-                is_maximized = true;
-            }
-        }
-    }
-    Json(json!({ "ok": true, "isMaximized": is_maximized }))
-}
-
-async fn window_close(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if let Some(app) = state.app_handle.read().await.clone() {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.close();
-        }
-    }
-    Json(json!({ "ok": true }))
-}
-
-async fn window_start_dragging(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if let Some(app) = state.app_handle.read().await.clone() {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.start_dragging();
-        }
-    }
-    Json(json!({ "ok": true }))
-}
-
-async fn list_runtimes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let cfg = state.config.read().await.clone();
-    let installed = discover_all_runtimes(&cfg).await;
-    let storage_dir = cfg
-        .runtime_storage_dir
-        .unwrap_or_else(|| default_runtime_storage_dir().to_string_lossy().to_string());
-    let active_tasks: Vec<RuntimeDownloadTask> =
-        state.download_tasks.read().await.values().cloned().collect();
-    Json(json!({
-        "installed": installed,
-        "catalog": runtime_catalog(),
-        "storageDir": storage_dir,
-        "activeTasks": active_tasks,
-    }))
-}
-
-async fn rescan_runtimes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    invalidate_runtime_cache();
-    let cfg = state.config.read().await.clone();
-    let installed = discover_all_runtimes(&cfg).await;
-    let storage_dir = cfg
-        .runtime_storage_dir
-        .unwrap_or_else(|| default_runtime_storage_dir().to_string_lossy().to_string());
-    Json(json!({ "installed": installed, "storageDir": storage_dir }))
-}
-
-async fn set_storage_dir(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<PathReq>,
-) -> Response {
-    let dir = body.path.trim();
-    if dir.is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "请指定有效的环境存放目录");
-    }
-    let resolved = PathBuf::from(dir);
-    if let Err(e) = fs::create_dir_all(&resolved) {
-        return err_json(StatusCode::BAD_REQUEST, e.to_string());
-    }
-    let resolved_str = resolved.to_string_lossy().to_string();
-    let resolved_clone = resolved_str.clone();
-    match state
-        .commit_config(|cfg| {
-            cfg.runtime_storage_dir = Some(resolved_clone);
-            Ok(())
-        })
-        .await
-    {
-        Ok((cfg, ())) => {
-            invalidate_runtime_cache();
-            let installed = discover_all_runtimes(&cfg).await;
-            Json(json!({ "storageDir": resolved_str, "installed": installed })).into_response()
-        }
-        Err(e) => e.into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AddRuntimeDirReq {
-    path: String,
-    kind: Option<RuntimeKind>,
-    bind_service_id: Option<String>,
-}
-
-async fn add_runtime_dir(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<AddRuntimeDirReq>,
-) -> Response {
-    let Some(found) = inspect_runtime_directory(
-        body.path.trim(),
-        body.kind,
-        crate::models::RuntimeSource::Manual,
-    )
-    .await
-    else {
-        return err_json(
-            StatusCode::BAD_REQUEST,
-            "该目录下未检测到有效的 java.exe (bin/java.exe)、node.exe、mvn.cmd (bin/mvn.cmd) 或 gradle.bat (bin/gradle.bat)",
-        );
-    };
-
-    let found_clone = found.clone();
-    let bind_sid = body.bind_service_id.clone();
-    match state
-        .commit_config(|cfg| {
-            cfg.custom_runtimes.retain(|r| {
-                !(r.kind == found_clone.kind
-                    && r.home_dir.eq_ignore_ascii_case(&found_clone.home_dir))
-            });
-            cfg.custom_runtimes.push(found_clone.clone());
-            if let Some(ref sid) = bind_sid {
-                if let Some(svc) = cfg.services.iter_mut().find(|s| &s.id == sid) {
-                    match found_clone.kind {
-                        RuntimeKind::Java => svc.java_runtime_id = Some(found_clone.id.clone()),
-                        RuntimeKind::Node => svc.node_runtime_id = Some(found_clone.id.clone()),
-                        RuntimeKind::Maven => svc.maven_runtime_id = Some(found_clone.id.clone()),
-                        RuntimeKind::Gradle => svc.gradle_runtime_id = Some(found_clone.id.clone()),
-                    }
-                    svc.updated_at = now_ms();
-                }
-            }
-            Ok(())
-        })
-        .await
-    {
-        Ok((cfg, ())) => {
-            invalidate_runtime_cache();
-            let installed = discover_all_runtimes(&cfg).await;
-            Json(json!({ "added": found, "installed": installed })).into_response()
-        }
-        Err(e) => e.into_response(),
-    }
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct DeleteRuntimeQuery {
-    delete_files: Option<bool>,
-}
-
-fn is_path_inside_dir(child: &std::path::Path, parent: &std::path::Path) -> bool {
-    let Ok(c) = fs::canonicalize(child) else {
-        return false;
-    };
-    let Ok(p) = fs::canonicalize(parent) else {
-        return false;
-    };
-    c.starts_with(&p) && c != p
-}
-
-async fn delete_runtime(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    Query(q): Query<DeleteRuntimeQuery>,
-) -> Response {
-    let delete_files = q.delete_files.unwrap_or(false);
-    let cfg_snapshot = state.config.read().await.clone();
-    let all_runtimes = discover_all_runtimes(&cfg_snapshot).await;
-    let target_rt = all_runtimes.iter().find(|r| r.id == id).cloned();
-
-    if delete_files {
-        if let Some(ref rt) = target_rt {
-            let storage_dir = cfg_snapshot
-                .runtime_storage_dir
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(default_runtime_storage_dir);
-            let rt_home = PathBuf::from(&rt.home_dir);
-
-            if is_path_inside_dir(&rt_home, &storage_dir) {
-                let dir_to_remove = rt_home
-                    .parent()
-                    .filter(|p| is_path_inside_dir(p, &storage_dir))
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or(rt_home);
-
-                if let Err(e) = fs::remove_dir_all(&dir_to_remove) {
-                    return err_json(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("删除目录失败（请先停止正在使用该环境的服务）: {}", e),
-                    );
-                }
-            } else {
-                return err_json(
-                    StatusCode::BAD_REQUEST,
-                    "出于安全保护，仅支持从磁盘删除下载到「环境下载存放目录」内的托管环境",
-                );
-            }
-        }
-    }
-
-    match state
-        .commit_config(|cfg| {
-            cfg.custom_runtimes.retain(|r| r.id != id);
-            for s in &mut cfg.services {
-                if s.java_runtime_id.as_deref() == Some(id.as_str()) {
-                    s.java_runtime_id = None;
-                }
-                if s.node_runtime_id.as_deref() == Some(id.as_str()) {
-                    s.node_runtime_id = None;
-                }
-                if s.maven_runtime_id.as_deref() == Some(id.as_str()) {
-                    s.maven_runtime_id = None;
-                }
-                if s.gradle_runtime_id.as_deref() == Some(id.as_str()) {
-                    s.gradle_runtime_id = None;
-                }
-            }
-            Ok(())
-        })
-        .await
-    {
-        Ok((cfg, ())) => {
-            invalidate_runtime_cache();
-            let installed = discover_all_runtimes(&cfg).await;
-            Json(json!({ "installed": installed })).into_response()
-        }
-        Err(e) => e.into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DownloadRuntimeReq {
-    catalog_id: String,
-    target_dir: Option<String>,
-    bind_service_id: Option<String>,
-}
-
-async fn download_runtime(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<DownloadRuntimeReq>,
-) -> Response {
-    if body.catalog_id.trim().is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "请指定要下载的运行环境版本");
-    }
-    let target_dir = body
-        .target_dir
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            state
-                .config
-                .try_read()
-                .ok()
-                .and_then(|c| c.runtime_storage_dir.clone())
-        })
-        .unwrap_or_else(|| default_runtime_storage_dir().to_string_lossy().to_string());
-
-    let needs_dir_update = state
-        .config
-        .read()
-        .await
-        .runtime_storage_dir
-        .as_deref()
-        != Some(target_dir.as_str());
-    if needs_dir_update {
-        let tdir_save = target_dir.clone();
-        if let Err(e) = state
-            .commit_config(|cfg| {
-                cfg.runtime_storage_dir = Some(tdir_save);
-                Ok(())
-            })
-            .await
-        {
-            return e.into_response();
-        }
-    }
-
-    let state_bg = Arc::clone(&state);
-    let tdir_clone = target_dir.clone();
-    let bind_sid = body.bind_service_id.clone();
-
-    tokio::spawn(async move {
-        let state_prog = Arc::clone(&state_bg);
-        let res = download_and_install_runtime(
-            body.catalog_id,
-            tdir_clone,
-            bind_sid.clone(),
-            move |task| {
-                let s = Arc::clone(&state_prog);
-                let t = task.clone();
-                tokio::spawn(async move {
-                    s.download_tasks
-                        .write()
-                        .await
-                        .insert(t.task_id.clone(), t.clone());
-                    s.broadcast(&WsServerMessage::RuntimeDownload { task: t });
-                });
-            },
-        )
-        .await;
-
-        if let Ok(rt) = res {
-            invalidate_runtime_cache();
-            let bind_clone = bind_sid.clone();
-            if let Err(e) = state_bg
-                .commit_config(|cfg| {
-                    cfg.custom_runtimes.retain(|r| {
-                        !(r.kind == rt.kind && r.home_dir.eq_ignore_ascii_case(&rt.home_dir))
-                    });
-                    cfg.custom_runtimes.push(rt.clone());
-                    if let Some(ref sid) = bind_clone {
-                        if let Some(svc) = cfg.services.iter_mut().find(|s| &s.id == sid) {
-                            match rt.kind {
-                                RuntimeKind::Java => svc.java_runtime_id = Some(rt.id.clone()),
-                                RuntimeKind::Node => svc.node_runtime_id = Some(rt.id.clone()),
-                                RuntimeKind::Maven => svc.maven_runtime_id = Some(rt.id.clone()),
-                                RuntimeKind::Gradle => svc.gradle_runtime_id = Some(rt.id.clone()),
-                            }
-                            svc.updated_at = now_ms();
-                        }
-                    }
-                    Ok(())
-                })
-                .await
-            {
-                eprintln!(
-                    "[ServiceDeck] failed to persist installed runtime: {}",
-                    e.into_message()
-                );
-            }
-        }
-    });
-
-    Json(json!({ "ok": true, "targetDir": target_dir })).into_response()
-}
-
-async fn list_ports(State(state): State<Arc<AppState>>) -> Response {
-    let cfg = state.config.read().await.clone();
-    let runtimes = state.pm.get_all_runtimes(&cfg.services).await;
-    let tracked = state.pm.get_tracked_pids_by_service().await;
-    match list_listening_ports_with_context(&cfg, &runtimes, &tracked).await {
-        Ok((ports, effective_ports)) => Json(json!({ "ports": ports, "effectivePorts": effective_ports })).into_response(),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
-
-#[derive(Deserialize)]
-struct KillPortReq {
-    pid: u32,
-}
-
-async fn kill_port(Json(body): Json<KillPortReq>) -> Response {
-    match kill_process_tree(body.pid).await {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
-
-#[derive(Deserialize, Default)]
-struct CheckUpdateQuery {
-    force: Option<bool>,
-}
-
-async fn get_update_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let check = state.update_check.read().await.clone();
-    let task = state.update_task.read().await.clone();
-    Json(json!({
-        "currentVersion": current_version(),
-        "check": check,
-        "task": task,
-    }))
-}
-
-async fn check_update(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<CheckUpdateQuery>,
-) -> Response {
-    match check_for_updates(&state, q.force.unwrap_or(false)).await {
-        Ok(res) => Json(res).into_response(),
-        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
-    }
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct DownloadUpdateReq {
-    variant: Option<String>,
-    use_mirror: Option<bool>,
-}
-
-async fn download_update(
-    State(state): State<Arc<AppState>>,
-    body: Option<Json<DownloadUpdateReq>>,
-) -> Response {
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let variant = req.variant.unwrap_or_else(|| "portable".into());
-    let use_mirror = req.use_mirror.unwrap_or(true);
-    match start_update_download(state, variant, use_mirror).await {
-        Ok(task) => Json(task).into_response(),
-        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
-    }
-}
-
-async fn apply_update(State(state): State<Arc<AppState>>) -> Response {
-    match apply_downloaded_update(state).await {
-        Ok(mode) => Json(json!({ "ok": true, "mode": mode })).into_response(),
-        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
-    }
-}
-
-async fn open_update_folder(State(state): State<Arc<AppState>>) -> Response {
-    let saved = state.update_task.read().await.saved_path.clone();
-    match open_updates_folder(saved.as_deref()) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RevealSecretReq {
-    secret_ref: String,
-}
-
-fn config_owns_secret_ref(cfg: &AppConfig, secret_ref: &str) -> bool {
-    let matches_vars = |vars: &[crate::models::EnvVarItem]| {
-        vars.iter()
-            .any(|v| v.secret == Some(true) && v.secret_ref.as_deref() == Some(secret_ref))
-    };
-    if cfg.services.iter().any(|s| {
-        matches_vars(&s.vars)
-            || s.presets
-                .iter()
-                .any(|p| p.vars.as_deref().map(matches_vars).unwrap_or(false))
-    }) {
-        return true;
-    }
-    if cfg.groups.iter().any(|g| matches_vars(&g.vars)) {
-        return true;
-    }
-    cfg.env_groups.iter().any(|g| matches_vars(&g.vars))
-}
-
-async fn reveal_secret(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<RevealSecretReq>,
-) -> Response {
-    let secret_ref = body.secret_ref.trim().to_string();
-    if secret_ref.is_empty() || !secret_ref.starts_with("sd-sec-") {
-        return err_json(StatusCode::BAD_REQUEST, "无效的密钥引用 ID");
-    }
-    let allowed = {
-        let cfg = state.config.read().await;
-        config_owns_secret_ref(&cfg, &secret_ref)
-    };
-    if !allowed {
-        return err_json(StatusCode::NOT_FOUND, "未找到对应的密钥项");
-    }
-    let val = tokio::task::spawn_blocking(move || crate::secrets::get_secret(&secret_ref))
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    Json(json!({ "value": val })).into_response()
 }

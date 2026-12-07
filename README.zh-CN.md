@@ -5,11 +5,11 @@
 <h1 align="center">ServiceDeck</h1>
 
 <p align="center">
-  <strong>专为 Java / Spring Boot 与 Node.js 打造的原生轻量级本地服务编排器与实时日志控制台</strong>
+  <strong>面向 Windows 开发者的本地服务编排器、内置代码编辑器、AI 跨端场景测试平台与统一 MCP 管理中心</strong>
 </p>
 
 <p align="center">
-  基于 <strong>Rust + Tauri v2 + React</strong> · 单文件仅 ~7 MB · 内置多版本运行环境管家 · 系统凭据密钥 · 一键接入 MCP
+  基于 <strong>Rust + Tauri v2 + React</strong> · 单文件便携版约 10 MB · 多版本运行环境管家 · 系统凭据密钥 · 多 CLI 统一 MCP 同步
 </p>
 
 <p align="center">
@@ -20,10 +20,10 @@
   <a href="https://github.com/xiaoshi164/service-deck/releases/latest">
     <img src="https://img.shields.io/github/v/release/xiaoshi164/service-deck?style=flat-square&color=5b7cfa&label=最新版本" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/平台-Windows%2010%2F11-0078D6?style=flat-square&logo=windows" alt="Windows" />
+  <img src="https://img.shields.io/badge/平台-仅支持%20Windows%2010%2F11-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/内核-Rust%20%2B%20Tauri%20v2-orange?style=flat-square&logo=rust" alt="Rust + Tauri v2" />
-  <img src="https://img.shields.io/badge/MCP-Cursor%20%7C%20Claude%20%7C%20Codex%20%7C%20Windsurf-16805c?style=flat-square" alt="MCP Ready" />
-  <img src="https://img.shields.io/badge/界面-简体中文%20%2F%20English-7aa2f7?style=flat-square" alt="中英文双语" />
+  <img src="https://img.shields.io/badge/MCP-统一管理中心%20%2B%20内置%20Server-16805c?style=flat-square" alt="MCP Ready" />
+  <img src="https://img.shields.io/badge/协议-MIT-4c8bf5?style=flat-square" alt="MIT License" />
 </p>
 
 ---
@@ -68,61 +68,90 @@
 
 ### 1. 内置运行环境管家（JDK / Node.js / Maven / Gradle）
 - 自动识别项目版本需求（`pom.xml`、`build.gradle(.kts)`、`.java-version`、`.nvmrc`、`package.json`），并扫描本机 `PATH`、`JAVA_HOME`、`~/.jdks`、`nvm` 等已有环境。
-- **四大环境全支持任意版本搜索与一键下载**：不仅内置主流 LTS 目录，还支持直接输入任意版本号下载绿色免安装版（JDK `8–25`、Node.js、Maven、Gradle，优先使用国内高速镜像），单服务隔离注入，不污染系统全局环境。
-- **Windows Java 实战护航**：内置 Pathing JAR 长类路径保护，彻底解决 Windows 下 Gradle `CreateProcess error=206`（命令行太长）与中文路径找不到启动类问题；支持强制覆盖 `gradlew` / `mvnw` Wrapper。
+- **全版本绿色免安装下载**：内置主流 LTS 目录并支持输入任意版本号下载（优先国内高速镜像），单服务隔离注入，不污染全局环境变量。
+- **Windows Java 实战护航**：自动通过 Pathing JAR 缩短长类路径，避免 Windows 下 Gradle `CreateProcess error=206` 与非 ASCII 路径启动失败问题。
 
 ### 2. TCP 端口真实探活 + 编排组 DAG 前置依赖
-- **端口真实就绪检测**：启动后持续异步探测 `127.0.0.1` / `[::1]` 端口，真正开始接受连接才标记为「运行中」。
-- **编排组前置依赖（`dependsOn`）**：可为组内服务指定上游依赖（自动破环防死锁），无依赖服务并行启动，下游服务自动等待上游端口连通后再拉起。
-- **启动耗时追踪**：精准统计每次启动到就绪的耗时（`⚡ 3.8s`），重启后自动对比上次显示变快/变慢差值。
+- 启动后异步探测 `127.0.0.1` / `[::1]` 端口真实连通状态，接受连接后才标记为「运行中」。
+- 支持编排组前置依赖（`dependsOn`，自动破环），无依赖服务并行拉起，下游服务等待上游就绪后再启动，并精准记录启动耗时与对比差值。
 
-### 3. 高性能实时日志控制台 & 报错根因置顶诊断
-- 完整 ANSI 256 / TrueColor 彩色渲染、UTF-8 + Windows GB18030 防乱码、`Ctrl+F` 正则/大小写/仅看匹配、级别筛选（`ERROR`/`WARN`/`INFO`/`DEBUG`）、分组聚合日志、URL 自动可点击。
-- **报错根因置顶诊断卡片**：服务异常退出时，自动过滤 Gradle / npm 尾部废话，精准提取**端口占用冲突（带一键释放端口入口）**、**JDK 字节码版本不兼容**、**Spring Boot `APPLICATION FAILED TO START`**、**数据库/Redis 连接鉴权失败**以及**最深层 `Caused by:` 异常与业务代码行**，支持 **「定位日志行」** 与 **「一键复制诊断给 AI」**。
+### 3. 实时 ANSI 日志控制台 & 报错根因置顶诊断
+- 完整 ANSI 256 / TrueColor 渲染、UTF-8 + Windows GB18030 流式防乱码、`Ctrl+F` 正则/大小写/仅看匹配、级别筛选、右键快捷菜单（清空日志/复制/导出）与分组聚合日志。
+- **报错根因置顶卡片**：自动剥离 Gradle/npm 冗余输出，提取端口冲突（带一键释放入口）、JDK 字节码版本不匹配、Spring Boot 启动失败说明、数据库/Redis 鉴权失败及最深层业务堆栈。
 
-### 4. 系统凭据密钥保护 & 真实项目环境扫描
-- 服务变量、环境覆盖变量、分组共享变量均支持开启 **🔒 密钥锁**：界面自动密码打码（支持按需点击 👁️ 查看），保存时直接写入 **Windows 凭据管理器**，`config.json` 与预览界面绝不落明文。
-- 真实解析项目中的 `application-*.yml`、`on-profile` 与 `.env.*`，未扫描到环境配置时绝不凭空虚构 `dev/test/prod`。
+### 4. 内置代码文件管理器与多标签语法高亮编辑器
+- 服务页支持 `控制台 | 文件编辑` 一键切换，直接在 ServiceDeck 内浏览项目文件、修改配置/SQL/前后端代码，`Ctrl+S` 保存或 **「保存并重启服务」**。
+- 零外部依赖语法高亮（支持 SQL、TS/TSX/JS/JSX、Vue/HTML、CSS/SCSS、Java/Kotlin、YAML、JSON、TOML、`.env`、Shell 等），适配全部深浅主题。
+- 已打开标签页支持右键菜单（关闭当前、保留当前、关闭左边、关闭右边、全部关闭、复制相对路径），切换不同服务时自动保留各自已打开的文件标签、未保存修改与目录展开状态。
 
-### 5. AI / MCP 一键接入（Cursor / Claude Code / Codex / Windsurf）
-- 原生内置本机回环 MCP Server（`http://127.0.0.1:19527/mcp`）与 `ServiceDeck.exe --mcp` Stdio 桥接，支持 Bearer Token 鉴权、只读/完整控制模式切换与实时调用审计。
-- 设置页支持 **一键自动写入 / 更新 / 移除** Cursor、Claude Code、Codex CLI、Windsurf 配置文件，安全增量合并，不破坏你原有的其他 MCP 服务。
+### 5. AI + Playwright 跨端分组场景测试
+- 接入本机 AI CLI（Codex / Claude Code / Gemini / OpenCode / Qoder）与内置 Playwright / CDP 浏览器自动化，面向整个服务分组执行跨端业务场景验证。
+- 支持 AI 前置检查、DOM 自动探索、冻结动作 0-AI 确定性回放、登录态凭证库（Auth Vault）、失败瞬间自动关联后端服务错误日志，并可导出内嵌截图的独立离线 HTML 测试报告。
 
-### 6. 精致桌面体验与低分屏优化
-- 无边框原生 Tauri v2 窗口、系统托盘常驻、退出自动清理全进程树、应用内一键检查与热更新。
-- **6 套精选深浅主题**：黑曜极夜、东京夜色、摩卡微醺、苹果极简白、玫瑰晨曦、松烟浅绿。
-- **低分屏清晰适配**：支持 **90%–150% 全局界面字号缩放**、日志终端独立字号调节、**Windows ClearType 次像素锐化增强**，以及设置内 **简体中文 / English** 一键切换。
+### 6. 统一 MCP 管理中心 & 内置 ServiceDeck MCP Server
+- **统一 MCP 管理中心（左侧导航「MCP 管理」）**：在一个地方维护全部 Stdio / HTTP MCP 服务，支持从本机已有 CLI 扫描导入或粘贴 JSON 导入，并一键**无损合并同步**到 **Claude Code CLI**、**Codex CLI（TOML）**、**Gemini CLI**、**OpenCode CLI**、**Qoder CLI**、**Cursor**、**Windsurf**、**Antigravity**，保留原有其他配置。
+- **内置 ServiceDeck MCP Server**：提供本机回环 HTTP MCP（`http://127.0.0.1:19527/mcp`）与 `ServiceDeck.exe --mcp` Stdio 桥接，支持 Bearer Token 鉴权、只读/完整控制模式切换与调用审计。
 
----
-
-## 下载与使用
-
-前往 [**GitHub Releases**](https://github.com/xiaoshi164/service-deck/releases/latest) 下载最新版 Windows 程序：
-
-| 安装包 | 说明 |
-| :--- | :--- |
-| **`ServiceDeck-Tauri-Portable-*.exe`** | 单文件绿色免安装版（约 7 MB），双击即用 |
-| **`ServiceDeck-Tauri-Setup-*.exe`** | 标准 Windows NSIS 安装包（约 3 MB），支持桌面与开始菜单快捷方式 |
-
-> **零系统侵入**：不修改 `hosts`、不安装系统根证书、不需要管理员权限，企业办公电脑放心使用。
+### 7. 系统凭据密钥保护 & 桌面体验
+- 服务变量、环境覆盖变量与分组共享变量支持 **🔒 密钥锁**：Rust 正式版写入 **Windows 凭据管理器**，Node 开发版使用 **Windows DPAPI 加密保险箱（AES-256-GCM）**，`config.json` 绝不落明文。
+- 无边框原生 Tauri v2 窗口、系统托盘、安装更新时并行停服并实时展示进度、6 套深浅主题、低分屏字号缩放（90%–150%）、ClearType 锐化增强以及中英文切换。
 
 ---
 
-## 本地开发
+## 平台定位与正式发布形态
+
+> **平台范围说明**：当前官方发布包与 CI 流水线（[`.github/workflows/build-exe.yml`](./.github/workflows/build-exe.yml)）**仅面向 Windows 10 / 11（x64）**，暂不提供 macOS / Linux 官方构建。
+
+| 形态 | 技术栈 | 说明 |
+| :--- | :--- | :--- |
+| **`ServiceDeck-Tauri-Portable-*.exe`**（约 10 MB） | Rust + Tauri v2 + Axum + `rust-embed` 内嵌前端 | 官方单文件绿色免安装版，双击即用 |
+| **`ServiceDeck-Tauri-Setup-*.exe`**（约 3.7 MB） | Rust + Tauri v2 NSIS 安装包 | 官方标准 Windows 安装包，含快捷方式 |
+| **`npm run dev`**（开发调试模式） | Node Express (`server/`) + Vite React (`src/`) | 用于前端/接口快速联调与黑盒测试，并非正式打包形态 |
+
+前往 [**GitHub Releases**](https://github.com/xiaoshi164/service-deck/releases/latest) 下载最新版 Windows 安装包。
+
+---
+
+## 安全模型与权限边界
+
+ServiceDeck 本质上是一个**高权限本机开发编排工具**：按设计它会执行你配置的本地启动命令、读写服务目录内的项目文件、结束本机占用端口的进程，以及同步修改你本机的 AI CLI / IDE 配置文件。
+
+为将风险收敛在本机当前登录用户的受信任桌面会话内，项目内置了以下防线：
+- **仅监听本机回环**：HTTP / WebSocket 服务仅绑定 `127.0.0.1`，不向局域网暴露。
+- **全量接口鉴权与防 CSRF**：受保护的 `/api/*`、`/ws`、`/mcp` 接口全部强制常量时间 Token 校验（`X-ServiceDeck-Token` / `Authorization: Bearer` / `HttpOnly` Cookie）以及严格的 `Host` 与 `Origin` 白名单检查。
+- **凭据与 Token 存储加固**：
+  - Rust 正式桌面端将 🔒 密钥变量与 `auth.token` 均存储在 **Windows 凭据管理器**（升级后自动迁移并清理旧版明文 `auth.token`；使用自定义 `SERVICEDECK_DATA_DIR` 隔离目录时回退至仅当前用户可读的受限文件）。
+  - Node 开发后端将 🔒 密钥变量存入 **Windows DPAPI 保护的 AES-256-GCM 加密库**，并对 `auth.token` 强制收紧为仅当前用户可访问的 ACL 权限。
+- **严格 CSP 与路径 / SSRF 防护**：Tauri WebView 与静态页面响应均启用严格 `Content-Security-Policy`（`script-src 'self'`、`object-src 'none'`、`frame-ancestors 'none'`）；工作区文件读写严格拦截目录穿越；HTTP 探活拦截非回环与 `userinfo@` 伪造地址。
+
+> **使用建议**：切勿将 ServiceDeck 的本地端口通过反向代理或内网穿透暴露到公网；请始终将当前 Windows 用户会话视为信任边界。
+
+---
+
+## 本地开发与构建
+
+自行运行或二次开发前，建议优先阅读 [**`AGENTS.md`**](./AGENTS.md) 与 [**`.github/workflows/build-exe.yml`**](./.github/workflows/build-exe.yml)，了解双后端（Node 开发后端 + Rust 正式后端）的对齐约束：
 
 ```bash
-npm install
+# 1. 安装依赖
+npm ci
+
+# 2. 启动前端 + Node 开发后端（仅用于本地调试）
 npm run dev
+
+# 3. 执行完整校验（类型检查、构建、双后端不变量、单元测试、黑盒端到端验证）
+npm run harness:all
 ```
 
-类型检查与生产构建：
+构建**正式 Windows 桌面端（Rust + Tauri v2）**需要本机安装 Rust 工具链与 Tauri CLI（与 CI 保持一致）：
 
 ```bash
-npm run typecheck && npm run build
+cargo test --manifest-path src-tauri/Cargo.toml
+npx @tauri-apps/cli@^2 build --bundles nsis
 ```
 
 ---
 
-## License
+## 开源协议
 
-MIT © ServiceDeck Contributors
+本项目基于 [MIT](./LICENSE) 协议开源 © ServiceDeck Contributors

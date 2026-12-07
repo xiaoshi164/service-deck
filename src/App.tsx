@@ -2,30 +2,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Coffee,
-  Copy,
   Cpu,
   Download,
   ExternalLink,
   FileCode2,
-  FlaskConical,
   FolderOpen,
   HardDrive,
   Hexagon,
-  Layers,
   Loader2,
-  Network,
-  Pencil,
-  Play,
-  Plug,
-  Plus,
-  RotateCw,
-  Settings,
-  SlidersHorizontal,
-  Sparkles,
-  Square,
   Terminal,
-  Wifi,
-  WifiOff,
   Zap,
 } from 'lucide-react';
 import type {
@@ -60,13 +45,16 @@ import {
   type AppTheme,
   type DisplayTypography,
 } from './lib/theme';
+import { ActivityRail } from './components/ActivityRail';
+import { GroupWorkspaceView } from './components/GroupWorkspaceView';
+import { WelcomeDashboard } from './components/WelcomeDashboard';
+import { StatusBarFooter } from './components/StatusBarFooter';
 import { TopRunBar, type ActiveTarget } from './components/TopRunBar';
 import { ServicesSidebar } from './components/ServicesSidebar';
 import { LogConsole } from './components/LogConsole';
 import { ServiceFilesPanel } from './components/ServiceFilesPanel';
 import { GroupScenariosPanel } from './components/GroupScenariosPanel';
 import { McpHubPanel } from './components/McpHubPanel';
-import { GroupConfigPanel } from './components/GroupConfigPanel';
 import { AddServiceQuickModal, type AddServicePrefill } from './components/AddServiceQuickModal';
 import { ServiceEditorModal } from './components/ServiceEditorModal';
 import { GroupEditorModal } from './components/GroupEditorModal';
@@ -874,134 +862,46 @@ export function App() {
 
       {/* Main Split Workspace with Primary Left Activity Rail */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        <nav
-          aria-label="主工作区导航"
-          className="sd-activity-rail w-[58px] shrink-0 bg-[#12141a] border-r border-white/[0.07] py-2.5 px-1.5 flex flex-col items-center justify-between gap-2 select-none"
-        >
-          <div className="w-full flex flex-col items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setActiveTab('console')}
-              title={tr('服务列表与实时控制台日志', 'Console & Live Logs')}
-              className={`w-full py-2 px-1 rounded-lg border flex flex-col items-center gap-1 text-[10px] cursor-pointer transition-colors ${
-                effectiveRailTab === 'console'
-                  ? 'bg-[#3574f0]/20 border-[#3574f0]/45 text-white font-semibold'
-                  : 'border-transparent text-[#9aa0ae] hover:bg-white/[0.05] hover:text-white'
-              }`}
-            >
-              <Terminal className="w-4 h-4" />
-              <span>{tr('控制台', 'Console')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (activeScenarioGroup && target?.kind !== 'group') {
-                  setTarget({ kind: 'group', id: activeScenarioGroup.id });
-                }
-                setActiveTab('scenarios');
-              }}
-              title={tr('分组级 AI 需求驱动跨端场景测试', 'Group Scenario Testing')}
-              className={`relative w-full py-2 px-1 rounded-lg border flex flex-col items-center gap-1 text-[10px] cursor-pointer transition-colors ${
-                effectiveRailTab === 'scenarios'
-                  ? 'bg-[#3574f0]/20 border-[#3574f0]/45 text-white font-semibold'
-                  : 'border-transparent text-[#9aa0ae] hover:bg-white/[0.05] hover:text-white'
-              }`}
-            >
-              <FlaskConical className="w-4 h-4" />
-              <span>{tr('场景测试', 'Tests')}</span>
-              {(activeScenarioGroup?.scenarios?.length || 0) > 0 && (
-                <span className="absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-[#3574f0] text-white font-mono text-[9.5px] inline-flex items-center justify-center">
-                  {activeScenarioGroup!.scenarios!.length}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('mcp_hub')}
-              title={tr('统一 MCP 管理中心（多 CLI / IDE 一键同步）', 'Unified MCP Hub (Sync to CLIs & IDEs)')}
-              className={`relative w-full py-2 px-1 rounded-lg border flex flex-col items-center gap-1 text-[10px] cursor-pointer transition-colors ${
-                effectiveRailTab === 'mcp_hub'
-                  ? 'bg-[#3574f0]/20 border-[#3574f0]/45 text-white font-semibold'
-                  : 'border-transparent text-[#9aa0ae] hover:bg-white/[0.05] hover:text-white'
-              }`}
-            >
-              <Plug className="w-4 h-4" />
-              <span>{tr('MCP 管理', 'MCP Hub')}</span>
-              {mcpHubServerCount > 0 && (
-                <span className="absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-[#3574f0] text-white font-mono text-[9.5px] inline-flex items-center justify-center">
-                  {mcpHubServerCount}
-                </span>
-              )}
-            </button>
-          </div>
-
-          <div className="w-full flex flex-col items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() =>
-                setSettingsModal({
-                  open: true,
-                  tab: 'ports',
-                  runtimeTab: 'installed',
-                  runtimeKind: 'all',
-                  runtimeServiceId: activeService?.id || null,
-                })
-              }
-              title={
-                conflictByServiceId.size > 0
-                  ? `端口管理（发现 ${conflictByServiceId.size} 个冲突）`
-                  : tr('本机端口监听与冲突释放', 'Port Manager')
-              }
-              className="relative w-full py-2 px-1 rounded-lg border border-transparent text-[#9aa0ae] hover:bg-white/[0.05] hover:text-white flex flex-col items-center gap-1 text-[10px] cursor-pointer transition-colors"
-            >
-              <Network className="w-4 h-4" />
-              <span>{tr('端口', 'Ports')}</span>
-              {conflictByServiceId.size > 0 && (
-                <span className="absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-[#f0c674] text-[#141518] font-mono font-bold text-[9.5px] inline-flex items-center justify-center">
-                  {conflictByServiceId.size}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                void loadRuntimes();
-                setSettingsModal({
-                  open: true,
-                  tab: updateCheck?.hasUpdate
-                    ? 'update'
-                    : conflictByServiceId.size > 0
-                      ? 'ports'
-                      : 'appearance',
-                  runtimeTab: 'installed',
-                  runtimeKind: 'all',
-                  runtimeServiceId: activeService?.id || null,
-                });
-              }}
-              title={
-                updateCheck?.hasUpdate
-                  ? `设置中心（发现新版本 v${updateCheck.latestVersion}）`
-                  : tr('设置中心', 'Settings')
-              }
-              className="relative w-full py-2 px-1 rounded-lg border border-transparent text-[#9aa0ae] hover:bg-white/[0.05] hover:text-white flex flex-col items-center gap-1 text-[10px] cursor-pointer transition-colors"
-            >
-              <Settings className="w-4 h-4" />
-              <span>{tr('设置', 'Settings')}</span>
-              {hasSettingsNotice && (
-                <span
-                  className={`absolute top-1.5 right-2 w-2 h-2 rounded-full ${
-                    conflictByServiceId.size > 0
-                      ? 'bg-[#f0c674]'
-                      : downloadingRuntimeCount > 0
-                        ? 'bg-[#38bdf8] animate-pulse-dot'
-                        : 'bg-[#3574f0]'
-                  }`}
-                />
-              )}
-            </button>
-          </div>
-        </nav>
+        <ActivityRail
+          effectiveRailTab={effectiveRailTab}
+          scenarioCount={activeScenarioGroup?.scenarios?.length || 0}
+          mcpHubServerCount={mcpHubServerCount}
+          conflictCount={conflictByServiceId.size}
+          downloadingRuntimeCount={downloadingRuntimeCount}
+          hasSettingsNotice={hasSettingsNotice}
+          latestUpdateVersion={updateCheck?.hasUpdate ? updateCheck.latestVersion : undefined}
+          onSelectConsole={() => setActiveTab('console')}
+          onSelectScenarios={() => {
+            if (activeScenarioGroup && target?.kind !== 'group') {
+              setTarget({ kind: 'group', id: activeScenarioGroup.id });
+            }
+            setActiveTab('scenarios');
+          }}
+          onSelectMcpHub={() => setActiveTab('mcp_hub')}
+          onOpenPorts={() =>
+            setSettingsModal({
+              open: true,
+              tab: 'ports',
+              runtimeTab: 'installed',
+              runtimeKind: 'all',
+              runtimeServiceId: activeService?.id || null,
+            })
+          }
+          onOpenSettings={() => {
+            void loadRuntimes();
+            setSettingsModal({
+              open: true,
+              tab: updateCheck?.hasUpdate
+                ? 'update'
+                : conflictByServiceId.size > 0
+                  ? 'ports'
+                  : 'appearance',
+              runtimeTab: 'installed',
+              runtimeKind: 'all',
+              runtimeServiceId: activeService?.id || null,
+            });
+          }}
+        />
 
         <ServicesSidebar
           config={config}
@@ -1471,301 +1371,61 @@ export function App() {
               </div>
             </>
           ) : activeGroup ? (
-            <>
-              {/* Group Combined Console Header */}
-              <div className="shrink-0 bg-[#1f222a] border-b border-white/[0.07] px-4 py-2 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <Layers className="w-4 h-4 text-[#c77dbb] shrink-0" />
-                  <h1 className="text-[13.5px] font-semibold text-white truncate">
-                    {activeGroup.name}
-                  </h1>
-                  <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-white/[0.08] text-[11px] text-[#9aa0ae]">
-                    {activeGroup.launchMode === 'sequential' ? '顺序编排' : '并行编排'} ·{' '}
-                    {activeGroup.items.length} 个服务
-                  </span>
-                  {activeGroup.description && (
-                    <span className="hidden xl:inline text-xs text-[#7c8393] truncate">
-                      {activeGroup.description}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  {(() => {
-                    const total = activeGroup.items.length;
-                    const sts = activeGroup.items.map(
-                      (it) => runtimes[it.serviceId]?.status || 'stopped'
-                    );
-                    const runningCount = sts.filter((s) => s === 'running').length;
-                    const allRun = total > 0 && runningCount === total;
-                    const anyStarting = sts.some((s) => s === 'starting');
-                    const anyActive = sts.some((s) => s === 'running' || s === 'starting');
-                    const remainingCount = total - runningCount;
-                    return (
-                      <>
-                        <button
-                          type="button"
-                          disabled={total === 0 || allRun}
-                          onClick={() =>
-                            void api.startGroup(
-                              activeGroup.id,
-                              selectedGroupPresetName || undefined
-                            )
-                          }
-                          className={`h-7 px-3 rounded-lg text-xs font-medium flex items-center gap-1 ${
-                            total === 0 || allRun
-                              ? 'bg-[#252832] border border-white/[0.06] text-[#7c8393] cursor-not-allowed'
-                              : 'bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] text-white cursor-pointer'
-                          }`}
-                        >
-                          <Play className="w-3 h-3 fill-current" />
-                          {allRun
-                            ? '已全部启动'
-                            : runningCount > 0
-                              ? `启动剩余 (${remainingCount})`
-                              : anyStarting
-                                ? '继续启动剩余'
-                                : '一键启动组'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void api
-                              .restartGroup(
-                                activeGroup.id,
-                                selectedGroupPresetName || undefined
-                              )
-                              .catch((err: unknown) =>
-                                showToast(
-                                  `编排组重启失败: ${err instanceof Error ? err.message : String(err)}`,
-                                  true
-                                )
-                              )
-                          }
-                          className="h-7 px-2.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] text-xs flex items-center gap-1 cursor-pointer"
-                        >
-                          <RotateCw className="w-3.5 h-3.5 text-[#56a8f5]" />
-                          全部重启
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!anyActive}
-                          onClick={() =>
-                            void api.stopGroup(activeGroup.id).catch((err: unknown) =>
-                              showToast(
-                                `编排组停止失败: ${err instanceof Error ? err.message : String(err)}`,
-                                true
-                              )
-                            )
-                          }
-                          className="h-7 px-2.5 rounded-lg bg-[#472128] hover:bg-[#5e2a34] disabled:opacity-30 disabled:cursor-not-allowed border border-[#f75464]/20 text-[#ff8b96] text-xs flex items-center gap-1 cursor-pointer"
-                        >
-                          <Square className="w-2.5 h-2.5 fill-current" />
-                          全部停止
-                        </button>
-                      </>
-                    );
-                  })()}
-                  <div className="flex items-center bg-[#141518] p-0.5 rounded-lg border border-white/[0.07] ml-1">
-                    <button
-                      type="button"
-                      onClick={() => setGroupTab('console')}
-                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
-                        groupTab === 'console'
-                          ? 'bg-[#3574f0]/28 text-white font-medium'
-                          : 'text-[#8d94a3] hover:text-white'
-                      }`}
-                    >
-                      <Terminal className="w-3.5 h-3.5" />
-                      聚合日志
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setGroupTab('config')}
-                      className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
-                        groupTab === 'config'
-                          ? 'bg-[#3574f0]/28 text-white font-medium'
-                          : 'text-[#8d94a3] hover:text-white'
-                      }`}
-                    >
-                      <SlidersHorizontal className="w-3.5 h-3.5" />
-                      分组变量与成员
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('scenarios')}
-                      className="px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors text-[#e5a8db] hover:text-white hover:bg-[#c77dbb]/18"
-                    >
-                      <FlaskConical className="w-3.5 h-3.5" />
-                      <span>场景测试</span>
-                      {(activeGroup.scenarios?.length || 0) > 0 && (
-                        <span className="px-1 rounded bg-[#c77dbb]/25 text-[10px] font-mono">
-                          {activeGroup.scenarios!.length}
-                        </span>
-                      )}
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setGroupModal({ open: true, editing: activeGroup })}
-                    title="编辑分组名称、颜色与启动策略"
-                    className="p-1.5 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
-                  >
-                    <Pencil className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Group Combined Real-Time Log Console OR Per-Group Env Config */}
-              <div className="flex-1 min-h-0">
-                {groupTab === 'console' ? (
-                  <LogConsole
-                    entries={displayedLogs}
-                    mode="group"
-                    serviceNameMap={serviceNameMap}
-                    activeServiceIds={activeGroup.items.map((it) => it.serviceId)}
-                    onClear={() => {
-                      for (const it of activeGroup.items) {
-                        void api.clearLogs(it.serviceId);
-                      }
-                    }}
-                    onJumpToService={(sid) => {
-                      setTarget({ kind: 'service', id: sid });
-                      setActiveTab('console');
-                    }}
-                    exportFileName={activeGroup.name}
-                    fontSize={typography.logFontSize}
-                    onChangeFontSize={(next) =>
-                      setTypography((prev) => ({ ...prev, logFontSize: next }))
-                    }
-                  />
-                ) : (
-                  <GroupConfigPanel
-                    group={activeGroup}
-                    services={config.services}
-                    runtimes={runtimes}
-                    effectivePorts={effectivePorts}
-                    onSaveGroup={async (gid, patch) => {
-                      const updated = await api.updateGroup(gid, patch);
-                      setConfig((prev) => ({
-                        ...prev,
-                        groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
-                      }));
-                      showToast('分组配置已保存');
-                    }}
-                  />
-                )}
-              </div>
-            </>
+            <GroupWorkspaceView
+              activeGroup={activeGroup}
+              services={config.services}
+              runtimes={runtimes}
+              effectivePorts={effectivePorts}
+              displayedLogs={displayedLogs}
+              serviceNameMap={serviceNameMap}
+              selectedGroupPresetName={selectedGroupPresetName}
+              groupTab={groupTab}
+              logFontSize={typography.logFontSize}
+              onChangeGroupTab={setGroupTab}
+              onOpenScenarios={() => setActiveTab('scenarios')}
+              onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
+              onJumpToService={(sid) => {
+                setTarget({ kind: 'service', id: sid });
+                setActiveTab('console');
+              }}
+              onSaveGroup={async (gid, patch) => {
+                const updated = await api.updateGroup(gid, patch);
+                setConfig((prev) => ({
+                  ...prev,
+                  groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                }));
+                showToast('分组配置已保存');
+              }}
+              onChangeLogFontSize={(next) =>
+                setTypography((prev) => ({ ...prev, logFontSize: next }))
+              }
+              onShowToast={showToast}
+            />
           ) : (
-            /* Polished Welcome Dashboard */
-            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-radial from-[#1e2436]/40 via-[#141518] to-[#141518]">
-              <div className="w-20 h-20 rounded-2xl overflow-hidden mb-5 shadow-2xl shadow-[#3574f0]/25 ring-1 ring-white/15">
-                <img src="/logo.png" alt="ServiceDeck" className="w-full h-full object-cover" />
-              </div>
-              <h2 className="text-xl font-semibold text-white mb-2 tracking-tight">
-                欢迎使用 ServiceDeck
-              </h2>
-              <p className="text-xs text-[#9aa0ae] max-w-lg mb-7 leading-relaxed">
-                本地服务统一启动与实时日志管理：选好启动项和环境（dev / test / prod / .env / Spring Profile）即可一键运行，实时查看彩色、可搜索、可按级别过滤、可聚合的多服务日志。
-              </p>
-              <div className="flex flex-wrap justify-center gap-3 mb-8">
-                <button
-                  type="button"
-                  onClick={() => void handleInstallDemo()}
-                  className="px-4 h-9 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer shadow-lg shadow-[#3574f0]/25"
-                >
-                  <Sparkles className="w-4 h-4" />
-                  一键加载演示服务体验日志
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAddQuickModal({ open: true, defaultGroupId: null })}
-                  className="px-4 h-9 rounded-lg bg-[#23262f] hover:bg-[#2c303b] border border-white/[0.1] text-[#e6e8ee] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Plus className="w-4 h-4 text-[#4ade80]" />
-                  添加新服务
-                </button>
-              </div>
-              <div className="flex items-center gap-5 text-[11px] text-[#666c7a]">
-                <span>
-                  <span className="kbd-cap">Ctrl+K</span> 快捷命令面板
-                </span>
-                <span>
-                  <span className="kbd-cap">Ctrl+F</span> 日志实时搜索
-                </span>
-              </div>
-            </div>
+            <WelcomeDashboard
+              onInstallDemo={() => void handleInstallDemo()}
+              onAddService={() => setAddQuickModal({ open: true, defaultGroupId: null })}
+            />
           )}
         </main>
       </div>
 
       {/* IntelliJ-style Bottom Status Bar */}
-      <footer className="shrink-0 h-6 px-3 bg-[#1b1d23] border-t border-white/[0.07] flex items-center justify-between text-[11px] text-[#7c8393] select-none">
-        <div className="flex items-center gap-3.5 min-w-0">
-          <span className="inline-flex items-center gap-1.5">
-            {wsConnected ? (
-              <>
-                <Wifi className="w-3 h-3 text-[#4ade80]" />
-                <span className="text-[#9aa0ae]">实时日志通道已连接</span>
-              </>
-            ) : (
-              <>
-                <WifiOff className="w-3 h-3 text-[#f0c674]" />
-                <span className="text-[#f0c674]">正在重连...</span>
-              </>
-            )}
-          </span>
-          <span className="text-white/10">|</span>
-          <span>
-            服务 <strong className="text-[#d5d8e0] font-medium">{globalSummary.running}</strong>/
-            {config.services.length} 运行中
-          </span>
-          {globalSummary.errors > 0 && (
-            <span className="text-[#ff8b96] font-medium">ERROR: {globalSummary.errors}</span>
-          )}
-          {globalSummary.warns > 0 && (
-            <span className="text-[#f0c674]">WARN: {globalSummary.warns}</span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-3.5 min-w-0">
-          {activeService && (
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard.writeText(activeService.cwd);
-                showToast('已复制工作目录路径');
-              }}
-              title="点击复制工作目录路径"
-              className="hidden md:inline-flex items-center gap-1 font-mono text-[10.5px] text-[#7c8393] hover:text-[#dfe1e5] truncate max-w-[340px] cursor-pointer"
-            >
-              <span className="truncate">{activeService.cwd}</span>
-              <Copy className="w-2.5 h-2.5 shrink-0 opacity-60" />
-            </button>
-          )}
-          <span className="hidden lg:inline">
-            <span className="kbd-cap">Ctrl+K</span> 切换
-          </span>
-          <span className="hidden lg:inline">
-            <span className="kbd-cap">Ctrl+F</span> 搜日志
-          </span>
-          <button
-            type="button"
-            onClick={() => setSettingsModal({ open: true, tab: 'update' })}
-            title="点击检查或下载最新版本"
-            className={`font-mono text-[10.5px] px-1.5 py-[1px] rounded cursor-pointer transition-colors ${
-              updateCheck?.hasUpdate
-                ? 'bg-[#3574f0]/25 text-[#70b8ff] hover:bg-[#3574f0]/35 font-medium'
-                : 'text-[#8d94a3] hover:text-white hover:bg-white/[0.06]'
-            }`}
-          >
-            {updateCheck?.hasUpdate
-              ? `↑ v${updateCheck.latestVersion} 可更新`
-              : `v${appVersion} · 检查更新`}
-          </button>
-        </div>
-      </footer>
+      <StatusBarFooter
+        wsConnected={wsConnected}
+        runningCount={globalSummary.running}
+        totalServices={config.services.length}
+        errorCount={globalSummary.errors}
+        warnCount={globalSummary.warns}
+        activeService={activeService}
+        appVersion={appVersion}
+        updateCheck={updateCheck}
+        onCopyCwd={(cwd) => {
+          void navigator.clipboard.writeText(cwd);
+          showToast('已复制工作目录路径');
+        }}
+        onOpenUpdateModal={() => setSettingsModal({ open: true, tab: 'update' })}
+      />
 
       {/* Command Palette */}
       {paletteOpen && (

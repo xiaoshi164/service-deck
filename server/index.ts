@@ -50,6 +50,7 @@ import {
   parseProjectAnalysisOutput,
 } from './aiCli.js';
 import { resolveServiceEffectivePort, resolveServiceExecution } from './envResolver.js';
+import { configOwnsSecretRef, getSecret, sealConfigSecrets } from './secrets.js';
 import {
   inspectProjectEnvironments,
   inspectProjectLaunchOptions,
@@ -174,8 +175,16 @@ let configWarning: ConfigLoadWarning | null = initialLoad.warning;
 const authToken: string = loadOrCreateAuthToken();
 let activeListenPort = PORT;
 
+const SECURITY_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
 // Security middleware: loopback Host + strict Origin + local token/cookie auth
 app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  if (!req.path.startsWith('/api/') && req.path !== '/mcp' && req.path !== '/ws') {
+    res.setHeader('Content-Security-Policy', SECURITY_CSP);
+  }
   if (!isAllowedHost(req.headers.host)) {
     res.status(403).json({ error: 'Forbidden: non-loopback Host header rejected' });
     return;
@@ -338,6 +347,7 @@ function commitConfig<R>(mutate: (draft: AppConfig) => R): Promise<R> {
     const candidate = structuredClone(config);
     const result = mutate(candidate);
     try {
+      sealConfigSecrets(candidate);
       await saveConfigSerialized(candidate);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -422,6 +432,19 @@ app.delete('/mcp', (_req, res) => {
 });
 app.get('/api/mcp/status', (req, res) => mcpController.getStatus(req, res));
 app.put('/api/mcp/config', (req, res) => void mcpController.updateConfig(req, res));
+
+app.post('/api/secrets/reveal', (req, res) => {
+  const secretRef = typeof req.body?.secretRef === 'string' ? req.body.secretRef.trim() : '';
+  if (!secretRef || !secretRef.startsWith('sd-sec-')) {
+    res.status(400).json({ error: '无效的密钥引用 ID' });
+    return;
+  }
+  if (!configOwnsSecretRef(config, secretRef)) {
+    res.status(404).json({ error: '未找到对应的密钥项' });
+    return;
+  }
+  res.json({ value: getSecret(secretRef) ?? '' });
+});
 
 // --- Unified MCP Hub (Multi-CLI Sync) ---
 app.get('/api/mcp-hub', (_req, res) => {

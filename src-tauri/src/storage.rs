@@ -256,6 +256,43 @@ pub fn backup_corrupted_config_and_reset() -> Result<(AppConfig, Option<String>)
     Ok((fresh, backup_path))
 }
 
+const AUTH_TOKEN_SECRET_KEY: &str = "sd-auth-token";
+
+fn uses_custom_data_dir() -> bool {
+    std::env::var("SERVICEDECK_DATA_DIR")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+pub fn restrict_file_to_current_user(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(user) = std::env::var("USERNAME") {
+            let user = user.trim();
+            if !user.is_empty() {
+                let principal = match std::env::var("USERDOMAIN") {
+                    Ok(dom) if !dom.trim().is_empty() => format!("{}\\{}", dom.trim(), user),
+                    _ => user.to_string(),
+                };
+                let grant = format!("{}:(F)", principal);
+                let _ = std::process::Command::new("icacls")
+                    .arg(path)
+                    .arg("/inheritance:r")
+                    .arg("/grant:r")
+                    .arg(grant)
+                    .creation_flags(0x08000000)
+                    .output();
+            }
+        }
+    }
+}
+
 pub fn load_or_create_auth_token() -> Result<String, String> {
     if let Ok(env_tok) = std::env::var("SERVICEDECK_TOKEN") {
         let t = env_tok.trim().to_string();
@@ -263,17 +300,57 @@ pub fn load_or_create_auth_token() -> Result<String, String> {
             return Ok(t);
         }
     }
+
     let file = auth_token_file();
+    let custom_dir = uses_custom_data_dir();
+
+    // Production mode: store auth token inside Windows Credential Manager / OS keyring
+    // and migrate + remove any legacy plaintext auth.token file.
+    if !custom_dir {
+        if let Some(existing) = crate::secrets::get_secret(AUTH_TOKEN_SECRET_KEY) {
+            let trimmed = existing.trim().to_string();
+            if trimmed.len() >= 32 {
+                if file.exists() {
+                    let _ = fs::remove_file(&file);
+                }
+                return Ok(trimmed);
+            }
+        }
+        if file.exists() {
+            if let Ok(raw) = fs::read_to_string(&file) {
+                let trimmed = raw.trim().to_string();
+                if trimmed.len() >= 32 {
+                    if crate::secrets::set_secret(AUTH_TOKEN_SECRET_KEY, &trimmed).is_ok() {
+                        let _ = fs::remove_file(&file);
+                    } else {
+                        restrict_file_to_current_user(&file);
+                    }
+                    return Ok(trimmed);
+                }
+            }
+        }
+        let token = random_hex(32)?;
+        if crate::secrets::set_secret(AUTH_TOKEN_SECRET_KEY, &token).is_ok() {
+            return Ok(token);
+        }
+        atomic_write_file(&file, &format!("{}\n", token))?;
+        restrict_file_to_current_user(&file);
+        return Ok(token);
+    }
+
+    // Isolated custom SERVICEDECK_DATA_DIR mode: persist owner-only auth.token file
     if file.exists() {
         if let Ok(raw) = fs::read_to_string(&file) {
             let trimmed = raw.trim().to_string();
             if trimmed.len() >= 32 {
+                restrict_file_to_current_user(&file);
                 return Ok(trimmed);
             }
         }
     }
     let token = random_hex(32)?;
     atomic_write_file(&file, &format!("{}\n", token))?;
+    restrict_file_to_current_user(&file);
     Ok(token)
 }
 
@@ -282,6 +359,14 @@ pub fn read_auth_token_if_exists() -> Option<String> {
         let t = env_tok.trim().to_string();
         if t.len() >= 16 {
             return Some(t);
+        }
+    }
+    if !uses_custom_data_dir() {
+        if let Some(tok) = crate::secrets::get_secret(AUTH_TOKEN_SECRET_KEY) {
+            let trimmed = tok.trim().to_string();
+            if trimmed.len() >= 16 {
+                return Some(trimmed);
+            }
         }
     }
     fs::read_to_string(auth_token_file())

@@ -41,6 +41,13 @@ import {
   scanHubServersFromClients,
   syncToHubClientPath,
 } from '../../dist-server/server/mcpHub.js';
+import {
+  SECRET_MASK,
+  configOwnsSecretRef,
+  getSecret,
+  resolveVarValue,
+  sealConfigSecrets,
+} from '../../dist-server/server/secrets.js';
 
 function mkEntry(id, stream, level, plain) {
   return {
@@ -806,5 +813,63 @@ test('mcpHub syncs and imports non-destructively across JSON mcpServers, Codex T
     assert.ok(scanned.some((x) => x.server.name === 'remote_api'));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Node secrets vault seals env vars out of config.json, resolves plaintext, and deletes on unlock', () => {
+  const vaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-secrets-node-'));
+  try {
+    const cfg = {
+      version: 1,
+      services: [
+        {
+          id: 'svc-1',
+          name: 'api',
+          type: 'node',
+          cwd: vaultDir,
+          command: 'node index.js',
+          vars: [
+            { key: 'DB_PASS', value: 's3cr3t-中文-pass!', enabled: true, secret: true },
+            { key: 'APP_NAME', value: 'demo', enabled: true },
+          ],
+          envGroupIds: [],
+          presets: [],
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      envGroups: [],
+      groups: [],
+      globalPresetNames: [],
+      recentScanPaths: [],
+    };
+
+    sealConfigSecrets(cfg, vaultDir);
+    const dbVar = cfg.services[0].vars[0];
+    assert.equal(dbVar.value, '', 'plaintext must never remain in config.json');
+    assert.equal(dbVar.hasSecret, true);
+    assert.match(dbVar.secretRef || '', /^sd-sec-[0-9a-f]{16}$/);
+    assert.equal(configOwnsSecretRef(cfg, dbVar.secretRef), true);
+    assert.equal(configOwnsSecretRef(cfg, 'sd-sec-0000000000000000'), false);
+
+    // Vault file must not contain plaintext password
+    const vaultRaw = fs.readFileSync(path.join(vaultDir, 'secrets.vault.json'), 'utf-8');
+    assert.ok(!vaultRaw.includes('s3cr3t-中文-pass!'), 'vault file must encrypt secrets at rest');
+
+    // Resolving masked value returns real plaintext
+    const resolved = resolveVarValue({ ...dbVar, value: SECRET_MASK }, vaultDir);
+    assert.equal(resolved.isSecret, true);
+    assert.equal(resolved.value, 's3cr3t-中文-pass!');
+    assert.equal(getSecret(dbVar.secretRef, vaultDir), 's3cr3t-中文-pass!');
+
+    // Unlocking restores value into config and deletes secret from vault
+    const oldRef = dbVar.secretRef;
+    dbVar.secret = false;
+    sealConfigSecrets(cfg, vaultDir);
+    assert.equal(dbVar.value, 's3cr3t-中文-pass!');
+    assert.equal(dbVar.secretRef, undefined);
+    assert.equal(getSecret(oldRef, vaultDir), undefined);
+  } finally {
+    fs.rmSync(vaultDir, { recursive: true, force: true });
   }
 });

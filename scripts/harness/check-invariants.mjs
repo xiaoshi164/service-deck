@@ -188,12 +188,11 @@ function checkRouteParity() {
     [...rustServer.matchAll(/\.route\(\s*"(\/api\/[^"]+)"/g)].map((m) => normalizeRoute(m[1]))
   );
 
-  // Explicitly documented platform-only endpoints (Windows desktop / Rust keyring / client installer)
+  // Explicitly documented platform-only endpoints (Windows desktop client installer)
   const documentedRustOnly = new Set([
     '/api/mcp/clients',
     '/api/mcp/install-client',
     '/api/mcp/uninstall-client',
-    '/api/secrets/reveal',
   ]);
 
   const undocumentedRustOnly = setDiff(rustRoutes, nodeRoutes).filter(

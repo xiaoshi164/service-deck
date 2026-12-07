@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -228,6 +229,26 @@ export function backupCorruptedConfigAndReset(): { config: AppConfig; backupPath
   return { config: fresh, backupPath };
 }
 
+export function restrictFileToCurrentUser(filePath: string): void {
+  try {
+    if (process.platform === 'win32') {
+      const user = (process.env.USERNAME || '').trim();
+      if (!user) return;
+      const dom = (process.env.USERDOMAIN || '').trim();
+      const principal = dom ? `${dom}\\${user}` : user;
+      execFileSync('icacls', [filePath, '/inheritance:r', '/grant:r', `${principal}:(F)`], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 5000,
+      });
+    } else {
+      fs.chmodSync(filePath, 0o600);
+    }
+  } catch {
+    // non-fatal on restricted/virtual filesystems
+  }
+}
+
 export function loadOrCreateAuthToken(): string {
   const envToken = process.env.SERVICEDECK_TOKEN?.trim();
   if (envToken && envToken.length >= 16) {
@@ -238,6 +259,7 @@ export function loadOrCreateAuthToken(): string {
     try {
       const existing = fs.readFileSync(AUTH_TOKEN_FILE, 'utf-8').trim();
       if (existing.length >= 32) {
+        restrictFileToCurrentUser(AUTH_TOKEN_FILE);
         return existing;
       }
     } catch {
@@ -246,6 +268,7 @@ export function loadOrCreateAuthToken(): string {
   }
   const token = crypto.randomBytes(32).toString('hex');
   atomicWriteFileSync(AUTH_TOKEN_FILE, `${token}\n`);
+  restrictFileToCurrentUser(AUTH_TOKEN_FILE);
   return token;
 }
 

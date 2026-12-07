@@ -17,6 +17,8 @@ mod scanner;
 mod scenario_runner;
 mod secrets;
 mod server;
+mod server_groups;
+mod server_ops;
 pub mod storage;
 mod updater;
 mod workspace_files;

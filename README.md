@@ -5,11 +5,11 @@
 <h1 align="center">ServiceDeck</h1>
 
 <p align="center">
-  <strong>Lightweight, Native Local Service Orchestrator & Real-Time Log Console for Java / Spring Boot & Node.js</strong>
+  <strong>Native Local Service Orchestrator, Built-in Code Editor, AI Scenario Tester & Unified MCP Hub for Windows</strong>
 </p>
 
 <p align="center">
-  Built with <strong>Rust + Tauri v2 + React</strong> · ~7 MB Portable Single-EXE · Built-in Runtime Manager · OS Keychain Secrets · One-Click MCP
+  Built with <strong>Rust + Tauri v2 + React</strong> · ~10 MB Portable Single-EXE · Built-in Runtime Manager · OS Keychain Secrets · Unified Multi-CLI MCP Hub
 </p>
 
 <p align="center">
@@ -20,10 +20,10 @@
   <a href="https://github.com/xiaoshi164/service-deck/releases/latest">
     <img src="https://img.shields.io/github/v/release/xiaoshi164/service-deck?style=flat-square&color=5b7cfa&label=Release" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows" alt="Windows" />
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20Only-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%20v2-orange?style=flat-square&logo=rust" alt="Rust + Tauri v2" />
-  <img src="https://img.shields.io/badge/MCP-Cursor%20%7C%20Claude%20%7C%20Codex%20%7C%20Windsurf-16805c?style=flat-square" alt="MCP Ready" />
-  <img src="https://img.shields.io/badge/UI-English%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-7aa2f7?style=flat-square" alt="Bilingual UI" />
+  <img src="https://img.shields.io/badge/MCP-Unified%20Hub%20%2B%20Built--in%20Server-16805c?style=flat-square" alt="MCP Ready" />
+  <img src="https://img.shields.io/badge/License-MIT-4c8bf5?style=flat-square" alt="MIT License" />
 </p>
 
 ---
@@ -64,68 +64,93 @@
 
 ---
 
-## Why ServiceDeck?
-
-Most local process managers only run shell commands and leave you stranded when **one machine needs JDK 8, 17, and 21 alongside Gradle 7/8/9, Maven 3.6/3.9, and multiple Node.js versions**. ServiceDeck combines **IntelliJ-grade Spring Boot / Node ergonomics** with **native Rust performance (~7 MB)**:
+## Key Capabilities
 
 ### 1. Built-in Runtime Manager (JDK / Node.js / Maven / Gradle)
-- Auto-detects project requirements from `pom.xml`, `build.gradle(.kts)`, `.java-version`, `.nvmrc`, and `package.json`.
-- Scans system `PATH`, `JAVA_HOME`, `~/.jdks`, `nvm`, and custom local folders.
-- **Universal Version Search & One-Click Download**: search preset catalogs or type **any exact version** of JDK (`8–25`), Node.js (`18.20.8 / 22.14.0`), Maven (`3.6.3 / 3.8.8 / 3.9.9`), or Gradle (`6.x–9.x`) to install portable editions with fast mirrors—automatically isolated per service without polluting global system env vars.
-- **Windows Gradle Battle-Tested**: automatic Pathing JAR classpath shortener eliminates Windows `CreateProcess error=206` ("command line too long") without breaking compiled classes or non-ASCII paths.
+- Auto-detects project requirements from `pom.xml`, `build.gradle(.kts)`, `.java-version`, `.nvmrc`, and `package.json`, and scans `PATH`, `JAVA_HOME`, `~/.jdks`, `nvm`, and custom directories.
+- **Any-Version Portable Downloads**: search preset catalogs or type exact versions of JDK (`8–25`), Node.js, Maven, or Gradle to install isolated portable toolchains per service without polluting global env vars.
+- **Windows Gradle Hardening**: automatic Pathing JAR classpath shortener eliminates Windows `CreateProcess error=206` ("command line too long") without breaking compiled classes or non-ASCII paths.
 
 ### 2. Real TCP Port Readiness & DAG Group Orchestration
-- **Live TCP Readiness Probing**: monitors `127.0.0.1` / `[::1]` until a service's port genuinely accepts connections before marking it `Running`.
-- **DAG Dependency Graph (`dependsOn`)**: declare upstream dependencies per group member (cycle-safe)—independent services start in parallel while downstream services wait automatically for upstream ports to open.
-- **Startup Duration Tracking**: displays exact launch-to-ready time (`⚡ 3.8s`) with live delta vs. your previous run (`-1.2s`).
+- Monitors `127.0.0.1` / `[::1]` until a service's port genuinely accepts connections before marking it `Running`.
+- Declare upstream dependencies (`dependsOn`, cycle-safe): independent services launch in parallel while downstream services wait for upstream ports.
+- Tracks exact launch-to-ready duration (`⚡ 3.8s`) with delta vs. previous run.
 
 ### 3. Real-Time ANSI Console & Pinned Root-Cause Error Diagnosis
-- Full 256/TrueColor ANSI rendering, UTF-8 + Windows GB18030 auto-decoding, `Ctrl+F` regex/case/match-only search, level filters (`ERROR`/`WARN`/`INFO`/`DEBUG`), and group-wide aggregated logs.
-- **Pinned Failure Root-Cause Card**: when a service crashes, ServiceDeck strips Gradle/npm boilerplate and pins the real root cause at the top—identifying **Port Conflicts** (with one-click port release), **JDK Bytecode Mismatches**, **Spring Boot `APPLICATION FAILED TO START`**, **DB/Redis Auth Errors**, and **deepest `Caused by:` frames**, with one-click **Jump to Line** and **Copy Diagnosis for AI**.
+- 256/TrueColor ANSI rendering, UTF-8 + Windows GB18030 stream decoding, `Ctrl+F` regex/case/match-only search, level filters, right-click context menu, and group-wide aggregated logs.
+- **Pinned Root-Cause Card**: strips Gradle/npm boilerplate to surface **Port Conflicts** (with one-click port release), **JDK Bytecode Mismatches**, **Spring Boot `APPLICATION FAILED TO START`**, **DB/Redis Auth Errors**, and **deepest `Caused by:` frames**.
 
-### 4. OS Credential Manager Secrets & Clean Env Profiles
-- Lock any service, preset, or group shared variable (`🔒`) to store its value securely in **Windows Credential Manager**—masked (`••••••••`) in UI/previews and **never written in plaintext to `config.json`**.
-- Real project profile scanner reads actual `application-*.yml` / `on-profile` and `.env.*` files—never fabricates fake `dev/test/prod` presets when your project doesn't have them.
+### 4. Built-in Service File Explorer & Multi-Tab Code Editor
+- Switch between `Console` and `File Editor` directly inside any service workspace—edit config files, SQL scripts, frontend/backend source files, hit `Ctrl+S` or **Save & Restart** without leaving ServiceDeck.
+- Zero-dependency syntax highlighting for SQL, TypeScript/JavaScript/JSX/TSX, Vue/HTML, CSS/SCSS, Java/Kotlin, YAML, JSON, TOML, `.env`, and Shell scripts.
+- Multi-tab bar with right-click context menu (Close, Keep Current, Close Left/Right, Close All, Copy Relative Path) and automatic per-service session persistence across switches and restarts.
 
-### 5. Native AI / MCP Integration (One-Click Client Setup)
-- Built-in local loopback MCP server (`http://127.0.0.1:19527/mcp`) and `ServiceDeck.exe --mcp` Stdio bridge with Bearer Token authentication, Read-Only / Full Control toggle, and live audit log.
-- **One-Click Auto-Install** into **Cursor**, **Claude Code**, **Codex CLI**, and **Windsurf** with safe incremental JSON/TOML merging.
+### 5. AI + Playwright Cross-End Group Scenario Testing
+- Group-level end-to-end verification driven by local AI CLIs (Codex / Claude Code / Gemini / OpenCode / Qoder) and built-in Playwright / CDP browser automation.
+- Supports AI preflight checks, live DOM exploration, deterministic frozen replay (zero AI calls on re-runs), Playwright Auth Vault for login sessions, correlated backend error extraction, and self-contained offline HTML test reports with embedded screenshots.
 
-### 6. Crafted Desktop Experience
-- Frameless native Tauri v2 window with integrated window controls, system tray, and in-app one-click updates.
-- **6 Curated Themes**: *Obsidian Dark*, *Tokyo Night*, *Catppuccin Mocha*, *Alabaster Light*, *Rosé Pine Dawn*, and *Matcha Sage*.
-- **Low-DPI Friendly**: global UI Font Scale (`90%–150%`), persistent console font size, ClearType sharpness boost, and instant **English / 简体中文** language switching.
+### 6. Unified MCP Hub & Built-in ServiceDeck MCP Server
+- **Unified MCP Hub (`MCP Hub` rail tab)**: maintain Stdio & HTTP MCP servers in a single registry, import existing configs from local CLIs or pasted JSON, and sync non-destructively in one click across **Claude Code CLI**, **Codex CLI (TOML)**, **Gemini CLI**, **OpenCode CLI**, **Qoder CLI**, **Cursor**, **Windsurf**, and **Antigravity**.
+- **Built-in ServiceDeck MCP Server**: local loopback HTTP endpoint (`http://127.0.0.1:19527/mcp`) and `ServiceDeck.exe --mcp` Stdio bridge with Bearer Token auth, Read-Only / Full Control mode toggle, and live audit log.
 
----
-
-## Download & Install
-
-Grab the latest Windows build from [**GitHub Releases**](https://github.com/xiaoshi164/service-deck/releases/latest):
-
-| Package | Description |
-| :--- | :--- |
-| **`ServiceDeck-Tauri-Portable-*.exe`** | Single-file portable binary (~7 MB), double-click and run immediately |
-| **`ServiceDeck-Tauri-Setup-*.exe`** | Standard Windows NSIS installer (~3 MB) with Start Menu & Desktop shortcuts |
-
-> **Zero System Intrusion**: ServiceDeck never modifies `hosts`, never installs custom root CA certificates, and runs entirely locally without requiring Administrator elevation.
+### 7. Secret Protection & Crafted Desktop Experience
+- Lock sensitive env variables (`🔒`) to store them in **Windows Credential Manager** (Rust desktop) or **Windows DPAPI-sealed AES-256-GCM vault** (Node dev backend)—masked in UI and never saved in plaintext to `config.json`.
+- Frameless Tauri v2 window, system tray, parallel clean shutdown with live progress during in-app updates, 6 curated dark/light themes, low-DPI font scaling (`90%–150%`), ClearType sharpness boost, and instant **English / 简体中文** UI switching.
 
 ---
 
-## Development
+## Platform Support & Release Architecture
+
+> **Platform Scope**: Official releases and CI ([`.github/workflows/build-exe.yml`](./.github/workflows/build-exe.yml)) currently target **Windows 10 / 11 (x64)** only.
+
+| Distribution | Tech Stack | Purpose |
+| :--- | :--- | :--- |
+| **`ServiceDeck-Tauri-Portable-*.exe`** (~10 MB) | Rust + Tauri v2 + Axum + embedded React (`rust-embed`) | Official single-file portable binary, double-click to run |
+| **`ServiceDeck-Tauri-Setup-*.exe`** (~3.7 MB) | Rust + Tauri v2 NSIS installer | Official Windows installer with Start Menu & Desktop shortcuts |
+| **`npm run dev`** (Node + Vite) | Express + WebSocket (`server/`) + Vite React (`src/`) | Fast local UI/API development & automated Node harness verification |
+
+---
+
+## Security Model & Threat Boundaries
+
+ServiceDeck is a **high-privilege local developer tool**: by design, it launches user-configured OS commands, reads and writes files inside configured service directories, terminates local listening ports, and updates local AI CLI/IDE MCP configuration files.
+
+To contain that blast radius to the local authenticated desktop session:
+- **Loopback-Only Binding**: HTTP/WS servers bind strictly to `127.0.0.1` (never exposed to LAN).
+- **Mandatory Authentication & Anti-CSRF**: Protected `/api/*`, `/ws`, and `/mcp` endpoints enforce constant-time Bearer / header / HttpOnly-cookie token verification plus strict `Host` and `Origin` allowlists.
+- **Secret & Token Storage**:
+  - Production Rust desktop stores both locked env secrets (`🔒`) and the local `auth.token` inside **Windows Credential Manager** (migrating and deleting legacy plaintext `auth.token` files automatically; isolated custom `SERVICEDECK_DATA_DIR` runs fall back to owner-only ACL files).
+  - Node dev backend stores locked env secrets in a **Windows DPAPI-encrypted AES-256-GCM vault** (`secrets.vault.json` + `secrets.key.dpapi`) and restricts `auth.token` permissions to the current OS user.
+- **Restrictive CSP & Path / SSRF Guards**: Tauri WebView and static HTML responses enforce a strict Content-Security-Policy (`script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`). Workspace file APIs reject path traversal outside the service root; HTTP probes reject non-loopback / userinfo-spoofed URLs.
+
+> **Important**: Never expose ServiceDeck's local port through reverse proxies or tunnels, and treat your local Windows user session as the trust boundary.
+
+---
+
+## Development & Verification
+
+Before contributing or modifying the codebase, read [**`AGENTS.md`**](./AGENTS.md) and [**`.github/workflows/build-exe.yml`**](./.github/workflows/build-exe.yml) to understand the dual-backend architecture and parity invariants.
 
 ```bash
-npm install
+# 1. Install frontend/dev dependencies
+npm ci
+
+# 2. Fast local development (Node dev backend + Vite HMR)
 npm run dev
+
+# 3. Full verification suite (typecheck, build, static parity invariants, unit tests, isolated black-box E2E)
+npm run harness:all
 ```
 
-Build frontend & verify TypeScript:
+Building the **official Windows desktop binary** requires the Rust toolchain + Tauri CLI (as executed in CI):
 
 ```bash
-npm run typecheck && npm run build
+cargo test --manifest-path src-tauri/Cargo.toml
+npx @tauri-apps/cli@^2 build --bundles nsis
 ```
 
 ---
 
 ## License
 
-MIT © ServiceDeck Contributors
+[MIT](./LICENSE) © ServiceDeck Contributors
