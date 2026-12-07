@@ -18,7 +18,8 @@ use crate::mcp::{
     mcp_post_handler, uninstall_mcp_client, update_mcp_config,
 };
 use crate::mcp_hub::{
-    get_mcp_hub, import_mcp_hub_from_clients, sync_mcp_hub_to_clients, update_mcp_hub,
+    get_mcp_hub, import_mcp_hub_from_clients, refresh_mcp_hub_gateway, test_mcp_hub_server,
+    update_mcp_hub,
 };
 use crate::models::{
     now_ms, AppConfig, ConfigLoadWarning, McpCallRecord, RuntimeDownloadTask, ServiceConfig,
@@ -104,6 +105,7 @@ pub struct AppState {
     pub config_write_lock: Mutex<()>,
     pub auth_token: String,
     pub pm: Arc<ProcessManager>,
+    pub mcp_gateway: Arc<crate::mcp_gateway::McpGateway>,
     pub scenario_runner: Arc<ScenarioRunner>,
     pub group_scenario_runner: Arc<GroupScenarioRunner>,
     pub auth_vault: Arc<PlaywrightAuthVault>,
@@ -121,6 +123,7 @@ impl AppState {
     pub fn new() -> Arc<Self> {
         let (ws_tx, _) = broadcast::channel::<String>(4096);
         let pm = ProcessManager::new(ws_tx.clone());
+        let mcp_gateway = crate::mcp_gateway::McpGateway::new();
         let scenario_runner = ScenarioRunner::new(Arc::clone(&pm), ws_tx.clone());
         let group_scenario_runner = GroupScenarioRunner::new(Arc::clone(&pm), ws_tx.clone());
         let auth_vault = PlaywrightAuthVault::new();
@@ -135,6 +138,7 @@ impl AppState {
             config_write_lock: Mutex::new(()),
             auth_token,
             pm,
+            mcp_gateway,
             scenario_runner,
             group_scenario_runner,
             auth_vault,
@@ -440,7 +444,8 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/mcp/config", put(update_mcp_config))
         .route("/api/mcp-hub", get(get_mcp_hub).put(update_mcp_hub))
         .route("/api/mcp-hub/import", post(import_mcp_hub_from_clients))
-        .route("/api/mcp-hub/sync", post(sync_mcp_hub_to_clients))
+        .route("/api/mcp-hub/refresh", post(refresh_mcp_hub_gateway))
+        .route("/api/mcp-hub/servers/{id}/test", post(test_mcp_hub_server))
         .route("/api/mcp/clients", get(list_mcp_clients))
         .route("/api/mcp/install-client", post(install_mcp_client))
         .route("/api/mcp/uninstall-client", post(uninstall_mcp_client))

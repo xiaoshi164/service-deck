@@ -6,6 +6,7 @@ pub mod diagnosis;
 mod env_resolver;
 mod group_scenario_runner;
 mod mcp;
+mod mcp_gateway;
 mod mcp_hub;
 pub mod models;
 mod playwright_auth_vault;
@@ -147,12 +148,15 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
-                if !state.pm.is_exit_cleanup_done() {
-                    let pm = Arc::clone(&state.pm);
-                    tauri::async_runtime::block_on(async move {
+                let gw = Arc::clone(&state.mcp_gateway);
+                let need_pm = !state.pm.is_exit_cleanup_done();
+                let pm = Arc::clone(&state.pm);
+                tauri::async_runtime::block_on(async move {
+                    if need_pm {
                         pm.stop_all().await;
-                    });
-                }
+                    }
+                    gw.shutdown_all().await;
+                });
             }
             storage::clear_instance_info_if_owned(std::process::id());
         }

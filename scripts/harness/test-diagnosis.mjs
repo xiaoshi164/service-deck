@@ -48,6 +48,10 @@ import {
   resolveVarValue,
   sealConfigSecrets,
 } from '../../dist-server/server/secrets.js';
+import {
+  McpGatewayManager,
+  sanitizeMcpPrefix,
+} from '../../dist-server/server/mcpGateway.js';
 
 function mkEntry(id, stream, level, plain) {
   return {
@@ -871,5 +875,72 @@ test('Node secrets vault seals env vars out of config.json, resolves plaintext, 
     assert.equal(getSecret(oldRef, vaultDir), undefined);
   } finally {
     fs.rmSync(vaultDir, { recursive: true, force: true });
+  }
+});
+
+test('McpGatewayManager aggregates upstream Stdio MCP tools, proxies tools/call, and blocks self-loop URLs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-mcpgw-'));
+  const mockServerScript = path.join(tmpDir, 'mock-mcp.mjs');
+  fs.writeFileSync(
+    mockServerScript,
+    `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+rl.on('line', (line) => {
+  const t = line.trim();
+  if (!t) return;
+  const msg = JSON.parse(t);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'mock', version: '1.0' } } }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'echo_hello', description: 'Echo message', inputSchema: { type: 'object', properties: { msg: { type: 'string' } } } }] } }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    const m = msg.params?.arguments?.msg || '';
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'echo: ' + m }] } }) + '\\n');
+  }
+});
+`,
+    'utf-8'
+  );
+
+  const gw = new McpGatewayManager(() => 19527);
+  try {
+    assert.equal(sanitizeMcpPrefix('Demo Stdio!'), 'demo_stdio');
+
+    const servers = [
+      {
+        id: 'srv-stdio-1',
+        name: 'Demo Stdio',
+        transport: 'stdio',
+        enabled: true,
+        command: process.execPath,
+        args: [mockServerScript],
+      },
+      {
+        id: 'srv-loop-1',
+        name: 'self_loop',
+        transport: 'http',
+        enabled: true,
+        url: 'http://127.0.0.1:19527/mcp',
+      },
+    ];
+
+    const aggregated = await gw.listAggregatedToolDefs(servers);
+    assert.equal(aggregated.length, 1);
+    assert.equal(aggregated[0].name, 'demo_stdio__echo_hello');
+    assert.match(aggregated[0].description, /\[Demo Stdio\]/);
+
+    const statuses = gw.getStatuses(servers);
+    assert.equal(statuses['srv-stdio-1'].state, 'connected');
+    assert.equal(statuses['srv-loop-1'].state, 'error');
+    assert.match(statuses['srv-loop-1'].error || '', /循环引用/);
+
+    const callRes = await gw.callUpstreamTool(servers, 'demo_stdio__echo_hello', {
+      msg: '你好网关',
+    });
+    assert.equal(callRes.content[0].text, 'echo: 你好网关');
+  } finally {
+    gw.shutdownAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,11 @@
+#![allow(dead_code)]
+
+use crate::mcp::tool_definitions;
+use crate::mcp_gateway::McpUpstreamServerStatus;
 use crate::models::{now_ms, ManagedMcpServer, McpHubConfig};
-use crate::server::{AppState, CommitError};
+use crate::server::{err_json, AppState};
 use crate::storage::atomic_write_file;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -10,6 +14,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,13 +131,6 @@ pub struct McpHubSyncClientResult {
 #[serde(rename_all = "camelCase")]
 pub struct ImportHubReq {
     pub client_ids: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncHubReq {
-    pub client_ids: Option<Vec<String>>,
-    pub prune_names: Option<Vec<String>>,
 }
 
 fn resolve_client_path_in(home: &Path, spec: &HubClientSpec) -> PathBuf {
@@ -923,22 +921,54 @@ fn normalize_hub_config(mut hub: McpHubConfig) -> McpHubConfig {
 
 // --- Axum HTTP Handlers ---
 
+async fn build_gateway_summary(
+    state: &Arc<AppState>,
+    servers: &[ManagedMcpServer],
+    statuses: &HashMap<String, McpUpstreamServerStatus>,
+) -> Value {
+    let (mcp_enabled, port) = {
+        let cfg = state.config.read().await;
+        let enabled = cfg.mcp.as_ref().map(|m| m.enabled).unwrap_or(true);
+        let p = state.server_port.load(Ordering::Relaxed);
+        (enabled, if p > 0 { p } else { 19527 })
+    };
+    let builtin_count = tool_definitions()
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(16);
+    let enabled_server_count = servers.iter().filter(|s| s.enabled).count();
+    let connected_server_count = statuses
+        .values()
+        .filter(|s| s.state == "connected")
+        .count();
+    let upstream_tool_count: usize = statuses
+        .values()
+        .filter(|s| s.state == "connected")
+        .map(|s| s.tools.len())
+        .sum();
+    json!({
+        "enabled": mcp_enabled,
+        "endpoint": format!("http://127.0.0.1:{}/mcp", port),
+        "authToken": state.auth_token,
+        "builtinToolCount": builtin_count,
+        "upstreamToolCount": upstream_tool_count,
+        "connectedServerCount": connected_server_count,
+        "enabledServerCount": enabled_server_count,
+    })
+}
+
 pub async fn get_mcp_hub(State(state): State<Arc<AppState>>) -> Response {
     let hub = {
         let cfg = state.config.read().await;
         cfg.mcp_hub.clone().unwrap_or_default()
     };
-    let clients = tokio::task::spawn_blocking(|| {
-        home_dir_path()
-            .map(|h| list_hub_clients_in(&h))
-            .unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default();
+    let statuses = state.mcp_gateway.get_statuses(&hub.servers).await;
+    let gateway = build_gateway_summary(&state, &hub.servers, &statuses).await;
 
     Json(json!({
         "hub": hub,
-        "clients": clients,
+        "gateway": gateway,
+        "statuses": statuses,
     }))
     .into_response()
 }
@@ -956,16 +986,13 @@ pub async fn update_mcp_hub(
         .await
     {
         Ok((cfg, ())) => {
-            let clients = tokio::task::spawn_blocking(|| {
-                home_dir_path()
-                    .map(|h| list_hub_clients_in(&h))
-                    .unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
+            let hub = cfg.mcp_hub.unwrap_or_default();
+            let statuses = state.mcp_gateway.get_statuses(&hub.servers).await;
+            let gateway = build_gateway_summary(&state, &hub.servers, &statuses).await;
             Json(json!({
-                "hub": cfg.mcp_hub.unwrap_or_default(),
-                "clients": clients,
+                "hub": hub,
+                "gateway": gateway,
+                "statuses": statuses,
             }))
             .into_response()
         }
@@ -1018,7 +1045,7 @@ pub async fn import_mcp_hub_from_clients(
 
             for (source_client, mut srv) in discovered {
                 let lower = srv.name.trim().to_ascii_lowercase();
-                if lower.is_empty() || existing_lower.contains(&lower) {
+                if lower.is_empty() || lower == "servicedeck" || existing_lower.contains(&lower) {
                     skipped += 1;
                     continue;
                 }
@@ -1038,19 +1065,16 @@ pub async fn import_mcp_hub_from_clients(
 
     match commit_res {
         Ok((cfg, (imported_count, skipped_count))) => {
-            let clients = tokio::task::spawn_blocking(|| {
-                home_dir_path()
-                    .map(|h| list_hub_clients_in(&h))
-                    .unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
+            let hub = cfg.mcp_hub.unwrap_or_default();
+            let statuses = state.mcp_gateway.get_statuses(&hub.servers).await;
+            let gateway = build_gateway_summary(&state, &hub.servers, &statuses).await;
             Json(json!({
                 "ok": true,
                 "importedCount": imported_count,
                 "skippedCount": skipped_count,
-                "hub": cfg.mcp_hub.unwrap_or_default(),
-                "clients": clients,
+                "hub": hub,
+                "gateway": gateway,
+                "statuses": statuses,
             }))
             .into_response()
         }
@@ -1058,53 +1082,42 @@ pub async fn import_mcp_hub_from_clients(
     }
 }
 
-pub async fn sync_mcp_hub_to_clients(
+pub async fn test_mcp_hub_server(
     State(state): State<Arc<AppState>>,
-    body: Option<Json<SyncHubReq>>,
+    AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let Some(home) = home_dir_path() else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "无法定位用户主目录" })),
-        )
-            .into_response();
-    };
     let hub = {
         let cfg = state.config.read().await;
         cfg.mcp_hub.clone().unwrap_or_default()
     };
-
-    let target_ids: Vec<String> = match req.client_ids {
-        Some(list) if !list.is_empty() => list,
-        _ => hub.enabled_client_ids.clone().unwrap_or_default(),
+    let Some(srv) = hub.servers.iter().find(|s| s.id == id).cloned() else {
+        return err_json(StatusCode::NOT_FOUND, "未找到对应的 MCP Server");
     };
-    if target_ids.is_empty() {
-        return CommitError::BadRequest("请至少勾选一个目标 CLI / IDE 客户端后再同步".into())
-            .into_response();
-    }
-
-    let prune_names = req.prune_names.unwrap_or_default();
-    let servers = hub.servers.clone();
-    let (results, clients) = tokio::task::spawn_blocking(move || {
-        let mut results = Vec::new();
-        for cid in &target_ids {
-            if let Some(spec) = HUB_CLIENT_SPECS.iter().find(|s| s.id == cid) {
-                let path = resolve_client_path_in(&home, spec);
-                results.push(sync_to_client_path(&path, spec, &servers, &prune_names));
-            }
-        }
-        let clients = list_hub_clients_in(&home);
-        (results, clients)
-    })
-    .await
-    .unwrap_or_default();
-
-    let all_ok = results.iter().all(|r| r.ok);
+    let port = state.server_port.load(Ordering::Relaxed);
+    let status = state.mcp_gateway.refresh_server(&srv, port, true).await;
+    let statuses = state.mcp_gateway.get_statuses(&hub.servers).await;
+    let gateway = build_gateway_summary(&state, &hub.servers, &statuses).await;
+    let ok = status.state == "connected";
     Json(json!({
-        "ok": all_ok,
-        "results": results,
-        "clients": clients,
+        "ok": ok,
+        "status": status,
+        "gateway": gateway,
+    }))
+    .into_response()
+}
+
+pub async fn refresh_mcp_hub_gateway(State(state): State<Arc<AppState>>) -> Response {
+    let hub = {
+        let cfg = state.config.read().await;
+        cfg.mcp_hub.clone().unwrap_or_default()
+    };
+    let port = state.server_port.load(Ordering::Relaxed);
+    let statuses = state.mcp_gateway.refresh_all(&hub.servers, port, true).await;
+    let gateway = build_gateway_summary(&state, &hub.servers, &statuses).await;
+    Json(json!({
+        "ok": true,
+        "gateway": gateway,
+        "statuses": statuses,
     }))
     .into_response()
 }

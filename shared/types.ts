@@ -721,6 +721,36 @@ export interface WorkspaceFileSaveResponse {
   mtimeMs: number;
 }
 
+export interface McpUpstreamToolInfo {
+  name: string;
+  exposedName: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export type McpUpstreamConnectionState = 'idle' | 'connecting' | 'connected' | 'error' | 'disabled';
+
+export interface McpUpstreamServerStatus {
+  serverId: string;
+  serverName: string;
+  prefix: string;
+  state: McpUpstreamConnectionState;
+  tools: McpUpstreamToolInfo[];
+  lastCheckedAt?: number;
+  latencyMs?: number;
+  error?: string;
+}
+
+export interface McpGatewaySummary {
+  enabled: boolean;
+  endpoint: string;
+  authToken: string;
+  builtinToolCount: number;
+  upstreamToolCount: number;
+  connectedServerCount: number;
+  enabledServerCount: number;
+}
+
 export type WsServerMessage =
   | { type: 'snapshot'; runtimes: Record<string, ServiceRuntime> }
   | { type: 'status'; runtime: ServiceRuntime }

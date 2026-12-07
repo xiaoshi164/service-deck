@@ -7,6 +7,7 @@ import type {
   ServiceGroup,
 } from '../shared/types.js';
 import type { ProcessManager } from './processManager.js';
+import type { McpGatewayManager } from './mcpGateway.js';
 import { resolveServiceExecution } from './envResolver.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
 import { killProcessTree, listListeningPorts } from './portManager.js';
@@ -474,6 +475,7 @@ export function createMcpController(deps: {
   getConfig: () => AppConfig;
   commitConfig: <R>(mutate: (draft: AppConfig) => R) => Promise<R>;
   pm: ProcessManager;
+  gateway?: McpGatewayManager;
   getPort: () => number;
   getAuthToken: () => string;
 }) {
@@ -945,10 +947,16 @@ export function createMcpController(deps: {
       }
 
       if (method === 'tools/list') {
+        const cfg = deps.getConfig();
+        const upstreamServers = cfg.mcpHub?.servers || [];
+        const upstreamTools =
+          deps.gateway && upstreamServers.length > 0
+            ? await deps.gateway.listAggregatedToolDefs(upstreamServers)
+            : [];
         res.json({
           jsonrpc: '2.0',
           id,
-          result: { tools: MCP_TOOL_DEFINITIONS },
+          result: { tools: [...MCP_TOOL_DEFINITIONS, ...upstreamTools] },
         });
         return;
       }
@@ -960,8 +968,35 @@ export function createMcpController(deps: {
         const started = Date.now();
         const authToken = deps.getAuthToken();
         const summary = summarizeArgs(toolArgs, authToken);
+        const upstreamServers = deps.getConfig().mcpHub?.servers || [];
+        const isUpstream = Boolean(
+          deps.gateway && deps.gateway.findUpstreamTarget(upstreamServers, toolName)
+        );
 
         try {
+          if (isUpstream && deps.gateway) {
+            const upstreamResult = await deps.gateway.callUpstreamTool(
+              upstreamServers,
+              toolName,
+              toolArgs
+            );
+            recentCalls.unshift({
+              id: nextCallId++,
+              ts: started,
+              tool: toolName,
+              summary,
+              ok: !upstreamResult.isError,
+              durationMs: Date.now() - started,
+            });
+            if (recentCalls.length > 30) recentCalls.pop();
+            res.json({
+              jsonrpc: '2.0',
+              id,
+              result: upstreamResult,
+            });
+            return;
+          }
+
           const text = await executeTool(toolName, toolArgs);
           recentCalls.unshift({
             id: nextCallId++,

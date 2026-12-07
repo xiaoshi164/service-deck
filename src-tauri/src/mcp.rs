@@ -1306,13 +1306,34 @@ pub async fn mcp_post_handler(
             })
         }
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": tool_definitions()
+        "tools/list" => {
+            let mut tools = tool_definitions()
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let servers = {
+                let cfg = state.config.read().await;
+                cfg.mcp_hub
+                    .as_ref()
+                    .map(|h| h.servers.clone())
+                    .unwrap_or_default()
+            };
+            if !servers.is_empty() {
+                let port = state.server_port.load(Ordering::Relaxed);
+                let upstream_tools = state
+                    .mcp_gateway
+                    .list_aggregated_tool_defs(&servers, port)
+                    .await;
+                tools.extend(upstream_tools);
             }
-        }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": tools
+                }
+            })
+        }
         "tools/call" => {
             let tool_name = body
                 .pointer("/params/name")
@@ -1324,48 +1345,102 @@ pub async fn mcp_post_handler(
                 .unwrap_or_else(|| json!({}));
 
             let started = now_ms();
-            let res = execute_tool(&state, tool_name, &args).await;
-            let duration_ms = now_ms().saturating_sub(started);
-
-            let safe_error = res
-                .as_ref()
-                .err()
-                .map(|e| redact_text(e, &state.auth_token));
-
-            let record = McpCallRecord {
-                id: state.next_mcp_call_id.fetch_add(1, Ordering::Relaxed),
-                ts: started,
-                tool: tool_name.to_string(),
-                summary: summarize_args(&args, &state.auth_token),
-                ok: res.is_ok(),
-                duration_ms,
-                error: safe_error,
+            let servers = {
+                let cfg = state.config.read().await;
+                cfg.mcp_hub
+                    .as_ref()
+                    .map(|h| h.servers.clone())
+                    .unwrap_or_default()
             };
-            {
-                let mut calls = state.mcp_calls.write().await;
-                calls.push_front(record);
-                while calls.len() > 30 {
-                    calls.pop_back();
-                }
-            }
+            let is_upstream =
+                crate::mcp_gateway::McpGateway::find_upstream_target(&servers, tool_name).is_some();
 
-            match res {
-                Ok(text) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{ "type": "text", "text": text }],
-                        "isError": false
+            if is_upstream {
+                let port = state.server_port.load(Ordering::Relaxed);
+                let up_res = state
+                    .mcp_gateway
+                    .call_upstream_tool(&servers, tool_name, &args, port)
+                    .await;
+                let duration_ms = now_ms().saturating_sub(started);
+                let safe_error = up_res
+                    .as_ref()
+                    .err()
+                    .map(|e| redact_text(e, &state.auth_token));
+                let record = McpCallRecord {
+                    id: state.next_mcp_call_id.fetch_add(1, Ordering::Relaxed),
+                    ts: started,
+                    tool: tool_name.to_string(),
+                    summary: summarize_args(&args, &state.auth_token),
+                    ok: up_res.is_ok(),
+                    duration_ms,
+                    error: safe_error,
+                };
+                {
+                    let mut calls = state.mcp_calls.write().await;
+                    calls.push_front(record);
+                    while calls.len() > 30 {
+                        calls.pop_back();
                     }
-                }),
-                Err(err_text) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{ "type": "text", "text": redact_text(&err_text, &state.auth_token) }],
-                        "isError": true
+                }
+                match up_res {
+                    Ok(result_val) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result_val
+                    }),
+                    Err(err_text) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": redact_text(&err_text, &state.auth_token) }],
+                            "isError": true
+                        }
+                    }),
+                }
+            } else {
+                let res = execute_tool(&state, tool_name, &args).await;
+                let duration_ms = now_ms().saturating_sub(started);
+
+                let safe_error = res
+                    .as_ref()
+                    .err()
+                    .map(|e| redact_text(e, &state.auth_token));
+
+                let record = McpCallRecord {
+                    id: state.next_mcp_call_id.fetch_add(1, Ordering::Relaxed),
+                    ts: started,
+                    tool: tool_name.to_string(),
+                    summary: summarize_args(&args, &state.auth_token),
+                    ok: res.is_ok(),
+                    duration_ms,
+                    error: safe_error,
+                };
+                {
+                    let mut calls = state.mcp_calls.write().await;
+                    calls.push_front(record);
+                    while calls.len() > 30 {
+                        calls.pop_back();
                     }
-                }),
+                }
+
+                match res {
+                    Ok(text) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": false
+                        }
+                    }),
+                    Err(err_text) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": redact_text(&err_text, &state.auth_token) }],
+                            "isError": true
+                        }
+                    }),
+                }
             }
         }
         _ => json!({

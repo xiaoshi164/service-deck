@@ -58,14 +58,11 @@ import {
   scanWorkspaceDirectory,
 } from './scanner.js';
 import { killProcessTree, listListeningPorts } from './portManager.js';
-import { createMcpController } from './mcp.js';
+import { createMcpController, MCP_TOOL_DEFINITIONS } from './mcp.js';
+import { McpGatewayManager } from './mcpGateway.js';
 import {
-  HUB_CLIENT_SPECS,
-  listHubClients,
   normalizeMcpHubConfig,
-  resolveHubClientPath,
   scanHubServersFromClients,
-  syncToHubClientPath,
 } from './mcpHub.js';
 import { createUpdaterController, getAppVersion } from './updater.js';
 import {
@@ -366,10 +363,13 @@ function sendCommitError(res: express.Response, err: unknown) {
   res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
 }
 
+const mcpGateway = new McpGatewayManager(() => activeListenPort);
+
 const mcpController = createMcpController({
   getConfig: () => config,
   commitConfig,
   pm,
+  gateway: mcpGateway,
   getPort: () => activeListenPort,
   getAuthToken: () => authToken,
 });
@@ -446,13 +446,33 @@ app.post('/api/secrets/reveal', (req, res) => {
   res.json({ value: getSecret(secretRef) ?? '' });
 });
 
-// --- Unified MCP Hub (Multi-CLI Sync) ---
+// --- Unified MCP Gateway Hub ---
+function buildMcpGatewaySummary() {
+  const servers = config.mcpHub?.servers || [];
+  const statuses = mcpGateway.getStatuses(servers);
+  const connectedServerCount = Object.values(statuses).filter((s) => s.state === 'connected').length;
+  const upstreamToolCount = Object.values(statuses)
+    .filter((s) => s.state === 'connected')
+    .reduce((acc, s) => acc + s.tools.length, 0);
+  const enabledServerCount = servers.filter((s) => s.enabled).length;
+  return {
+    statuses,
+    gateway: {
+      enabled: config.mcp?.enabled !== false,
+      endpoint: `http://127.0.0.1:${activeListenPort}/mcp`,
+      authToken,
+      builtinToolCount: MCP_TOOL_DEFINITIONS.length,
+      upstreamToolCount,
+      connectedServerCount,
+      enabledServerCount,
+    },
+  };
+}
+
 app.get('/api/mcp-hub', (_req, res) => {
   const hub = config.mcpHub || { servers: [] };
-  res.json({
-    hub,
-    clients: listHubClients(),
-  });
+  const { gateway, statuses } = buildMcpGatewaySummary();
+  res.json({ hub, gateway, statuses });
 });
 
 app.put('/api/mcp-hub', async (req, res) => {
@@ -462,10 +482,8 @@ app.put('/api/mcp-hub', async (req, res) => {
       draft.mcpHub = normalized;
       return normalized;
     });
-    res.json({
-      hub: savedHub,
-      clients: listHubClients(),
-    });
+    const { gateway, statuses } = buildMcpGatewaySummary();
+    res.json({ hub: savedHub, gateway, statuses });
   } catch (err) {
     sendCommitError(res, err);
   }
@@ -485,7 +503,7 @@ app.post('/api/mcp-hub/import', async (req, res) => {
       const now = Date.now();
       for (const { sourceClient, server } of discovered) {
         const lower = server.name.trim().toLowerCase();
-        if (!lower || existingLower.has(lower)) {
+        if (!lower || lower === 'servicedeck' || existingLower.has(lower)) {
           skippedCount++;
           continue;
         }
@@ -501,42 +519,45 @@ app.post('/api/mcp-hub/import', async (req, res) => {
       draft.mcpHub = hub;
       return { importedCount, skippedCount, hub };
     });
+    const { gateway, statuses } = buildMcpGatewaySummary();
     res.json({
       ok: true,
       importedCount: result.importedCount,
       skippedCount: result.skippedCount,
       hub: result.hub,
-      clients: listHubClients(),
+      gateway,
+      statuses,
     });
   } catch (err) {
     sendCommitError(res, err);
   }
 });
 
-app.post('/api/mcp-hub/sync', (req, res) => {
+app.post('/api/mcp-hub/servers/:id/test', async (req, res) => {
+  const id = String(req.params.id || '');
   const hub = config.mcpHub || { servers: [] };
-  const reqIds = Array.isArray(req.body?.clientIds)
-    ? req.body.clientIds.filter((x: unknown): x is string => typeof x === 'string')
-    : [];
-  const targetIds = reqIds.length > 0 ? reqIds : hub.enabledClientIds || [];
-  if (targetIds.length === 0) {
-    res.status(400).json({ error: '请至少勾选一个目标 CLI / IDE 客户端后再同步' });
+  const srv = hub.servers.find((s) => s.id === id);
+  if (!srv) {
+    res.status(404).json({ error: '未找到对应的 MCP Server' });
     return;
   }
-  const pruneNames = Array.isArray(req.body?.pruneNames)
-    ? req.body.pruneNames.filter((x: unknown): x is string => typeof x === 'string')
-    : [];
-  const results = [];
-  for (const cid of targetIds) {
-    const spec = HUB_CLIENT_SPECS.find((s) => s.id === cid);
-    if (!spec) continue;
-    const filePath = resolveHubClientPath(spec);
-    results.push(syncToHubClientPath(filePath, spec, hub.servers, pruneNames));
-  }
+  const status = await mcpGateway.refreshServer(srv, true);
+  const { gateway } = buildMcpGatewaySummary();
   res.json({
-    ok: results.every((r) => r.ok),
-    results,
-    clients: listHubClients(),
+    ok: status.state === 'connected',
+    status,
+    gateway,
+  });
+});
+
+app.post('/api/mcp-hub/refresh', async (_req, res) => {
+  const hub = config.mcpHub || { servers: [] };
+  await mcpGateway.refreshAll(hub.servers, true);
+  const { gateway, statuses } = buildMcpGatewaySummary();
+  res.json({
+    ok: true,
+    gateway,
+    statuses,
   });
 });
 
@@ -2026,6 +2047,7 @@ export function startServiceDeckServer(listenPort = PORT): Promise<StartedServer
         port: actualPort,
         authToken,
         shutdown: async () => {
+          mcpGateway.shutdownAll();
           await pm.stopAll();
           pm.dispose();
           clearInstanceInfoIfOwned(process.pid);

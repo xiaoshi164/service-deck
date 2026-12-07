@@ -14,9 +14,9 @@ import type {
   McpCallRecord,
   McpClientStatus,
   McpConfig,
-  McpHubClientInfo,
+  McpGatewaySummary,
   McpHubConfig,
-  McpHubSyncClientResult,
+  McpUpstreamServerStatus,
   PlaywrightAuthRoleInfo,
   PortInfo,
   ResolvedEnvPreview,
@@ -666,12 +666,20 @@ export const api = {
       }
     ),
 
-  // Unified MCP Hub
+  // Unified MCP Gateway Hub
   getMcpHub: () =>
-    request<{ hub: McpHubConfig; clients: McpHubClientInfo[] }>('/api/mcp-hub'),
+    request<{
+      hub: McpHubConfig;
+      gateway: McpGatewaySummary;
+      statuses: Record<string, McpUpstreamServerStatus>;
+    }>('/api/mcp-hub'),
 
   updateMcpHub: (hub: McpHubConfig) =>
-    request<{ hub: McpHubConfig; clients: McpHubClientInfo[] }>('/api/mcp-hub', {
+    request<{
+      hub: McpHubConfig;
+      gateway: McpGatewaySummary;
+      statuses: Record<string, McpUpstreamServerStatus>;
+    }>('/api/mcp-hub', {
       method: 'PUT',
       body: JSON.stringify(hub),
     }),
@@ -682,19 +690,28 @@ export const api = {
       importedCount: number;
       skippedCount: number;
       hub: McpHubConfig;
-      clients: McpHubClientInfo[];
+      gateway: McpGatewaySummary;
+      statuses: Record<string, McpUpstreamServerStatus>;
     }>('/api/mcp-hub/import', {
       method: 'POST',
       body: JSON.stringify({ clientIds }),
     }),
 
-  syncMcpHubToClients: (payload?: { clientIds?: string[]; pruneNames?: string[] }) =>
+  testMcpHubServer: (serverId: string) =>
     request<{
       ok: boolean;
-      results: McpHubSyncClientResult[];
-      clients: McpHubClientInfo[];
-    }>('/api/mcp-hub/sync', {
+      status: McpUpstreamServerStatus;
+      gateway: McpGatewaySummary;
+    }>(`/api/mcp-hub/servers/${encodeURIComponent(serverId)}/test`, {
       method: 'POST',
-      body: JSON.stringify(payload || {}),
+    }),
+
+  refreshMcpHubGateway: () =>
+    request<{
+      ok: boolean;
+      gateway: McpGatewaySummary;
+      statuses: Record<string, McpUpstreamServerStatus>;
+    }>('/api/mcp-hub/refresh', {
+      method: 'POST',
     }),
 };

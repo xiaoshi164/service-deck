@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ClipboardPaste,
   Copy,
   Download,
@@ -13,27 +15,27 @@ import {
   Pencil,
   Plug,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Settings2,
   Sparkles,
   Terminal,
   Trash2,
-  Upload,
+  Wrench,
   X,
 } from 'lucide-react';
 import type {
   ManagedMcpServer,
-  McpHubClientInfo,
+  McpGatewaySummary,
   McpHubConfig,
-  McpHubSyncClientResult,
   McpServerTransport,
+  McpUpstreamServerStatus,
 } from '../../shared/types';
 import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 
 interface McpHubPanelProps {
-  onHubCountChange?: (count: number) => void;
   onOpenBuiltinMcpSettings?: () => void;
   onShowToast?: (msg: string, isError?: boolean) => void;
 }
@@ -62,39 +64,39 @@ const MCP_TEMPLATES: Array<{
   },
   {
     name: 'playwright',
-    description: '官方 Playwright 浏览器自动化与页面检查 MCP',
+    description: '浏览器自动化与网页调试 MCP（Microsoft Playwright）',
     transport: 'stdio',
     command: 'npx',
     args: ['-y', '@playwright/mcp@latest'],
   },
   {
+    name: 'filesystem',
+    description: '本地指定目录文件读写与检索 MCP',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-filesystem', 'D:\\VibeCoding'],
+  },
+  {
     name: 'fetch',
-    description: '抓取网页与接口文档内容（uvx mcp-server-fetch）',
+    description: '抓取网页与接口内容转为 Markdown 供 AI 阅读',
     transport: 'stdio',
     command: 'uvx',
     args: ['mcp-server-fetch'],
   },
   {
-    name: 'filesystem',
-    description: '受控本地目录文件读写 MCP（请替换末尾路径）',
-    transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@modelcontextprotocol/server-filesystem', 'D:\\Workspace'],
-  },
-  {
-    name: 'postgres',
-    description: 'PostgreSQL 只读/查询分析 MCP（请填写真实连接串）',
-    transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@modelcontextprotocol/server-postgres', 'postgresql://user:pass@127.0.0.1:5432/mydb'],
-  },
-  {
     name: 'github',
-    description: 'GitHub 仓库 / PR / Issue 操作 MCP',
+    description: 'GitHub 仓库、Issue 与 PR 操作 MCP',
     transport: 'stdio',
     command: 'npx',
     args: ['-y', '@modelcontextprotocol/server-github'],
     env: { GITHUB_PERSONAL_ACCESS_TOKEN: '' },
+  },
+  {
+    name: 'remote-http',
+    description: '接入远程 HTTP / Streamable HTTP MCP 端点',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    headers: { Authorization: 'Bearer YOUR_TOKEN' },
   },
 ];
 
@@ -113,75 +115,86 @@ function kvToRecord(rows: KvRow[]): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function sanitizePrefix(name: string): string {
+  const cleaned = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || 'mcp';
+}
+
 function parsePastedMcpJson(raw: string): ManagedMcpServer[] {
-  const trimmed = raw.trim();
-  if (!trimmed) return [];
-  const parsed = JSON.parse(trimmed);
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('JSON 根节点必须是对象');
+    throw new Error('请输入有效的 JSON 对象');
   }
-  const root = parsed as Record<string, unknown>;
-  const container =
-    root.mcpServers && typeof root.mcpServers === 'object' && !Array.isArray(root.mcpServers)
-      ? (root.mcpServers as Record<string, unknown>)
-      : root.mcp && typeof root.mcp === 'object' && !Array.isArray(root.mcp)
-        ? (root.mcp as Record<string, unknown>)
-        : root;
+  let entriesObj: Record<string, unknown> = parsed;
+  if (parsed.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers)) {
+    entriesObj = parsed.mcpServers as Record<string, unknown>;
+  } else if (parsed.mcp && typeof parsed.mcp === 'object' && !Array.isArray(parsed.mcp)) {
+    entriesObj = parsed.mcp as Record<string, unknown>;
+  }
 
   const out: ManagedMcpServer[] = [];
   const now = Date.now();
   let idx = 0;
-  for (const [name, val] of Object.entries(container)) {
+
+  for (const [name, val] of Object.entries(entriesObj)) {
     if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
     const rec = val as Record<string, unknown>;
     const cleanName = name.trim();
-    if (!cleanName) continue;
+    if (!cleanName || cleanName.toLowerCase() === 'servicedeck') continue;
+
     const url =
-      (typeof rec.url === 'string' ? rec.url.trim() : '') ||
-      (typeof rec.httpUrl === 'string' ? rec.httpUrl.trim() : '') ||
-      (typeof rec.serverUrl === 'string' ? rec.serverUrl.trim() : '');
-    const cmdRaw = rec.command;
+      (typeof rec.url === 'string' && rec.url.trim()) ||
+      (typeof rec.httpUrl === 'string' && rec.httpUrl.trim()) ||
+      (typeof rec.serverUrl === 'string' && rec.serverUrl.trim()) ||
+      '';
+
     let command = '';
     let args: string[] = [];
-    if (typeof cmdRaw === 'string') {
-      command = cmdRaw.trim();
+    if (Array.isArray(rec.command)) {
+      const strs = rec.command.filter((x): x is string => typeof x === 'string');
+      if (strs.length > 0) {
+        command = strs[0];
+        args = strs.slice(1);
+      }
+    } else if (typeof rec.command === 'string') {
+      command = rec.command.trim();
       if (Array.isArray(rec.args)) {
         args = rec.args.filter((x): x is string => typeof x === 'string');
       }
-    } else if (Array.isArray(cmdRaw) && cmdRaw.length > 0) {
-      const strs = cmdRaw.filter((x): x is string => typeof x === 'string');
-      command = strs[0] || '';
-      args = strs.slice(1);
     }
 
-    const toRec = (v: unknown): Record<string, string> | undefined => {
-      if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+    const toStringMap = (src: unknown): Record<string, string> | undefined => {
+      if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
       const m: Record<string, string> = {};
-      for (const [k, item] of Object.entries(v as Record<string, unknown>)) {
-        if (item !== null && item !== undefined) m[k] = String(item);
+      for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+        if (v !== undefined && v !== null) m[k] = String(v);
       }
       return Object.keys(m).length > 0 ? m : undefined;
     };
 
     if (command) {
       out.push({
-        id: `mcp-json-${now}-${idx++}`,
+        id: `mcp-paste-${now}-${idx++}`,
         name: cleanName,
         transport: 'stdio',
         enabled: rec.disabled !== true && rec.enabled !== false,
         command,
         args: args.length > 0 ? args : undefined,
-        env: toRec(rec.env ?? rec.environment),
+        env: toStringMap(rec.env ?? rec.environment),
         updatedAt: now,
       });
     } else if (url) {
       out.push({
-        id: `mcp-json-${now}-${idx++}`,
+        id: `mcp-paste-${now}-${idx++}`,
         name: cleanName,
         transport: 'http',
         enabled: rec.disabled !== true && rec.enabled !== false,
         url,
-        headers: toRec(rec.headers ?? rec.http_headers),
+        headers: toStringMap(rec.headers),
         updatedAt: now,
       });
     }
@@ -190,42 +203,50 @@ function parsePastedMcpJson(raw: string): ManagedMcpServer[] {
 }
 
 export const McpHubPanel: React.FC<McpHubPanelProps> = ({
-  onHubCountChange,
   onOpenBuiltinMcpSettings,
   onShowToast,
 }) => {
   const { tr } = useI18n();
-  const [hub, setHub] = useState<McpHubConfig>({ servers: [], enabledClientIds: [] });
-  const [clients, setClients] = useState<McpHubClientInfo[]>([]);
+  const [hub, setHub] = useState<McpHubConfig>({ servers: [] });
+  const [gateway, setGateway] = useState<McpGatewaySummary>({
+    enabled: true,
+    endpoint: 'http://127.0.0.1:19527/mcp',
+    authToken: '',
+    builtinToolCount: 16,
+    upstreamToolCount: 0,
+    connectedServerCount: 0,
+    enabledServerCount: 0,
+  });
+  const [statuses, setStatuses] = useState<Record<string, McpUpstreamServerStatus>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [syncing, setSyncing] = useState(false);
-  const [hasUnsyncedChanges, setHasUnsyncedChanges] = useState(false);
-  const [pendingPruneNames, setPendingPruneNames] = useState<string[]>([]);
-  const [syncResults, setSyncResults] = useState<Record<string, McpHubSyncClientResult>>({});
+  const [refreshingAll, setRefreshingAll] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'enabled' | 'stdio' | 'http'>('all');
   const [showTemplates, setShowTemplates] = useState(false);
+  const [showGatewayGuide, setShowGatewayGuide] = useState(false);
+  const [snippetTab, setSnippetTab] = useState<'json' | 'claude' | 'codex'>('json');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [expandedServerIds, setExpandedServerIds] = useState<Set<string>>(new Set());
 
-  // Add / Edit server modal state
+  // Add/Edit Modal state
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState('');
   const [draftDesc, setDraftDesc] = useState('');
   const [draftTransport, setDraftTransport] = useState<McpServerTransport>('stdio');
-  const [draftCommand, setDraftCommand] = useState('');
+  const [draftCommand, setDraftCommand] = useState('npx');
   const [draftArgsText, setDraftArgsText] = useState('');
   const [draftEnvRows, setDraftEnvRows] = useState<KvRow[]>([]);
   const [draftUrl, setDraftUrl] = useState('');
   const [draftHeaderRows, setDraftHeaderRows] = useState<KvRow[]>([]);
-  const [draftAllTargets, setDraftAllTargets] = useState(true);
-  const [draftTargetIds, setDraftTargetIds] = useState<string[]>([]);
   const [revealSecrets, setRevealSecrets] = useState(false);
   const [editorErr, setEditorErr] = useState<string | null>(null);
 
-  // JSON paste import modal
+  // Paste JSON modal
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [pasteErr, setPasteErr] = useState<string | null>(null);
@@ -234,49 +255,35 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     setLoading(true);
     try {
       const res = await api.getMcpHub();
-      const loadedClients = res.clients || [];
-      setClients(loadedClients);
-      const loadedHub = res.hub || { servers: [] };
-      // If user hasn't configured enabledClientIds yet, preselect detected CLI/IDE clients
-      const defaultIds =
-        loadedHub.enabledClientIds !== undefined
-          ? loadedHub.enabledClientIds
-          : loadedClients
-              .filter((c) => c.fileExists || c.dirExists)
-              .map((c) => c.id);
-      const merged: McpHubConfig = {
-        servers: loadedHub.servers || [],
-        enabledClientIds: defaultIds.length > 0 ? defaultIds : ['claude', 'codex'],
-      };
-      setHub(merged);
-      onHubCountChange?.(merged.servers.length);
+      setHub(res.hub || { servers: [] });
+      setGateway(res.gateway);
+      setStatuses(res.statuses || {});
     } catch (err: unknown) {
       onShowToast?.(
-        tr(`加载 MCP 中心失败: ${err instanceof Error ? err.message : String(err)}`, 'Failed to load MCP Hub'),
+        tr(`加载 MCP 网关失败: ${err instanceof Error ? err.message : String(err)}`, 'Failed to load MCP Gateway'),
         true
       );
     } finally {
       setLoading(false);
     }
-  }, [onHubCountChange, onShowToast, tr]);
+  }, [onShowToast, tr]);
 
   useEffect(() => {
     void loadHub();
   }, [loadHub]);
 
   const persistHub = useCallback(
-    async (next: McpHubConfig, markUnsynced = true) => {
+    async (nextHub: McpHubConfig): Promise<boolean> => {
       setSaving(true);
       try {
-        const res = await api.updateMcpHub(next);
-        setHub(res.hub);
-        setClients(res.clients || []);
-        onHubCountChange?.(res.hub.servers.length);
-        if (markUnsynced) setHasUnsyncedChanges(true);
+        const res = await api.updateMcpHub(nextHub);
+        setHub(res.hub || { servers: [] });
+        setGateway(res.gateway);
+        setStatuses(res.statuses || {});
         return true;
       } catch (err: unknown) {
         onShowToast?.(
-          tr(`保存 MCP 配置失败: ${err instanceof Error ? err.message : String(err)}`, 'Failed to save MCP config'),
+          tr(`保存失败: ${err instanceof Error ? err.message : String(err)}`, 'Save failed'),
           true
         );
         return false;
@@ -284,43 +291,131 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
         setSaving(false);
       }
     },
-    [onHubCountChange, onShowToast, tr]
+    [onShowToast, tr]
   );
 
-  const selectedClientIds = useMemo(() => hub.enabledClientIds || [], [hub.enabledClientIds]);
+  const handleCopy = (key: string, text: string, label: string) => {
+    void navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    onShowToast?.(tr(`已复制${label}`, `Copied ${label}`));
+    setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
+  };
 
-  const toggleClientSelection = (clientId: string) => {
-    const exists = selectedClientIds.includes(clientId);
-    const nextIds = exists
-      ? selectedClientIds.filter((id) => id !== clientId)
-      : [...selectedClientIds, clientId];
-    void persistHub({ ...hub, enabledClientIds: nextIds }, false);
+  const handleTestServer = async (srv: ManagedMcpServer) => {
+    setTestingId(srv.id);
+    try {
+      const res = await api.testMcpHubServer(srv.id);
+      setStatuses((prev) => ({ ...prev, [srv.id]: res.status }));
+      setGateway(res.gateway);
+      if (res.ok) {
+        onShowToast?.(
+          tr(
+            `「${srv.name}」连接成功，已聚合 ${res.status.tools.length} 个工具 (${res.status.latencyMs ?? 0}ms)`,
+            `"${srv.name}" connected (${res.status.tools.length} tools)`
+          )
+        );
+        if (res.status.tools.length > 0) {
+          setExpandedServerIds((prev) => new Set(prev).add(srv.id));
+        }
+      } else {
+        onShowToast?.(
+          tr(`「${srv.name}」连接失败: ${res.status.error || '未知错误'}`, `Failed: ${res.status.error}`),
+          true
+        );
+      }
+    } catch (err: unknown) {
+      onShowToast?.(
+        tr(`测试连接失败: ${err instanceof Error ? err.message : String(err)}`, 'Test failed'),
+        true
+      );
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleRefreshAll = async () => {
+    setRefreshingAll(true);
+    try {
+      const res = await api.refreshMcpHubGateway();
+      setStatuses(res.statuses || {});
+      setGateway(res.gateway);
+      onShowToast?.(
+        tr(
+          `刷新完成：${res.gateway.connectedServerCount}/${res.gateway.enabledServerCount} 个上游已连接，共聚合 ${res.gateway.upstreamToolCount} 个工具`,
+          `Refreshed: ${res.gateway.connectedServerCount}/${res.gateway.enabledServerCount} connected (${res.gateway.upstreamToolCount} tools)`
+        )
+      );
+    } catch (err: unknown) {
+      onShowToast?.(
+        tr(`刷新失败: ${err instanceof Error ? err.message : String(err)}`, 'Refresh failed'),
+        true
+      );
+    } finally {
+      setRefreshingAll(false);
+    }
+  };
+
+  const handleToggleEnabled = async (srv: ManagedMcpServer) => {
+    const nextServers = hub.servers.map((s) =>
+      s.id === srv.id ? { ...s, enabled: !s.enabled, updatedAt: Date.now() } : s
+    );
+    const ok = await persistHub({ ...hub, servers: nextServers });
+    if (ok) {
+      onShowToast?.(
+        srv.enabled
+          ? tr(`已停用「${srv.name}」（本机网关已实时下线该 MCP）`, `Disabled "${srv.name}"`)
+          : tr(`已启用「${srv.name}」（本机网关已实时生效）`, `Enabled "${srv.name}"`)
+      );
+    }
+  };
+
+  const handleDeleteServer = async (srv: ManagedMcpServer) => {
+    if (!window.confirm(tr(`确定从网关移除「${srv.name}」吗？`, `Remove "${srv.name}" from gateway?`))) {
+      return;
+    }
+    const nextServers = hub.servers.filter((s) => s.id !== srv.id);
+    const ok = await persistHub({ ...hub, servers: nextServers });
+    if (ok) {
+      onShowToast?.(tr(`已移除「${srv.name}」`, `Removed "${srv.name}"`));
+    }
+  };
+
+  const handleDuplicateServer = async (srv: ManagedMcpServer) => {
+    let suffix = 2;
+    let candidate = `${srv.name}-${suffix}`;
+    const names = new Set(hub.servers.map((s) => s.name.toLowerCase()));
+    while (names.has(candidate.toLowerCase())) {
+      suffix++;
+      candidate = `${srv.name}-${suffix}`;
+    }
+    const copy: ManagedMcpServer = {
+      ...srv,
+      id: `mcp-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+      name: candidate,
+      updatedAt: Date.now(),
+    };
+    const ok = await persistHub({ ...hub, servers: [...hub.servers, copy] });
+    if (ok) {
+      onShowToast?.(tr(`已复制为「${candidate}」`, `Duplicated as "${candidate}"`));
+    }
   };
 
   const handleImportFromClis = async () => {
     setImporting(true);
     try {
       const res = await api.importMcpHubFromClients();
-      setHub((prev) => ({
-        ...res.hub,
-        enabledClientIds: res.hub.enabledClientIds ?? prev.enabledClientIds,
-      }));
-      setClients(res.clients || []);
-      onHubCountChange?.(res.hub.servers.length);
+      setHub(res.hub || { servers: [] });
+      setGateway(res.gateway);
+      setStatuses(res.statuses || {});
       if (res.importedCount > 0) {
         onShowToast?.(
           tr(
-            `已从本机 CLI 导入 ${res.importedCount} 个 MCP${res.skippedCount > 0 ? `（跳过 ${res.skippedCount} 个同名项）` : ''}`,
+            `已从本机已有 CLI 汇总导入 ${res.importedCount} 个 MCP${res.skippedCount > 0 ? `（跳过 ${res.skippedCount} 个重复/自身项）` : ''}`,
             `Imported ${res.importedCount} MCP server(s)`
           )
         );
       } else {
-        onShowToast?.(
-          tr(
-            '扫描完成：未发现新的未导入 MCP 配置',
-            'Scan complete: no new MCP servers found'
-          )
-        );
+        onShowToast?.(tr('扫描完成：未发现新的可导入 MCP 配置', 'No new MCP servers found'));
       }
     } catch (err: unknown) {
       onShowToast?.(
@@ -329,58 +424,6 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
       );
     } finally {
       setImporting(false);
-    }
-  };
-
-  const handleSync = async (onlyClientIds?: string[]) => {
-    const targetIds = onlyClientIds && onlyClientIds.length > 0 ? onlyClientIds : selectedClientIds;
-    if (targetIds.length === 0) {
-      onShowToast?.(tr('请先勾选至少一个目标 CLI / IDE 客户端', 'Select at least one target CLI/IDE'), true);
-      return;
-    }
-    setSyncing(true);
-    try {
-      const res = await api.syncMcpHubToClients({
-        clientIds: targetIds,
-        pruneNames: pendingPruneNames,
-      });
-      setClients(res.clients || []);
-      setSyncResults((prev) => {
-        const next = { ...prev };
-        for (const r of res.results || []) {
-          next[r.clientId] = r;
-        }
-        return next;
-      });
-      const okCount = (res.results || []).filter((r) => r.ok).length;
-      const failCount = (res.results || []).length - okCount;
-      if (!onlyClientIds && failCount === 0) {
-        setHasUnsyncedChanges(false);
-        setPendingPruneNames([]);
-      }
-      if (failCount === 0) {
-        onShowToast?.(
-          tr(
-            `已成功同步到 ${okCount} 个 CLI / IDE 客户端！`,
-            `Synced to ${okCount} CLI/IDE client(s)!`
-          )
-        );
-      } else {
-        onShowToast?.(
-          tr(
-            `同步完成：${okCount} 个成功，${failCount} 个失败（请查看客户端卡片错误详情）`,
-            `Sync finished: ${okCount} succeeded, ${failCount} failed`
-          ),
-          true
-        );
-      }
-    } catch (err: unknown) {
-      onShowToast?.(
-        tr(`同步失败: ${err instanceof Error ? err.message : String(err)}`, 'Sync failed'),
-        true
-      );
-    } finally {
-      setSyncing(false);
     }
   };
 
@@ -394,8 +437,6 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     setDraftEnvRows(recordToKv(template?.env));
     setDraftUrl(template?.url || '');
     setDraftHeaderRows(recordToKv(template?.headers));
-    setDraftAllTargets(true);
-    setDraftTargetIds([]);
     setRevealSecrets(false);
     setEditorErr(null);
     setEditorOpen(true);
@@ -411,9 +452,6 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     setDraftEnvRows(recordToKv(srv.env));
     setDraftUrl(srv.url || '');
     setDraftHeaderRows(recordToKv(srv.headers));
-    const customTargets = srv.targetClientIds && srv.targetClientIds.length > 0;
-    setDraftAllTargets(!customTargets);
-    setDraftTargetIds(srv.targetClientIds || []);
     setRevealSecrets(false);
     setEditorErr(null);
     setEditorOpen(true);
@@ -421,112 +459,69 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
 
   const handleSaveEditor = async (e: React.FormEvent) => {
     e.preventDefault();
+    setEditorErr(null);
     const name = draftName.trim();
     if (!name) {
-      setEditorErr(tr('请填写 MCP 名称（例如 context7、postgres）', 'MCP server name is required'));
+      setEditorErr(tr('MCP 名称不能为空', 'Server name is required'));
       return;
     }
-    if (/[\s/\\]/.test(name)) {
-      setEditorErr(tr('MCP 名称不能包含空格或斜杠，建议使用英文、数字、下划线或连字符', 'Name cannot contain spaces or slashes'));
+    if (name.toLowerCase() === 'servicedeck') {
+      setEditorErr(tr('不能使用保留名称 servicedeck', 'Cannot use reserved name "servicedeck"'));
       return;
     }
     const duplicate = hub.servers.find(
       (s) => s.id !== editingId && s.name.toLowerCase() === name.toLowerCase()
     );
     if (duplicate) {
-      setEditorErr(tr(`已存在名为「${name}」的 MCP 配置`, `Server "${name}" already exists`));
+      setEditorErr(tr(`已存在名为「${name}」的 MCP`, `Server "${name}" already exists`));
       return;
     }
+
     if (draftTransport === 'stdio' && !draftCommand.trim()) {
-      setEditorErr(tr('Stdio 模式必须填写启动命令（如 npx / uvx / node）', 'Command is required for stdio transport'));
+      setEditorErr(tr('Stdio 模式必须填写启动命令 (command)', 'Command is required for Stdio transport'));
       return;
     }
     if (draftTransport === 'http' && !draftUrl.trim()) {
-      setEditorErr(tr('HTTP 模式必须填写服务地址 URL', 'URL is required for HTTP transport'));
+      setEditorErr(tr('HTTP 模式必须填写远程 URL', 'URL is required for HTTP transport'));
       return;
     }
 
     const args = draftArgsText
       .split(/\r?\n/)
-      .map((l) => l.trim())
+      .map((s) => s.trim())
       .filter(Boolean);
-    const now = Date.now();
-    const oldItem = editingId ? hub.servers.find((s) => s.id === editingId) : null;
-    const nextItem: ManagedMcpServer = {
-      id: editingId || `mcp-${now}-${Math.random().toString(36).slice(2, 6)}`,
+
+    const existing = editingId ? hub.servers.find((s) => s.id === editingId) : undefined;
+    const item: ManagedMcpServer = {
+      id: editingId || `mcp-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
       name,
       description: draftDesc.trim() || undefined,
       transport: draftTransport,
-      enabled: oldItem ? oldItem.enabled : true,
+      enabled: existing ? existing.enabled : true,
       command: draftTransport === 'stdio' ? draftCommand.trim() : undefined,
       args: draftTransport === 'stdio' && args.length > 0 ? args : undefined,
       env: draftTransport === 'stdio' ? kvToRecord(draftEnvRows) : undefined,
       url: draftTransport === 'http' ? draftUrl.trim() : undefined,
       headers: draftTransport === 'http' ? kvToRecord(draftHeaderRows) : undefined,
-      targetClientIds: !draftAllTargets && draftTargetIds.length > 0 ? draftTargetIds : undefined,
-      updatedAt: now,
+      updatedAt: Date.now(),
     };
 
-    if (oldItem && oldItem.name !== name) {
-      setPendingPruneNames((prev) => Array.from(new Set([...prev, oldItem.name])));
-    }
-
     const nextServers = editingId
-      ? hub.servers.map((s) => (s.id === editingId ? nextItem : s))
-      : [...hub.servers, nextItem];
+      ? hub.servers.map((s) => (s.id === editingId ? item : s))
+      : [...hub.servers, item];
 
-    const ok = await persistHub({ ...hub, servers: nextServers }, true);
+    const ok = await persistHub({ ...hub, servers: nextServers });
     if (ok) {
       setEditorOpen(false);
       onShowToast?.(
-        tr(
-          `已保存「${name}」，点击「一键同步」即可写入全部已选 CLI`,
-          `Saved "${name}". Click Sync to apply to CLIs.`
-        )
+        editingId
+          ? tr(`已更新「${name}」，网关将自动使用新配置`, `Updated "${name}"`)
+          : tr(`已添加「${name}」到本机 MCP 网关`, `Added "${name}" to gateway`)
       );
+      if (item.enabled) {
+        void handleTestServer(item);
+      }
     }
-  };
-
-  const handleToggleEnabled = async (srv: ManagedMcpServer) => {
-    const nextServers = hub.servers.map((s) =>
-      s.id === srv.id ? { ...s, enabled: !s.enabled, updatedAt: Date.now() } : s
-    );
-    await persistHub({ ...hub, servers: nextServers }, true);
-  };
-
-  const handleDeleteServer = async (srv: ManagedMcpServer) => {
-    if (
-      !window.confirm(
-        tr(
-          `确定删除「${srv.name}」吗？删除后点击「一键同步」将一并从目标 CLI 配置中移除该项。`,
-          `Delete "${srv.name}"? Clicking Sync afterwards will also remove it from target CLIs.`
-        )
-      )
-    ) {
-      return;
-    }
-    setPendingPruneNames((prev) => Array.from(new Set([...prev, srv.name])));
-    const nextServers = hub.servers.filter((s) => s.id !== srv.id);
-    const ok = await persistHub({ ...hub, servers: nextServers }, true);
-    if (ok) {
-      onShowToast?.(tr(`已移除「${srv.name}」`, `Removed "${srv.name}"`));
-    }
-  };
-
-  const handleDuplicateServer = async (srv: ManagedMcpServer) => {
-    const baseName = `${srv.name}_copy`;
-    let candidate = baseName;
-    let n = 2;
-    while (hub.servers.some((s) => s.name.toLowerCase() === candidate.toLowerCase())) {
-      candidate = `${baseName}${n++}`;
-    }
-    const copy: ManagedMcpServer = {
-      ...srv,
-      id: `mcp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name: candidate,
-      updatedAt: Date.now(),
-    };
-    await persistHub({ ...hub, servers: [...hub.servers, copy] }, true);
   };
 
   const handlePasteImport = async () => {
@@ -534,7 +529,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     try {
       const parsed = parsePastedMcpJson(pasteText);
       if (parsed.length === 0) {
-        setPasteErr(tr('未解析到有效的 MCP 配置项（需包含 command 或 url）', 'No valid MCP servers found in JSON'));
+        setPasteErr(tr('未识别到有效的 MCP 配置项（需包含 command 或 url）', 'No valid MCP entries found'));
         return;
       }
       const existingLower = new Set(hub.servers.map((s) => s.name.toLowerCase()));
@@ -549,10 +544,10 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
         additions.push(item);
       }
       if (additions.length === 0) {
-        setPasteErr(tr(`解析到的 ${parsed.length} 项均已存在于列表中`, 'All parsed servers already exist'));
+        setPasteErr(tr(`解析到的 ${parsed.length} 项均已存在`, 'All parsed servers already exist'));
         return;
       }
-      const ok = await persistHub({ ...hub, servers: [...hub.servers, ...additions] }, true);
+      const ok = await persistHub({ ...hub, servers: [...hub.servers, ...additions] });
       if (ok) {
         setPasteOpen(false);
         setPasteText('');
@@ -570,6 +565,29 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     }
   };
 
+  const gatewaySnippets = useMemo(() => {
+    const tok = gateway.authToken || '<YOUR_SERVICEDECK_TOKEN>';
+    return {
+      json: JSON.stringify(
+        {
+          mcpServers: {
+            servicedeck: {
+              type: 'http',
+              url: gateway.endpoint,
+              headers: {
+                Authorization: `Bearer ${tok}`,
+              },
+            },
+          },
+        },
+        null,
+        2
+      ),
+      claude: `claude mcp add --transport http servicedeck ${gateway.endpoint} --header "Authorization: Bearer ${tok}"`,
+      codex: `[mcp_servers.servicedeck]\nurl = "${gateway.endpoint}"\nhttp_headers = { Authorization = "Bearer ${tok}" }`,
+    };
+  }, [gateway.endpoint, gateway.authToken]);
+
   const filteredServers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return hub.servers.filter((s) => {
@@ -577,69 +595,83 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
       if (filterMode === 'stdio' && s.transport !== 'stdio') return false;
       if (filterMode === 'http' && s.transport !== 'http') return false;
       if (!q) return true;
+      const st = statuses[s.id];
       return (
         s.name.toLowerCase().includes(q) ||
         (s.description || '').toLowerCase().includes(q) ||
         (s.command || '').toLowerCase().includes(q) ||
         (s.url || '').toLowerCase().includes(q) ||
-        (s.args || []).join(' ').toLowerCase().includes(q)
+        (s.args || []).join(' ').toLowerCase().includes(q) ||
+        (st?.tools || []).some((t) => t.name.toLowerCase().includes(q))
       );
     });
-  }, [hub.servers, searchQuery, filterMode]);
+  }, [hub.servers, searchQuery, filterMode, statuses]);
 
-  const enabledCount = useMemo(() => hub.servers.filter((s) => s.enabled).length, [hub.servers]);
+  const totalExposedTools = gateway.builtinToolCount + gateway.upstreamToolCount;
+
+  const toggleExpandTools = (id: string) => {
+    setExpandedServerIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   return (
-    <div className="flex flex-col h-full min-h-0 bg-[var(--bg-deep)] text-[var(--text-primary)]">
-      {/* Top Header */}
-      <div className="shrink-0 px-5 py-3.5 bg-[var(--bg-panel)] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-ring)] flex items-center justify-center shrink-0">
-            <Plug className="w-4.5 h-4.5 text-[var(--accent-text)]" />
+    <div className="flex flex-col h-full min-h-0 bg-[#181a1f] text-[#e6e8ee]">
+      {/* Unified Panel Top Bar — Matches Console & Group Header */}
+      <div className="shrink-0 px-4 py-2.5 bg-[#1f222a] border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-[#3574f0]/20 border border-[#3574f0]/40 flex items-center justify-center shrink-0">
+            <Plug className="w-4 h-4 text-[#70b8ff]" />
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-sm font-semibold text-[var(--text-primary)]">
-                {tr('统一 MCP 管理中心', 'Unified MCP Hub')}
+              <h1 className="text-[13.5px] font-semibold text-white">
+                {tr('MCP 统一网关管理', 'Unified MCP Gateway')}
               </h1>
-              <span className="px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px] font-mono text-[var(--text-secondary)]">
-                {enabledCount} / {hub.servers.length} {tr('已启用', 'enabled')}
+              <span className="px-2 py-0.5 rounded-full bg-[#282c35] border border-white/[0.08] text-[11px] font-mono text-[#9aa0ae]">
+                {gateway.enabledServerCount} / {hub.servers.length} {tr('已启用', 'enabled')}
               </span>
-              {hasUnsyncedChanges && (
-                <span className="px-2 py-0.5 rounded-full bg-[#f0c674]/18 border border-[#f0c674]/40 text-[#f0c674] text-[10.5px] font-medium">
-                  {tr('有未同步改动', 'Unsynced changes')}
-                </span>
-              )}
+              <span className="px-2 py-0.5 rounded-full bg-[#4ade80]/12 border border-[#4ade80]/30 text-[11px] font-mono text-[#4ade80] inline-flex items-center gap-1">
+                <Wrench className="w-3 h-3" />
+                {tr(`共暴露 ${totalExposedTools} 个工具`, `${totalExposedTools} tools exposed`)}
+              </span>
             </div>
-            <p className="text-xs text-[var(--text-secondary)] mt-0.5 truncate">
+            <p className="text-[11px] text-[#9aa0ae] truncate mt-0.5">
               {tr(
-                '一次维护全部 MCP Server，一键非破坏性同步到 Claude Code / Codex / Gemini / OpenCode / Qoder / Cursor / Windsurf 等 CLI 与 IDE',
-                'Maintain all MCP servers in one place and sync non-destructively across all your CLIs & IDEs'
+                '所有 CLI / IDE 只需监听本机 ServiceDeck 网关地址，在这里统一增删启停上游 MCP 即自动生效',
+                'Connect your CLIs once to the local ServiceDeck gateway — manage all upstream MCPs here'
               )}
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {onOpenBuiltinMcpSettings && (
             <button
               type="button"
               onClick={onOpenBuiltinMcpSettings}
-              title={tr('配置 ServiceDeck 自身对外提供的 MCP Server', 'Configure ServiceDeck built-in MCP Server')}
-              className="px-2.5 h-8 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#9aa0ae] hover:text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
               <Settings2 className="w-3.5 h-3.5" />
-              <span>{tr('本机服务 MCP', 'Built-in MCP')}</span>
+              <span>{tr('网关权限与日志', 'Gateway Settings')}</span>
             </button>
           )}
           <button
             type="button"
             disabled={importing}
             onClick={() => void handleImportFromClis()}
-            className="px-2.5 h-8 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-50 border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            title={tr('从本机已有 CLI 配置一次性导入上游 MCP', 'Import existing MCPs from local CLIs')}
+            className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-50 border border-white/[0.08] text-xs text-[#e6e8ee] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
-            {importing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
-            <span>{tr('扫描本机 CLI 导入', 'Import from CLIs')}</span>
+            {importing ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5 text-[#70b8ff]" />
+            )}
+            <span>{tr('扫描导入', 'Import')}</span>
           </button>
           <button
             type="button"
@@ -647,150 +679,154 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
               setPasteErr(null);
               setPasteOpen(true);
             }}
-            className="px-2.5 h-8 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#e6e8ee] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
             <ClipboardPaste className="w-3.5 h-3.5 text-[#c77dbb]" />
             <span>{tr('粘贴 JSON', 'Paste JSON')}</span>
           </button>
           <button
             type="button"
-            onClick={() => openAddModal()}
-            className="px-3 h-8 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            disabled={refreshingAll || hub.servers.length === 0}
+            onClick={() => void handleRefreshAll()}
+            className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-40 border border-white/[0.08] text-xs text-[#e6e8ee] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>{tr('新建 MCP', 'Add MCP')}</span>
+            <RefreshCw className={`w-3.5 h-3.5 text-[#4ade80] ${refreshingAll ? 'animate-spin' : ''}`} />
+            <span>{tr('刷新连接', 'Refresh All')}</span>
           </button>
           <button
             type="button"
-            disabled={syncing || saving || selectedClientIds.length === 0}
-            onClick={() => void handleSync()}
-            className="px-3.5 h-8 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer shadow-sm transition-colors"
+            onClick={() => openAddModal()}
+            className="px-3 h-7 rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-sm transition-colors"
           >
-            {syncing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-            <span>
-              {tr(
-                `一键同步到已选 CLI (${selectedClientIds.length})`,
-                `Sync to Selected (${selectedClientIds.length})`
-              )}
-            </span>
+            <Plus className="w-3.5 h-3.5" />
+            <span>{tr('添加 MCP', 'Add MCP')}</span>
           </button>
         </div>
       </div>
 
-      {/* Main Scrollable Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-5">
-        {/* Section 1: Target CLIs & IDEs Matrix */}
-        <section className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <h2 className="text-xs font-semibold text-[var(--text-primary)] uppercase tracking-wider">
-                {tr('目标同步 CLI / IDE 客户端', 'Target CLIs & IDEs')}
-              </h2>
-              <span className="text-[11px] text-[var(--text-muted)]">
-                {tr('勾选需要同步的客户端，同步时仅更新托管 MCP，保留各工具原有配置', 'Non-destructive merge preserves all other client settings')}
-              </span>
+      {/* Scrollable Workspace */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+        {/* Compact Local Gateway Endpoint Card */}
+        <section className="rounded-xl bg-[#21242c] border border-white/[0.07] p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  gateway.enabled ? 'bg-[#4ade80] status-glow-green' : 'bg-[#7c8393]'
+                }`}
+              />
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
+                    <Radio className="w-3.5 h-3.5 text-[#70b8ff]" />
+                    {tr('本机统一 MCP 网关入口', 'Local Unified MCP Gateway Endpoint')}
+                  </span>
+                  <code className="px-2 py-0.5 rounded-md bg-[#181a1f] border border-white/[0.07] font-mono text-[11px] text-[#70b8ff]">
+                    {gateway.endpoint}
+                  </code>
+                  <span className="text-[11px] text-[#9aa0ae]">
+                    {tr(
+                      `内置 ${gateway.builtinToolCount} 工具 + 上游 ${gateway.upstreamToolCount} 工具（${gateway.connectedServerCount}/${gateway.enabledServerCount} 已连接）`,
+                      `${gateway.builtinToolCount} built-in + ${gateway.upstreamToolCount} upstream tools`
+                    )}
+                  </span>
+                </div>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => void loadHub()}
-              className="px-2 py-1 rounded text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 cursor-pointer"
-            >
-              <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
-              <span>{tr('刷新检测', 'Refresh')}</span>
-            </button>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleCopy('url', gateway.endpoint, tr('网关地址', 'Endpoint URL'))}
+                className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[11px] text-[#e6e8ee] inline-flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                {copiedKey === 'url' ? (
+                  <Check className="w-3 h-3 text-[#4ade80]" />
+                ) : (
+                  <Copy className="w-3 h-3 text-[#9aa0ae]" />
+                )}
+                <span>{tr('复制地址', 'Copy URL')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowGatewayGuide((v) => !v)}
+                className={`px-2.5 h-7 rounded-lg border text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                  showGatewayGuide
+                    ? 'bg-[#3574f0]/20 border-[#3574f0] text-[#70b8ff] font-medium'
+                    : 'bg-[#282c35] hover:bg-[#323744] border-white/[0.08] text-[#e6e8ee]'
+                }`}
+              >
+                {showGatewayGuide ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                <span>{tr('其他 CLI 一次接入示例', 'CLI Connection Snippet')}</span>
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-            {clients.map((c) => {
-              const checked = selectedClientIds.includes(c.id);
-              const detected = c.fileExists || c.dirExists;
-              const syncRes = syncResults[c.id];
-              return (
-                <div
-                  key={c.id}
-                  onClick={() => toggleClientSelection(c.id)}
-                  title={c.configPath}
-                  className={`p-3 rounded-xl border cursor-pointer transition-all space-y-1.5 ${
-                    checked
-                      ? 'bg-[var(--accent-soft)] border-[var(--accent)]'
-                      : 'bg-[var(--bg-panel)] border-[var(--border-subtle)] hover:border-[var(--border-strong)]'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => {}}
-                        className="accent-[var(--accent)] cursor-pointer shrink-0"
-                      />
-                      <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                        {c.name}
-                      </span>
-                    </div>
-                    <span className="px-1.5 py-[1px] rounded bg-[var(--bg-elevated)] text-[9.5px] font-mono uppercase text-[var(--text-muted)] shrink-0">
-                      {c.category}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-1 text-[11px]">
-                    <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          detected ? 'bg-[#4ade80]' : 'bg-[var(--text-muted)]/50'
-                        }`}
-                      />
-                      {detected ? tr('已检测到配置目录', 'Detected') : tr('未初始化（同步时创建）', 'Will create')}
-                    </span>
-                    <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-                      {c.existingServerNames.length} MCP
-                    </span>
-                  </div>
-
-                  <div className="text-[10px] font-mono text-[var(--text-muted)] truncate">
-                    {c.configPath}
-                  </div>
-
-                  {syncRes && (
-                    <div
-                      className={`pt-1 border-t border-[var(--border-subtle)] text-[10.5px] flex items-center gap-1 ${
-                        syncRes.ok ? 'text-[#4ade80]' : 'text-[#ff8b96]'
+          {showGatewayGuide && (
+            <div className="pt-2.5 border-t border-white/[0.07] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1 bg-[#181a1f] p-0.5 rounded-lg border border-white/[0.07] text-[11px]">
+                  {(
+                    [
+                      ['json', tr('通用 JSON (Cursor/Windsurf/Gemini/Claude)', 'Standard JSON')],
+                      ['claude', 'Claude CLI 命令'],
+                      ['codex', 'Codex TOML'],
+                    ] as const
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => setSnippetTab(k)}
+                      className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors ${
+                        snippetTab === k
+                          ? 'bg-[#3574f0]/22 text-[#70b8ff] font-medium'
+                          : 'text-[#9aa0ae] hover:text-white'
                       }`}
                     >
-                      {syncRes.ok ? (
-                        <>
-                          <CheckCircle2 className="w-3 h-3 shrink-0" />
-                          <span>
-                            {tr(
-                              `已同步：写入 ${syncRes.writtenCount}${syncRes.removedCount > 0 ? ` · 移除 ${syncRes.removedCount}` : ''}`,
-                              `Synced: ${syncRes.writtenCount} written`
-                            )}
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <AlertTriangle className="w-3 h-3 shrink-0" />
-                          <span className="truncate" title={syncRes.error}>
-                            {syncRes.error}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  )}
+                      {label}
+                    </button>
+                  ))}
                 </div>
-              );
-            })}
-          </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopy('snippet', gatewaySnippets[snippetTab], tr('接入配置', 'snippet'))
+                  }
+                  className="px-2.5 h-7 rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedKey === 'snippet' ? (
+                    <Check className="w-3 h-3" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  <span>{tr('复制配置', 'Copy Snippet')}</span>
+                </button>
+              </div>
+              <pre className="p-3 rounded-lg bg-[#181a1f] border border-white/[0.07] font-mono text-[11px] text-[#e6e8ee] overflow-x-auto leading-relaxed select-all">
+                {gatewaySnippets[snippetTab]}
+              </pre>
+              <div className="text-[11px] text-[#7c8393]">
+                {tr(
+                  '说明：你的每个 CLI 只需配置这一次 servicedeck 网关，以后在下方添加/编辑/停用任意 MCP，所有 CLI 通过该本机端口自动获取最新工具列表。',
+                  'Each CLI only needs this single servicedeck entry once. Any MCP added or toggled below takes effect automatically.'
+                )}
+              </div>
+            </div>
+          )}
         </section>
 
-        {/* Section 2: Managed MCP Servers List */}
+        {/* Managed Upstream MCP Servers */}
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-xs font-semibold text-[var(--text-primary)] uppercase tracking-wider">
-                {tr('统一维护的 MCP 清单', 'Managed MCP Servers')}
+              <h2 className="text-xs font-semibold text-white uppercase tracking-wider">
+                {tr('已托管的上游 MCP 列表', 'Managed Upstream MCP Servers')}
               </h2>
-              <div className="flex items-center gap-1 bg-[var(--bg-panel)] p-0.5 rounded-lg border border-[var(--border-subtle)] text-[11px]">
+              <div className="flex items-center gap-0.5 bg-[#21242c] p-0.5 rounded-lg border border-white/[0.07] text-[11px]">
                 {(
                   [
                     ['all', tr('全部', 'All')],
@@ -805,8 +841,8 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                     onClick={() => setFilterMode(k)}
                     className={`px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
                       filterMode === k
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        ? 'bg-[#3574f0]/22 text-[#70b8ff] font-medium'
+                        : 'text-[#9aa0ae] hover:text-white'
                     }`}
                   >
                     {label}
@@ -816,30 +852,30 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
               <button
                 type="button"
                 onClick={() => setShowTemplates((v) => !v)}
-                className={`px-2 py-1 rounded-lg border text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                className={`px-2.5 py-1 rounded-lg border text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors ${
                   showTemplates
-                    ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent-text)]'
-                    : 'bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    ? 'bg-[#3574f0]/20 border-[#3574f0] text-[#70b8ff] font-medium'
+                    : 'bg-[#21242c] border-white/[0.07] text-[#9aa0ae] hover:text-white'
                 }`}
               >
                 <Sparkles className="w-3 h-3" />
-                <span>{tr('常用 MCP 模板', 'Templates')}</span>
+                <span>{tr('常用模板', 'Templates')}</span>
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5 px-2.5 h-7 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] focus-within:border-[var(--accent)] w-60">
-              <Search className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+            <div className="flex items-center gap-1.5 px-2.5 h-7 rounded-lg bg-[#12141a] border border-white/[0.08] focus-within:border-[#3574f0] w-64">
+              <Search className="w-3.5 h-3.5 text-[#7c8393] shrink-0" />
               <input
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={tr('搜索名称、命令或地址...', 'Search MCP servers...')}
-                className="bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none flex-1 min-w-0"
+                placeholder={tr('搜索 MCP 名称、命令或工具...', 'Search MCP servers or tools...')}
+                className="bg-transparent text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none flex-1 min-w-0"
               />
               {searchQuery && (
                 <button
                   type="button"
                   onClick={() => setSearchQuery('')}
-                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="text-[#7c8393] hover:text-white cursor-pointer"
                 >
                   <X className="w-3 h-3" />
                 </button>
@@ -847,19 +883,19 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
             </div>
           </div>
 
-          {/* Quick Templates Drawer */}
+          {/* Quick Templates */}
           {(showTemplates || hub.servers.length === 0) && (
-            <div className="p-3.5 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-2">
+            <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.07] space-y-2.5">
               <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-                  {tr('快捷模板（点击一键预填添加）', 'Quick Templates')}
+                <span className="font-medium text-white inline-flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-[#70b8ff]" />
+                  {tr('常用 MCP 快捷模板（点击快速添加）', 'Quick Templates')}
                 </span>
                 {hub.servers.length > 0 && (
                   <button
                     type="button"
                     onClick={() => setShowTemplates(false)}
-                    className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    className="text-[11px] text-[#7c8393] hover:text-white cursor-pointer"
                   >
                     {tr('收起', 'Hide')}
                   </button>
@@ -875,19 +911,19 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                       key={tpl.name}
                       type="button"
                       onClick={() => openAddModal(tpl)}
-                      className="p-2.5 rounded-lg bg-[var(--bg-deep)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-left cursor-pointer transition-colors space-y-1"
+                      className="p-2.5 rounded-lg bg-[#181a1f] hover:bg-[#2c303b] border border-white/[0.07] text-left cursor-pointer transition-colors space-y-1"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-mono font-semibold text-[var(--text-primary)]">
+                        <span className="text-xs font-mono font-semibold text-white">
                           {tpl.name}
                         </span>
                         {alreadyAdded ? (
                           <span className="text-[10px] text-[#4ade80]">{tr('已添加', 'Added')}</span>
                         ) : (
-                          <span className="text-[10px] text-[var(--accent-text)]">+ {tr('添加', 'Add')}</span>
+                          <span className="text-[10px] text-[#70b8ff]">+ {tr('添加', 'Add')}</span>
                         )}
                       </div>
-                      <div className="text-[11px] text-[var(--text-secondary)] line-clamp-1">
+                      <div className="text-[11px] text-[#9aa0ae] line-clamp-1">
                         {tpl.description}
                       </div>
                     </button>
@@ -899,143 +935,250 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
 
           {/* Server Cards */}
           {loading ? (
-            <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+            <div className="py-12 flex items-center justify-center gap-2 text-xs text-[#7c8393]">
               <Loader2 className="w-4 h-4 animate-spin" />
-              <span>{tr('正在加载 MCP 配置...', 'Loading MCP servers...')}</span>
+              <span>{tr('正在加载 MCP 网关...', 'Loading MCP gateway...')}</span>
             </div>
           ) : filteredServers.length === 0 ? (
-            <div className="py-10 px-4 rounded-xl bg-[var(--bg-panel)] border border-dashed border-[var(--border-strong)] text-center space-y-2">
-              <Plug className="w-8 h-8 text-[var(--text-muted)] mx-auto opacity-50" />
-              <div className="text-sm font-medium text-[var(--text-primary)]">
+            <div className="py-10 px-4 rounded-xl bg-[#21242c] border border-dashed border-white/[0.12] text-center space-y-2">
+              <Plug className="w-8 h-8 text-[#7c8393] mx-auto opacity-50" />
+              <div className="text-sm font-medium text-white">
                 {hub.servers.length === 0
-                  ? tr('还没有统一托管的 MCP Server', 'No managed MCP servers yet')
+                  ? tr('还没有接入上游 MCP Server', 'No upstream MCP servers yet')
                   : tr('没有符合筛选条件的 MCP Server', 'No matching MCP servers')}
               </div>
-              <div className="text-xs text-[var(--text-secondary)] max-w-md mx-auto">
+              <div className="text-xs text-[#9aa0ae] max-w-md mx-auto">
                 {tr(
-                  '点击右上角「扫描本机 CLI 导入」把已有的 MCP 汇总进来，或直接「新建 MCP」/「粘贴 JSON」统一维护。',
-                  'Click "Import from CLIs" to collect your existing MCP servers, or add new ones here.'
+                  '点击右上角「添加 MCP」、「粘贴 JSON」或「扫描导入」把常用 MCP 托管进来，本机网关会自动将其工具聚合暴露给所有 CLI。',
+                  'Add or import your MCP servers here. ServiceDeck will aggregate their tools through one local gateway.'
                 )}
               </div>
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               {filteredServers.map((srv) => {
+                const st = statuses[srv.id];
+                const state = !srv.enabled ? 'disabled' : st?.state || 'idle';
+                const tools = st?.tools || [];
+                const isExpanded = expandedServerIds.has(srv.id);
+                const isTesting = testingId === srv.id;
+                const prefix = st?.prefix || sanitizePrefix(srv.name);
                 const envCount = Object.keys(srv.env || {}).length;
                 const hdrCount = Object.keys(srv.headers || {}).length;
                 const endpointPreview =
                   srv.transport === 'http'
                     ? srv.url || ''
                     : [srv.command || '', ...(srv.args || [])].join(' ').trim();
-                const scopeLabel =
-                  srv.targetClientIds && srv.targetClientIds.length > 0
-                    ? srv.targetClientIds
-                        .map((id) => clients.find((c) => c.id === id)?.name || id)
-                        .join(', ')
-                    : tr('全部已选 CLI', 'All selected CLIs');
+
                 return (
                   <div
                     key={srv.id}
-                    className={`p-3.5 rounded-xl border transition-colors flex flex-wrap items-center justify-between gap-3 ${
-                      srv.enabled
-                        ? 'bg-[var(--bg-panel)] border-[var(--border-subtle)] hover:border-[var(--border-strong)]'
-                        : 'bg-[var(--bg-panel)]/50 border-[var(--border-subtle)] opacity-65'
+                    className={`rounded-xl bg-[#21242c] border border-white/[0.07] transition-all overflow-hidden ${
+                      srv.enabled ? 'hover:border-white/[0.14]' : 'opacity-65'
                     }`}
                   >
-                    <div className="flex items-start gap-3 min-w-0 flex-1">
-                      {/* Enable Toggle */}
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={srv.enabled}
-                        onClick={() => void handleToggleEnabled(srv)}
-                        title={srv.enabled ? tr('点击禁用（同步时将从目标 CLI 移除）', 'Disable') : tr('点击启用', 'Enable')}
-                        className={`mt-0.5 w-8 h-4.5 rounded-full transition-colors relative shrink-0 cursor-pointer ${
-                          srv.enabled ? 'bg-[var(--accent)]' : 'bg-[var(--bg-hover)] border border-[var(--border-strong)]'
-                        }`}
-                      >
-                        <span
-                          className={`absolute top-0.5 w-3.5 h-3.5 rounded-full bg-white shadow transition-transform ${
-                            srv.enabled ? 'left-4' : 'left-0.5'
+                    <div className="p-3.5 flex flex-wrap items-start justify-between gap-3">
+                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                        {/* Enable Toggle Switch */}
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={srv.enabled}
+                          disabled={saving}
+                          onClick={() => void handleToggleEnabled(srv)}
+                          title={
+                            srv.enabled
+                              ? tr('点击停用（网关将实时下线该 MCP 的工具）', 'Disable')
+                              : tr('点击启用（网关将实时暴露该 MCP 的工具）', 'Enable')
+                          }
+                          className={`mt-0.5 w-9 h-5 rounded-full transition-colors relative shrink-0 cursor-pointer ${
+                            srv.enabled
+                              ? 'bg-[#3574f0]'
+                              : 'bg-[#282c35] border border-white/[0.14]'
                           }`}
-                        />
-                      </button>
-
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-xs font-mono font-semibold text-[var(--text-primary)]">
-                            {srv.name}
-                          </span>
-                          <span
-                            className={`px-1.5 py-[1px] rounded text-[10px] font-mono uppercase inline-flex items-center gap-1 ${
-                              srv.transport === 'http'
-                                ? 'bg-[#3574f0]/15 text-[#70b8ff] border border-[#3574f0]/30'
-                                : 'bg-[#4ade80]/12 text-[#4ade80] border border-[#4ade80]/28'
-                            }`}
-                          >
-                            {srv.transport === 'http' ? (
-                              <Globe className="w-2.5 h-2.5" />
-                            ) : (
-                              <Terminal className="w-2.5 h-2.5" />
-                            )}
-                            {srv.transport}
-                          </span>
-                          {envCount > 0 && (
-                            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-elevated)] text-[10px] font-mono text-[var(--text-muted)]">
-                              {envCount} env
-                            </span>
-                          )}
-                          {hdrCount > 0 && (
-                            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-elevated)] text-[10px] font-mono text-[var(--text-muted)]">
-                              {hdrCount} headers
-                            </span>
-                          )}
-                          <span className="text-[10.5px] text-[var(--text-muted)] truncate">
-                            → {scopeLabel}
-                          </span>
-                        </div>
-
-                        {srv.description && (
-                          <div className="text-xs text-[var(--text-secondary)]">
-                            {srv.description}
-                          </div>
-                        )}
-
-                        <div
-                          className="text-[11px] font-mono text-[var(--text-muted)] truncate bg-[var(--bg-deep)] px-2 py-1 rounded border border-[var(--border-subtle)]"
-                          title={endpointPreview}
                         >
-                          {endpointPreview}
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                              srv.enabled ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-[13px] font-mono font-semibold text-white">
+                              {srv.name}
+                            </span>
+
+                            {/* Transport Pill */}
+                            <span
+                              className={`px-1.5 py-[1px] rounded text-[10px] font-mono uppercase inline-flex items-center gap-1 ${
+                                srv.transport === 'http'
+                                  ? 'bg-[#3574f0]/15 text-[#70b8ff] border border-[#3574f0]/30'
+                                  : 'bg-[#4ade80]/12 text-[#4ade80] border border-[#4ade80]/28'
+                              }`}
+                            >
+                              {srv.transport === 'http' ? (
+                                <Globe className="w-2.5 h-2.5" />
+                              ) : (
+                                <Terminal className="w-2.5 h-2.5" />
+                              )}
+                              {srv.transport}
+                            </span>
+
+                            {/* Live Gateway Connection State */}
+                            {state === 'connected' && (
+                              <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/12 border border-[#4ade80]/30 text-[10.5px] text-[#4ade80] inline-flex items-center gap-1">
+                                <CheckCircle2 className="w-3 h-3" />
+                                {tr(`已连接 · ${tools.length} 个工具`, `Connected · ${tools.length} tools`)}
+                                {st?.latencyMs !== undefined && ` (${st.latencyMs}ms)`}
+                              </span>
+                            )}
+                            {state === 'connecting' && (
+                              <span className="px-1.5 py-[1px] rounded bg-[#3574f0]/15 border border-[#3574f0]/30 text-[10.5px] text-[#70b8ff] inline-flex items-center gap-1">
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                {tr('正在探测工具...', 'Connecting...')}
+                              </span>
+                            )}
+                            {state === 'error' && (
+                              <span className="px-1.5 py-[1px] rounded bg-[#472128] border border-[#f75464]/35 text-[10.5px] text-[#ff8b96] inline-flex items-center gap-1">
+                                <AlertTriangle className="w-3 h-3" />
+                                {tr('连接失败', 'Error')}
+                              </span>
+                            )}
+                            {state === 'idle' && (
+                              <span className="px-1.5 py-[1px] rounded bg-[#282c35] border border-white/[0.08] text-[10.5px] text-[#9aa0ae]">
+                                {tr('待连接（调用时自动拉起）', 'Idle (lazy start)')}
+                              </span>
+                            )}
+                            {state === 'disabled' && (
+                              <span className="px-1.5 py-[1px] rounded bg-[#282c35] border border-white/[0.08] text-[10.5px] text-[#7c8393]">
+                                {tr('已停用', 'Disabled')}
+                              </span>
+                            )}
+
+                            <span className="px-1.5 py-[1px] rounded bg-[#181a1f] border border-white/[0.06] text-[10px] font-mono text-[#7c8393]">
+                              {prefix}__*
+                            </span>
+                            {envCount > 0 && (
+                              <span className="px-1.5 py-[1px] rounded bg-[#282c35] text-[10px] font-mono text-[#9aa0ae]">
+                                {envCount} env
+                              </span>
+                            )}
+                            {hdrCount > 0 && (
+                              <span className="px-1.5 py-[1px] rounded bg-[#282c35] text-[10px] font-mono text-[#9aa0ae]">
+                                {hdrCount} headers
+                              </span>
+                            )}
+                          </div>
+
+                          {srv.description && (
+                            <div className="text-xs text-[#9aa0ae]">{srv.description}</div>
+                          )}
+
+                          <div
+                            className="text-[11px] font-mono text-[#9aa0ae] truncate bg-[#181a1f] px-2.5 py-1 rounded-md border border-white/[0.07]"
+                            title={endpointPreview}
+                          >
+                            {endpointPreview}
+                          </div>
+
+                          {state === 'error' && st?.error && (
+                            <div className="px-2.5 py-1.5 rounded-md bg-[#472128] border border-[#f75464]/35 text-[11px] text-[#ff8b96] break-all">
+                              {st.error}
+                            </div>
+                          )}
+
+                          {tools.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleExpandTools(srv.id)}
+                              className="text-[11px] text-[#70b8ff] hover:underline inline-flex items-center gap-1 cursor-pointer pt-0.5"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {isExpanded
+                                  ? tr(`收起已聚合工具 (${tools.length})`, `Hide tools (${tools.length})`)
+                                  : tr(`查看已聚合工具 (${tools.length})`, `Inspect tools (${tools.length})`)}
+                              </span>
+                            </button>
+                          )}
                         </div>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {srv.enabled && (
+                          <button
+                            type="button"
+                            disabled={isTesting}
+                            onClick={() => void handleTestServer(srv)}
+                            title={tr('测试连接并拉取该 MCP 提供的工具列表', 'Test & Discover Tools')}
+                            className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-50 border border-white/[0.08] text-[11px] text-[#e6e8ee] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                          >
+                            {isTesting ? (
+                              <Loader2 className="w-3 h-3 animate-spin text-[#70b8ff]" />
+                            ) : (
+                              <RefreshCw className="w-3 h-3 text-[#70b8ff]" />
+                            )}
+                            <span>{tr('测试', 'Test')}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(srv)}
+                          title={tr('编辑', 'Edit')}
+                          className="p-1.5 rounded-lg text-[#9aa0ae] hover:text-white hover:bg-[#323744] cursor-pointer transition-colors"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDuplicateServer(srv)}
+                          title={tr('复制一份', 'Duplicate')}
+                          className="p-1.5 rounded-lg text-[#9aa0ae] hover:text-white hover:bg-[#323744] cursor-pointer transition-colors"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteServer(srv)}
+                          title={tr('删除', 'Delete')}
+                          className="p-1.5 rounded-lg text-[#9aa0ae] hover:text-[#f75464] hover:bg-[#472128] cursor-pointer transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(srv)}
-                        title={tr('编辑', 'Edit')}
-                        className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDuplicateServer(srv)}
-                        title={tr('复制一份', 'Duplicate')}
-                        className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteServer(srv)}
-                        title={tr('删除', 'Delete')}
-                        className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[#f75464] hover:bg-[#f75464]/15 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                    {/* Expanded Aggregated Tools List */}
+                    {isExpanded && tools.length > 0 && (
+                      <div className="px-4 py-3 bg-[#181a1f] border-t border-white/[0.07] space-y-1.5">
+                        <div className="text-[10.5px] font-medium text-[#7c8393] uppercase tracking-wider">
+                          {tr('通过 ServiceDeck 网关对外暴露的工具名', 'Tools exposed via ServiceDeck Gateway')}
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                          {tools.map((tool) => (
+                            <div
+                              key={tool.exposedName}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#21242c] border border-white/[0.07] space-y-0.5"
+                            >
+                              <div className="font-mono text-[11px] font-medium text-[#70b8ff] truncate" title={tool.exposedName}>
+                                {tool.exposedName}
+                              </div>
+                              {tool.description && (
+                                <div className="text-[11px] text-[#9aa0ae] line-clamp-2">
+                                  {tool.description}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1044,22 +1187,26 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
         </section>
       </div>
 
-      {/* Add / Edit MCP Modal */}
+      {/* Add / Edit Upstream MCP Modal */}
       {editorOpen && (
         <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4">
           <form
             onSubmit={(e) => void handleSaveEditor(e)}
-            className="w-full max-w-xl max-h-[88vh] rounded-xl bg-[var(--bg-panel)] border border-[var(--border-strong)] shadow-2xl flex flex-col overflow-hidden"
+            className="w-full max-w-xl max-h-[88vh] rounded-xl modal-surface bg-[#21242c] border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden"
           >
-            <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
-              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-                <Plug className="w-4 h-4 text-[var(--accent-text)]" />
-                <span>{editingId ? tr('编辑 MCP Server', 'Edit MCP Server') : tr('新建 MCP Server', 'Add MCP Server')}</span>
+            <div className="flex items-center justify-between px-4 py-3 bg-[#1f222a] border-b border-white/[0.07]">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Plug className="w-4 h-4 text-[#70b8ff]" />
+                <span>
+                  {editingId
+                    ? tr('编辑上游 MCP Server', 'Edit Upstream MCP Server')
+                    : tr('添加上游 MCP Server', 'Add Upstream MCP Server')}
+                </span>
               </div>
               <button
                 type="button"
                 onClick={() => setEditorOpen(false)}
-                className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
+                className="p-1 rounded-lg hover:bg-[#323744] text-[#9aa0ae] hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1067,27 +1214,27 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
 
             <div className="flex-1 overflow-y-auto p-4 space-y-3.5 text-xs">
               {editorErr && (
-                <div className="px-3 py-2 rounded-lg bg-[#f75464]/15 border border-[#f75464]/40 text-[#ff8b96]">
+                <div className="px-3 py-2 rounded-lg bg-[#472128] border border-[#f75464]/40 text-[#ff8b96]">
                   {editorErr}
                 </div>
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="space-y-1 block">
-                  <span className="text-[var(--text-secondary)] font-medium">
-                    {tr('MCP 名称 (Key) *', 'Server Name *')}
+                  <span className="text-[#9aa0ae] font-medium">
+                    {tr('MCP 名称 (工具前缀) *', 'Server Name (Prefix) *')}
                   </span>
                   <input
                     autoFocus
                     value={draftName}
                     onChange={(e) => setDraftName(e.target.value)}
                     placeholder="context7 / postgres / github"
-                    className="w-full px-2.5 h-8 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--accent)] font-mono text-xs text-[var(--text-primary)] outline-none"
+                    className="w-full px-2.5 h-8 rounded-lg bg-[#12141a] border border-white/[0.08] focus:border-[#3574f0] font-mono text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none"
                   />
                 </label>
 
                 <div className="space-y-1">
-                  <span className="text-[var(--text-secondary)] font-medium block">
+                  <span className="text-[#9aa0ae] font-medium block">
                     {tr('传输方式', 'Transport')}
                   </span>
                   <div className="grid grid-cols-2 gap-1.5">
@@ -1103,8 +1250,8 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                         onClick={() => setDraftTransport(t)}
                         className={`h-8 rounded-lg border text-xs cursor-pointer transition-colors ${
                           draftTransport === t
-                            ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent-text)] font-medium'
-                            : 'bg-[var(--bg-input)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                            ? 'bg-[#3574f0]/20 border-[#3574f0] text-[#70b8ff] font-medium'
+                            : 'bg-[#181a1f] border-white/[0.08] text-[#9aa0ae] hover:text-white'
                         }`}
                       >
                         {label}
@@ -1115,33 +1262,33 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
               </div>
 
               <label className="space-y-1 block">
-                <span className="text-[var(--text-secondary)] font-medium">
+                <span className="text-[#9aa0ae] font-medium">
                   {tr('用途说明（可选）', 'Description (optional)')}
                 </span>
                 <input
                   value={draftDesc}
                   onChange={(e) => setDraftDesc(e.target.value)}
                   placeholder={tr('例如：查询本地测试库 / 获取框架文档', 'e.g. Query test database')}
-                  className="w-full px-2.5 h-8 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--accent)] text-xs text-[var(--text-primary)] outline-none"
+                  className="w-full px-2.5 h-8 rounded-lg bg-[#12141a] border border-white/[0.08] focus:border-[#3574f0] text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none"
                 />
               </label>
 
               {draftTransport === 'stdio' ? (
                 <>
                   <label className="space-y-1 block">
-                    <span className="text-[var(--text-secondary)] font-medium">
+                    <span className="text-[#9aa0ae] font-medium">
                       {tr('启动命令 (command) *', 'Command *')}
                     </span>
                     <input
                       value={draftCommand}
                       onChange={(e) => setDraftCommand(e.target.value)}
                       placeholder="npx / uvx / node / python"
-                      className="w-full px-2.5 h-8 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--accent)] font-mono text-xs text-[var(--text-primary)] outline-none"
+                      className="w-full px-2.5 h-8 rounded-lg bg-[#12141a] border border-white/[0.08] focus:border-[#3574f0] font-mono text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none"
                     />
                   </label>
 
                   <label className="space-y-1 block">
-                    <span className="text-[var(--text-secondary)] font-medium">
+                    <span className="text-[#9aa0ae] font-medium">
                       {tr('命令参数 (args，每行一个参数)', 'Arguments (one per line)')}
                     </span>
                     <textarea
@@ -1149,21 +1296,21 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                       value={draftArgsText}
                       onChange={(e) => setDraftArgsText(e.target.value)}
                       placeholder={'-y\n@upstash/context7-mcp'}
-                      className="w-full px-2.5 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--accent)] font-mono text-xs text-[var(--text-primary)] outline-none resize-y"
+                      className="w-full px-2.5 py-2 rounded-lg bg-[#12141a] border border-white/[0.08] focus:border-[#3574f0] font-mono text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none resize-y"
                     />
                   </label>
 
                   {/* Env KV editor */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
-                      <span className="text-[var(--text-secondary)] font-medium">
+                      <span className="text-[#9aa0ae] font-medium">
                         {tr('环境变量 (env)', 'Environment Variables')}
                       </span>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2.5">
                         <button
                           type="button"
                           onClick={() => setRevealSecrets((v) => !v)}
-                          className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer"
+                          className="text-[11px] text-[#7c8393] hover:text-white inline-flex items-center gap-1 cursor-pointer"
                         >
                           {revealSecrets ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
                           {revealSecrets ? tr('隐藏值', 'Mask') : tr('明文查看', 'Reveal')}
@@ -1171,7 +1318,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                         <button
                           type="button"
                           onClick={() => setDraftEnvRows((r) => [...r, { key: '', value: '' }])}
-                          className="text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
+                          className="text-[11px] text-[#70b8ff] hover:underline cursor-pointer"
                         >
                           + {tr('添加变量', 'Add Env')}
                         </button>
@@ -1187,7 +1334,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                             )
                           }
                           placeholder="KEY"
-                          className="w-44 px-2 h-7 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] font-mono text-xs outline-none"
+                          className="w-44 px-2 h-7 rounded-md bg-[#12141a] border border-white/[0.08] focus:border-[#3574f0] font-mono text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none"
                         />
                         <input
                           type={revealSecrets ? 'text' : 'password'}
@@ -1198,12 +1345,12 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                             )
                           }
                           placeholder="VALUE"
-                          className="flex-1 min-w-0 px-2 h-7 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] font-mono text-xs outline-none"
+                          className="flex-1 min-w-0 px-2 h-7 rounded-md bg-[#12141a] border border-white/[0.08] focus:border-[#3574f0] font-mono text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none"
                         />
                         <button
                           type="button"
                           onClick={() => setDraftEnvRows((prev) => prev.filter((_, i) => i !== idx))}
-                          className="p-1 text-[var(--text-muted)] hover:text-[#f75464] cursor-pointer"
+                          className="p-1 text-[#7c8393] hover:text-[#f75464] cursor-pointer"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
@@ -1214,28 +1361,28 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
               ) : (
                 <>
                   <label className="space-y-1 block">
-                    <span className="text-[var(--text-secondary)] font-medium">
+                    <span className="text-[#9aa0ae] font-medium">
                       {tr('远程 MCP 地址 (url) *', 'Server URL *')}
                     </span>
                     <input
                       value={draftUrl}
                       onChange={(e) => setDraftUrl(e.target.value)}
                       placeholder="https://mcp.example.com/mcp"
-                      className="w-full px-2.5 h-8 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--accent)] font-mono text-xs text-[var(--text-primary)] outline-none"
+                      className="w-full px-2.5 h-8 rounded-lg bg-[#12141a] border border-white/[0.08] focus:border-[#3574f0] font-mono text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none"
                     />
                   </label>
 
                   {/* HTTP Headers KV editor */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
-                      <span className="text-[var(--text-secondary)] font-medium">
+                      <span className="text-[#9aa0ae] font-medium">
                         {tr('请求头 (headers)', 'HTTP Headers')}
                       </span>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2.5">
                         <button
                           type="button"
                           onClick={() => setRevealSecrets((v) => !v)}
-                          className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer"
+                          className="text-[11px] text-[#7c8393] hover:text-white inline-flex items-center gap-1 cursor-pointer"
                         >
                           {revealSecrets ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
                           {revealSecrets ? tr('隐藏值', 'Mask') : tr('明文查看', 'Reveal')}
@@ -1243,7 +1390,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                         <button
                           type="button"
                           onClick={() => setDraftHeaderRows((r) => [...r, { key: '', value: '' }])}
-                          className="text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
+                          className="text-[11px] text-[#70b8ff] hover:underline cursor-pointer"
                         >
                           + {tr('添加请求头', 'Add Header')}
                         </button>
@@ -1259,7 +1406,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                             )
                           }
                           placeholder="Authorization"
-                          className="w-44 px-2 h-7 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] font-mono text-xs outline-none"
+                          className="w-44 px-2 h-7 rounded-md bg-[#12141a] border border-white/[0.08] focus:border-[#3574f0] font-mono text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none"
                         />
                         <input
                           type={revealSecrets ? 'text' : 'password'}
@@ -1270,12 +1417,12 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                             )
                           }
                           placeholder="Bearer ..."
-                          className="flex-1 min-w-0 px-2 h-7 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] font-mono text-xs outline-none"
+                          className="flex-1 min-w-0 px-2 h-7 rounded-md bg-[#12141a] border border-white/[0.08] focus:border-[#3574f0] font-mono text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none"
                         />
                         <button
                           type="button"
                           onClick={() => setDraftHeaderRows((prev) => prev.filter((_, i) => i !== idx))}
-                          className="p-1 text-[var(--text-muted)] hover:text-[#f75464] cursor-pointer"
+                          className="p-1 text-[#7c8393] hover:text-[#f75464] cursor-pointer"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
@@ -1284,66 +1431,23 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                   </div>
                 </>
               )}
-
-              {/* Target CLI scope */}
-              <div className="space-y-2 pt-1 border-t border-[var(--border-subtle)]">
-                <div className="flex items-center justify-between">
-                  <span className="text-[var(--text-secondary)] font-medium">
-                    {tr('同步范围', 'Sync Target Scope')}
-                  </span>
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer text-[11px]">
-                    <input
-                      type="checkbox"
-                      checked={draftAllTargets}
-                      onChange={(e) => setDraftAllTargets(e.target.checked)}
-                      className="accent-[var(--accent)]"
-                    />
-                    <span>{tr('同步到全部已选 CLI（推荐）', 'Sync to all selected CLIs')}</span>
-                  </label>
-                </div>
-                {!draftAllTargets && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {clients.map((c) => {
-                      const on = draftTargetIds.includes(c.id);
-                      return (
-                        <button
-                          key={c.id}
-                          type="button"
-                          onClick={() =>
-                            setDraftTargetIds((prev) =>
-                              on ? prev.filter((id) => id !== c.id) : [...prev, c.id]
-                            )
-                          }
-                          className={`px-2 py-1 rounded-md border text-[11px] cursor-pointer transition-colors ${
-                            on
-                              ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent-text)] font-medium'
-                              : 'bg-[var(--bg-deep)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
-                          }`}
-                        >
-                          {c.name}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
             </div>
 
-            <div className="px-4 py-3 border-t border-[var(--border-subtle)] flex items-center justify-end gap-2">
+            <div className="px-4 py-3 bg-[#1f222a] border-t border-white/[0.07] flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setEditorOpen(false)}
-                className="px-3 h-8 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer"
+                className="px-3 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#9aa0ae] hover:text-white cursor-pointer"
               >
                 {tr('取消', 'Cancel')}
               </button>
               <button
                 type="submit"
                 disabled={saving}
-                className="px-3.5 h-8 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 h-8 rounded-lg bg-[#3574f0] hover:bg-[#4582f7] disabled:opacity-50 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Check className="w-3.5 h-3.5" />
-                <span>{tr('保存配置', 'Save')}</span>
+                <span>{tr('保存并自动探测', 'Save & Connect')}</span>
               </button>
             </div>
           </form>
@@ -1353,25 +1457,25 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
       {/* Paste JSON Import Modal */}
       {pasteOpen && (
         <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-xl bg-[var(--bg-panel)] border border-[var(--border-strong)] shadow-2xl overflow-hidden flex flex-col">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
-              <span className="text-sm font-semibold text-[var(--text-primary)] inline-flex items-center gap-2">
+          <div className="w-full max-w-lg rounded-xl modal-surface bg-[#21242c] border border-white/[0.1] shadow-2xl overflow-hidden flex flex-col">
+            <div className="flex items-center justify-between px-4 py-3 bg-[#1f222a] border-b border-white/[0.07]">
+              <span className="text-sm font-semibold text-white inline-flex items-center gap-2">
                 <ClipboardPaste className="w-4 h-4 text-[#c77dbb]" />
                 {tr('粘贴 MCP JSON 快速导入', 'Import MCP Servers from JSON')}
               </span>
               <button
                 type="button"
                 onClick={() => setPasteOpen(false)}
-                className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
+                className="p-1 rounded-lg hover:bg-[#323744] text-[#9aa0ae] hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-4 space-y-2.5 text-xs">
-              <div className="text-[var(--text-secondary)]">
+              <div className="text-[#9aa0ae]">
                 {tr(
-                  '支持直接粘贴 GitHub README 或其他客户端里的标准 mcpServers JSON 片段，自动识别 Stdio 与 HTTP 配置：',
-                  'Paste standard mcpServers JSON snippet from any README or CLI config:'
+                  '支持直接粘贴标准 mcpServers JSON 片段，导入后自动通过本机 ServiceDeck 网关暴露：',
+                  'Paste standard mcpServers JSON snippet to import into ServiceDeck Gateway:'
                 )}
               </div>
               <textarea
@@ -1380,19 +1484,19 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                 value={pasteText}
                 onChange={(e) => setPasteText(e.target.value)}
                 placeholder={`{\n  "mcpServers": {\n    "context7": {\n      "command": "npx",\n      "args": ["-y", "@upstash/context7-mcp"]\n    }\n  }\n}`}
-                className="w-full px-3 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--accent)] font-mono text-xs text-[var(--text-primary)] outline-none resize-y"
+                className="w-full px-3 py-2 rounded-lg bg-[#12141a] border border-white/[0.08] focus:border-[#3574f0] font-mono text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none resize-y"
               />
               {pasteErr && (
-                <div className="px-3 py-2 rounded-lg bg-[#f75464]/15 border border-[#f75464]/40 text-[#ff8b96]">
+                <div className="px-3 py-2 rounded-lg bg-[#472128] border border-[#f75464]/40 text-[#ff8b96]">
                   {pasteErr}
                 </div>
               )}
             </div>
-            <div className="px-4 py-3 border-t border-[var(--border-subtle)] flex items-center justify-end gap-2">
+            <div className="px-4 py-3 bg-[#1f222a] border-t border-white/[0.07] flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setPasteOpen(false)}
-                className="px-3 h-8 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer"
+                className="px-3 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#9aa0ae] hover:text-white cursor-pointer"
               >
                 {tr('取消', 'Cancel')}
               </button>
@@ -1400,7 +1504,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                 type="button"
                 disabled={!pasteText.trim() || saving}
                 onClick={() => void handlePasteImport()}
-                className="px-3.5 h-8 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 h-8 rounded-lg bg-[#3574f0] hover:bg-[#4582f7] disabled:opacity-45 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>{tr('解析并导入', 'Parse & Import')}</span>
