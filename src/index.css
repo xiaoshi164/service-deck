@@ -892,3 +892,39 @@ select optgroup {
 [data-crisp-text="true"] .text-xs {
   font-weight: 500;
 }
+
+/* ============================================================================
+   Built-in File Editor Syntax Highlighting (6-Theme Adaptive, Zero Width Drift)
+   Uses theme-native --ansi-* & --text-muted tokens without changing font metrics
+   ============================================================================ */
+.syn-comment {
+  color: var(--text-muted);
+  opacity: 0.88;
+}
+.syn-keyword {
+  color: var(--ansi-magenta);
+}
+.syn-string {
+  color: var(--ansi-green);
+}
+.syn-number {
+  color: var(--ansi-yellow);
+}
+.syn-type {
+  color: var(--ansi-cyan);
+}
+.syn-fn {
+  color: var(--ansi-blue);
+}
+.syn-tag {
+  color: var(--ansi-red);
+}
+.syn-attr {
+  color: var(--ansi-yellow);
+}
+.syn-key {
+  color: var(--ansi-blue);
+}
+.syn-var {
+  color: var(--ansi-cyan);
+}

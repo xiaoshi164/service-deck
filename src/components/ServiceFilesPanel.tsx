@@ -25,6 +25,7 @@ import {
 import type { ServiceConfig, WorkspaceFileEntry } from '../../shared/types';
 import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { detectSyntaxLanguage, highlightCodeToHtml } from '../lib/syntaxHighlight';
 
 interface OpenFileTab {
   path: string;
@@ -177,6 +178,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   const [findMatchIdx, setFindMatchIdx] = useState(0);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const highlightRef = useRef<HTMLPreElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
 
@@ -444,6 +446,10 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       const lineH = Math.round(fontSize * 1.64);
       ta.scrollTop = Math.max(0, lineIdx * lineH - ta.clientHeight / 3);
       if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop;
+      if (highlightRef.current) {
+        highlightRef.current.scrollTop = ta.scrollTop;
+        highlightRef.current.scrollLeft = ta.scrollLeft;
+      }
     },
     [findMatches, findQuery.length, activeTab?.content, fontSize]
   );
@@ -483,6 +489,31 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
     if (!activeTab?.content) return 1;
     return activeTab.content.split('\n').length;
   }, [activeTab?.content]);
+
+  const syntaxLang = useMemo(
+    () => (activeTab ? detectSyntaxLanguage(activeTab.name) : { id: 'plain' as const, label: 'TEXT' }),
+    [activeTab?.name]
+  );
+
+  const highlightedHtml = useMemo(() => {
+    if (!activeTab || activeTab.isBinary || activeTab.loading || activeTab.error) return '';
+    return highlightCodeToHtml(activeTab.content, syntaxLang.id);
+  }, [activeTab?.content, activeTab?.isBinary, activeTab?.loading, activeTab?.error, syntaxLang.id]);
+
+  // Reset scroll alignment when switching tabs
+  useEffect(() => {
+    if (textareaRef.current) {
+      textareaRef.current.scrollTop = 0;
+      textareaRef.current.scrollLeft = 0;
+    }
+    if (highlightRef.current) {
+      highlightRef.current.scrollTop = 0;
+      highlightRef.current.scrollLeft = 0;
+    }
+    if (gutterRef.current) {
+      gutterRef.current.scrollTop = 0;
+    }
+  }, [activePath]);
 
   const isDirty = activeTab ? dirtyPaths.has(activeTab.path) : false;
 
@@ -805,6 +836,11 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                 </span>
                 {!activeTab.loading && !activeTab.error && (
                   <span className="text-[11px] text-[var(--text-muted)] font-mono shrink-0">
+                    {!activeTab.isBinary && (
+                      <span className="px-1.5 py-[1px] mr-1.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10px] text-[var(--accent-text)]">
+                        {syntaxLang.label}
+                      </span>
+                    )}
                     {formatFileSize(activeTab.size)}
                     {!activeTab.isBinary && ` · ${lineCount} ${tr('行', 'lines')}`}
                     {activeTab.encoding && ` · ${activeTab.encoding.toUpperCase()}`}
@@ -1014,60 +1050,86 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                         fontSize: `${fontSize}px`,
                         lineHeight: `${lineHeightPx}px`,
                       }}
-                      className="shrink-0 w-12 py-2.5 pr-2.5 pl-1 text-right font-mono-log text-[var(--text-muted)] bg-[var(--bg-sidebar)]/50 border-r border-[var(--border-subtle)] select-none overflow-hidden"
+                      className="shrink-0 w-12 pt-2.5 pb-16 pr-2.5 pl-1 text-right font-mono-log text-[var(--text-muted)] bg-[var(--bg-sidebar)]/50 border-r border-[var(--border-subtle)] select-none overflow-hidden"
                     >
                       {Array.from({ length: lineCount }, (_, i) => (
                         <div key={i}>{i + 1}</div>
                       ))}
                     </div>
                   )}
-                  <textarea
-                    ref={textareaRef}
-                    value={activeTab.content}
-                    spellCheck={false}
-                    autoCorrect="off"
-                    autoCapitalize="off"
-                    wrap={softWrap ? 'soft' : 'off'}
-                    onScroll={(e) => {
-                      if (gutterRef.current) {
-                        gutterRef.current.scrollTop = e.currentTarget.scrollTop;
-                      }
-                    }}
-                    onChange={(e) => {
-                      const nextVal = e.target.value;
-                      setTabs((prev) =>
-                        prev.map((t) =>
-                          t.path === activeTab.path ? { ...t, content: nextVal } : t
-                        )
-                      );
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Tab') {
-                        e.preventDefault();
-                        const ta = e.currentTarget;
-                        const start = ta.selectionStart;
-                        const end = ta.selectionEnd;
-                        const val = activeTab.content;
-                        const nextVal = `${val.slice(0, start)}  ${val.slice(end)}`;
+                  <div className="relative flex-1 min-w-0 h-full overflow-hidden">
+                    {/* Syntax Highlight Backdrop (pixel-aligned with textarea) */}
+                    <pre
+                      ref={highlightRef}
+                      aria-hidden="true"
+                      style={{
+                        fontSize: `${fontSize}px`,
+                        lineHeight: `${lineHeightPx}px`,
+                        tabSize: 2,
+                      }}
+                      className={`pointer-events-none absolute inset-0 m-0 border-0 px-3 pt-2.5 pb-16 font-mono-log text-[var(--text-primary)] ${
+                        softWrap
+                          ? 'whitespace-pre-wrap break-words overflow-y-scroll overflow-x-hidden'
+                          : 'whitespace-pre overflow-hidden'
+                      }`}
+                      dangerouslySetInnerHTML={{ __html: `${highlightedHtml}\n` }}
+                    />
+                    {/* Interactive Transparent Textarea Overlay */}
+                    <textarea
+                      ref={textareaRef}
+                      value={activeTab.content}
+                      spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      wrap={softWrap ? 'soft' : 'off'}
+                      onScroll={(e) => {
+                        const target = e.currentTarget;
+                        if (gutterRef.current) {
+                          gutterRef.current.scrollTop = target.scrollTop;
+                        }
+                        if (highlightRef.current) {
+                          highlightRef.current.scrollTop = target.scrollTop;
+                          highlightRef.current.scrollLeft = target.scrollLeft;
+                        }
+                      }}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
                         setTabs((prev) =>
                           prev.map((t) =>
                             t.path === activeTab.path ? { ...t, content: nextVal } : t
                           )
                         );
-                        requestAnimationFrame(() => {
-                          ta.selectionStart = ta.selectionEnd = start + 2;
-                        });
-                      }
-                    }}
-                    style={{
-                      fontSize: `${fontSize}px`,
-                      lineHeight: `${lineHeightPx}px`,
-                      tabSize: 2,
-                    }}
-                    className={`flex-1 min-w-0 h-full resize-none bg-transparent px-3 py-2.5 font-mono-log text-[var(--text-primary)] outline-none overflow-auto ${
-                      softWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
-                    }`}
-                  />
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Tab') {
+                          e.preventDefault();
+                          const ta = e.currentTarget;
+                          const start = ta.selectionStart;
+                          const end = ta.selectionEnd;
+                          const val = activeTab.content;
+                          const nextVal = `${val.slice(0, start)}  ${val.slice(end)}`;
+                          setTabs((prev) =>
+                            prev.map((t) =>
+                              t.path === activeTab.path ? { ...t, content: nextVal } : t
+                            )
+                          );
+                          requestAnimationFrame(() => {
+                            ta.selectionStart = ta.selectionEnd = start + 2;
+                          });
+                        }
+                      }}
+                      style={{
+                        fontSize: `${fontSize}px`,
+                        lineHeight: `${lineHeightPx}px`,
+                        tabSize: 2,
+                      }}
+                      className={`relative z-10 w-full h-full resize-none border-0 bg-transparent px-3 pt-2.5 pb-10 font-mono-log text-transparent caret-[var(--text-primary)] selection:bg-[#3574f0]/35 outline-none ${
+                        softWrap
+                          ? 'whitespace-pre-wrap break-words overflow-y-scroll overflow-x-hidden'
+                          : 'whitespace-pre overflow-auto'
+                      }`}
+                    />
+                  </div>
                 </>
               )}
             </div>
