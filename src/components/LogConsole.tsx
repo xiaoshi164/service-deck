@@ -147,6 +147,12 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   }, [diagnosisKey]);
   const [highlightedEntryId, setHighlightedEntryId] = useState<number | null>(null);
   const [stdinValue, setStdinValue] = useState('');
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    selectedText: string;
+  } | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
 
   // Virtual scroll & bulletproof auto-scroll state
   const containerRef = useRef<HTMLDivElement>(null);
@@ -223,9 +229,49 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     setHiddenServiceIds(new Set());
     setWrapVisibleLimit(1500);
     setAutoScrollState(true);
+    setContextMenu(null);
     prevLastEntryIdRef.current = entries.length > 0 ? entries[entries.length - 1].id : 0;
     snapToBottom();
   }, [exportFileName, setAutoScrollState, snapToBottom]);
+
+  // Dismiss log viewport context menu on outside click, Escape, scroll, or window blur/resize
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        setContextMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setContextMenu(null);
+      }
+    };
+    const close = () => setContextMenu(null);
+    const scroller = containerRef.current;
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', close);
+    window.addEventListener('blur', close);
+    scroller?.addEventListener('scroll', close, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('blur', close);
+      scroller?.removeEventListener('scroll', close);
+    };
+  }, [contextMenu]);
+
+  const handleLogContextMenu = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const selectedText = window.getSelection()?.toString() || '';
+    const menuWidth = 200;
+    const menuHeight = 200;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
+    setContextMenu({ x, y, selectedText });
+  }, []);
 
   // Ctrl+F focuses search bar
   useEffect(() => {
@@ -1096,6 +1142,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
           onScroll={handleScroll}
           onWheel={handleWheel}
           onPointerDown={handlePointerDown}
+          onContextMenu={handleLogContextMenu}
           style={{ overflowAnchor: 'none' }}
           className="h-full w-full overflow-auto py-1.5"
         >
@@ -1172,6 +1219,90 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
               </span>
             )}
           </button>
+        )}
+
+        {/* Log Viewport Right-Click Context Menu */}
+        {contextMenu && (
+          <div
+            ref={contextMenuRef}
+            role="menu"
+            style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+            onContextMenu={(e) => e.preventDefault()}
+            className="fixed z-50 min-w-[184px] py-1 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-strong)] shadow-xl shadow-black/40 text-xs text-[var(--text-primary)] select-none"
+          >
+            {contextMenu.selectedText.length > 0 && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  void navigator.clipboard.writeText(contextMenu.selectedText);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+              >
+                <Copy className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+                <span>{tr('复制选中文本', 'Copy Selection')}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              disabled={filteredEntries.length === 0}
+              onClick={() => {
+                void handleCopyAll();
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+            >
+              <Copy className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+              <span>{tr('复制当前日志', 'Copy Logs')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={filteredEntries.length === 0}
+              onClick={() => {
+                handleExport();
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+            >
+              <Download className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+              <span>{tr('导出为 .log 文件', 'Export .log File')}</span>
+            </button>
+            {!autoScroll && filteredEntries.length > 0 && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  scrollToBottom();
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+              >
+                <ArrowDown className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+                <span>{tr('滚动到底部', 'Scroll to Bottom')}</span>
+              </button>
+            )}
+            {onClear && (
+              <>
+                <div className="my-1 border-t border-[var(--border-subtle)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={entries.length === 0}
+                  onClick={() => {
+                    onClear();
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-[#f75464] hover:bg-[#f75464]/15 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>{tr('清空日志', 'Clear Logs')}</span>
+                </button>
+              </>
+            )}
+          </div>
         )}
       </div>
 
