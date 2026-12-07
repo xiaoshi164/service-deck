@@ -1123,7 +1123,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                         lineHeight: `${lineHeightPx}px`,
                         tabSize: 2,
                       }}
-                      className={`relative z-10 w-full h-full resize-none border-0 bg-transparent px-3 pt-2.5 pb-10 font-mono-log text-transparent caret-[var(--text-primary)] selection:bg-[#3574f0]/35 outline-none ${
+                      className={`code-editor-textarea relative z-10 w-full h-full resize-none border-0 bg-transparent px-3 pt-2.5 pb-10 font-mono-log text-transparent caret-[var(--text-primary)] selection:bg-[#3574f0]/35 outline-none ${
                         softWrap
                           ? 'whitespace-pre-wrap break-words overflow-y-scroll overflow-x-hidden'
                           : 'whitespace-pre overflow-auto'

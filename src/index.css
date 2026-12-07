@@ -581,7 +581,7 @@ select optgroup {
 :is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
   input:not([type="checkbox"]),
   select,
-  textarea
+  textarea:not(.code-editor-textarea)
 ) {
   background-color: var(--bg-input) !important;
   color: var(--text-primary) !important;
@@ -897,34 +897,40 @@ select optgroup {
    Built-in File Editor Syntax Highlighting (6-Theme Adaptive, Zero Width Drift)
    Uses theme-native --ansi-* & --text-muted tokens without changing font metrics
    ============================================================================ */
+textarea.code-editor-textarea {
+  background-color: transparent !important;
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  caret-color: var(--text-primary) !important;
+}
 .syn-comment {
-  color: var(--text-muted);
+  color: var(--text-muted) !important;
   opacity: 0.88;
 }
 .syn-keyword {
-  color: var(--ansi-magenta);
+  color: var(--ansi-magenta) !important;
 }
 .syn-string {
-  color: var(--ansi-green);
+  color: var(--ansi-green) !important;
 }
 .syn-number {
-  color: var(--ansi-yellow);
+  color: var(--ansi-yellow) !important;
 }
 .syn-type {
-  color: var(--ansi-cyan);
+  color: var(--ansi-cyan) !important;
 }
 .syn-fn {
-  color: var(--ansi-blue);
+  color: var(--ansi-blue) !important;
 }
 .syn-tag {
-  color: var(--ansi-red);
+  color: var(--ansi-red) !important;
 }
 .syn-attr {
-  color: var(--ansi-yellow);
+  color: var(--ansi-yellow) !important;
 }
 .syn-key {
-  color: var(--ansi-blue);
+  color: var(--ansi-blue) !important;
 }
 .syn-var {
-  color: var(--ansi-cyan);
+  color: var(--ansi-cyan) !important;
 }
