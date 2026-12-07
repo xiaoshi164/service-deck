@@ -60,6 +60,12 @@ import { killProcessTree, listListeningPorts } from './portManager.js';
 import { createMcpController } from './mcp.js';
 import { createUpdaterController, getAppVersion } from './updater.js';
 import {
+  WorkspaceFileError,
+  buildWorkspaceFileTree,
+  readWorkspaceFile,
+  writeWorkspaceFile,
+} from './workspaceFiles.js';
+import {
   DEFAULT_RUNTIME_STORAGE_DIR,
   RUNTIME_CATALOG,
   detectProjectRuntimeRequirement,
@@ -902,6 +908,63 @@ app.get('/api/services/:id/logs', (req, res) => {
 app.post('/api/services/:id/logs/clear', (req, res) => {
   pm.clearLogs(req.params.id);
   res.json({ ok: true });
+});
+
+// --- Service Workspace File Explorer & Editor ---
+app.get('/api/services/:id/files/tree', (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  try {
+    const includeIgnored = req.query.includeIgnored === 'true' || req.query.includeIgnored === '1';
+    res.json(buildWorkspaceFileTree(svc.cwd, includeIgnored));
+  } catch (err: unknown) {
+    if (err instanceof WorkspaceFileError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.get('/api/services/:id/files/content', (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  try {
+    const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json(readWorkspaceFile(svc.cwd, relPath));
+  } catch (err: unknown) {
+    if (err instanceof WorkspaceFileError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.put('/api/services/:id/files/content', (req, res) => {
+  const svc = config.services.find((s) => s.id === req.params.id);
+  if (!svc) {
+    res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  try {
+    const relPath = typeof req.body?.path === 'string' ? req.body.path : '';
+    const content = typeof req.body?.content === 'string' ? req.body.content : '';
+    const createIfMissing = req.body?.createIfMissing === true;
+    res.json(writeWorkspaceFile(svc.cwd, relPath, content, createIfMissing));
+  } catch (err: unknown) {
+    if (err instanceof WorkspaceFileError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 // --- Service Scenario Testing ---

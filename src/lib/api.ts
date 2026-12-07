@@ -32,6 +32,9 @@ import type {
   ServiceScenario,
   UpdateCheckResult,
   UpdateDownloadTask,
+  WorkspaceFileContentResponse,
+  WorkspaceFileSaveResponse,
+  WorkspaceFileTreeResponse,
 } from '../../shared/types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -634,4 +637,29 @@ export const api = {
     request<{ ok: boolean }>('/api/update/open-folder', {
       method: 'POST',
     }),
+
+  // Service Workspace Files
+  getServiceFileTree: (serviceId: string, includeIgnored = false) =>
+    request<WorkspaceFileTreeResponse>(
+      `/api/services/${encodeURIComponent(serviceId)}/files/tree${
+        includeIgnored ? '?includeIgnored=true' : ''
+      }`
+    ),
+
+  getServiceFileContent: (serviceId: string, relPath: string) =>
+    request<WorkspaceFileContentResponse>(
+      `/api/services/${encodeURIComponent(serviceId)}/files/content?path=${encodeURIComponent(relPath)}`
+    ),
+
+  saveServiceFileContent: (
+    serviceId: string,
+    payload: { path: string; content: string; createIfMissing?: boolean }
+  ) =>
+    request<WorkspaceFileSaveResponse>(
+      `/api/services/${encodeURIComponent(serviceId)}/files/content`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
 };

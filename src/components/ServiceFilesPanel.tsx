@@ -1,0 +1,1079 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Eye,
+  EyeOff,
+  FileCode2,
+  FileJson,
+  FilePlus,
+  FileText,
+  Folder,
+  FolderOpen,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Undo2,
+  WrapText,
+  X,
+} from 'lucide-react';
+import type { ServiceConfig, WorkspaceFileEntry } from '../../shared/types';
+import { api } from '../lib/api';
+import { useI18n } from '../lib/i18n';
+
+interface OpenFileTab {
+  path: string;
+  name: string;
+  content: string;
+  savedContent: string;
+  size: number;
+  mtimeMs: number;
+  isBinary: boolean;
+  encoding?: 'utf-8' | 'gb18030';
+  loading?: boolean;
+  error?: string;
+}
+
+interface ServiceFilesPanelProps {
+  service: ServiceConfig;
+  isRunning: boolean;
+  fontSize?: number;
+  onRestartService?: () => Promise<void> | void;
+  onShowToast?: (msg: string) => void;
+}
+
+const QUICK_CONFIG_PRIORITY = [
+  '.env',
+  '.env.local',
+  '.env.development',
+  'package.json',
+  'vite.config.ts',
+  'vite.config.js',
+  'tsconfig.json',
+  'application.yml',
+  'application.yaml',
+  'application.properties',
+  'application-dev.yml',
+  'application-local.yml',
+  'pom.xml',
+  'build.gradle',
+  'build.gradle.kts',
+  'docker-compose.yml',
+  'README.md',
+];
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function getFileIconColor(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.startsWith('.env')) return '#e5c07b';
+  if (lower.endsWith('.json') || lower.endsWith('.jsonc')) return '#f0c674';
+  if (lower.endsWith('.yml') || lower.endsWith('.yaml') || lower.endsWith('.toml')) return '#c77dbb';
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return '#56a8f5';
+  if (lower.endsWith('.js') || lower.endsWith('.jsx') || lower.endsWith('.mjs')) return '#e5c07b';
+  if (lower.endsWith('.java') || lower.endsWith('.kt')) return '#6aab73';
+  if (lower.endsWith('.rs')) return '#f78c6c';
+  if (lower.endsWith('.css') || lower.endsWith('.scss') || lower.endsWith('.html')) return '#2aacb8';
+  if (lower.endsWith('.md')) return '#a5b4fc';
+  if (lower.endsWith('.properties') || lower.endsWith('.xml')) return '#70b8ff';
+  return 'var(--text-secondary)';
+}
+
+function renderFileIcon(name: string) {
+  const lower = name.toLowerCase();
+  const color = getFileIconColor(name);
+  if (lower.endsWith('.json') || lower.endsWith('.jsonc')) {
+    return <FileJson className="w-3.5 h-3.5 shrink-0" style={{ color }} />;
+  }
+  if (
+    lower.endsWith('.ts') ||
+    lower.endsWith('.tsx') ||
+    lower.endsWith('.js') ||
+    lower.endsWith('.jsx') ||
+    lower.endsWith('.java') ||
+    lower.endsWith('.rs') ||
+    lower.endsWith('.py') ||
+    lower.endsWith('.go') ||
+    lower.endsWith('.yml') ||
+    lower.endsWith('.yaml') ||
+    lower.endsWith('.xml') ||
+    lower.endsWith('.html') ||
+    lower.endsWith('.css')
+  ) {
+    return <FileCode2 className="w-3.5 h-3.5 shrink-0" style={{ color }} />;
+  }
+  return <FileText className="w-3.5 h-3.5 shrink-0" style={{ color }} />;
+}
+
+function flattenFiles(entries: WorkspaceFileEntry[], out: WorkspaceFileEntry[] = []): WorkspaceFileEntry[] {
+  for (const e of entries) {
+    if (e.isDir) {
+      if (e.children) flattenFiles(e.children, out);
+    } else {
+      out.push(e);
+    }
+  }
+  return out;
+}
+
+function filterTree(entries: WorkspaceFileEntry[], queryLower: string): WorkspaceFileEntry[] {
+  if (!queryLower) return entries;
+  const result: WorkspaceFileEntry[] = [];
+  for (const entry of entries) {
+    if (entry.isDir) {
+      const children = filterTree(entry.children || [], queryLower);
+      if (children.length > 0 || entry.path.toLowerCase().includes(queryLower)) {
+        result.push({ ...entry, children });
+      }
+    } else if (
+      entry.name.toLowerCase().includes(queryLower) ||
+      entry.path.toLowerCase().includes(queryLower)
+    ) {
+      result.push(entry);
+    }
+  }
+  return result;
+}
+
+export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
+  service,
+  isRunning,
+  fontSize = 13,
+  onRestartService,
+  onShowToast,
+}) => {
+  const { tr } = useI18n();
+  const [tree, setTree] = useState<WorkspaceFileEntry[]>([]);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [treeError, setTreeError] = useState<string | null>(null);
+  const [truncated, setTruncated] = useState(false);
+  const [includeIgnored, setIncludeIgnored] = useState(false);
+  const [treeQuery, setTreeQuery] = useState('');
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
+
+  const [tabs, setTabs] = useState<OpenFileTab[]>([]);
+  const [activePath, setActivePath] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [justSavedPath, setJustSavedPath] = useState<string | null>(null);
+  const [softWrap, setSoftWrap] = useState(false);
+
+  // Create new file inline dialog
+  const [creatingFile, setCreatingFile] = useState(false);
+  const [newFilePath, setNewFilePath] = useState('');
+  const [createErr, setCreateErr] = useState<string | null>(null);
+
+  // In-editor Ctrl+F search bar
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findMatchIdx, setFindMatchIdx] = useState(0);
+
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
+
+  const loadTree = useCallback(
+    async (withIgnored: boolean) => {
+      setTreeLoading(true);
+      setTreeError(null);
+      try {
+        const res = await api.getServiceFileTree(service.id, withIgnored);
+        setTree(res.entries || []);
+        setTruncated(Boolean(res.truncated));
+        // Auto-expand common top-level source/config folders on first load
+        setExpandedDirs((prev) => {
+          if (prev.size > 0) return prev;
+          const next = new Set<string>();
+          for (const item of res.entries || []) {
+            if (
+              item.isDir &&
+              ['src', 'config', 'conf', 'resources', 'server', 'public'].includes(
+                item.name.toLowerCase()
+              )
+            ) {
+              next.add(item.path);
+            }
+          }
+          return next;
+        });
+      } catch (err: unknown) {
+        setTreeError(err instanceof Error ? err.message : String(err));
+        setTree([]);
+      } finally {
+        setTreeLoading(false);
+      }
+    },
+    [service.id]
+  );
+
+  // Reset state when switching services
+  useEffect(() => {
+    setTabs([]);
+    setActivePath(null);
+    setTreeQuery('');
+    setExpandedDirs(new Set());
+    setCreatingFile(false);
+    setNewFilePath('');
+    setCreateErr(null);
+    setFindOpen(false);
+    setFindQuery('');
+    void loadTree(includeIgnored);
+  }, [service.id, includeIgnored, loadTree]);
+
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.path === activePath) || null,
+    [tabs, activePath]
+  );
+
+  const dirtyPaths = useMemo(() => {
+    const s = new Set<string>();
+    for (const t of tabs) {
+      if (!t.isBinary && !t.loading && !t.error && t.content !== t.savedContent) {
+        s.add(t.path);
+      }
+    }
+    return s;
+  }, [tabs]);
+
+  const openFile = useCallback(
+    async (relPath: string, forceReload = false) => {
+      const existing = tabs.find((t) => t.path === relPath);
+      if (existing && !forceReload) {
+        setActivePath(relPath);
+        return;
+      }
+      const name = relPath.split('/').pop() || relPath;
+      setActivePath(relPath);
+      setTabs((prev) => {
+        const has = prev.some((t) => t.path === relPath);
+        const placeholder: OpenFileTab = existing
+          ? { ...existing, loading: true, error: undefined }
+          : {
+              path: relPath,
+              name,
+              content: '',
+              savedContent: '',
+              size: 0,
+              mtimeMs: 0,
+              isBinary: false,
+              loading: true,
+            };
+        return has ? prev.map((t) => (t.path === relPath ? placeholder : t)) : [...prev, placeholder];
+      });
+
+      try {
+        const res = await api.getServiceFileContent(service.id, relPath);
+        const text = res.content ?? '';
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.path === relPath
+              ? {
+                  ...t,
+                  path: res.path,
+                  name: res.path.split('/').pop() || res.path,
+                  content: text,
+                  savedContent: text,
+                  size: res.size,
+                  mtimeMs: res.mtimeMs,
+                  isBinary: res.isBinary,
+                  encoding: res.encoding,
+                  loading: false,
+                  error: undefined,
+                }
+              : t
+          )
+        );
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setTabs((prev) =>
+          prev.map((t) => (t.path === relPath ? { ...t, loading: false, error: msg } : t))
+        );
+      }
+    },
+    [service.id, tabs]
+  );
+
+  const saveActiveTab = useCallback(
+    async (restartAfter = false): Promise<boolean> => {
+      if (!activeTab || activeTab.isBinary || activeTab.loading || activeTab.error) return false;
+      setSaving(true);
+      try {
+        const res = await api.saveServiceFileContent(service.id, {
+          path: activeTab.path,
+          content: activeTab.content,
+        });
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.path === activeTab.path
+              ? {
+                  ...t,
+                  savedContent: t.content,
+                  size: res.size,
+                  mtimeMs: res.mtimeMs,
+                }
+              : t
+          )
+        );
+        setJustSavedPath(activeTab.path);
+        setTimeout(() => {
+          setJustSavedPath((cur) => (cur === activeTab.path ? null : cur));
+        }, 1600);
+        if (restartAfter && onRestartService) {
+          onShowToast?.(tr(`已保存 ${activeTab.name}，正在重启服务...`, `Saved ${activeTab.name}, restarting...`));
+          await onRestartService();
+        } else {
+          onShowToast?.(tr(`已保存 ${activeTab.path}`, `Saved ${activeTab.path}`));
+        }
+        return true;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onShowToast?.(tr(`保存失败: ${msg}`, `Save failed: ${msg}`));
+        return false;
+      } finally {
+        setSaving(false);
+      }
+    },
+    [activeTab, onRestartService, onShowToast, service.id, tr]
+  );
+
+  const handleCreateFileSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = newFilePath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleaned) {
+      setCreateErr(tr('请输入相对路径，例如 .env.local 或 src/config.ts', 'Enter a relative path, e.g. .env.local'));
+      return;
+    }
+    setCreateErr(null);
+    try {
+      const res = await api.saveServiceFileContent(service.id, {
+        path: cleaned,
+        content: '',
+        createIfMissing: true,
+      });
+      setCreatingFile(false);
+      setNewFilePath('');
+      await loadTree(includeIgnored);
+      await openFile(res.path, true);
+      onShowToast?.(tr(`已新建文件 ${res.path}`, `Created ${res.path}`));
+    } catch (err: unknown) {
+      setCreateErr(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const closeTab = (relPath: string, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    const target = tabs.find((t) => t.path === relPath);
+    if (target && dirtyPaths.has(relPath)) {
+      const ok = window.confirm(
+        tr(
+          `「${target.path}」有未保存的修改，确定关闭并放弃修改吗？`,
+          `"${target.path}" has unsaved changes. Discard and close?`
+        )
+      );
+      if (!ok) return;
+    }
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.path === relPath);
+      const next = prev.filter((t) => t.path !== relPath);
+      if (activePath === relPath) {
+        const fallback = next[Math.min(idx, next.length - 1)] || null;
+        setActivePath(fallback ? fallback.path : null);
+      }
+      return next;
+    });
+  };
+
+  // Global Ctrl+S and Ctrl+F when editor is active
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (activeTab && !activeTab.isBinary && !activeTab.loading && !activeTab.error) {
+          e.preventDefault();
+          void saveActiveTab(false);
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && activeTab && !activeTab.isBinary) {
+        e.preventDefault();
+        setFindOpen(true);
+        requestAnimationFrame(() => {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, saveActiveTab]);
+
+  // In-file search matches
+  const findMatches = useMemo(() => {
+    if (!findOpen || !findQuery || !activeTab?.content) return [];
+    const haystack = activeTab.content.toLowerCase();
+    const needle = findQuery.toLowerCase();
+    const positions: number[] = [];
+    let pos = 0;
+    while (pos < haystack.length) {
+      const hit = haystack.indexOf(needle, pos);
+      if (hit === -1) break;
+      positions.push(hit);
+      pos = hit + Math.max(1, needle.length);
+      if (positions.length >= 2000) break;
+    }
+    return positions;
+  }, [findOpen, findQuery, activeTab?.content]);
+
+  const jumpToFindMatch = useCallback(
+    (nextIdx: number) => {
+      if (findMatches.length === 0 || !textareaRef.current) return;
+      const wrapped = ((nextIdx % findMatches.length) + findMatches.length) % findMatches.length;
+      setFindMatchIdx(wrapped);
+      const start = findMatches[wrapped];
+      const end = start + findQuery.length;
+      const ta = textareaRef.current;
+      ta.focus();
+      ta.setSelectionRange(start, end);
+      // Scroll roughly to line of match
+      const lineIdx = (activeTab?.content.slice(0, start).match(/\n/g) || []).length;
+      const lineH = Math.round(fontSize * 1.64);
+      ta.scrollTop = Math.max(0, lineIdx * lineH - ta.clientHeight / 3);
+      if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop;
+    },
+    [findMatches, findQuery.length, activeTab?.content, fontSize]
+  );
+
+  const visibleTree = useMemo(
+    () => filterTree(tree, treeQuery.trim().toLowerCase()),
+    [tree, treeQuery]
+  );
+
+  const quickAccessFiles = useMemo(() => {
+    const all = flattenFiles(tree);
+    const picked: WorkspaceFileEntry[] = [];
+    const seen = new Set<string>();
+    for (const targetName of QUICK_CONFIG_PRIORITY) {
+      const hit = all.find(
+        (f) => f.name.toLowerCase() === targetName.toLowerCase() && !seen.has(f.path)
+      );
+      if (hit) {
+        picked.push(hit);
+        seen.add(hit.path);
+      }
+      if (picked.length >= 8) break;
+    }
+    if (picked.length < 6) {
+      for (const f of all) {
+        if (!seen.has(f.path) && !f.path.includes('/')) {
+          picked.push(f);
+          seen.add(f.path);
+        }
+        if (picked.length >= 8) break;
+      }
+    }
+    return picked;
+  }, [tree]);
+
+  const lineCount = useMemo(() => {
+    if (!activeTab?.content) return 1;
+    return activeTab.content.split('\n').length;
+  }, [activeTab?.content]);
+
+  const isDirty = activeTab ? dirtyPaths.has(activeTab.path) : false;
+
+  const toggleDir = (dirPath: string) => {
+    setExpandedDirs((prev) => {
+      const next = new Set(prev);
+      if (next.has(dirPath)) next.delete(dirPath);
+      else next.add(dirPath);
+      return next;
+    });
+  };
+
+  const renderTreeNodes = (nodes: WorkspaceFileEntry[], depth: number): React.ReactNode => {
+    const forceExpand = treeQuery.trim().length > 0;
+    return nodes.map((node) => {
+      const padLeft = 10 + depth * 14;
+      if (node.isDir) {
+        const expanded = forceExpand || expandedDirs.has(node.path);
+        return (
+          <div key={node.path}>
+            <button
+              type="button"
+              onClick={() => toggleDir(node.path)}
+              style={{ paddingLeft: `${padLeft}px` }}
+              className="w-full pr-2 py-1 flex items-center gap-1.5 text-left text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+            >
+              {expanded ? (
+                <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-70" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-70" />
+              )}
+              {expanded ? (
+                <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[#e5c07b]" />
+              ) : (
+                <Folder className="w-3.5 h-3.5 shrink-0 text-[#e5c07b]" />
+              )}
+              <span className="truncate">{node.name}</span>
+            </button>
+            {expanded && node.children && node.children.length > 0 && (
+              <div>{renderTreeNodes(node.children, depth + 1)}</div>
+            )}
+          </div>
+        );
+      }
+
+      const selected = activePath === node.path;
+      const dirty = dirtyPaths.has(node.path);
+      return (
+        <button
+          key={node.path}
+          type="button"
+          onClick={() => void openFile(node.path)}
+          title={node.path}
+          style={{ paddingLeft: `${padLeft + 16}px` }}
+          className={`w-full pr-2.5 py-1 flex items-center gap-1.5 text-left text-xs cursor-pointer transition-colors ${
+            selected
+              ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-medium'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+          }`}
+        >
+          {renderFileIcon(node.name)}
+          <span className="truncate flex-1">{node.name}</span>
+          {dirty && (
+            <span
+              title={tr('有未保存修改', 'Unsaved changes')}
+              className="w-1.5 h-1.5 rounded-full bg-[#f0c674] shrink-0"
+            />
+          )}
+        </button>
+      );
+    });
+  };
+
+  const lineHeightPx = Math.round(fontSize * 1.64);
+
+  return (
+    <div className="flex h-full min-h-0 bg-[var(--bg-deep)] text-[var(--text-primary)]">
+      {/* Left File Explorer */}
+      <div className="w-[260px] shrink-0 flex flex-col min-h-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)]">
+        {/* Explorer Header */}
+        <div className="shrink-0 px-2.5 py-2 border-b border-[var(--border-subtle)] space-y-1.5">
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] truncate">
+              {tr('项目文件', 'Project Files')}
+            </span>
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatingFile((v) => !v);
+                  setCreateErr(null);
+                }}
+                title={tr('新建文件', 'New File')}
+                className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                <FilePlus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setIncludeIgnored((v) => !v)}
+                title={
+                  includeIgnored
+                    ? tr('隐藏 node_modules / dist 等目录', 'Hide ignored directories')
+                    : tr('显示 node_modules / dist 等目录', 'Show ignored directories')
+                }
+                className={`p-1 rounded cursor-pointer ${
+                  includeIgnored
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                }`}
+              >
+                {includeIgnored ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadTree(includeIgnored)}
+                title={tr('刷新文件树', 'Refresh Tree')}
+                className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${treeLoading ? 'animate-spin' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(service.cwd);
+                  onShowToast?.(tr(`已复制目录路径: ${service.cwd}`, `Copied directory path: ${service.cwd}`));
+                }}
+                title={tr(`复制目录路径: ${service.cwd}`, `Copy folder path: ${service.cwd}`)}
+                className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Filter Input */}
+          <div className="flex items-center gap-1.5 px-2 h-7 rounded-md bg-[var(--bg-input)] border border-[var(--border-subtle)] focus-within:border-[var(--accent)]">
+            <Search className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+            <input
+              value={treeQuery}
+              onChange={(e) => setTreeQuery(e.target.value)}
+              placeholder={tr('筛选文件名或路径...', 'Filter files...')}
+              className="bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none flex-1 min-w-0"
+            />
+            {treeQuery && (
+              <button
+                type="button"
+                onClick={() => setTreeQuery('')}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
+          {/* Inline New File Form */}
+          {creatingFile && (
+            <form onSubmit={(e) => void handleCreateFileSubmit(e)} className="space-y-1 pt-0.5">
+              <div className="flex items-center gap-1">
+                <input
+                  autoFocus
+                  value={newFilePath}
+                  onChange={(e) => setNewFilePath(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setCreatingFile(false);
+                      setCreateErr(null);
+                    }
+                  }}
+                  placeholder={tr('如 .env.local 或 src/a.ts', 'e.g. .env.local')}
+                  className="flex-1 min-w-0 px-2 h-6.5 rounded bg-[var(--bg-input)] border border-[var(--accent)] text-xs text-[var(--text-primary)] outline-none font-mono"
+                />
+                <button
+                  type="submit"
+                  className="px-2 h-6.5 rounded bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-medium cursor-pointer"
+                >
+                  {tr('创建', 'Add')}
+                </button>
+              </div>
+              {createErr && <div className="text-[11px] text-[#ff8b96]">{createErr}</div>}
+            </form>
+          )}
+        </div>
+
+        {/* File Tree Body */}
+        <div className="flex-1 min-h-0 overflow-y-auto py-1">
+          {treeLoading && tree.length === 0 ? (
+            <div className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--text-muted)]">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>{tr('正在加载文件列表...', 'Loading files...')}</span>
+            </div>
+          ) : treeError ? (
+            <div className="p-3 text-xs text-[#ff8b96] space-y-2">
+              <div className="flex items-start gap-1.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="break-all">{treeError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadTree(includeIgnored)}
+                className="px-2 py-1 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                {tr('重试', 'Retry')}
+              </button>
+            </div>
+          ) : visibleTree.length === 0 ? (
+            <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)]">
+              {treeQuery
+                ? tr('没有匹配的文件', 'No matching files')
+                : tr('该目录为空', 'Directory is empty')}
+            </div>
+          ) : (
+            renderTreeNodes(visibleTree, 0)
+          )}
+          {truncated && (
+            <div className="px-3 py-2 text-[10.5px] text-[var(--text-muted)] border-t border-[var(--border-subtle)] mt-1">
+              {tr('目录文件较多，仅展示前 2000 项', 'Showing first 2,000 entries')}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Right Editor Area */}
+      <div className="flex-1 min-w-0 flex flex-col min-h-0">
+        {/* Open File Tabs Bar */}
+        {tabs.length > 0 && (
+          <div className="shrink-0 flex items-center overflow-x-auto bg-[var(--bg-panel)] border-b border-[var(--border-subtle)]">
+            {tabs.map((tab) => {
+              const selected = tab.path === activePath;
+              const dirty = dirtyPaths.has(tab.path);
+              return (
+                <div
+                  key={tab.path}
+                  onClick={() => setActivePath(tab.path)}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) {
+                      e.preventDefault();
+                      closeTab(tab.path);
+                    }
+                  }}
+                  title={tab.path}
+                  className={`group flex items-center gap-1.5 px-3 h-8 text-xs border-r border-[var(--border-subtle)] cursor-pointer shrink-0 select-none transition-colors ${
+                    selected
+                      ? 'bg-[var(--bg-deep)] text-[var(--text-primary)] font-medium border-t-2 border-t-[var(--accent)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                  }`}
+                >
+                  {renderFileIcon(tab.name)}
+                  <span className="max-w-[160px] truncate">{tab.name}</span>
+                  {dirty && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#f0c674] shrink-0" />
+                  )}
+                  <button
+                    type="button"
+                    onClick={(e) => closeTab(tab.path, e)}
+                    title={tr('关闭标签', 'Close')}
+                    className="p-0.5 rounded opacity-60 hover:opacity-100 hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {!activeTab ? (
+          /* Empty State with Quick Config Access */
+          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-4 overflow-auto">
+            <div className="w-12 h-12 rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] flex items-center justify-center">
+              <FileCode2 className="w-6 h-6 text-[var(--accent-text)]" />
+            </div>
+            <div className="space-y-1 max-w-md">
+              <div className="text-sm font-medium text-[var(--text-primary)]">
+                {tr('选择左侧文件直接编辑', 'Select a file to edit')}
+              </div>
+              <div className="text-xs text-[var(--text-secondary)]">
+                {tr(
+                  '支持直接修改配置文件或源码，按 Ctrl+S 立即保存，无需离开 ServiceDeck。',
+                  'Edit configs or source files directly inside ServiceDeck and press Ctrl+S to save.'
+                )}
+              </div>
+            </div>
+
+            {quickAccessFiles.length > 0 && (
+              <div className="w-full max-w-lg space-y-2 pt-2">
+                <div className="text-[11px] font-medium text-[var(--text-muted)] uppercase tracking-wider">
+                  {tr('常用文件快速打开', 'Quick Open')}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {quickAccessFiles.map((f) => (
+                    <button
+                      key={f.path}
+                      type="button"
+                      onClick={() => void openFile(f.path)}
+                      className="px-3 py-2 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] flex items-center gap-2 text-left cursor-pointer transition-colors"
+                    >
+                      {renderFileIcon(f.name)}
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium text-[var(--text-primary)] truncate">
+                          {f.name}
+                        </div>
+                        <div className="text-[10.5px] text-[var(--text-muted)] truncate font-mono">
+                          {f.path}
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* Editor Action Toolbar */}
+            <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-[var(--bg-panel)] border-b border-[var(--border-subtle)]">
+              <div className="flex items-center gap-2 min-w-0 text-xs">
+                <span className="font-mono text-[var(--text-primary)] truncate" title={activeTab.path}>
+                  {activeTab.path}
+                </span>
+                {!activeTab.loading && !activeTab.error && (
+                  <span className="text-[11px] text-[var(--text-muted)] font-mono shrink-0">
+                    {formatFileSize(activeTab.size)}
+                    {!activeTab.isBinary && ` · ${lineCount} ${tr('行', 'lines')}`}
+                    {activeTab.encoding && ` · ${activeTab.encoding.toUpperCase()}`}
+                  </span>
+                )}
+                {isDirty && (
+                  <span className="px-1.5 py-0.2 rounded bg-[#f0c674]/18 text-[#f0c674] text-[10.5px] font-medium shrink-0">
+                    {tr('未保存', 'Modified')}
+                  </span>
+                )}
+                {justSavedPath === activeTab.path && !isDirty && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-[#4ade80] shrink-0">
+                    <Check className="w-3 h-3" />
+                    {tr('已保存', 'Saved')}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1 shrink-0">
+                {!activeTab.isBinary && !activeTab.error && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFindOpen((v) => !v);
+                        if (!findOpen) {
+                          requestAnimationFrame(() => findInputRef.current?.focus());
+                        }
+                      }}
+                      title={tr('文件内查找 (Ctrl+F)', 'Find in File (Ctrl+F)')}
+                      className={`p-1.5 h-7 rounded cursor-pointer border ${
+                        findOpen
+                          ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent-text)]'
+                          : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSoftWrap((v) => !v)}
+                      title={tr('自动换行', 'Toggle Soft-Wrap')}
+                      className={`p-1.5 h-7 rounded cursor-pointer border ${
+                        softWrap
+                          ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent-text)]'
+                          : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <WrapText className="w-3.5 h-3.5" />
+                    </button>
+                    {isDirty && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTabs((prev) =>
+                            prev.map((t) =>
+                              t.path === activeTab.path ? { ...t, content: t.savedContent } : t
+                            )
+                          )
+                        }
+                        title={tr('还原未保存的修改', 'Revert Changes')}
+                        className="px-2 h-7 rounded text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Undo2 className="w-3.5 h-3.5" />
+                        <span>{tr('还原', 'Revert')}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void openFile(activeTab.path, true)}
+                      title={tr('从磁盘重新加载', 'Reload from Disk')}
+                      className="p-1.5 h-7 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${activeTab.loading ? 'animate-spin' : ''}`} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving || !isDirty}
+                      onClick={() => void saveActiveTab(false)}
+                      title={tr('保存文件 (Ctrl+S)', 'Save File (Ctrl+S)')}
+                      className="px-2.5 h-7 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      {saving ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5" />
+                      )}
+                      <span>{tr('保存', 'Save')}</span>
+                    </button>
+                    {isRunning && onRestartService && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void saveActiveTab(true)}
+                        title={tr('保存当前修改并立即重启该服务', 'Save and Restart Service')}
+                        className="px-2.5 h-7 rounded-md bg-[#2a3f2d] hover:bg-[#35523a] border border-[#57965c]/45 disabled:opacity-40 text-[#86efac] text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>{tr('保存并重启', 'Save & Restart')}</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* In-File Find Bar */}
+            {findOpen && !activeTab.isBinary && !activeTab.error && (
+              <div className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-[var(--bg-sidebar)] border-b border-[var(--border-subtle)] text-xs">
+                <Search className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                <input
+                  ref={findInputRef}
+                  value={findQuery}
+                  onChange={(e) => {
+                    setFindQuery(e.target.value);
+                    setFindMatchIdx(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      jumpToFindMatch(e.shiftKey ? findMatchIdx - 1 : findMatchIdx + 1);
+                    } else if (e.key === 'Escape') {
+                      setFindOpen(false);
+                      textareaRef.current?.focus();
+                    }
+                  }}
+                  placeholder={tr('在当前文件中查找...', 'Find in file...')}
+                  className="w-64 px-2 h-6.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--accent)] text-xs text-[var(--text-primary)] outline-none"
+                />
+                <span className="text-[11px] text-[var(--text-muted)] tabular-nums min-w-[44px]">
+                  {findQuery
+                    ? findMatches.length > 0
+                      ? `${Math.min(findMatchIdx + 1, findMatches.length)}/${findMatches.length}`
+                      : '0/0'
+                    : ''}
+                </span>
+                <button
+                  type="button"
+                  disabled={findMatches.length === 0}
+                  onClick={() => jumpToFindMatch(findMatchIdx - 1)}
+                  className="p-1 rounded hover:bg-[var(--bg-hover)] disabled:opacity-30 cursor-pointer"
+                >
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={findMatches.length === 0}
+                  onClick={() => jumpToFindMatch(findMatchIdx + 1)}
+                  className="p-1 rounded hover:bg-[var(--bg-hover)] disabled:opacity-30 cursor-pointer"
+                >
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFindOpen(false);
+                    textareaRef.current?.focus();
+                  }}
+                  className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Editor Body */}
+            <div className="flex-1 min-h-0 relative flex overflow-hidden bg-[var(--bg-deep)]">
+              {activeTab.loading ? (
+                <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>{tr('正在读取文件...', 'Loading file...')}</span>
+                </div>
+              ) : activeTab.error ? (
+                <div className="flex-1 flex flex-col items-center justify-center gap-2 p-6 text-center">
+                  <AlertTriangle className="w-7 h-7 text-[#ff8b96]" />
+                  <div className="text-xs text-[#ff8b96] max-w-md break-all">{activeTab.error}</div>
+                </div>
+              ) : activeTab.isBinary ? (
+                <div className="flex-1 flex flex-col items-center justify-center gap-3 p-6 text-center">
+                  <AlertTriangle className="w-7 h-7 text-[#f0c674]" />
+                  <div className="text-sm font-medium text-[var(--text-primary)]">
+                    {tr('二进制文件无法在文本编辑器中打开', 'Binary file cannot be edited as text')}
+                  </div>
+                  <div className="text-xs text-[var(--text-secondary)] font-mono">
+                    {activeTab.path} ({formatFileSize(activeTab.size)})
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(service.cwd);
+                      onShowToast?.(tr(`已复制目录路径: ${service.cwd}`, `Copied directory path: ${service.cwd}`));
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    {tr('复制所在文件夹路径', 'Copy Containing Folder Path')}
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {/* Synchronized Line-Number Gutter (hidden in soft-wrap mode to stay aligned) */}
+                  {!softWrap && (
+                    <div
+                      ref={gutterRef}
+                      aria-hidden="true"
+                      style={{
+                        fontSize: `${fontSize}px`,
+                        lineHeight: `${lineHeightPx}px`,
+                      }}
+                      className="shrink-0 w-12 py-2.5 pr-2.5 pl-1 text-right font-mono-log text-[var(--text-muted)] bg-[var(--bg-sidebar)]/50 border-r border-[var(--border-subtle)] select-none overflow-hidden"
+                    >
+                      {Array.from({ length: lineCount }, (_, i) => (
+                        <div key={i}>{i + 1}</div>
+                      ))}
+                    </div>
+                  )}
+                  <textarea
+                    ref={textareaRef}
+                    value={activeTab.content}
+                    spellCheck={false}
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    wrap={softWrap ? 'soft' : 'off'}
+                    onScroll={(e) => {
+                      if (gutterRef.current) {
+                        gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+                      }
+                    }}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setTabs((prev) =>
+                        prev.map((t) =>
+                          t.path === activeTab.path ? { ...t, content: nextVal } : t
+                        )
+                      );
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Tab') {
+                        e.preventDefault();
+                        const ta = e.currentTarget;
+                        const start = ta.selectionStart;
+                        const end = ta.selectionEnd;
+                        const val = activeTab.content;
+                        const nextVal = `${val.slice(0, start)}  ${val.slice(end)}`;
+                        setTabs((prev) =>
+                          prev.map((t) =>
+                            t.path === activeTab.path ? { ...t, content: nextVal } : t
+                          )
+                        );
+                        requestAnimationFrame(() => {
+                          ta.selectionStart = ta.selectionEnd = start + 2;
+                        });
+                      }
+                    }}
+                    style={{
+                      fontSize: `${fontSize}px`,
+                      lineHeight: `${lineHeightPx}px`,
+                      tabSize: 2,
+                    }}
+                    className={`flex-1 min-w-0 h-full resize-none bg-transparent px-3 py-2.5 font-mono-log text-[var(--text-primary)] outline-none overflow-auto ${
+                      softWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                    }`}
+                  />
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+};

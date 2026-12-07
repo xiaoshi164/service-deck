@@ -6,6 +6,7 @@ import {
   Cpu,
   Download,
   ExternalLink,
+  FileCode2,
   FlaskConical,
   FolderOpen,
   HardDrive,
@@ -61,6 +62,7 @@ import {
 import { TopRunBar, type ActiveTarget } from './components/TopRunBar';
 import { ServicesSidebar } from './components/ServicesSidebar';
 import { LogConsole } from './components/LogConsole';
+import { ServiceFilesPanel } from './components/ServiceFilesPanel';
 import { GroupScenariosPanel } from './components/GroupScenariosPanel';
 import { GroupConfigPanel } from './components/GroupConfigPanel';
 import { AddServiceQuickModal, type AddServicePrefill } from './components/AddServiceQuickModal';
@@ -116,6 +118,7 @@ export function App() {
   const [target, setTarget] = useState<ActiveTarget>(null);
   const [activeTab, setActiveTab] = useState<'console' | 'scenarios'>('console');
   const [groupTab, setGroupTab] = useState<'console' | 'config'>('console');
+  const [serviceTab, setServiceTab] = useState<'console' | 'files'>('console');
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState(282);
   const [nowTick, setNowTick] = useState(Date.now());
@@ -1361,46 +1364,84 @@ export function App() {
                     </span>
                   )}
                 </div>
+
+                {/* Single Service View Switcher: Console | File Editor */}
+                <div className="flex items-center bg-[#141518] p-0.5 rounded-lg border border-white/[0.07] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setServiceTab('console')}
+                    className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      serviceTab === 'console'
+                        ? 'bg-[#3574f0]/28 text-white font-medium'
+                        : 'text-[#8d94a3] hover:text-white'
+                    }`}
+                  >
+                    <Terminal className="w-3.5 h-3.5" />
+                    {tr('控制台', 'Console')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setServiceTab('files')}
+                    className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      serviceTab === 'files'
+                        ? 'bg-[#3574f0]/28 text-white font-medium'
+                        : 'text-[#8d94a3] hover:text-white'
+                    }`}
+                  >
+                    <FileCode2 className="w-3.5 h-3.5" />
+                    {tr('文件编辑', 'Files')}
+                  </button>
+                </div>
               </div>
 
-              {/* Body: Console */}
+              {/* Body: Console OR Built-in Workspace File Editor */}
               <div className="flex-1 min-h-0">
-                <LogConsole
-                  entries={displayedLogs}
-                  mode="single"
-                  serviceNameMap={serviceNameMap}
-                  activeServiceIds={[activeService.id]}
-                  canSendStdin={activeServiceRunning}
-                  onSendStdin={(txt) => void api.sendStdin(activeService.id, txt)}
-                  onClear={() => void api.clearLogs(activeService.id)}
-                  exportFileName={activeService.name}
-                  fontSize={typography.logFontSize}
-                  onChangeFontSize={(next) =>
-                    setTypography((prev) => ({ ...prev, logFontSize: next }))
-                  }
-                  diagnosis={activeDiagnosis}
-                  diagnosisKey={`${activeService.id}:${activeRuntime?.stoppedAt || 0}`}
-                  aiCliLabel={configuredAiCliLabel}
-                  onOpenAiCliSettings={() =>
-                    setSettingsModal({
-                      open: true,
-                      tab: 'ai_cli',
-                      runtimeTab: 'installed',
-                      runtimeKind: 'all',
-                      runtimeServiceId: activeService.id,
-                    })
-                  }
-                  onAiDiagnose={(diagnosisText) =>
-                    api.aiDiagnoseService(activeService.id, { diagnosisText })
-                  }
-                  onOpenPortConflict={(port) =>
-                    setSettingsModal({
-                      open: true,
-                      tab: 'ports',
-                      filterPort: port,
-                    })
-                  }
-                />
+                {serviceTab === 'files' ? (
+                  <ServiceFilesPanel
+                    service={activeService}
+                    isRunning={activeServiceRunning}
+                    fontSize={typography.logFontSize}
+                    onRestartService={() => handleRestartService(activeService.id)}
+                    onShowToast={showToast}
+                  />
+                ) : (
+                  <LogConsole
+                    entries={displayedLogs}
+                    mode="single"
+                    serviceNameMap={serviceNameMap}
+                    activeServiceIds={[activeService.id]}
+                    canSendStdin={activeServiceRunning}
+                    onSendStdin={(txt) => void api.sendStdin(activeService.id, txt)}
+                    onClear={() => void api.clearLogs(activeService.id)}
+                    exportFileName={activeService.name}
+                    fontSize={typography.logFontSize}
+                    onChangeFontSize={(next) =>
+                      setTypography((prev) => ({ ...prev, logFontSize: next }))
+                    }
+                    diagnosis={activeDiagnosis}
+                    diagnosisKey={`${activeService.id}:${activeRuntime?.stoppedAt || 0}`}
+                    aiCliLabel={configuredAiCliLabel}
+                    onOpenAiCliSettings={() =>
+                      setSettingsModal({
+                        open: true,
+                        tab: 'ai_cli',
+                        runtimeTab: 'installed',
+                        runtimeKind: 'all',
+                        runtimeServiceId: activeService.id,
+                      })
+                    }
+                    onAiDiagnose={(diagnosisText) =>
+                      api.aiDiagnoseService(activeService.id, { diagnosisText })
+                    }
+                    onOpenPortConflict={(port) =>
+                      setSettingsModal({
+                        open: true,
+                        tab: 'ports',
+                        filterPort: port,
+                      })
+                    }
+                  />
+                )}
               </div>
             </>
           ) : activeGroup ? (

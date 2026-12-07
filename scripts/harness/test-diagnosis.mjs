@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   diagnoseLatestFailure,
   formatStartupDuration,
@@ -24,6 +27,11 @@ import {
   withFastSingleShotAiCfg,
 } from '../../dist-server/server/playwrightRunner.js';
 import { StreamTextDecoder, decodeTextBytes } from '../../dist-server/server/textDecoder.js';
+import {
+  buildWorkspaceFileTree,
+  readWorkspaceFile,
+  writeWorkspaceFile,
+} from '../../dist-server/server/workspaceFiles.js';
 
 function mkEntry(id, stream, level, plain) {
   return {
@@ -645,4 +653,47 @@ test('StreamTextDecoder preserves long single-line UTF-8 without newline and dec
   ]);
   const mixedDecoded = decodeTextBytes(mixed);
   assert.ok(mixedDecoded.includes('场景前置分析结果：验证买家登录下单与通知链路正常'));
+});
+
+test('workspaceFiles builds filtered file tree, reads/writes UTF-8 files, detects binaries, and blocks path traversal', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-wf-node-'));
+  try {
+    fs.mkdirSync(path.join(root, 'node_modules', 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'node_modules', 'pkg', 'index.js'), 'ignored');
+    fs.writeFileSync(path.join(root, '.env'), 'PORT=3000\n');
+    fs.writeFileSync(path.join(root, 'src', 'app.ts'), 'export const ok = true;\n');
+
+    const tree = buildWorkspaceFileTree(root, false);
+    const names = tree.entries.map((e) => e.name);
+    assert.ok(names.includes('src'));
+    assert.ok(names.includes('.env'));
+    assert.ok(!names.includes('node_modules'));
+
+    const treeAll = buildWorkspaceFileTree(root, true);
+    assert.ok(treeAll.entries.some((e) => e.name === 'node_modules'));
+
+    // Create + read + update UTF-8 Chinese content
+    const created = writeWorkspaceFile(root, 'config/app.yml', 'title: 测试服务\nport: 8080\n', true);
+    assert.equal(created.ok, true);
+    assert.equal(created.path, 'config/app.yml');
+
+    const readBack = readWorkspaceFile(root, 'config/app.yml');
+    assert.equal(readBack.isBinary, false);
+    assert.equal(readBack.content, 'title: 测试服务\nport: 8080\n');
+
+    // Binary file detection
+    fs.writeFileSync(path.join(root, 'icon.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    const binRes = readWorkspaceFile(root, 'icon.bin');
+    assert.equal(binRes.isBinary, true);
+    assert.equal(binRes.content, undefined);
+
+    // Path traversal protection
+    assert.throws(() => readWorkspaceFile(root, '../secret.txt'));
+    assert.throws(() => readWorkspaceFile(root, 'config/../../secret.txt'));
+    assert.throws(() => writeWorkspaceFile(root, '../escape.txt', 'boom', true));
+    assert.throws(() => readWorkspaceFile(root, 'C:\\Windows\\win.ini'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

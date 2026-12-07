@@ -26,6 +26,9 @@ use crate::updater::{
     apply_downloaded_update, check_for_updates, current_version, open_updates_folder,
     start_update_download,
 };
+use crate::workspace_files::{
+    get_service_file_content, get_service_file_tree, save_service_file_content,
+};
 use crate::playwright_auth_vault::{
     delete_group_auth_state_handler, finish_group_auth_capture_handler,
     list_group_auth_states_handler, start_group_auth_capture_handler, PlaywrightAuthVault,
@@ -471,6 +474,8 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/services/{id}/stdin", post(send_stdin))
         .route("/api/services/{id}/logs", get(get_logs))
         .route("/api/services/{id}/logs/clear", post(clear_logs))
+        .route("/api/services/{id}/files/tree", get(get_service_file_tree))
+        .route("/api/services/{id}/files/content", get(get_service_file_content).put(save_service_file_content))
         .route("/api/services/{id}/diagnose-ai", post(ai_diagnose_service))
         .route("/api/services/{id}/scenarios/runs", get(list_scenario_runs))
         .route(

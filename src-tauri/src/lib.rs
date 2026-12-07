@@ -18,6 +18,7 @@ mod secrets;
 mod server;
 pub mod storage;
 mod updater;
+mod workspace_files;
 
 use server::{start_axum_server, AppState};
 use std::sync::Arc;

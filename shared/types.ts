@@ -646,6 +646,37 @@ export interface UpdateDownloadTask {
   message: string;
 }
 
+export interface WorkspaceFileEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size?: number;
+  mtimeMs?: number;
+  children?: WorkspaceFileEntry[];
+}
+
+export interface WorkspaceFileTreeResponse {
+  root: string;
+  truncated: boolean;
+  entries: WorkspaceFileEntry[];
+}
+
+export interface WorkspaceFileContentResponse {
+  path: string;
+  size: number;
+  mtimeMs: number;
+  isBinary: boolean;
+  encoding?: 'utf-8' | 'gb18030';
+  content?: string;
+}
+
+export interface WorkspaceFileSaveResponse {
+  ok: boolean;
+  path: string;
+  size: number;
+  mtimeMs: number;
+}
+
 export type WsServerMessage =
   | { type: 'snapshot'; runtimes: Record<string, ServiceRuntime> }
   | { type: 'status'; runtime: ServiceRuntime }
