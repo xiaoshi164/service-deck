@@ -913,7 +913,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                 />
                 <button
                   type="submit"
-                  className="px-2 h-6.5 rounded bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-medium cursor-pointer"
+                  className="px-2 h-6.5 rounded bg-[#3574f0] hover:bg-[#4582f7] text-white text-[11px] font-medium cursor-pointer"
                 >
                   {tr('创建', 'Add')}
                 </button>
@@ -1008,15 +1008,15 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
 
         {!activeTab ? (
           /* Empty State with Quick Config Access */
-          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-4 overflow-auto">
-            <div className="w-12 h-12 rounded-2xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] flex items-center justify-center">
-              <FileCode2 className="w-6 h-6 text-[var(--accent-text)]" />
+          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-4 overflow-auto bg-[#181a1f]">
+            <div className="w-12 h-12 rounded-2xl bg-[#21242c] border border-white/[0.08] flex items-center justify-center shadow-[var(--card-shadow)]">
+              <FileCode2 className="w-6 h-6 text-[#70b8ff]" />
             </div>
             <div className="space-y-1 max-w-md">
-              <div className="text-sm font-medium text-[var(--text-primary)]">
+              <div className="text-sm font-medium text-white">
                 {tr('选择左侧文件直接编辑', 'Select a file to edit')}
               </div>
-              <div className="text-xs text-[var(--text-secondary)]">
+              <div className="text-xs text-[#9aa0ae]">
                 {tr(
                   '支持直接修改配置文件或源码，按 Ctrl+S 立即保存，无需离开 ServiceDeck。',
                   'Edit configs or source files directly inside ServiceDeck and press Ctrl+S to save.'
@@ -1026,7 +1026,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
 
             {quickAccessFiles.length > 0 && (
               <div className="w-full max-w-lg space-y-2 pt-2">
-                <div className="text-[11px] font-medium text-[var(--text-muted)] uppercase tracking-wider">
+                <div className="text-[11px] font-medium text-[#7c8393] uppercase tracking-wider">
                   {tr('常用文件快速打开', 'Quick Open')}
                 </div>
                 <div className="grid grid-cols-2 gap-2">
@@ -1035,14 +1035,14 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                       key={f.path}
                       type="button"
                       onClick={() => void openFile(f.path)}
-                      className="px-3 py-2 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] flex items-center gap-2 text-left cursor-pointer transition-colors"
+                      className="px-3 py-2 rounded-xl bg-[#21242c] hover:bg-[#2c303b] border border-white/[0.08] flex items-center gap-2 text-left cursor-pointer transition-colors"
                     >
                       {renderFileIcon(f.name)}
                       <div className="min-w-0 flex-1">
-                        <div className="text-xs font-medium text-[var(--text-primary)] truncate">
+                        <div className="text-xs font-medium text-[#e6e8ee] truncate">
                           {f.name}
                         </div>
-                        <div className="text-[10.5px] text-[var(--text-muted)] truncate font-mono">
+                        <div className="text-[10.5px] text-[#7c8393] truncate font-mono">
                           {f.path}
                         </div>
                       </div>
@@ -1147,7 +1147,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                       disabled={saving || !isDirty}
                       onClick={() => void saveActiveTab(false)}
                       title={tr('保存文件 (Ctrl+S)', 'Save File (Ctrl+S)')}
-                      className="px-2.5 h-7 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                      className="px-2.5 h-7 rounded-md bg-[#3574f0] hover:bg-[#4582f7] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
                     >
                       {saving ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />

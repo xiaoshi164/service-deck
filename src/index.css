@@ -781,6 +781,7 @@ select optgroup {
 /* Always keep crisp white text on solid primary / start / danger CTA buttons */
 :is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
   .bg-\[\#3574f0\],
+  .bg-\[var\(--accent\)\],
   .bg-\[\#2f7d4b\],
   .bg-\[\#2f8853\],
   .bg-\[\#2a6e43\],
@@ -790,6 +791,7 @@ select optgroup {
   .from-\[\#3c7df5\],
   .hover\:bg-\[\#3574f0\]:hover,
   .hover\:bg-\[\#4582f7\]:hover,
+  .hover\:bg-\[var\(--accent-hover\)\]:hover,
   .hover\:bg-\[\#2f7d4b\]:hover,
   .hover\:bg-\[\#389d61\]:hover,
   .hover\:bg-\[\#d93f4c\]:hover,
@@ -800,6 +802,7 @@ select optgroup {
 
 :is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
   .bg-\[\#3574f0\] *,
+  .bg-\[var\(--accent\)\] *,
   .bg-\[\#2f7d4b\] *,
   .bg-\[\#2f8853\] *,
   .bg-\[\#d93f4c\] *,
