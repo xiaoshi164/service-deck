@@ -23,6 +23,7 @@ import {
   validatePlaywrightSpec,
   withFastSingleShotAiCfg,
 } from '../../dist-server/server/playwrightRunner.js';
+import { StreamTextDecoder, decodeTextBytes } from '../../dist-server/server/textDecoder.js';
 
 function mkEntry(id, stream, level, plain) {
   return {
@@ -587,4 +588,61 @@ test('resolveEffectiveScenarioInputs merges group/scenario/runtime params and re
   assert.ok(promptLines.includes('sd.inputs["api_token"]'));
   assert.ok(promptLines.includes('custom_charlie'));
   assert.ok(promptLines.includes('VIP200'));
+});
+
+test('StreamTextDecoder preserves Chinese UTF-8 JSON across arbitrary chunk boundaries (including 4096-byte splits)', () => {
+  const items = Array.from({ length: 40 }, (_, i) => ({
+    serviceId: `svc-${i}`,
+    reason: `负责买家和运营登录及令牌签发，验证库存预占、订单状态与站内通知流程 🚀 第${i}项`,
+  }));
+  const sample = `\`\`\`json\n${JSON.stringify({ summary: '买家完整下单流前置分析验证', services: items }, null, 2)}\n\`\`\``;
+  const raw = Buffer.from(sample, 'utf-8');
+  assert.ok(raw.length > 4096);
+
+  for (const chunkSize of [1, 2, 3, 5, 17, 1024, 4096]) {
+    const dec = new StreamTextDecoder();
+    let out = '';
+    for (let i = 0; i < raw.length; i += chunkSize) {
+      out += dec.push(raw.subarray(i, Math.min(i + chunkSize, raw.length)));
+    }
+    out += dec.finish();
+    assert.equal(out, sample, `UTF-8 corrupted when split at chunkSize=${chunkSize}`);
+  }
+});
+
+test('StreamTextDecoder preserves long single-line UTF-8 without newline and decodes GB18030 fallback cleanly', () => {
+  const longLine = '买家下单场景分析与中文断言验证😀'.repeat(600);
+  const rawLong = Buffer.from(longLine, 'utf-8');
+  assert.ok(rawLong.length > 16384);
+
+  const decLong = new StreamTextDecoder();
+  let outLong = '';
+  for (let i = 0; i < rawLong.length; i += 4096) {
+    outLong += decLong.push(rawLong.subarray(i, Math.min(i + 4096, rawLong.length)));
+  }
+  outLong += decLong.finish();
+  assert.equal(outLong, longLine);
+
+  // GB18030 bytes for "'codex' 不是内部或外部命令\r\n"
+  const gbkBytes = Buffer.from([
+    0x27, 0x63, 0x6f, 0x64, 0x65, 0x78, 0x27, 0x20,
+    0xb2, 0xbb, 0xca, 0xc7, 0xc4, 0xda, 0xb2, 0xbf,
+    0xbb, 0xf2, 0xcd, 0xe2, 0xb2, 0xbf, 0xc3, 0xfc,
+    0xc1, 0xee, 0x0d, 0x0a,
+  ]);
+  const decGb = new StreamTextDecoder();
+  let outGb = '';
+  for (let i = 0; i < gbkBytes.length; i += 5) {
+    outGb += decGb.push(gbkBytes.subarray(i, Math.min(i + 5, gbkBytes.length)));
+  }
+  outGb += decGb.finish();
+  assert.equal(outGb, "'codex' 不是内部或外部命令\r\n");
+
+  // Single stray invalid byte on a UTF-8 Chinese line must not turn the line into GB18030 mojibake
+  const mixed = Buffer.concat([
+    Buffer.from('场景前置分析结果：验证买家登录下单与通知链路正常', 'utf-8'),
+    Buffer.from([0xff]),
+  ]);
+  const mixedDecoded = decodeTextBytes(mixed);
+  assert.ok(mixedDecoded.includes('场景前置分析结果：验证买家登录下单与通知链路正常'));
 });

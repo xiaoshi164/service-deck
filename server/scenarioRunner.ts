@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { TextDecoder } from 'node:util';
 import type {
   AppConfig,
   ScenarioCommandSuggestion,
@@ -17,25 +16,10 @@ import { runBrowserScenarioStep } from './browserRunner.js';
 import { terminateProcessTreeVerified } from './portManager.js';
 import { stripAnsi, type ProcessManager } from './processManager.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
+import { StreamTextDecoder } from './textDecoder.js';
 
 const MAX_RUNS_PER_SERVICE = 20;
 const MAX_STEP_OUTPUT_CHARS = 32_000;
-
-const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
-let gbDecoder: TextDecoder | null = null;
-try {
-  gbDecoder = new TextDecoder('gb18030');
-} catch {
-  gbDecoder = null;
-}
-
-function decodeBuf(buf: Buffer): string {
-  try {
-    return utf8FatalDecoder.decode(buf);
-  } catch {
-    return gbDecoder ? gbDecoder.decode(buf) : buf.toString('utf-8');
-  }
-}
 
 function trimOutputTail(text: string): string {
   if (text.length <= MAX_STEP_OUTPUT_CHARS) return text;
@@ -536,8 +520,11 @@ export class ScenarioRunner {
         this.emit(run);
       };
 
-      const onData = (chunk: Buffer) => {
-        const text = stripAnsi(decodeBuf(chunk)).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const stdoutDecoder = new StreamTextDecoder();
+      const stderrDecoder = new StreamTextDecoder();
+      const appendDecoded = (decoded: string) => {
+        if (!decoded) return;
+        const text = stripAnsi(decoded).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
         outputBuf += text;
         if (outputBuf.length > MAX_STEP_OUTPUT_CHARS * 2) {
           outputBuf = outputBuf.slice(outputBuf.length - MAX_STEP_OUTPUT_CHARS);
@@ -545,8 +532,8 @@ export class ScenarioRunner {
         flushOutput(false);
       };
 
-      child.stdout?.on('data', onData);
-      child.stderr?.on('data', onData);
+      child.stdout?.on('data', (chunk: Buffer) => appendDecoded(stdoutDecoder.push(chunk)));
+      child.stderr?.on('data', (chunk: Buffer) => appendDecoded(stderrDecoder.push(chunk)));
 
       const timer = setTimeout(() => {
         timedOut = true;
@@ -561,6 +548,8 @@ export class ScenarioRunner {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        appendDecoded(stdoutDecoder.finish());
+        appendDecoded(stderrDecoder.finish());
         if (ctrl.activeChildPid === child.pid) {
           ctrl.activeChildPid = undefined;
         }

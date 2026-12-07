@@ -1,3 +1,4 @@
+use crate::ai_cli::StreamTextDecoder;
 use crate::env_resolver::resolve_service_execution;
 use crate::models::{now_ms, AppConfig, ServiceConfig, ServiceDependencyStatus};
 use crate::port_manager::{hide_window, terminate_process_tree_verified};
@@ -28,14 +29,6 @@ struct ActiveSetupHandle {
 fn active_setups() -> &'static Mutex<HashMap<String, Arc<ActiveSetupHandle>>> {
     static MAP: OnceLock<Mutex<HashMap<String, Arc<ActiveSetupHandle>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn decode_bytes(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
-    let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
-    cow.into_owned()
 }
 
 fn file_mtime_ms(path: &Path) -> u64 {
@@ -539,27 +532,35 @@ pub async fn start_service_setup(
             let sid = service.id.clone();
             readers.push(tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
+                let mut decoder = StreamTextDecoder::new();
                 let mut rem = String::new();
                 loop {
                     match stdout.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let s = decode_bytes(&buf[..n])
-                                .replace("\r\n", "\n")
-                                .replace('\r', "\n");
-                            rem.push_str(&s);
-                            while let Some(pos) = rem.find('\n') {
-                                let line = rem[..pos].to_string();
-                                rem = rem[pos + 1..].to_string();
-                                if !line.is_empty() {
-                                    pm_ref.append_external_log(&sid, line, "stdout").await;
+                            let decoded = decoder.push(&buf[..n]);
+                            if !decoded.is_empty() {
+                                let s = decoded.replace("\r\n", "\n").replace('\r', "\n");
+                                rem.push_str(&s);
+                                while let Some(pos) = rem.find('\n') {
+                                    let line = rem[..pos].to_string();
+                                    rem = rem[pos + 1..].to_string();
+                                    if !line.is_empty() {
+                                        pm_ref.append_external_log(&sid, line, "stdout").await;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                if !rem.is_empty() {
-                    pm_ref.append_external_log(&sid, rem, "stdout").await;
+                let tail = decoder.finish();
+                if !tail.is_empty() {
+                    rem.push_str(&tail.replace("\r\n", "\n").replace('\r', "\n"));
+                }
+                for line in rem.split('\n') {
+                    if !line.is_empty() {
+                        pm_ref.append_external_log(&sid, line.to_string(), "stdout").await;
+                    }
                 }
             }));
         }
@@ -569,27 +570,35 @@ pub async fn start_service_setup(
             let sid = service.id.clone();
             readers.push(tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
+                let mut decoder = StreamTextDecoder::new();
                 let mut rem = String::new();
                 loop {
                     match stderr.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let s = decode_bytes(&buf[..n])
-                                .replace("\r\n", "\n")
-                                .replace('\r', "\n");
-                            rem.push_str(&s);
-                            while let Some(pos) = rem.find('\n') {
-                                let line = rem[..pos].to_string();
-                                rem = rem[pos + 1..].to_string();
-                                if !line.is_empty() {
-                                    pm_ref.append_external_log(&sid, line, "stderr").await;
+                            let decoded = decoder.push(&buf[..n]);
+                            if !decoded.is_empty() {
+                                let s = decoded.replace("\r\n", "\n").replace('\r', "\n");
+                                rem.push_str(&s);
+                                while let Some(pos) = rem.find('\n') {
+                                    let line = rem[..pos].to_string();
+                                    rem = rem[pos + 1..].to_string();
+                                    if !line.is_empty() {
+                                        pm_ref.append_external_log(&sid, line, "stderr").await;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                if !rem.is_empty() {
-                    pm_ref.append_external_log(&sid, rem, "stderr").await;
+                let tail = decoder.finish();
+                if !tail.is_empty() {
+                    rem.push_str(&tail.replace("\r\n", "\n").replace('\r', "\n"));
+                }
+                for line in rem.split('\n') {
+                    if !line.is_empty() {
+                        pm_ref.append_external_log(&sid, line.to_string(), "stderr").await;
+                    }
                 }
             }));
         }

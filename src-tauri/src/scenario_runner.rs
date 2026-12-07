@@ -1,4 +1,4 @@
-use crate::ai_cli::{get_effective_ai_cli_config, invoke_ai_cli};
+use crate::ai_cli::{get_effective_ai_cli_config, invoke_ai_cli, StreamTextDecoder};
 use crate::browser_runner::run_browser_scenario_step;
 use crate::env_resolver::resolve_service_execution;
 use crate::models::{
@@ -22,14 +22,6 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 
 const MAX_RUNS_PER_SERVICE: usize = 20;
 const MAX_STEP_OUTPUT_BYTES: usize = 32_000;
-
-fn decode_bytes(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
-    let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
-    cow.into_owned()
-}
 
 fn trim_output_tail(text: &str) -> String {
     if text.len() <= MAX_STEP_OUTPUT_BYTES {
@@ -754,19 +746,34 @@ impl ScenarioRunner {
             let out_buf = Arc::clone(&shared_output);
             readers.push(tokio::spawn(async move {
                 let mut chunk = [0u8; 4096];
+                let mut decoder = StreamTextDecoder::new();
                 loop {
                     match stdout.read(&mut chunk).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let s = strip_ansi(&decode_bytes(&chunk[..n]))
-                                .replace("\r\n", "\n")
-                                .replace('\r', "\n");
-                            let mut g = out_buf.lock().await;
-                            g.push_str(&s);
-                            if g.len() > MAX_STEP_OUTPUT_BYTES * 2 {
-                                *g = trim_output_tail(&g);
+                            let decoded = decoder.push(&chunk[..n]);
+                            if !decoded.is_empty() {
+                                let s = strip_ansi(&decoded)
+                                    .replace("\r\n", "\n")
+                                    .replace('\r', "\n");
+                                let mut g = out_buf.lock().await;
+                                g.push_str(&s);
+                                if g.len() > MAX_STEP_OUTPUT_BYTES * 2 {
+                                    *g = trim_output_tail(&g);
+                                }
                             }
                         }
+                    }
+                }
+                let tail = decoder.finish();
+                if !tail.is_empty() {
+                    let s = strip_ansi(&tail)
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n");
+                    let mut g = out_buf.lock().await;
+                    g.push_str(&s);
+                    if g.len() > MAX_STEP_OUTPUT_BYTES * 2 {
+                        *g = trim_output_tail(&g);
                     }
                 }
             }));
@@ -776,19 +783,34 @@ impl ScenarioRunner {
             let out_buf = Arc::clone(&shared_output);
             readers.push(tokio::spawn(async move {
                 let mut chunk = [0u8; 4096];
+                let mut decoder = StreamTextDecoder::new();
                 loop {
                     match stderr.read(&mut chunk).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let s = strip_ansi(&decode_bytes(&chunk[..n]))
-                                .replace("\r\n", "\n")
-                                .replace('\r', "\n");
-                            let mut g = out_buf.lock().await;
-                            g.push_str(&s);
-                            if g.len() > MAX_STEP_OUTPUT_BYTES * 2 {
-                                *g = trim_output_tail(&g);
+                            let decoded = decoder.push(&chunk[..n]);
+                            if !decoded.is_empty() {
+                                let s = strip_ansi(&decoded)
+                                    .replace("\r\n", "\n")
+                                    .replace('\r', "\n");
+                                let mut g = out_buf.lock().await;
+                                g.push_str(&s);
+                                if g.len() > MAX_STEP_OUTPUT_BYTES * 2 {
+                                    *g = trim_output_tail(&g);
+                                }
                             }
                         }
+                    }
+                }
+                let tail = decoder.finish();
+                if !tail.is_empty() {
+                    let s = strip_ansi(&tail)
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n");
+                    let mut g = out_buf.lock().await;
+                    g.push_str(&s);
+                    if g.len() > MAX_STEP_OUTPUT_BYTES * 2 {
+                        *g = trim_output_tail(&g);
                     }
                 }
             }));

@@ -29,12 +29,108 @@ use tokio::sync::Mutex;
 const MAX_OUTPUT_BYTES: usize = 64_000;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn decode_bytes(bytes: &[u8]) -> String {
+fn is_utf8_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F | 0x4E00..=0x9FFF | 0xFF00..=0xFFEF
+    )
+}
+
+pub(crate) fn decode_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
     }
+    let lossy = String::from_utf8_lossy(bytes);
+    let mut cjk_count = 0usize;
+    let mut replacement_count = 0usize;
+    for c in lossy.chars() {
+        if c == '\u{FFFD}' {
+            replacement_count += 1;
+        } else if is_utf8_cjk_char(c) {
+            cjk_count += 1;
+        }
+    }
+    if cjk_count >= 2 && cjk_count > replacement_count.saturating_mul(2) {
+        return lossy.into_owned();
+    }
     let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
     cow.into_owned()
+}
+
+fn trailing_incomplete_utf8_len(bytes: &[u8]) -> usize {
+    let check_start = bytes.len().saturating_sub(4);
+    let tail = &bytes[check_start..];
+    for start in 0..tail.len() {
+        match std::str::from_utf8(&tail[start..]) {
+            Ok(_) => return 0,
+            Err(err) if err.error_len().is_none() => {
+                return tail.len() - (start + err.valid_up_to());
+            }
+            Err(_) => continue,
+        }
+    }
+    0
+}
+
+pub(crate) struct StreamTextDecoder {
+    pending: Vec<u8>,
+}
+
+impl StreamTextDecoder {
+    const MAX_PENDING_WITHOUT_NEWLINE: usize = 8192;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(chunk);
+        let mut out = String::new();
+
+        let mut start = 0usize;
+        for (i, &b) in self.pending.iter().enumerate() {
+            if b == b'\n' {
+                out.push_str(&decode_bytes(&self.pending[start..=i]));
+                start = i + 1;
+            }
+        }
+        if start > 0 {
+            self.pending.drain(..start);
+        }
+
+        if self.pending.len() >= Self::MAX_PENDING_WITHOUT_NEWLINE {
+            let keep = trailing_incomplete_utf8_len(&self.pending);
+            let flush_len = self.pending.len().saturating_sub(keep);
+            if flush_len > 0 {
+                out.push_str(&decode_bytes(&self.pending[..flush_len]));
+                self.pending.drain(..flush_len);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = decode_bytes(&self.pending);
+        self.pending.clear();
+        s
+    }
+}
+
+fn set_env_if_missing(env: &mut HashMap<String, String>, key: &str, value: &str) {
+    if !env.keys().any(|k| k.eq_ignore_ascii_case(key)) {
+        env.insert(key.to_string(), value.to_string());
+    }
 }
 
 fn trim_output_tail(text: &str) -> String {
@@ -408,6 +504,8 @@ pub async fn invoke_ai_cli(
         None => std::env::vars().collect(),
     };
     spawn_env.insert("SERVICEDECK_PROMPT_FILE".into(), tmp_str.clone());
+    set_env_if_missing(&mut spawn_env, "PYTHONUTF8", "1");
+    set_env_if_missing(&mut spawn_env, "PYTHONIOENCODING", "utf-8");
 
     let work_dir = if !cwd.is_empty() && Path::new(cwd).exists() {
         cwd.to_string()
@@ -472,46 +570,77 @@ pub async fn invoke_ai_cli(
         }
     }
 
-    let shared_output = Arc::new(Mutex::new(String::new()));
+    let stdout_output = Arc::new(Mutex::new(String::new()));
+    let stderr_output = Arc::new(Mutex::new(String::new()));
     let mut readers = Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
-        let buf_ref = Arc::clone(&shared_output);
+        let buf_ref = Arc::clone(&stdout_output);
         readers.push(tokio::spawn(async move {
             let mut chunk = [0u8; 4096];
+            let mut decoder = StreamTextDecoder::new();
             loop {
                 match stdout.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let s = strip_ansi(&decode_bytes(&chunk[..n]))
-                            .replace("\r\n", "\n")
-                            .replace('\r', "\n");
-                        let mut g = buf_ref.lock().await;
-                        g.push_str(&s);
-                        if g.len() > MAX_OUTPUT_BYTES * 2 {
-                            *g = trim_output_tail(&g);
+                        let decoded = decoder.push(&chunk[..n]);
+                        if !decoded.is_empty() {
+                            let s = strip_ansi(&decoded)
+                                .replace("\r\n", "\n")
+                                .replace('\r', "\n");
+                            let mut g = buf_ref.lock().await;
+                            g.push_str(&s);
+                            if g.len() > MAX_OUTPUT_BYTES * 2 {
+                                *g = trim_output_tail(&g);
+                            }
                         }
                     }
+                }
+            }
+            let tail = decoder.finish();
+            if !tail.is_empty() {
+                let s = strip_ansi(&tail)
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                let mut g = buf_ref.lock().await;
+                g.push_str(&s);
+                if g.len() > MAX_OUTPUT_BYTES * 2 {
+                    *g = trim_output_tail(&g);
                 }
             }
         }));
     }
     if let Some(mut stderr) = child.stderr.take() {
-        let buf_ref = Arc::clone(&shared_output);
+        let buf_ref = Arc::clone(&stderr_output);
         readers.push(tokio::spawn(async move {
             let mut chunk = [0u8; 4096];
+            let mut decoder = StreamTextDecoder::new();
             loop {
                 match stderr.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let s = strip_ansi(&decode_bytes(&chunk[..n]))
-                            .replace("\r\n", "\n")
-                            .replace('\r', "\n");
-                        let mut g = buf_ref.lock().await;
-                        g.push_str(&s);
-                        if g.len() > MAX_OUTPUT_BYTES * 2 {
-                            *g = trim_output_tail(&g);
+                        let decoded = decoder.push(&chunk[..n]);
+                        if !decoded.is_empty() {
+                            let s = strip_ansi(&decoded)
+                                .replace("\r\n", "\n")
+                                .replace('\r', "\n");
+                            let mut g = buf_ref.lock().await;
+                            g.push_str(&s);
+                            if g.len() > MAX_OUTPUT_BYTES * 2 {
+                                *g = trim_output_tail(&g);
+                            }
                         }
                     }
+                }
+            }
+            let tail = decoder.finish();
+            if !tail.is_empty() {
+                let s = strip_ansi(&tail)
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                let mut g = buf_ref.lock().await;
+                g.push_str(&s);
+                if g.len() > MAX_OUTPUT_BYTES * 2 {
+                    *g = trim_output_tail(&g);
                 }
             }
         }));
@@ -563,7 +692,14 @@ pub async fn invoke_ai_cli(
     }
     let _ = fs::remove_file(&tmp_path);
 
-    let output = trim_output_tail(&shared_output.lock().await);
+    let stdout_text = stdout_output.lock().await.clone();
+    let stderr_text = stderr_output.lock().await.clone();
+    let combined_raw = match (stderr_text.trim().is_empty(), stdout_text.trim().is_empty()) {
+        (true, _) => stdout_text,
+        (false, true) => stderr_text,
+        (false, false) => format!("{}\n{}", stderr_text.trim_end(), stdout_text),
+    };
+    let output = trim_output_tail(&combined_raw);
     let duration_ms = now_ms().saturating_sub(started_at);
 
     if cancelled {
@@ -987,6 +1123,7 @@ fn parse_project_analysis_output(raw_output: &str) -> (String, Vec<ServiceScenar
             }
         }
     }
+    candidates.reverse();
     if let (Some(first), Some(last)) = (raw_output.find('{'), raw_output.rfind('}')) {
         if last > first {
             candidates.push(raw_output[first..=last].to_string());
@@ -1575,4 +1712,72 @@ pub async fn ai_diagnose_service(
         StatusCode::INTERNAL_SERVER_ERROR
     };
     (status, Json(result)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_bytes, StreamTextDecoder};
+
+    #[test]
+    fn stream_decoder_preserves_chinese_utf8_across_arbitrary_chunk_splits() {
+        let mut items = Vec::new();
+        for i in 0..40 {
+            items.push(format!(
+                r#"    {{"serviceId": "svc-{}", "reason": "负责买家和运营登录及令牌签发，验证库存预占、订单状态与站内通知流程 🚀 第{}项"}}"#,
+                i, i
+            ));
+        }
+        let sample = format!(
+            "```json\n{{\n  \"summary\": \"买家完整下单流前置分析验证\",\n  \"services\": [\n{}\n  ]\n}}\n```",
+            items.join(",\n")
+        );
+        let raw = sample.as_bytes();
+        assert!(raw.len() > 4096);
+
+        for chunk_size in [1usize, 2, 3, 5, 17, 1024, 4096] {
+            let mut dec = StreamTextDecoder::new();
+            let mut out = String::new();
+            for chunk in raw.chunks(chunk_size) {
+                out.push_str(&dec.push(chunk));
+            }
+            out.push_str(&dec.finish());
+            assert_eq!(out, sample, "mismatch at chunk_size={}", chunk_size);
+        }
+    }
+
+    #[test]
+    fn stream_decoder_preserves_long_single_line_utf8_without_newline() {
+        let single_line = "买家下单场景分析与中文断言验证😀".repeat(600);
+        let raw = single_line.as_bytes();
+        assert!(raw.len() > 16_384);
+
+        let mut dec = StreamTextDecoder::new();
+        let mut out = String::new();
+        for chunk in raw.chunks(4096) {
+            out.push_str(&dec.push(chunk));
+        }
+        out.push_str(&dec.finish());
+        assert_eq!(out, single_line);
+    }
+
+    #[test]
+    fn stream_decoder_decodes_gb18030_windows_error_lines() {
+        let text = "'codex' 不是内部或外部命令，也不是可运行的程序\r\n";
+        let (encoded, _, _) = encoding_rs::GB18030.encode(text);
+        let mut dec = StreamTextDecoder::new();
+        let mut out = String::new();
+        for chunk in encoded.chunks(5) {
+            out.push_str(&dec.push(chunk));
+        }
+        out.push_str(&dec.finish());
+        assert_eq!(out, text);
+    }
+
+    #[test]
+    fn decode_bytes_does_not_corrupt_utf8_line_with_single_invalid_byte() {
+        let mut raw = "场景前置分析结果：验证买家登录下单与通知链路正常".as_bytes().to_vec();
+        raw.push(0xFF);
+        let decoded = decode_bytes(&raw);
+        assert!(decoded.contains("场景前置分析结果：验证买家登录下单与通知链路正常"));
+    }
 }

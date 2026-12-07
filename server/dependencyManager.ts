@@ -10,6 +10,7 @@ import { resolveServiceExecution } from './envResolver.js';
 import { terminateProcessTreeVerified } from './portManager.js';
 import type { ProcessManager } from './processManager.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
+import { StreamTextDecoder } from './textDecoder.js';
 
 interface ActiveSetupTask {
   child: ChildProcess;
@@ -18,16 +19,6 @@ interface ActiveSetupTask {
 }
 
 const activeSetups = new Map<string, ActiveSetupTask>();
-
-function decodeChunk(buf: Buffer): string {
-  const utf8 = buf.toString('utf-8');
-  if (!utf8.includes('\uFFFD')) return utf8;
-  try {
-    return new TextDecoder('gb18030').decode(buf);
-  } catch {
-    return utf8;
-  }
-}
 
 function hasPopulatedNodeModules(dir: string): boolean {
   const nm = path.join(dir, 'node_modules');
@@ -372,10 +363,13 @@ export async function startServiceSetup(
   };
   activeSetups.set(service.id, task);
 
+  const stdoutDecoder = new StreamTextDecoder();
+  const stderrDecoder = new StreamTextDecoder();
   let stdoutRem = '';
   let stderrRem = '';
-  const flushChunk = (buf: Buffer, stream: 'stdout' | 'stderr') => {
-    const text = decodeChunk(buf).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const flushDecoded = (decoded: string, stream: 'stdout' | 'stderr') => {
+    if (!decoded) return;
+    const text = decoded.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const combined = (stream === 'stdout' ? stdoutRem : stderrRem) + text;
     const lines = combined.split('\n');
     const rem = lines.pop() ?? '';
@@ -388,8 +382,8 @@ export async function startServiceSetup(
     }
   };
 
-  child.stdout?.on('data', (c: Buffer) => flushChunk(c, 'stdout'));
-  child.stderr?.on('data', (c: Buffer) => flushChunk(c, 'stderr'));
+  child.stdout?.on('data', (c: Buffer) => flushDecoded(stdoutDecoder.push(c), 'stdout'));
+  child.stderr?.on('data', (c: Buffer) => flushDecoded(stderrDecoder.push(c), 'stderr'));
 
   child.on('error', (err) => {
     activeSetups.delete(service.id);
@@ -402,6 +396,8 @@ export async function startServiceSetup(
   });
 
   child.on('close', (code) => {
+    flushDecoded(stdoutDecoder.finish(), 'stdout');
+    flushDecoded(stderrDecoder.finish(), 'stderr');
     if (stdoutRem) pm.appendExternalLog(service.id, stdoutRem, 'stdout');
     if (stderrRem) pm.appendExternalLog(service.id, stderrRem, 'stderr');
     activeSetups.delete(service.id);

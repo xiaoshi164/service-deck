@@ -1,6 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
-import { TextDecoder } from 'node:util';
 import type {
   AppConfig,
   LogEntry,
@@ -18,28 +17,10 @@ import {
   type TerminateTreeResult,
 } from './portManager.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
+import { StreamTextDecoder } from './textDecoder.js';
 
 const MAX_LOG_LINES = 10000;
 const ANSI_REGEX = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g;
-
-const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
-let gbDecoder: TextDecoder | null = null;
-try {
-  gbDecoder = new TextDecoder('gb18030');
-} catch {
-  gbDecoder = null;
-}
-
-function decodeBuffer(buf: Buffer): string {
-  try {
-    return utf8FatalDecoder.decode(buf);
-  } catch {
-    if (gbDecoder) {
-      return gbDecoder.decode(buf);
-    }
-    return buf.toString('utf-8');
-  }
-}
 
 export function stripAnsi(text: string): string {
   return text.replace(ANSI_REGEX, '');
@@ -515,9 +496,12 @@ export class ProcessManager {
       }
     }, 2500);
 
-    const handleChunk = (chunk: Buffer, stream: 'stdout' | 'stderr') => {
+    const stdoutDecoder = new StreamTextDecoder();
+    const stderrDecoder = new StreamTextDecoder();
+    const handleDecoded = (decoded: string, stream: 'stdout' | 'stderr') => {
+      if (!decoded) return;
       if (this.processes.get(service.id)?.runToken !== runToken) return;
-      const text = decodeBuffer(chunk).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const text = decoded.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       const key = stream === 'stdout' ? 'stdoutRemainder' : 'stderrRemainder';
       const combined = managed[key] + text;
       const lines = combined.split('\n');
@@ -527,8 +511,8 @@ export class ProcessManager {
       }
     };
 
-    child.stdout?.on('data', (chunk: Buffer) => handleChunk(chunk, 'stdout'));
-    child.stderr?.on('data', (chunk: Buffer) => handleChunk(chunk, 'stderr'));
+    child.stdout?.on('data', (chunk: Buffer) => handleDecoded(stdoutDecoder.push(chunk), 'stdout'));
+    child.stderr?.on('data', (chunk: Buffer) => handleDecoded(stderrDecoder.push(chunk), 'stderr'));
 
     child.on('error', (err) => {
       clearTimeout(readyFallbackTimer);
@@ -555,6 +539,8 @@ export class ProcessManager {
         return;
       }
 
+      handleDecoded(stdoutDecoder.finish(), 'stdout');
+      handleDecoded(stderrDecoder.finish(), 'stderr');
       if (managed.stdoutRemainder) {
         this.pushLog(service.id, managed.stdoutRemainder, 'stdout', service, runToken);
         managed.stdoutRemainder = '';

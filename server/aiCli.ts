@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { TextDecoder, promisify } from 'node:util';
+import { promisify } from 'node:util';
 import type {
   AiCliConfig,
   AiCliProviderId,
@@ -20,23 +20,15 @@ import type {
 import { terminateProcessTreeVerified } from './portManager.js';
 import { stripAnsi } from './processManager.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
+import { StreamTextDecoder } from './textDecoder.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_OUTPUT_CHARS = 64_000;
 
-const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
-let gbDecoder: TextDecoder | null = null;
-try {
-  gbDecoder = new TextDecoder('gb18030');
-} catch {
-  gbDecoder = null;
-}
-
-function decodeBuf(buf: Buffer): string {
-  try {
-    return utf8FatalDecoder.decode(buf);
-  } catch {
-    return gbDecoder ? gbDecoder.decode(buf) : buf.toString('utf-8');
+function setEnvIfMissing(env: NodeJS.ProcessEnv, key: string, value: string): void {
+  const exists = Object.keys(env).some((k) => k.toLowerCase() === key.toLowerCase());
+  if (!exists) {
+    env[key] = value;
   }
 }
 
@@ -330,12 +322,25 @@ export async function invokeAiCli(opts: InvokeAiCliOptions): Promise<InvokeAiCli
     ...(opts.env || process.env),
     SERVICEDECK_PROMPT_FILE: tmpFile,
   };
+  setEnvIfMissing(spawnEnv, 'PYTHONUTF8', '1');
+  setEnvIfMissing(spawnEnv, 'PYTHONIOENCODING', 'utf-8');
 
   return new Promise<InvokeAiCliResult>((resolve) => {
     let settled = false;
     let timedOut = false;
-    let outputBuf = '';
+    let stdoutBuf = '';
+    let stderrBuf = '';
     let lastEmit = 0;
+    const stdoutDecoder = new StreamTextDecoder();
+    const stderrDecoder = new StreamTextDecoder();
+
+    const combineOutput = (): string => {
+      const errTrimmed = stderrBuf.trim();
+      const outTrimmed = stdoutBuf.trim();
+      if (!errTrimmed) return stdoutBuf;
+      if (!outTrimmed) return stderrBuf;
+      return `${stderrBuf.trimEnd()}\n${stdoutBuf}`;
+    };
 
     const child = spawn(commandLine, {
       cwd: workDir,
@@ -357,21 +362,33 @@ export async function invokeAiCli(opts: InvokeAiCliOptions): Promise<InvokeAiCli
       child.stdin.end();
     }
 
-    const onData = (chunk: Buffer) => {
-      const text = stripAnsi(decodeBuf(chunk)).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-      outputBuf += text;
-      if (outputBuf.length > MAX_OUTPUT_CHARS * 2) {
-        outputBuf = outputBuf.slice(outputBuf.length - MAX_OUTPUT_CHARS);
+    const appendStreamText = (stream: 'stdout' | 'stderr', decoded: string) => {
+      if (!decoded) return;
+      const text = stripAnsi(decoded).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      if (stream === 'stdout') {
+        stdoutBuf += text;
+        if (stdoutBuf.length > MAX_OUTPUT_CHARS * 2) {
+          stdoutBuf = stdoutBuf.slice(stdoutBuf.length - MAX_OUTPUT_CHARS);
+        }
+      } else {
+        stderrBuf += text;
+        if (stderrBuf.length > MAX_OUTPUT_CHARS * 2) {
+          stderrBuf = stderrBuf.slice(stderrBuf.length - MAX_OUTPUT_CHARS);
+        }
       }
       const now = Date.now();
       if (opts.onChunk && now - lastEmit >= 200) {
         lastEmit = now;
-        opts.onChunk(outputBuf);
+        opts.onChunk(combineOutput());
       }
     };
 
-    child.stdout?.on('data', onData);
-    child.stderr?.on('data', onData);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      appendStreamText('stdout', stdoutDecoder.push(chunk));
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      appendStreamText('stderr', stderrDecoder.push(chunk));
+    });
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -387,12 +404,15 @@ export async function invokeAiCli(opts: InvokeAiCliOptions): Promise<InvokeAiCli
       settled = true;
       clearTimeout(timer);
       opts.onPid?.(undefined);
+      appendStreamText('stdout', stdoutDecoder.finish());
+      appendStreamText('stderr', stderrDecoder.finish());
       try {
         if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
       } catch {
         // ignore
       }
 
+      const outputBuf = combineOutput();
       const trimmedOut =
         outputBuf.length > MAX_OUTPUT_CHARS
           ? `...(已截断更早输出)\n${outputBuf.slice(outputBuf.length - MAX_OUTPUT_CHARS)}`
@@ -670,6 +690,7 @@ export function parseProjectAnalysisOutput(rawOutput: string): {
   for (const m of rawOutput.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
     if (m[1]) candidates.push(m[1].trim());
   }
+  candidates.reverse();
   const firstBrace = rawOutput.indexOf('{');
   const lastBrace = rawOutput.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace > firstBrace) {
@@ -825,14 +846,17 @@ export async function installAiCliProvider(
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const onData = (chunk: Buffer) => {
-      outputBuf += stripAnsi(decodeBuf(chunk)).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const stdoutDec = new StreamTextDecoder();
+    const stderrDec = new StreamTextDecoder();
+    const appendText = (decoded: string) => {
+      if (!decoded) return;
+      outputBuf += stripAnsi(decoded).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       if (outputBuf.length > MAX_OUTPUT_CHARS) {
         outputBuf = outputBuf.slice(outputBuf.length - MAX_OUTPUT_CHARS);
       }
     };
-    child.stdout?.on('data', onData);
-    child.stderr?.on('data', onData);
+    child.stdout?.on('data', (chunk: Buffer) => appendText(stdoutDec.push(chunk)));
+    child.stderr?.on('data', (chunk: Buffer) => appendText(stderrDec.push(chunk)));
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -847,6 +871,8 @@ export async function installAiCliProvider(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      appendText(stdoutDec.finish());
+      appendText(stderrDec.finish());
       resolve({ exitCode: code, output: outputBuf, spawnErr, timedOut });
     };
     child.on('error', (err) => done(null, err.message));
