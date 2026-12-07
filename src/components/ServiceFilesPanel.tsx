@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftToLine,
+  ArrowRightToLine,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Copy,
   Eye,
   EyeOff,
   FileCode2,
@@ -21,6 +24,7 @@ import {
   Undo2,
   WrapText,
   X,
+  XCircle,
 } from 'lucide-react';
 import type { ServiceConfig, WorkspaceFileEntry } from '../../shared/types';
 import { api } from '../lib/api';
@@ -38,6 +42,45 @@ interface OpenFileTab {
   encoding?: 'utf-8' | 'gb18030';
   loading?: boolean;
   error?: string;
+}
+
+interface ServiceEditorSession {
+  tabs: OpenFileTab[];
+  activePath: string | null;
+  expandedDirs: string[];
+}
+
+interface PersistedServiceEditorSession {
+  openPaths: string[];
+  activePath: string | null;
+}
+
+const EDITOR_SESSION_STORAGE_KEY = 'servicedeck.editor.sessions.v1';
+const memorySessions = new Map<string, ServiceEditorSession>();
+
+function readPersistedSessions(): Record<string, PersistedServiceEditorSession> {
+  try {
+    const raw = window.localStorage.getItem(EDITOR_SESSION_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedSession(serviceId: string, openPaths: string[], activePath: string | null) {
+  try {
+    const all = readPersistedSessions();
+    if (openPaths.length === 0) {
+      delete all[serviceId];
+    } else {
+      all[serviceId] = { openPaths: openPaths.slice(0, 30), activePath };
+    }
+    window.localStorage.setItem(EDITOR_SESSION_STORAGE_KEY, JSON.stringify(all));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 interface ServiceFilesPanelProps {
@@ -159,10 +202,18 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   const [truncated, setTruncated] = useState(false);
   const [includeIgnored, setIncludeIgnored] = useState(false);
   const [treeQuery, setTreeQuery] = useState('');
-  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
+  const initialMemSession = memorySessions.get(service.id);
+  const [ownerServiceId, setOwnerServiceId] = useState<string>(
+    initialMemSession ? service.id : ''
+  );
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(
+    () => new Set(initialMemSession?.expandedDirs || [])
+  );
 
-  const [tabs, setTabs] = useState<OpenFileTab[]>([]);
-  const [activePath, setActivePath] = useState<string | null>(null);
+  const [tabs, setTabs] = useState<OpenFileTab[]>(() => initialMemSession?.tabs || []);
+  const [activePath, setActivePath] = useState<string | null>(
+    () => initialMemSession?.activePath ?? null
+  );
   const [saving, setSaving] = useState(false);
   const [justSavedPath, setJustSavedPath] = useState<string | null>(null);
   const [softWrap, setSoftWrap] = useState(false);
@@ -176,6 +227,10 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
   const [findMatchIdx, setFindMatchIdx] = useState(0);
+
+  // Open file tab right-click context menu
+  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; path: string } | null>(null);
+  const tabMenuRef = useRef<HTMLDivElement>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const highlightRef = useRef<HTMLPreElement>(null);
@@ -216,19 +271,141 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
     [service.id]
   );
 
-  // Reset state when switching services
+  // Reload tree when switching service or toggling ignored directories (without clearing open tabs)
   useEffect(() => {
-    setTabs([]);
-    setActivePath(null);
+    void loadTree(includeIgnored);
+  }, [service.id, includeIgnored, loadTree]);
+
+  // Restore per-service open tabs & expanded directories when switching services (or after app restart)
+  useEffect(() => {
+    let cancelled = false;
     setTreeQuery('');
-    setExpandedDirs(new Set());
     setCreatingFile(false);
     setNewFilePath('');
     setCreateErr(null);
     setFindOpen(false);
     setFindQuery('');
-    void loadTree(includeIgnored);
-  }, [service.id, includeIgnored, loadTree]);
+    setTabMenu(null);
+
+    const cached = memorySessions.get(service.id);
+    if (cached) {
+      setTabs(cached.tabs);
+      setActivePath(cached.activePath);
+      setExpandedDirs(new Set(cached.expandedDirs));
+      setOwnerServiceId(service.id);
+      return;
+    }
+
+    const persisted = readPersistedSessions()[service.id];
+    const savedPaths = Array.isArray(persisted?.openPaths)
+      ? persisted.openPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      : [];
+
+    if (savedPaths.length === 0) {
+      setTabs([]);
+      setActivePath(null);
+      setExpandedDirs(new Set());
+      setOwnerServiceId(service.id);
+      return;
+    }
+
+    const placeholders: OpenFileTab[] = savedPaths.map((p) => ({
+      path: p,
+      name: p.split('/').pop() || p,
+      content: '',
+      savedContent: '',
+      size: 0,
+      mtimeMs: 0,
+      isBinary: false,
+      loading: true,
+    }));
+    const restoredActive =
+      persisted.activePath && savedPaths.includes(persisted.activePath)
+        ? persisted.activePath
+        : savedPaths[0];
+    setTabs(placeholders);
+    setActivePath(restoredActive);
+    setExpandedDirs(new Set());
+    setOwnerServiceId(service.id);
+
+    void Promise.all(
+      savedPaths.map(async (relPath) => {
+        try {
+          const res = await api.getServiceFileContent(service.id, relPath);
+          const text = res.content ?? '';
+          return {
+            ok: true as const,
+            tab: {
+              path: res.path,
+              name: res.path.split('/').pop() || res.path,
+              content: text,
+              savedContent: text,
+              size: res.size,
+              mtimeMs: res.mtimeMs,
+              isBinary: res.isBinary,
+              encoding: res.encoding,
+              loading: false,
+            } as OpenFileTab,
+          };
+        } catch {
+          return { ok: false as const, path: relPath };
+        }
+      })
+    ).then((results) => {
+      if (cancelled) return;
+      const loadedTabs = results
+        .filter((r): r is { ok: true; tab: OpenFileTab } => r.ok)
+        .map((r) => r.tab);
+      setTabs(loadedTabs);
+      setActivePath((cur) => {
+        if (cur && loadedTabs.some((t) => t.path === cur)) return cur;
+        return loadedTabs[0]?.path ?? null;
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [service.id]);
+
+  // Persist current service's open tabs in memory (preserving unsaved edits) & localStorage
+  useEffect(() => {
+    if (ownerServiceId !== service.id) return;
+    memorySessions.set(service.id, {
+      tabs,
+      activePath,
+      expandedDirs: Array.from(expandedDirs),
+    });
+    writePersistedSession(
+      service.id,
+      tabs.map((t) => t.path),
+      activePath
+    );
+  }, [ownerServiceId, service.id, tabs, activePath, expandedDirs]);
+
+  // Dismiss tab context menu on outside click, Escape, resize, or blur
+  useEffect(() => {
+    if (!tabMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (tabMenuRef.current && !tabMenuRef.current.contains(e.target as Node)) {
+        setTabMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTabMenu(null);
+    };
+    const close = () => setTabMenu(null);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', close);
+    window.addEventListener('blur', close);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('blur', close);
+    };
+  }, [tabMenu]);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.path === activePath) || null,
@@ -391,6 +568,54 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       }
       return next;
     });
+  };
+
+  const closeTabsBulk = (mode: 'left' | 'right' | 'others' | 'all', anchorPath: string) => {
+    const idx = tabs.findIndex((t) => t.path === anchorPath);
+    if (mode !== 'all' && idx === -1) return;
+
+    const toClose = tabs.filter((t, i) => {
+      if (mode === 'all') return true;
+      if (mode === 'others') return t.path !== anchorPath;
+      if (mode === 'left') return i < idx;
+      return i > idx;
+    });
+    if (toClose.length === 0) return;
+
+    const dirtyToClose = toClose.filter((t) => dirtyPaths.has(t.path));
+    if (dirtyToClose.length > 0) {
+      const names = dirtyToClose
+        .slice(0, 3)
+        .map((t) => t.name)
+        .join('、');
+      const extra = dirtyToClose.length > 3 ? ` 等 ${dirtyToClose.length} 个文件` : '';
+      const ok = window.confirm(
+        tr(
+          `待关闭标签中有 ${dirtyToClose.length} 个文件（${names}${extra}）存在未保存的修改，确定关闭并放弃修改吗？`,
+          `${dirtyToClose.length} tab(s) (${names}) have unsaved changes. Discard and close?`
+        )
+      );
+      if (!ok) return;
+    }
+
+    const closeSet = new Set(toClose.map((t) => t.path));
+    const remaining = tabs.filter((t) => !closeSet.has(t.path));
+    setTabs(remaining);
+    if (remaining.length === 0) {
+      setActivePath(null);
+    } else if (!activePath || closeSet.has(activePath)) {
+      setActivePath(remaining.some((t) => t.path === anchorPath) ? anchorPath : remaining[0].path);
+    }
+  };
+
+  const handleTabContextMenu = (e: React.MouseEvent, relPath: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 200;
+    const menuHeight = 240;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
+    setTabMenu({ x, y, path: relPath });
   };
 
   // Global Ctrl+S and Ctrl+F when editor is active
@@ -748,6 +973,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                 <div
                   key={tab.path}
                   onClick={() => setActivePath(tab.path)}
+                  onContextMenu={(e) => handleTabContextMenu(e, tab.path)}
                   onMouseDown={(e) => {
                     if (e.button === 1) {
                       e.preventDefault();
@@ -1136,6 +1362,108 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
           </>
         )}
       </div>
+
+      {/* Open File Tab Right-Click Context Menu */}
+      {tabMenu && (() => {
+        const idx = tabs.findIndex((t) => t.path === tabMenu.path);
+        const hasLeft = idx > 0;
+        const hasRight = idx !== -1 && idx < tabs.length - 1;
+        const hasOthers = tabs.length > 1;
+        return (
+          <div
+            ref={tabMenuRef}
+            role="menu"
+            style={{ left: `${tabMenu.x}px`, top: `${tabMenu.y}px` }}
+            onContextMenu={(e) => e.preventDefault()}
+            className="fixed z-50 min-w-[192px] py-1 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-strong)] shadow-xl shadow-black/40 text-xs text-[var(--text-primary)] select-none"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = tabMenu.path;
+                setTabMenu(null);
+                closeTab(target);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+            >
+              <X className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+              <span>{tr('关闭当前', 'Close')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!hasOthers}
+              onClick={() => {
+                const target = tabMenu.path;
+                setTabMenu(null);
+                closeTabsBulk('others', target);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+            >
+              <Check className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+              <span>{tr('保留当前（关闭其他）', 'Keep Current (Close Others)')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!hasLeft}
+              onClick={() => {
+                const target = tabMenu.path;
+                setTabMenu(null);
+                closeTabsBulk('left', target);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+            >
+              <ArrowLeftToLine className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+              <span>{tr('关闭左边', 'Close to the Left')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!hasRight}
+              onClick={() => {
+                const target = tabMenu.path;
+                setTabMenu(null);
+                closeTabsBulk('right', target);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+            >
+              <ArrowRightToLine className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+              <span>{tr('关闭右边', 'Close to the Right')}</span>
+            </button>
+            <div className="my-1 border-t border-[var(--border-subtle)]" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = tabMenu.path;
+                setTabMenu(null);
+                closeTabsBulk('all', target);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-[#f75464] hover:bg-[#f75464]/15 cursor-pointer transition-colors"
+            >
+              <XCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>{tr('全部关闭', 'Close All')}</span>
+            </button>
+            <div className="my-1 border-t border-[var(--border-subtle)]" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = tabMenu.path;
+                setTabMenu(null);
+                void navigator.clipboard.writeText(target);
+                onShowToast?.(tr(`已复制路径: ${target}`, `Copied path: ${target}`));
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+            >
+              <Copy className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+              <span>{tr('复制相对路径', 'Copy Relative Path')}</span>
+            </button>
+          </div>
+        );
+      })()}
     </div>
   );
 };
