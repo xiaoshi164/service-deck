@@ -12,7 +12,7 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -235,6 +235,7 @@ pub struct ProcessManager {
     dirty_status_ids: Mutex<HashSet<String>>,
     next_log_id: AtomicU64,
     next_run_token: AtomicU64,
+    exit_cleanup_done: AtomicBool,
     ws_tx: broadcast::Sender<String>,
 }
 
@@ -248,6 +249,7 @@ impl ProcessManager {
             dirty_status_ids: Mutex::new(HashSet::new()),
             next_log_id: AtomicU64::new(1),
             next_run_token: AtomicU64::new(1),
+            exit_cleanup_done: AtomicBool::new(false),
             ws_tx,
         });
 
@@ -1573,12 +1575,40 @@ impl ProcessManager {
         }
     }
 
+    pub fn mark_exit_cleanup_done(&self) {
+        self.exit_cleanup_done.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_exit_cleanup_done(&self) -> bool {
+        self.exit_cleanup_done.load(Ordering::SeqCst)
+    }
+
+    pub async fn active_service_ids(&self) -> Vec<String> {
+        self.procs.read().await.keys().cloned().collect()
+    }
+
     pub async fn stop_all(&self) {
         let ids: Vec<String> = self.procs.read().await.keys().cloned().collect();
-        for id in ids {
-            if let Err(e) = self.stop_service(&id).await {
-                eprintln!("[ServiceDeck] stop_all failed for {}: {}", id, e);
-            }
+        if ids.is_empty() {
+            return;
         }
+        let this = self;
+        let futures = ids.into_iter().map(move |id| async move {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                this.stop_service(&id),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    eprintln!("[ServiceDeck] stop_all failed for {}: {}", id, e);
+                }
+                Err(_) => {
+                    eprintln!("[ServiceDeck] stop_all timed out for {}", id);
+                }
+            }
+        });
+        futures_util::future::join_all(futures).await;
     }
 }

@@ -144,10 +144,12 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
-                let pm = Arc::clone(&state.pm);
-                tauri::async_runtime::block_on(async move {
-                    pm.stop_all().await;
-                });
+                if !state.pm.is_exit_cleanup_done() {
+                    let pm = Arc::clone(&state.pm);
+                    tauri::async_runtime::block_on(async move {
+                        pm.stop_all().await;
+                    });
+                }
             }
             storage::clear_instance_info_if_owned(std::process::id());
         }

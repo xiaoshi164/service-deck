@@ -210,6 +210,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   );
   const [useMirror, setUseMirror] = useState(true);
   const [applying, setApplying] = useState(false);
+  const [applyingElapsedSec, setApplyingElapsedSec] = useState(0);
+
+  const isApplying = task.status === 'applying' || applying;
 
   const runCheck = async (force = false) => {
     setChecking(true);
@@ -237,17 +240,38 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     }
   }, []);
 
-  // Poll status while downloading as backup to WebSocket
+  // Reset local applying flag if backend reports an error
   useEffect(() => {
-    if (task.status !== 'downloading') return;
+    if (task.status === 'error') {
+      setApplying(false);
+    }
+  }, [task.status]);
+
+  // Live elapsed timer during applying so user clearly sees the app is alive and shutting down tasks
+  useEffect(() => {
+    if (!isApplying) {
+      setApplyingElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const t = setInterval(() => {
+      setApplyingElapsedSec(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 500);
+    return () => clearInterval(t);
+  }, [isApplying]);
+
+  // Poll status while downloading or applying as backup to WebSocket
+  useEffect(() => {
+    if (task.status !== 'downloading' && !isApplying) return;
+    const intervalMs = isApplying ? 500 : 1000;
     const t = setInterval(() => {
       void api
         .getUpdateStatus()
         .then((s) => onTaskUpdate(s.task))
         .catch(() => {});
-    }, 1000);
+    }, intervalMs);
     return () => clearInterval(t);
-  }, [task.status, onTaskUpdate]);
+  }, [task.status, isApplying, onTaskUpdate]);
 
   const handleDownload = async () => {
     setError(null);
@@ -287,7 +311,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     }
   };
 
-  const isBusy = task.status === 'downloading' || task.status === 'applying' || applying;
+  const isBusy = task.status === 'downloading' || isApplying;
   const isReady = task.status === 'ready' && !!task.savedPath;
   const selectedAsset =
     variant === 'setup' ? checkResult?.setupAsset : checkResult?.portableAsset;
@@ -314,8 +338,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           </div>
           <button
             type="button"
+            disabled={isApplying}
             onClick={onClose}
-            className="p-1 rounded-md hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
+            className="p-1 rounded-md hover:bg-white/[0.08] disabled:opacity-35 disabled:cursor-not-allowed text-[#9aa0ae] hover:text-white cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -476,8 +501,67 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             </div>
           )}
 
+          {/* Applying Update Live Stepper Card */}
+          {isApplying && (
+            <div className="p-3.5 rounded-xl bg-[#162033]/85 border border-[#3574f0]/45 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-2 font-medium text-[#93c5fd] min-w-0">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#56a8f5] shrink-0" />
+                  <span className="truncate">
+                    {task.message || '正在并行关闭托管服务并准备安装更新...'}
+                  </span>
+                </span>
+                <span className="font-mono text-[11px] text-[#70b8ff] shrink-0 tabular-nums">
+                  {task.percent > 0 ? `${task.percent}% · ` : ''}已耗时 {applyingElapsedSec}s
+                </span>
+              </div>
+
+              <div className="h-2 rounded-full bg-white/[0.08] overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-[#3574f0] via-[#38bdf8] to-[#4ade80] transition-all duration-300 animate-pulse"
+                  style={{ width: `${Math.max(12, task.percent || 15)}%` }}
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 pt-0.5 text-[11px]">
+                {(() => {
+                  const pct = task.percent || 10;
+                  const steps = [
+                    { label: '1. 并行关闭托管服务', done: pct >= 85, active: pct < 85 },
+                    { label: '2. 启动更新助手替换', done: pct >= 95, active: pct >= 85 && pct < 95 },
+                    { label: '3. 自动重启新版程序', done: false, active: pct >= 95 },
+                  ];
+                  return steps.map((st, idx) => (
+                    <div
+                      key={idx}
+                      className={`px-2 py-1.5 rounded-lg border flex items-center gap-1.5 ${
+                        st.done
+                          ? 'bg-[#4ade80]/10 border-[#4ade80]/30 text-[#86efac]'
+                          : st.active
+                            ? 'bg-[#3574f0]/18 border-[#3574f0]/45 text-white font-medium'
+                            : 'bg-white/[0.03] border-white/[0.06] text-[#7c8393]'
+                      }`}
+                    >
+                      {st.done ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#4ade80] shrink-0" />
+                      ) : st.active ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#56a8f5] shrink-0" />
+                      ) : (
+                        <span className="w-2 h-2 rounded-full bg-white/20 shrink-0 ml-0.5" />
+                      )}
+                      <span className="truncate">{st.label}</span>
+                    </div>
+                  ));
+                })()}
+              </div>
+              <div className="text-[11px] text-[#8d94a3]">
+                应用正在安全停止后台服务（单个服务最多等待 8 秒），请勿强制结束进程，完成后窗口将自动重启。
+              </div>
+            </div>
+          )}
+
           {/* Download Progress / Ready State */}
-          {task.status !== 'idle' && (
+          {task.status !== 'idle' && !isApplying && (
             <div className="p-3.5 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span
@@ -561,18 +645,23 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               </button>
             )}
 
-            {isReady ? (
+            {isApplying ? (
               <button
                 type="button"
-                disabled={applying || task.status === 'applying'}
+                disabled
+                className="px-3.5 h-8 rounded-lg bg-[#283a59] border border-[#3574f0]/40 text-xs font-medium text-[#93c5fd] flex items-center gap-1.5 cursor-wait"
+              >
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>正在安装更新 ({applyingElapsedSec}s)...</span>
+              </button>
+            ) : isReady ? (
+              <button
+                type="button"
+                disabled={isApplying}
                 onClick={() => void handleApply()}
                 className="px-3.5 h-8 rounded-lg bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] disabled:opacity-45 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
               >
-                {applying || task.status === 'applying' ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Rocket className="w-3.5 h-3.5" />
-                )}
+                <Rocket className="w-3.5 h-3.5" />
                 <span>
                   {checkResult?.canSelfUpdate
                     ? (task.variant || variant) === 'setup'

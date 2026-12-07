@@ -538,7 +538,7 @@ pub async fn apply_downloaded_update(state: Arc<AppState>) -> Result<String, Str
             "\u{FEFF}$ErrorActionPreference = 'SilentlyContinue'\r\n\
              $oldPid = {}\r\n\
              $setupExe = '{}'\r\n\
-             for ($i = 0; $i -lt 60; $i++) {{\r\n\
+             for ($i = 0; $i -lt 120; $i++) {{\r\n\
                if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
                Start-Sleep -Milliseconds 250\r\n\
              }}\r\n\
@@ -556,13 +556,13 @@ pub async fn apply_downloaded_update(state: Arc<AppState>) -> Result<String, Str
              $newExe = '{}'\r\n\
              $targetExe = '{}'\r\n\
              $backupExe = \"$targetExe.old\"\r\n\
-             for ($i = 0; $i -lt 60; $i++) {{\r\n\
+             for ($i = 0; $i -lt 120; $i++) {{\r\n\
                if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
                Start-Sleep -Milliseconds 250\r\n\
              }}\r\n\
-             Start-Sleep -Milliseconds 350\r\n\
+             Start-Sleep -Milliseconds 300\r\n\
              $replaced = $false\r\n\
-             for ($attempt = 0; $attempt -lt 12; $attempt++) {{\r\n\
+             for ($attempt = 0; $attempt -lt 15; $attempt++) {{\r\n\
                try {{\r\n\
                  if (Test-Path -LiteralPath $backupExe) {{ Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue }}\r\n\
                  if (Test-Path -LiteralPath $targetExe) {{ Move-Item -LiteralPath $targetExe -Destination $backupExe -Force }}\r\n\
@@ -570,7 +570,7 @@ pub async fn apply_downloaded_update(state: Arc<AppState>) -> Result<String, Str
                  $replaced = $true\r\n\
                  break\r\n\
                }} catch {{\r\n\
-                 Start-Sleep -Milliseconds 400\r\n\
+                 Start-Sleep -Milliseconds 350\r\n\
                }}\r\n\
              }}\r\n\
              if ($replaced) {{\r\n\
@@ -593,34 +593,134 @@ pub async fn apply_downloaded_update(state: Arc<AppState>) -> Result<String, Str
     fs::write(&script_path, ps_script.as_bytes())
         .map_err(|e| format!("写入更新应用脚本失败: {}", e))?;
 
+    let active_ids = state.pm.active_service_ids().await;
+    let active_total = active_ids.len();
+    let version_label = task
+        .version
+        .clone()
+        .unwrap_or_else(|| "最新版".to_string());
+
     let mut applying = task.clone();
     applying.status = "applying".into();
-    applying.message = if variant == "setup" {
-        "正在退出并启动新版安装程序...".into()
+    applying.percent = if active_total > 0 { 10 } else { 80 };
+    applying.message = if active_total > 0 {
+        format!("准备并行关闭 {} 个运行中的托管服务...", active_total)
+    } else if variant == "setup" {
+        "当前无运行中服务，正在启动新版安装程序...".into()
     } else {
-        "正在停止托管服务、替换程序并自动重启...".into()
+        format!("当前无运行中服务，准备替换为 v{} 并重启...", version_label)
     };
-    publish_task(&state, applying).await;
+    publish_task(&state, applying.clone()).await;
 
-    let mut cmd = tokio::process::Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-WindowStyle",
-        "Hidden",
-        "-File",
-        &script_path.to_string_lossy(),
-    ]);
-    hide_window(&mut cmd);
-    cmd.spawn()
-        .map_err(|e| format!("启动更新助手失败: {}", e))?;
-
-    // Exit current app cleanly after HTTP response has been flushed
+    // Stop active services in parallel with live step-by-step progress, then spawn updater helper & exit
     let exit_state = Arc::clone(&state);
+    let variant_bg = variant.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        exit_state.pm.stop_all().await;
+        let mut progress_task = applying;
+
+        if !active_ids.is_empty() {
+            let name_map: std::collections::HashMap<String, String> = {
+                let cfg = exit_state.config.read().await;
+                cfg.services
+                    .iter()
+                    .map(|s| (s.id.clone(), s.name.clone()))
+                    .collect()
+            };
+            let preview_names: Vec<String> = active_ids
+                .iter()
+                .take(3)
+                .map(|id| name_map.get(id).cloned().unwrap_or_else(|| id.clone()))
+                .collect();
+            let suffix = if active_ids.len() > 3 {
+                format!(" 等 {} 个服务", active_ids.len())
+            } else {
+                String::new()
+            };
+            progress_task.percent = 15;
+            progress_task.message = format!(
+                "正在并行关闭运行中的服务 (0/{})：{}{}",
+                active_ids.len(),
+                preview_names.join("、"),
+                suffix
+            );
+            publish_task(&exit_state, progress_task.clone()).await;
+
+            let total = active_ids.len();
+            let mut join_set = tokio::task::JoinSet::new();
+            for sid in active_ids {
+                let pm = Arc::clone(&exit_state.pm);
+                let display_name = name_map.get(&sid).cloned().unwrap_or_else(|| sid.clone());
+                join_set.spawn(async move {
+                    let timed = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        pm.stop_service(&sid),
+                    )
+                    .await;
+                    let note = match timed {
+                        Ok(Ok(_)) => format!("已停止 {}", display_name),
+                        Ok(Err(_)) => format!("{} 已尝试终止", display_name),
+                        Err(_) => format!("{} 停止超时已跳过", display_name),
+                    };
+                    note
+                });
+            }
+
+            let mut done = 0usize;
+            while let Some(res) = join_set.join_next().await {
+                done += 1;
+                let note = res.unwrap_or_else(|_| "服务已停止".into());
+                let remaining = total.saturating_sub(done);
+                let pct = (15 + (done * 65) / total).min(80) as u8;
+                progress_task.percent = pct;
+                progress_task.message = if remaining > 0 {
+                    format!(
+                        "正在并行关闭服务 ({}/{})：{}，剩余 {} 个...",
+                        done, total, note, remaining
+                    )
+                } else {
+                    format!("所有托管服务已关闭 ({}/{})，正在准备替换程序...", done, total)
+                };
+                publish_task(&exit_state, progress_task.clone()).await;
+            }
+        }
+
+        progress_task.percent = 88;
+        progress_task.message = if variant_bg == "setup" {
+            "正在启动新版安装向导...".into()
+        } else {
+            format!("正在启动更新助手以替换为 v{}...", version_label)
+        };
+        publish_task(&exit_state, progress_task.clone()).await;
+
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            &script_path.to_string_lossy(),
+        ]);
+        hide_window(&mut cmd);
+        if let Err(e) = cmd.spawn() {
+            let mut err_task = progress_task;
+            err_task.status = "error".into();
+            err_task.message = format!("启动更新助手失败: {}", e);
+            publish_task(&exit_state, err_task).await;
+            return;
+        }
+
+        progress_task.percent = 96;
+        progress_task.message = if variant_bg == "setup" {
+            "正在退出当前程序，新版安装向导即将弹出...".into()
+        } else {
+            format!("正在退出旧版并自动启动 v{}，请稍候...", version_label)
+        };
+        publish_task(&exit_state, progress_task).await;
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        exit_state.pm.mark_exit_cleanup_done();
         crate::storage::clear_instance_info_if_owned(std::process::id());
         if let Some(handle) = exit_state.app_handle.read().await.clone() {
             handle.exit(0);
