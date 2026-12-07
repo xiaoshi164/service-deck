@@ -52,6 +52,7 @@ import {
   McpGatewayManager,
   sanitizeMcpPrefix,
 } from '../../dist-server/server/mcpGateway.js';
+import { normalizeOnlineMcpQuery } from '../../dist-server/server/mcpRegistrySearch.js';
 
 function mkEntry(id, stream, level, plain) {
   return {
@@ -939,6 +940,8 @@ rl.on('line', (line) => {
       msg: '你好网关',
     });
     assert.equal(callRes.content[0].text, 'echo: 你好网关');
+    assert.equal(normalizeOnlineMcpQuery('数据库 mysql'), 'sql database mysql');
+    assert.equal(normalizeOnlineMcpQuery('浏览器'), 'browser playwright');
   } finally {
     gw.shutdownAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });

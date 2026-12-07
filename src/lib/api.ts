@@ -16,6 +16,7 @@ import type {
   McpConfig,
   McpGatewaySummary,
   McpHubConfig,
+  McpOnlineSearchItem,
   McpUpstreamServerStatus,
   PlaywrightAuthRoleInfo,
   PortInfo,
@@ -714,4 +715,11 @@ export const api = {
     }>('/api/mcp-hub/refresh', {
       method: 'POST',
     }),
+
+  searchOnlineMcpRegistry: (q: string, source: 'all' | 'registry' | 'npm' = 'all') =>
+    request<{
+      query: string;
+      items: McpOnlineSearchItem[];
+      warnings?: string[];
+    }>(`/api/mcp-hub/search?q=${encodeURIComponent(q)}&source=${encodeURIComponent(source)}`),
 };

@@ -21,6 +21,7 @@ use crate::mcp_hub::{
     get_mcp_hub, import_mcp_hub_from_clients, refresh_mcp_hub_gateway, test_mcp_hub_server,
     update_mcp_hub,
 };
+use crate::mcp_registry_search::search_online_mcp_hub;
 use crate::models::{
     now_ms, AppConfig, ConfigLoadWarning, McpCallRecord, RuntimeDownloadTask, ServiceConfig,
     ServiceType, UpdateCheckResult, UpdateDownloadTask, WsServerMessage,
@@ -446,6 +447,7 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/mcp-hub/import", post(import_mcp_hub_from_clients))
         .route("/api/mcp-hub/refresh", post(refresh_mcp_hub_gateway))
         .route("/api/mcp-hub/servers/{id}/test", post(test_mcp_hub_server))
+        .route("/api/mcp-hub/search", get(search_online_mcp_hub))
         .route("/api/mcp/clients", get(list_mcp_clients))
         .route("/api/mcp/install-client", post(install_mcp_client))
         .route("/api/mcp/uninstall-client", post(uninstall_mcp_client))

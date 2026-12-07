@@ -64,6 +64,7 @@ import {
   normalizeMcpHubConfig,
   scanHubServersFromClients,
 } from './mcpHub.js';
+import { searchOnlineMcpServers } from './mcpRegistrySearch.js';
 import { createUpdaterController, getAppVersion } from './updater.js';
 import {
   WorkspaceFileError,
@@ -559,6 +560,15 @@ app.post('/api/mcp-hub/refresh', async (_req, res) => {
     gateway,
     statuses,
   });
+});
+
+app.get('/api/mcp-hub/search', async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q : '';
+  const rawSource = typeof req.query.source === 'string' ? req.query.source : 'all';
+  const source: 'all' | 'registry' | 'npm' =
+    rawSource === 'registry' || rawSource === 'npm' ? rawSource : 'all';
+  const out = await searchOnlineMcpServers(q, source);
+  res.json(out);
 });
 
 // --- Health & Bootstrap ---

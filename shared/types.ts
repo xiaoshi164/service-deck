@@ -751,6 +751,24 @@ export interface McpGatewaySummary {
   enabledServerCount: number;
 }
 
+export interface McpOnlineSearchItem {
+  id: string;
+  source: 'registry' | 'npm';
+  name: string;
+  title: string;
+  description: string;
+  version?: string;
+  homepageUrl?: string;
+  transport: McpServerTransport;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  requiresConfig?: boolean;
+  configHint?: string;
+}
+
 export type WsServerMessage =
   | { type: 'snapshot'; runtimes: Record<string, ServiceRuntime> }
   | { type: 'status'; runtime: ServiceRuntime }

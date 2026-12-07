@@ -15,6 +15,8 @@ import {
   Pencil,
   Plug,
   Plus,
+  Power,
+  PowerOff,
   Radio,
   RefreshCw,
   Search,
@@ -34,6 +36,7 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { McpTemplatesGallery, type McpTemplateItem } from './McpTemplatesGallery';
 
 interface McpHubPanelProps {
   onOpenBuiltinMcpSettings?: () => void;
@@ -44,61 +47,6 @@ interface KvRow {
   key: string;
   value: string;
 }
-
-const MCP_TEMPLATES: Array<{
-  name: string;
-  description: string;
-  transport: McpServerTransport;
-  command?: string;
-  args?: string[];
-  env?: Record<string, string>;
-  url?: string;
-  headers?: Record<string, string>;
-}> = [
-  {
-    name: 'context7',
-    description: '实时拉取最新开源框架与库文档（Upstash Context7）',
-    transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@upstash/context7-mcp'],
-  },
-  {
-    name: 'playwright',
-    description: '浏览器自动化与网页调试 MCP（Microsoft Playwright）',
-    transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@playwright/mcp@latest'],
-  },
-  {
-    name: 'filesystem',
-    description: '本地指定目录文件读写与检索 MCP',
-    transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@modelcontextprotocol/server-filesystem', 'D:\\VibeCoding'],
-  },
-  {
-    name: 'fetch',
-    description: '抓取网页与接口内容转为 Markdown 供 AI 阅读',
-    transport: 'stdio',
-    command: 'uvx',
-    args: ['mcp-server-fetch'],
-  },
-  {
-    name: 'github',
-    description: 'GitHub 仓库、Issue 与 PR 操作 MCP',
-    transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@modelcontextprotocol/server-github'],
-    env: { GITHUB_PERSONAL_ACCESS_TOKEN: '' },
-  },
-  {
-    name: 'remote-http',
-    description: '接入远程 HTTP / Streamable HTTP MCP 端点',
-    transport: 'http',
-    url: 'https://example.com/mcp',
-    headers: { Authorization: 'Bearer YOUR_TOKEN' },
-  },
-];
 
 function recordToKv(rec?: Record<string, string>): KvRow[] {
   if (!rec) return [];
@@ -225,8 +173,9 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
   const [testingId, setTestingId] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterMode, setFilterMode] = useState<'all' | 'enabled' | 'stdio' | 'http'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'enabled' | 'disabled' | 'stdio' | 'http'>('all');
   const [showTemplates, setShowTemplates] = useState(false);
+  const [installingTemplateName, setInstallingTemplateName] = useState<string | null>(null);
   const [showGatewayGuide, setShowGatewayGuide] = useState(false);
   const [snippetTab, setSnippetTab] = useState<'json' | 'claude' | 'codex'>('json');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -244,6 +193,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
   const [draftUrl, setDraftUrl] = useState('');
   const [draftHeaderRows, setDraftHeaderRows] = useState<KvRow[]>([]);
   const [revealSecrets, setRevealSecrets] = useState(false);
+  const [draftConfigHint, setDraftConfigHint] = useState<string | null>(null);
   const [editorErr, setEditorErr] = useState<string | null>(null);
 
   // Paste JSON modal
@@ -356,16 +306,17 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
   };
 
   const handleToggleEnabled = async (srv: ManagedMcpServer) => {
-    const nextServers = hub.servers.map((s) =>
-      s.id === srv.id ? { ...s, enabled: !s.enabled, updatedAt: Date.now() } : s
-    );
+    const enabling = !srv.enabled;
+    const updatedSrv: ManagedMcpServer = { ...srv, enabled: enabling, updatedAt: Date.now() };
+    const nextServers = hub.servers.map((s) => (s.id === srv.id ? updatedSrv : s));
     const ok = await persistHub({ ...hub, servers: nextServers });
     if (ok) {
-      onShowToast?.(
-        srv.enabled
-          ? tr(`已停用「${srv.name}」（本机网关已实时下线该 MCP）`, `Disabled "${srv.name}"`)
-          : tr(`已启用「${srv.name}」（本机网关已实时生效）`, `Enabled "${srv.name}"`)
-      );
+      if (enabling) {
+        onShowToast?.(tr(`已启用「${srv.name}」，正在探测工具...`, `Enabled "${srv.name}", connecting...`));
+        void handleTestServer(updatedSrv);
+      } else {
+        onShowToast?.(tr(`已停用「${srv.name}」（本机网关已实时下线该 MCP）`, `Disabled "${srv.name}"`));
+      }
     }
   };
 
@@ -427,9 +378,53 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     }
   };
 
-  const openAddModal = (template?: (typeof MCP_TEMPLATES)[number]) => {
+  const makeUniqueName = useCallback(
+    (base: string) => {
+      const clean = base.trim() || 'custom-mcp';
+      const existing = new Set(hub.servers.map((s) => s.name.toLowerCase()));
+      if (!existing.has(clean.toLowerCase())) return clean;
+      let idx = 2;
+      while (existing.has(`${clean}-${idx}`.toLowerCase())) idx++;
+      return `${clean}-${idx}`;
+    },
+    [hub.servers]
+  );
+
+  const handleQuickInstallTemplate = async (tpl: McpTemplateItem) => {
+    setInstallingTemplateName(tpl.name);
+    try {
+      const uniqueName = makeUniqueName(tpl.name);
+      const item: ManagedMcpServer = {
+        id: `mcp-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+        name: uniqueName,
+        description: tpl.description,
+        transport: tpl.transport,
+        enabled: true,
+        command: tpl.transport === 'stdio' ? tpl.command : undefined,
+        args: tpl.transport === 'stdio' && tpl.args?.length ? [...tpl.args] : undefined,
+        env: tpl.transport === 'stdio' && tpl.env ? { ...tpl.env } : undefined,
+        url: tpl.transport === 'http' ? tpl.url : undefined,
+        headers: tpl.transport === 'http' && tpl.headers ? { ...tpl.headers } : undefined,
+        updatedAt: Date.now(),
+      };
+      const ok = await persistHub({ ...hub, servers: [...hub.servers, item] });
+      if (ok) {
+        onShowToast?.(
+          tr(
+            `已一键装载「${uniqueName}」并正在探测工具...`,
+            `Installed "${uniqueName}", discovering tools...`
+          )
+        );
+        void handleTestServer(item);
+      }
+    } finally {
+      setInstallingTemplateName(null);
+    }
+  };
+
+  const openAddModal = (template?: McpTemplateItem, customName?: string) => {
     setEditingId(null);
-    setDraftName(template?.name || '');
+    setDraftName(template ? makeUniqueName(template.name) : customName || '');
     setDraftDesc(template?.description || '');
     setDraftTransport(template?.transport || 'stdio');
     setDraftCommand(template?.command || 'npx');
@@ -437,7 +432,8 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     setDraftEnvRows(recordToKv(template?.env));
     setDraftUrl(template?.url || '');
     setDraftHeaderRows(recordToKv(template?.headers));
-    setRevealSecrets(false);
+    setDraftConfigHint(template?.configHint || null);
+    setRevealSecrets(Boolean(template?.requiresConfig));
     setEditorErr(null);
     setEditorOpen(true);
   };
@@ -452,6 +448,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     setDraftEnvRows(recordToKv(srv.env));
     setDraftUrl(srv.url || '');
     setDraftHeaderRows(recordToKv(srv.headers));
+    setDraftConfigHint(null);
     setRevealSecrets(false);
     setEditorErr(null);
     setEditorOpen(true);
@@ -588,10 +585,16 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     };
   }, [gateway.endpoint, gateway.authToken]);
 
+  const existingServerNames = useMemo(
+    () => new Set(hub.servers.map((s) => s.name.toLowerCase())),
+    [hub.servers]
+  );
+
   const filteredServers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return hub.servers.filter((s) => {
       if (filterMode === 'enabled' && !s.enabled) return false;
+      if (filterMode === 'disabled' && s.enabled) return false;
       if (filterMode === 'stdio' && s.transport !== 'stdio') return false;
       if (filterMode === 'http' && s.transport !== 'http') return false;
       if (!q) return true;
@@ -831,6 +834,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                   [
                     ['all', tr('全部', 'All')],
                     ['enabled', tr('已启用', 'Enabled')],
+                    ['disabled', tr('已停用', 'Disabled')],
                     ['stdio', 'Stdio'],
                     ['http', 'HTTP'],
                   ] as const
@@ -883,54 +887,16 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
             </div>
           </div>
 
-          {/* Quick Templates */}
+          {/* Searchable MCP Template Gallery */}
           {(showTemplates || hub.servers.length === 0) && (
-            <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.07] space-y-2.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-white inline-flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-[#70b8ff]" />
-                  {tr('常用 MCP 快捷模板（点击快速添加）', 'Quick Templates')}
-                </span>
-                {hub.servers.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowTemplates(false)}
-                    className="text-[11px] text-[#7c8393] hover:text-white cursor-pointer"
-                  >
-                    {tr('收起', 'Hide')}
-                  </button>
-                )}
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                {MCP_TEMPLATES.map((tpl) => {
-                  const alreadyAdded = hub.servers.some(
-                    (s) => s.name.toLowerCase() === tpl.name.toLowerCase()
-                  );
-                  return (
-                    <button
-                      key={tpl.name}
-                      type="button"
-                      onClick={() => openAddModal(tpl)}
-                      className="p-2.5 rounded-lg bg-[#181a1f] hover:bg-[#2c303b] border border-white/[0.07] text-left cursor-pointer transition-colors space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-mono font-semibold text-white">
-                          {tpl.name}
-                        </span>
-                        {alreadyAdded ? (
-                          <span className="text-[10px] text-[#4ade80]">{tr('已添加', 'Added')}</span>
-                        ) : (
-                          <span className="text-[10px] text-[#70b8ff]">+ {tr('添加', 'Add')}</span>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-[#9aa0ae] line-clamp-1">
-                        {tpl.description}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <McpTemplatesGallery
+              existingNames={existingServerNames}
+              installingTemplateName={installingTemplateName}
+              onQuickInstall={(tpl) => void handleQuickInstallTemplate(tpl)}
+              onCustomizeInstall={(tpl) => openAddModal(tpl)}
+              onCreateCustom={(prefillName) => openAddModal(undefined, prefillName)}
+              onClose={hub.servers.length > 0 ? () => setShowTemplates(false) : undefined}
+            />
           )}
 
           {/* Server Cards */}
@@ -1110,7 +1076,34 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handleToggleEnabled(srv)}
+                          title={
+                            srv.enabled
+                              ? tr('停用该 MCP（本机网关将实时下线其工具）', 'Disable MCP')
+                              : tr('启用该 MCP（本机网关将实时暴露其工具）', 'Enable MCP')
+                          }
+                          className={`px-2.5 h-7 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50 ${
+                            srv.enabled
+                              ? 'bg-[#282c35] hover:bg-[#472128] border-white/[0.08] hover:border-[#f75464]/35 text-[#9aa0ae] hover:text-[#ff8b96]'
+                              : 'bg-[#2f7d4b] hover:bg-[#379258] border-[#4ade80]/30 text-white'
+                          }`}
+                        >
+                          {srv.enabled ? (
+                            <>
+                              <PowerOff className="w-3 h-3" />
+                              <span>{tr('停用', 'Disable')}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Power className="w-3 h-3" />
+                              <span>{tr('启用', 'Enable')}</span>
+                            </>
+                          )}
+                        </button>
                         {srv.enabled && (
                           <button
                             type="button"
@@ -1213,6 +1206,11 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-3.5 text-xs">
+              {draftConfigHint && (
+                <div className="px-3 py-2 rounded-lg bg-[#3574f0]/15 border border-[#3574f0]/35 text-[#70b8ff]">
+                  💡 {draftConfigHint}
+                </div>
+              )}
               {editorErr && (
                 <div className="px-3 py-2 rounded-lg bg-[#472128] border border-[#f75464]/40 text-[#ff8b96]">
                   {editorErr}

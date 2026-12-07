@@ -8,6 +8,7 @@ mod group_scenario_runner;
 mod mcp;
 mod mcp_gateway;
 mod mcp_hub;
+mod mcp_registry_search;
 pub mod models;
 mod playwright_auth_vault;
 mod playwright_runner;
