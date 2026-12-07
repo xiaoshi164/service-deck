@@ -368,7 +368,7 @@ async fn http_post_jsonrpc(
     }
     let expected_id = body.get("id").and_then(|v| v.as_u64());
     let resp = req
-        .json(&body)
+        .body(body.to_string())
         .send()
         .await
         .map_err(|e| format!("请求上游 HTTP MCP 失败: {}", e))?;
