@@ -5,6 +5,7 @@ use crate::mcp_gateway::McpUpstreamServerStatus;
 use crate::models::{now_ms, ManagedMcpServer, McpHubConfig};
 use crate::server::{err_json, AppState};
 use crate::storage::atomic_write_file;
+use crate::updater::current_version;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -16,6 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientFormat {
@@ -40,6 +42,7 @@ pub struct HubClientSpec {
     pub category: &'static str,
     pub format: ClientFormat,
     pub rel_path: &'static [&'static str],
+    pub detect_rel_dir: Option<&'static [&'static str]>,
 }
 
 pub const HUB_CLIENT_SPECS: &[HubClientSpec] = &[
@@ -49,6 +52,7 @@ pub const HUB_CLIENT_SPECS: &[HubClientSpec] = &[
         category: "cli",
         format: ClientFormat::JsonMcpServers,
         rel_path: &[".claude.json"],
+        detect_rel_dir: Some(&[".claude"]),
     },
     HubClientSpec {
         id: "codex",
@@ -56,6 +60,7 @@ pub const HUB_CLIENT_SPECS: &[HubClientSpec] = &[
         category: "cli",
         format: ClientFormat::CodexToml,
         rel_path: &[".codex", "config.toml"],
+        detect_rel_dir: Some(&[".codex"]),
     },
     HubClientSpec {
         id: "gemini",
@@ -63,6 +68,15 @@ pub const HUB_CLIENT_SPECS: &[HubClientSpec] = &[
         category: "cli",
         format: ClientFormat::JsonMcpServers,
         rel_path: &[".gemini", "settings.json"],
+        detect_rel_dir: Some(&[".gemini"]),
+    },
+    HubClientSpec {
+        id: "qoder",
+        name: "Qoder CLI",
+        category: "cli",
+        format: ClientFormat::JsonMcpServers,
+        rel_path: &[".qoder", "settings.json"],
+        detect_rel_dir: Some(&[".qoder"]),
     },
     HubClientSpec {
         id: "opencode",
@@ -70,13 +84,7 @@ pub const HUB_CLIENT_SPECS: &[HubClientSpec] = &[
         category: "cli",
         format: ClientFormat::OpencodeJson,
         rel_path: &[".config", "opencode", "opencode.json"],
-    },
-    HubClientSpec {
-        id: "qoder",
-        name: "Qoder CLI",
-        category: "cli",
-        format: ClientFormat::JsonMcpServers,
-        rel_path: &[".qoder", "mcp.json"],
+        detect_rel_dir: Some(&[".config", "opencode"]),
     },
     HubClientSpec {
         id: "cursor",
@@ -84,6 +92,7 @@ pub const HUB_CLIENT_SPECS: &[HubClientSpec] = &[
         category: "ide",
         format: ClientFormat::JsonMcpServers,
         rel_path: &[".cursor", "mcp.json"],
+        detect_rel_dir: Some(&[".cursor"]),
     },
     HubClientSpec {
         id: "windsurf",
@@ -91,15 +100,46 @@ pub const HUB_CLIENT_SPECS: &[HubClientSpec] = &[
         category: "ide",
         format: ClientFormat::JsonMcpServers,
         rel_path: &[".codeium", "windsurf", "mcp_config.json"],
+        detect_rel_dir: Some(&[".codeium", "windsurf"]),
     },
     HubClientSpec {
         id: "antigravity",
         name: "Antigravity",
         category: "ide",
         format: ClientFormat::JsonMcpServers,
-        rel_path: &[".gemini", "antigravity", "mcp_config.json"],
+        rel_path: &[".gemini", "config", "mcp_config.json"],
+        detect_rel_dir: Some(&[".gemini", "config"]),
     },
 ];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGatewayClientStatus {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub format: String,
+    pub config_path: String,
+    pub detected: bool,
+    pub file_exists: bool,
+    pub installed: bool,
+    pub enabled_in_client: bool,
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_url: Option<String>,
+    pub url_matches: bool,
+    pub token_matches: bool,
+    pub connection_state: String,
+    pub status_note: String,
+    pub other_server_count: usize,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InjectClientsBatchReq {
+    pub client_ids: Option<Vec<String>>,
+    pub only_detected: Option<bool>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -705,7 +745,7 @@ fn server_applies_to_client(server: &ManagedMcpServer, client_id: &str) -> bool 
     }
 }
 
-fn build_json_entry(server: &ManagedMcpServer, format: ClientFormat) -> Value {
+fn build_json_entry(server: &ManagedMcpServer, format: ClientFormat, client_id: &str) -> Value {
     if format == ClientFormat::OpencodeJson {
         if server.transport == "http" {
             let mut m = Map::new();
@@ -737,8 +777,12 @@ fn build_json_entry(server: &ManagedMcpServer, format: ClientFormat) -> Value {
     // Standard mcpServers JSON (Claude / Gemini / Cursor / Windsurf / Qoder / Antigravity)
     if server.transport == "http" {
         let mut m = Map::new();
-        m.insert("type".into(), json!("http"));
-        m.insert("url".into(), json!(server.url.as_deref().unwrap_or("")));
+        if client_id == "gemini" {
+            m.insert("httpUrl".into(), json!(server.url.as_deref().unwrap_or("")));
+        } else {
+            m.insert("type".into(), json!("http"));
+            m.insert("url".into(), json!(server.url.as_deref().unwrap_or("")));
+        }
         if let Some(headers) = server.headers.as_ref().filter(|h| !h.is_empty()) {
             m.insert("headers".into(), json!(headers));
         }
@@ -857,7 +901,10 @@ pub fn sync_to_client_path(
                     }
                 }
                 for srv in &to_write {
-                    map.insert(srv.name.trim().to_string(), build_json_entry(srv, spec.format));
+                    map.insert(
+                        srv.name.trim().to_string(),
+                        build_json_entry(srv, spec.format, spec.id),
+                    );
                 }
                 let pretty = serde_json::to_string_pretty(&root)
                     .map_err(|e| format!("序列化 JSON 失败: {}", e))?;
@@ -919,18 +966,268 @@ fn normalize_hub_config(mut hub: McpHubConfig) -> McpHubConfig {
     hub
 }
 
+fn normalize_endpoint_for_compare(raw: Option<&str>) -> String {
+    let trimmed = raw.unwrap_or("").trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .to_ascii_lowercase()
+        .replace("://localhost:", "://127.0.0.1:")
+        .replace("://localhost/", "://127.0.0.1/")
+        .replace("://[::1]:", "://127.0.0.1:")
+        .replace("://[::1]/", "://127.0.0.1/")
+}
+
+fn extract_bearer_from_headers(headers: Option<&HashMap<String, String>>) -> Option<String> {
+    let map = headers?;
+    for (k, v) in map {
+        if k.eq_ignore_ascii_case("authorization") {
+            let trimmed = v.trim();
+            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                let tok = trimmed[7..].trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            } else if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn inspect_gateway_client_in(
+    home: &Path,
+    spec: &HubClientSpec,
+    endpoint: &str,
+    auth_token: &str,
+    gateway_enabled: bool,
+) -> McpGatewayClientStatus {
+    let path = resolve_client_path_in(home, spec);
+    let file_exists = path.exists();
+    let detect_dir = match spec.detect_rel_dir {
+        Some(segs) => {
+            let mut d = home.to_path_buf();
+            for s in segs {
+                d.push(s);
+            }
+            d
+        }
+        None => path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| home.to_path_buf()),
+    };
+    let detected = file_exists || detect_dir.exists();
+
+    let servers = read_client_servers(&path, spec.format);
+    let entry = servers
+        .iter()
+        .find(|s| s.name.trim().eq_ignore_ascii_case("servicedeck"));
+    let other_server_count = servers
+        .iter()
+        .filter(|s| !s.name.trim().eq_ignore_ascii_case("servicedeck"))
+        .count();
+
+    let Some(srv) = entry else {
+        return McpGatewayClientStatus {
+            id: spec.id.into(),
+            name: spec.name.into(),
+            category: spec.category.into(),
+            format: spec.format.as_str().into(),
+            config_path: path.to_string_lossy().to_string(),
+            detected,
+            file_exists,
+            installed: false,
+            enabled_in_client: false,
+            transport: None,
+            configured_url: None,
+            url_matches: false,
+            token_matches: false,
+            connection_state: "not_installed".into(),
+            status_note: if detected {
+                "已检测到该 CLI，尚未注入 ServiceDeck 网关".into()
+            } else {
+                "未检测到配置目录（仍可一键预写入）".into()
+            },
+            other_server_count,
+        };
+    };
+
+    let enabled_in_client = srv.enabled;
+    let transport_str = if srv.transport == "http" {
+        "http".to_string()
+    } else {
+        "stdio".to_string()
+    };
+    let configured_url = srv
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let url_matches = transport_str == "http"
+        && normalize_endpoint_for_compare(configured_url.as_deref())
+            == normalize_endpoint_for_compare(Some(endpoint));
+    let bearer = extract_bearer_from_headers(srv.headers.as_ref());
+    let token_matches =
+        transport_str == "http" && !auth_token.is_empty() && bearer.as_deref() == Some(auth_token);
+
+    let (connection_state, status_note) = if transport_str != "http" {
+        (
+            "needs_update".to_string(),
+            "当前为旧版 Stdio 接入，建议更新为统一 HTTP 网关".to_string(),
+        )
+    } else if !enabled_in_client {
+        (
+            "needs_update".to_string(),
+            "该 CLI 中 servicedeck 已被禁用，点击更新注入以重新启用".to_string(),
+        )
+    } else if !url_matches && !token_matches {
+        (
+            "needs_update".to_string(),
+            "网关地址与鉴权 Token 均已变化，需点击更新注入".to_string(),
+        )
+    } else if !url_matches {
+        (
+            "needs_update".to_string(),
+            format!(
+                "网关端口/地址已变化（当前: {}），需更新注入",
+                configured_url.as_deref().unwrap_or("空")
+            ),
+        )
+    } else if !token_matches {
+        (
+            "needs_update".to_string(),
+            "鉴权 Token 已变化或缺失，需点击更新注入".to_string(),
+        )
+    } else if !gateway_enabled {
+        (
+            "gateway_disabled".to_string(),
+            "配置已一致，但 ServiceDeck MCP 网关总开关已关闭".to_string(),
+        )
+    } else {
+        (
+            "ready".to_string(),
+            "URL 与 Token 与当前网关一致，链路就绪".to_string(),
+        )
+    };
+
+    McpGatewayClientStatus {
+        id: spec.id.into(),
+        name: spec.name.into(),
+        category: spec.category.into(),
+        format: spec.format.as_str().into(),
+        config_path: path.to_string_lossy().to_string(),
+        detected,
+        file_exists,
+        installed: true,
+        enabled_in_client,
+        transport: Some(transport_str),
+        configured_url,
+        url_matches,
+        token_matches,
+        connection_state,
+        status_note,
+        other_server_count,
+    }
+}
+
+pub fn list_gateway_clients_in(
+    home: &Path,
+    endpoint: &str,
+    auth_token: &str,
+    gateway_enabled: bool,
+) -> Vec<McpGatewayClientStatus> {
+    HUB_CLIENT_SPECS
+        .iter()
+        .map(|s| inspect_gateway_client_in(home, s, endpoint, auth_token, gateway_enabled))
+        .collect()
+}
+
+pub fn inject_gateway_to_client_in(
+    home: &Path,
+    client_id: &str,
+    endpoint: &str,
+    auth_token: &str,
+    gateway_enabled: bool,
+) -> Result<(McpGatewayClientStatus, String), String> {
+    let Some(spec) = HUB_CLIENT_SPECS.iter().find(|s| s.id == client_id) else {
+        return Err(format!("不支持的 CLI/IDE 客户端: {}", client_id));
+    };
+    let path = resolve_client_path_in(home, spec);
+    let mut headers = HashMap::new();
+    headers.insert("Authorization".into(), format!("Bearer {}", auth_token));
+    let gateway_srv = ManagedMcpServer {
+        id: "servicedeck-gateway".into(),
+        name: "servicedeck".into(),
+        description: None,
+        transport: "http".into(),
+        enabled: true,
+        command: None,
+        args: None,
+        env: None,
+        url: Some(endpoint.to_string()),
+        headers: Some(headers),
+        target_client_ids: None,
+        updated_at: Some(now_ms()),
+    };
+    let res = sync_to_client_path(&path, spec, &[gateway_srv], &[]);
+    if !res.ok {
+        return Err(res.error.unwrap_or_else(|| "写入配置文件失败".into()));
+    }
+    let status = inspect_gateway_client_in(home, spec, endpoint, auth_token, gateway_enabled);
+    let msg = format!(
+        "已将 ServiceDeck 统一网关注入 {}（{}）",
+        spec.name,
+        path.display()
+    );
+    Ok((status, msg))
+}
+
+pub fn remove_gateway_from_client_in(
+    home: &Path,
+    client_id: &str,
+    endpoint: &str,
+    auth_token: &str,
+    gateway_enabled: bool,
+) -> Result<(McpGatewayClientStatus, String), String> {
+    let Some(spec) = HUB_CLIENT_SPECS.iter().find(|s| s.id == client_id) else {
+        return Err(format!("不支持的 CLI/IDE 客户端: {}", client_id));
+    };
+    let path = resolve_client_path_in(home, spec);
+    if path.exists() {
+        let prune = vec!["servicedeck".to_string()];
+        let res = sync_to_client_path(&path, spec, &[], &prune);
+        if !res.ok {
+            return Err(res.error.unwrap_or_else(|| "移除配置失败".into()));
+        }
+    }
+    let status = inspect_gateway_client_in(home, spec, endpoint, auth_token, gateway_enabled);
+    let msg = format!("已从 {} 移除 servicedeck 网关入口", spec.name);
+    Ok((status, msg))
+}
+
 // --- Axum HTTP Handlers ---
+
+async fn current_gateway_meta(state: &Arc<AppState>) -> (bool, u16, String, String) {
+    let enabled = {
+        let cfg = state.config.read().await;
+        cfg.mcp.as_ref().map(|m| m.enabled).unwrap_or(true)
+    };
+    let p = state.server_port.load(Ordering::Relaxed);
+    let port = if p > 0 { p } else { 19527 };
+    let endpoint = format!("http://127.0.0.1:{}/mcp", port);
+    (enabled, port, endpoint, state.auth_token.clone())
+}
 
 async fn build_gateway_summary(
     state: &Arc<AppState>,
     servers: &[ManagedMcpServer],
     statuses: &HashMap<String, McpUpstreamServerStatus>,
 ) -> Value {
-    let (mcp_enabled, port) = {
-        let cfg = state.config.read().await;
-        let enabled = cfg.mcp.as_ref().map(|m| m.enabled).unwrap_or(true);
-        let p = state.server_port.load(Ordering::Relaxed);
-        (enabled, if p > 0 { p } else { 19527 })
+    let (mcp_enabled, _port, endpoint, token) = current_gateway_meta(state).await;
+    let (recent_call_count, last_call_at) = {
+        let calls = state.mcp_calls.read().await;
+        (calls.len(), calls.front().map(|c| c.ts))
     };
     let builtin_count = tool_definitions()
         .as_array()
@@ -948,12 +1245,14 @@ async fn build_gateway_summary(
         .sum();
     json!({
         "enabled": mcp_enabled,
-        "endpoint": format!("http://127.0.0.1:{}/mcp", port),
-        "authToken": state.auth_token,
+        "endpoint": endpoint,
+        "authToken": token,
         "builtinToolCount": builtin_count,
         "upstreamToolCount": upstream_tool_count,
         "connectedServerCount": connected_server_count,
         "enabledServerCount": enabled_server_count,
+        "recentCallCount": recent_call_count,
+        "lastCallAt": last_call_at,
     })
 }
 
@@ -964,11 +1263,318 @@ pub async fn get_mcp_hub(State(state): State<Arc<AppState>>) -> Response {
     };
     let statuses = state.mcp_gateway.get_statuses(&hub.servers).await;
     let gateway = build_gateway_summary(&state, &hub.servers, &statuses).await;
+    let (enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
+    let clients = tokio::task::spawn_blocking(move || {
+        let Some(home) = home_dir_path() else {
+            return Vec::new();
+        };
+        list_gateway_clients_in(&home, &endpoint, &token, enabled)
+    })
+    .await
+    .unwrap_or_default();
 
     Json(json!({
         "hub": hub,
         "gateway": gateway,
         "statuses": statuses,
+        "clients": clients,
+    }))
+    .into_response()
+}
+
+pub async fn get_mcp_hub_clients(State(state): State<Arc<AppState>>) -> Response {
+    let hub = {
+        let cfg = state.config.read().await;
+        cfg.mcp_hub.clone().unwrap_or_default()
+    };
+    let statuses = state.mcp_gateway.get_statuses(&hub.servers).await;
+    let gateway = build_gateway_summary(&state, &hub.servers, &statuses).await;
+    let (enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
+    let clients = tokio::task::spawn_blocking(move || {
+        let Some(home) = home_dir_path() else {
+            return Vec::new();
+        };
+        list_gateway_clients_in(&home, &endpoint, &token, enabled)
+    })
+    .await
+    .unwrap_or_default();
+
+    Json(json!({
+        "clients": clients,
+        "gateway": gateway,
+    }))
+    .into_response()
+}
+
+pub async fn inject_mcp_hub_client(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let (enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
+    let cid = id.trim().to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(home) = home_dir_path() else {
+            return Err("无法定位用户主目录".to_string());
+        };
+        let (client, message) =
+            inject_gateway_to_client_in(&home, &cid, &endpoint, &token, enabled)?;
+        let clients = list_gateway_clients_in(&home, &endpoint, &token, enabled);
+        Ok((client, clients, message))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((client, clients, message))) => Json(json!({
+            "ok": true,
+            "client": client,
+            "clients": clients,
+            "message": message,
+        }))
+        .into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("任务失败: {}", e)),
+    }
+}
+
+pub async fn remove_mcp_hub_client(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let (enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
+    let cid = id.trim().to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(home) = home_dir_path() else {
+            return Err("无法定位用户主目录".to_string());
+        };
+        let (client, message) =
+            remove_gateway_from_client_in(&home, &cid, &endpoint, &token, enabled)?;
+        let clients = list_gateway_clients_in(&home, &endpoint, &token, enabled);
+        Ok((client, clients, message))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((client, clients, message))) => Json(json!({
+            "ok": true,
+            "client": client,
+            "clients": clients,
+            "message": message,
+        }))
+        .into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("任务失败: {}", e)),
+    }
+}
+
+pub async fn inject_mcp_hub_clients_batch(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<InjectClientsBatchReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let only_detected = req.only_detected.unwrap_or(true);
+    let requested_ids = req.client_ids.unwrap_or_default();
+    let (enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(home) = home_dir_path() else {
+            return Err("无法定位用户主目录".to_string());
+        };
+        let current = list_gateway_clients_in(&home, &endpoint, &token, enabled);
+        let target_ids: Vec<String> = if !requested_ids.is_empty() {
+            requested_ids
+        } else {
+            current
+                .into_iter()
+                .filter(|c| if only_detected { c.detected || c.installed } else { true })
+                .map(|c| c.id)
+                .collect()
+        };
+
+        let mut results: Vec<Value> = Vec::new();
+        let mut injected_count = 0usize;
+        let mut failed_count = 0usize;
+
+        for cid in target_ids {
+            match inject_gateway_to_client_in(&home, &cid, &endpoint, &token, enabled) {
+                Ok((client, msg)) => {
+                    injected_count += 1;
+                    results.push(json!({
+                        "clientId": cid,
+                        "clientName": client.name,
+                        "ok": true,
+                        "message": msg,
+                    }));
+                }
+                Err(err) => {
+                    failed_count += 1;
+                    results.push(json!({
+                        "clientId": cid,
+                        "clientName": cid,
+                        "ok": false,
+                        "error": err,
+                    }));
+                }
+            }
+        }
+        let clients = list_gateway_clients_in(&home, &endpoint, &token, enabled);
+        Ok((injected_count, failed_count, results, clients))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((injected_count, failed_count, results, clients))) => Json(json!({
+            "ok": failed_count == 0,
+            "injectedCount": injected_count,
+            "failedCount": failed_count,
+            "results": results,
+            "clients": clients,
+        }))
+        .into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("任务失败: {}", e)),
+    }
+}
+
+pub async fn ping_mcp_hub_gateway(State(state): State<Arc<AppState>>) -> Response {
+    let (_enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
+    let started = Instant::now();
+    let checked_at = now_ms();
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Json(json!({
+                "ok": false,
+                "endpoint": endpoint,
+                "latencyMs": started.elapsed().as_millis() as u64,
+                "error": format!("初始化 HTTP 客户端失败: {}", e),
+                "checkedAt": checked_at,
+            }))
+            .into_response();
+        }
+    };
+
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "servicedeck-self-probe", "version": current_version() }
+        }
+    });
+
+    let init_resp = match client
+        .post(&endpoint)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {}", token))
+        .body(init_body.to_string())
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return Json(json!({
+                "ok": false,
+                "endpoint": endpoint,
+                "latencyMs": started.elapsed().as_millis() as u64,
+                "error": format!("连接网关失败: {}", e),
+                "checkedAt": checked_at,
+            }))
+            .into_response();
+        }
+    };
+
+    let status_code = init_resp.status().as_u16();
+    let session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let init_text = init_resp.text().await.unwrap_or_default();
+
+    if status_code < 200 || status_code >= 300 {
+        let mut err_msg = format!("HTTP {}", status_code);
+        if let Ok(parsed) = serde_json::from_str::<Value>(&init_text) {
+            if let Some(m) = parsed
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|v| v.as_str())
+            {
+                err_msg = m.to_string();
+            }
+        } else if !init_text.trim().is_empty() {
+            err_msg = format!(
+                "HTTP {}: {}",
+                status_code,
+                init_text.chars().take(180).collect::<String>()
+            );
+        }
+        return Json(json!({
+            "ok": false,
+            "endpoint": endpoint,
+            "statusCode": status_code,
+            "latencyMs": started.elapsed().as_millis() as u64,
+            "error": err_msg,
+            "checkedAt": checked_at,
+        }))
+        .into_response();
+    }
+
+    let server_version = serde_json::from_str::<Value>(&init_text)
+        .ok()
+        .and_then(|v| {
+            v.get("result")
+                .and_then(|r| r.get("serverInfo"))
+                .and_then(|s| s.get("version"))
+                .and_then(|ver| ver.as_str())
+                .map(str::to_string)
+        });
+
+    let list_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    });
+    let mut list_req = client
+        .post(&endpoint)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {}", token))
+        .body(list_body.to_string());
+    if let Some(sid) = session_id {
+        list_req = list_req.header("Mcp-Session-Id", sid);
+    }
+
+    let total_tools = match list_req.send().await {
+        Ok(resp) if resp.status().is_success() => resp
+            .text()
+            .await
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| {
+                v.get("result")
+                    .and_then(|r| r.get("tools"))
+                    .and_then(|arr| arr.as_array())
+                    .map(|arr| arr.len())
+            }),
+        _ => None,
+    };
+
+    Json(json!({
+        "ok": true,
+        "endpoint": endpoint,
+        "statusCode": status_code,
+        "latencyMs": started.elapsed().as_millis() as u64,
+        "serverVersion": server_version,
+        "totalTools": total_tools,
+        "checkedAt": checked_at,
     }))
     .into_response()
 }
@@ -1234,6 +1840,57 @@ mod tests {
         assert!(!parsed_after.iter().any(|s| s.name == "context7"));
         assert!(parsed_after.iter().any(|s| s.name == "manual_keep"));
         assert!(parsed_after.iter().any(|s| s.name == "remote_api"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn gateway_client_inject_detect_update_and_remove_preserves_other_config() {
+        let home = make_tmp_home("gw-clients");
+        let endpoint = "http://127.0.0.1:19527/mcp";
+        let token = "tok-rust-abc";
+
+        let qoder_path = home.join(".qoder").join("settings.json");
+        fs::create_dir_all(qoder_path.parent().unwrap()).unwrap();
+        fs::write(
+            &qoder_path,
+            r#"{"theme":"dark","mcpServers":{"keep_me":{"command":"npx"}}}"#,
+        )
+        .unwrap();
+
+        let gemini_path = home.join(".gemini").join("settings.json");
+        fs::create_dir_all(gemini_path.parent().unwrap()).unwrap();
+        fs::write(&gemini_path, r#"{"selectedAuthType":"oauth"}"#).unwrap();
+
+        let (q_status, _) =
+            inject_gateway_to_client_in(&home, "qoder", endpoint, token, true).unwrap();
+        assert!(q_status.installed);
+        assert!(q_status.url_matches);
+        assert!(q_status.token_matches);
+        assert_eq!(q_status.connection_state, "ready");
+        assert_eq!(q_status.other_server_count, 1);
+
+        let (g_status, _) =
+            inject_gateway_to_client_in(&home, "gemini", endpoint, token, true).unwrap();
+        assert_eq!(g_status.connection_state, "ready");
+        let gemini_json: Value =
+            serde_json::from_str(&fs::read_to_string(&gemini_path).unwrap()).unwrap();
+        assert_eq!(gemini_json["mcpServers"]["servicedeck"]["httpUrl"], endpoint);
+
+        let rotated = list_gateway_clients_in(&home, endpoint, "tok-rotated", true);
+        let q_rot = rotated.iter().find(|c| c.id == "qoder").unwrap();
+        assert_eq!(q_rot.connection_state, "needs_update");
+        assert!(!q_rot.token_matches);
+
+        let (q_rm, _) =
+            remove_gateway_from_client_in(&home, "qoder", endpoint, token, true).unwrap();
+        assert!(!q_rm.installed);
+        assert_eq!(q_rm.other_server_count, 1);
+        let q_json: Value =
+            serde_json::from_str(&fs::read_to_string(&qoder_path).unwrap()).unwrap();
+        assert_eq!(q_json["theme"], "dark");
+        assert!(q_json["mcpServers"]["keep_me"].is_object());
+        assert!(q_json["mcpServers"].get("servicedeck").is_none());
 
         let _ = fs::remove_dir_all(&home);
     }

@@ -18,8 +18,9 @@ use crate::mcp::{
     mcp_post_handler, uninstall_mcp_client, update_mcp_config,
 };
 use crate::mcp_hub::{
-    get_mcp_hub, import_mcp_hub_from_clients, refresh_mcp_hub_gateway, test_mcp_hub_server,
-    update_mcp_hub,
+    get_mcp_hub, get_mcp_hub_clients, import_mcp_hub_from_clients, inject_mcp_hub_client,
+    inject_mcp_hub_clients_batch, ping_mcp_hub_gateway, refresh_mcp_hub_gateway,
+    remove_mcp_hub_client, test_mcp_hub_server, update_mcp_hub,
 };
 use crate::mcp_registry_search::search_online_mcp_hub;
 use crate::models::{
@@ -444,6 +445,16 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/mcp/status", get(get_mcp_status))
         .route("/api/mcp/config", put(update_mcp_config))
         .route("/api/mcp-hub", get(get_mcp_hub).put(update_mcp_hub))
+        .route("/api/mcp-hub/clients", get(get_mcp_hub_clients))
+        .route(
+            "/api/mcp-hub/clients/inject-all",
+            post(inject_mcp_hub_clients_batch),
+        )
+        .route(
+            "/api/mcp-hub/clients/{id}/inject",
+            post(inject_mcp_hub_client).delete(remove_mcp_hub_client),
+        )
+        .route("/api/mcp-hub/gateway/ping", post(ping_mcp_hub_gateway))
         .route("/api/mcp-hub/import", post(import_mcp_hub_from_clients))
         .route("/api/mcp-hub/refresh", post(refresh_mcp_hub_gateway))
         .route("/api/mcp-hub/servers/{id}/test", post(test_mcp_hub_server))

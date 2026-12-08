@@ -61,7 +61,10 @@ import { killProcessTree, listListeningPorts } from './portManager.js';
 import { createMcpController, MCP_TOOL_DEFINITIONS } from './mcp.js';
 import { McpGatewayManager } from './mcpGateway.js';
 import {
+  injectGatewayToClient,
+  listGatewayClients,
   normalizeMcpHubConfig,
+  removeGatewayFromClient,
   scanHubServersFromClients,
 } from './mcpHub.js';
 import { searchOnlineMcpServers } from './mcpRegistrySearch.js';
@@ -456,6 +459,7 @@ function buildMcpGatewaySummary() {
     .filter((s) => s.state === 'connected')
     .reduce((acc, s) => acc + s.tools.length, 0);
   const enabledServerCount = servers.filter((s) => s.enabled).length;
+  const callStats = mcpController.getCallStats();
   return {
     statuses,
     gateway: {
@@ -466,6 +470,8 @@ function buildMcpGatewaySummary() {
       upstreamToolCount,
       connectedServerCount,
       enabledServerCount,
+      recentCallCount: callStats.count,
+      lastCallAt: callStats.lastCallAt,
     },
   };
 }
@@ -473,7 +479,206 @@ function buildMcpGatewaySummary() {
 app.get('/api/mcp-hub', (_req, res) => {
   const hub = config.mcpHub || { servers: [] };
   const { gateway, statuses } = buildMcpGatewaySummary();
-  res.json({ hub, gateway, statuses });
+  const clients = listGatewayClients(gateway.endpoint, gateway.authToken, gateway.enabled);
+  res.json({ hub, gateway, statuses, clients });
+});
+
+app.get('/api/mcp-hub/clients', (_req, res) => {
+  const { gateway } = buildMcpGatewaySummary();
+  const clients = listGatewayClients(gateway.endpoint, gateway.authToken, gateway.enabled);
+  res.json({ clients, gateway });
+});
+
+app.post('/api/mcp-hub/clients/inject-all', (req, res) => {
+  const { gateway } = buildMcpGatewaySummary();
+  const onlyDetected = req.body?.onlyDetected !== false;
+  const requestedIds: string[] = Array.isArray(req.body?.clientIds)
+    ? req.body.clientIds.filter((x: unknown): x is string => typeof x === 'string')
+    : [];
+  const currentClients = listGatewayClients(gateway.endpoint, gateway.authToken, gateway.enabled);
+  const targetIds =
+    requestedIds.length > 0
+      ? requestedIds
+      : currentClients
+          .filter((c) => (onlyDetected ? c.detected || c.installed : true))
+          .map((c) => c.id);
+
+  const results: Array<{
+    clientId: string;
+    clientName: string;
+    ok: boolean;
+    message?: string;
+    error?: string;
+  }> = [];
+  let injectedCount = 0;
+  let failedCount = 0;
+
+  for (const cid of targetIds) {
+    const out = injectGatewayToClient(cid, gateway.endpoint, gateway.authToken, gateway.enabled);
+    if (out.ok) {
+      injectedCount++;
+      results.push({
+        clientId: cid,
+        clientName: out.client?.name || cid,
+        ok: true,
+        message: out.message,
+      });
+    } else {
+      failedCount++;
+      results.push({
+        clientId: cid,
+        clientName: cid,
+        ok: false,
+        error: out.error,
+      });
+    }
+  }
+
+  const clients = listGatewayClients(gateway.endpoint, gateway.authToken, gateway.enabled);
+  res.json({
+    ok: failedCount === 0,
+    injectedCount,
+    failedCount,
+    results,
+    clients,
+  });
+});
+
+app.post('/api/mcp-hub/clients/:id/inject', (req, res) => {
+  const clientId = String(req.params.id || '').trim();
+  const { gateway } = buildMcpGatewaySummary();
+  const out = injectGatewayToClient(clientId, gateway.endpoint, gateway.authToken, gateway.enabled);
+  if (!out.ok || !out.client) {
+    res.status(400).json({ error: out.error || '注入失败' });
+    return;
+  }
+  const clients = listGatewayClients(gateway.endpoint, gateway.authToken, gateway.enabled);
+  res.json({
+    ok: true,
+    client: out.client,
+    clients,
+    message: out.message || `已注入 ${out.client.name}`,
+  });
+});
+
+app.delete('/api/mcp-hub/clients/:id/inject', (req, res) => {
+  const clientId = String(req.params.id || '').trim();
+  const { gateway } = buildMcpGatewaySummary();
+  const out = removeGatewayFromClient(clientId, gateway.endpoint, gateway.authToken, gateway.enabled);
+  if (!out.ok || !out.client) {
+    res.status(400).json({ error: out.error || '移除失败' });
+    return;
+  }
+  const clients = listGatewayClients(gateway.endpoint, gateway.authToken, gateway.enabled);
+  res.json({
+    ok: true,
+    client: out.client,
+    clients,
+    message: out.message || `已从 ${out.client.name} 移除`,
+  });
+});
+
+app.post('/api/mcp-hub/gateway/ping', async (_req, res) => {
+  const { gateway } = buildMcpGatewaySummary();
+  const started = Date.now();
+  const checkedAt = started;
+  try {
+    const initResp = await fetch(gateway.endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${gateway.authToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'servicedeck-self-probe', version: getAppVersion() },
+        },
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const initText = await initResp.text();
+    if (!initResp.ok) {
+      let errMsg = `HTTP ${initResp.status}`;
+      try {
+        const parsed = JSON.parse(initText) as { error?: { message?: string } };
+        if (parsed?.error?.message) errMsg = parsed.error.message;
+      } catch {
+        if (initText.trim()) errMsg = `HTTP ${initResp.status}: ${initText.slice(0, 180)}`;
+      }
+      res.json({
+        ok: false,
+        endpoint: gateway.endpoint,
+        statusCode: initResp.status,
+        latencyMs: Date.now() - started,
+        error: errMsg,
+        checkedAt,
+      });
+      return;
+    }
+
+    let serverVersion: string | undefined;
+    try {
+      const parsed = JSON.parse(initText) as {
+        result?: { serverInfo?: { version?: string } };
+      };
+      serverVersion = parsed?.result?.serverInfo?.version;
+    } catch {
+      // ignore
+    }
+
+    const sessionId = initResp.headers.get('mcp-session-id');
+    const listHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      Authorization: `Bearer ${gateway.authToken}`,
+    };
+    if (sessionId) listHeaders['Mcp-Session-Id'] = sessionId;
+
+    let totalTools: number | undefined;
+    const listResp = await fetch(gateway.endpoint, {
+      method: 'POST',
+      headers: listHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/list',
+        params: {},
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (listResp.ok) {
+      const listJson = (await listResp.json().catch(() => null)) as {
+        result?: { tools?: unknown[] };
+      } | null;
+      if (Array.isArray(listJson?.result?.tools)) {
+        totalTools = listJson.result.tools.length;
+      }
+    }
+
+    res.json({
+      ok: true,
+      endpoint: gateway.endpoint,
+      statusCode: initResp.status,
+      latencyMs: Date.now() - started,
+      serverVersion,
+      totalTools,
+      checkedAt,
+    });
+  } catch (err: unknown) {
+    res.json({
+      ok: false,
+      endpoint: gateway.endpoint,
+      latencyMs: Date.now() - started,
+      error: err instanceof Error ? err.message : String(err),
+      checkedAt,
+    });
+  }
 });
 
 app.put('/api/mcp-hub', async (req, res) => {

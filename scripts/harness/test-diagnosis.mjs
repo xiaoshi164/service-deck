@@ -34,9 +34,12 @@ import {
 } from '../../dist-server/server/workspaceFiles.js';
 import {
   HUB_CLIENT_SPECS,
+  injectGatewayToClient,
+  listGatewayClients,
   listHubClients,
   parseCodexTomlServers,
   parseJsonMcpServers,
+  removeGatewayFromClient,
   resolveHubClientPath,
   scanHubServersFromClients,
   syncToHubClientPath,
@@ -970,5 +973,97 @@ process.exit(2);
   } finally {
     gw.shutdownAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Gateway CLI injection supports Qoder/Codex/Gemini/OpenCode, detects drift, and preserves existing config', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-gw-clients-'));
+  try {
+    const endpoint = 'http://127.0.0.1:19527/mcp';
+    const token = 'tok-live-abc123';
+
+    // Seed existing configs for Qoder, Codex, Gemini, OpenCode
+    const qoderPath = path.join(tmpHome, '.qoder', 'settings.json');
+    fs.mkdirSync(path.dirname(qoderPath), { recursive: true });
+    fs.writeFileSync(
+      qoderPath,
+      JSON.stringify({ theme: 'dark', mcpServers: { keep_me: { command: 'npx', args: ['-y', 'demo'] } } }, null, 2),
+      'utf-8'
+    );
+
+    const codexPath = path.join(tmpHome, '.codex', 'config.toml');
+    fs.mkdirSync(path.dirname(codexPath), { recursive: true });
+    fs.writeFileSync(codexPath, 'model = "gpt-5"\n\n[mcp_servers.node_repl]\ncommand = "node"\n', 'utf-8');
+
+    const geminiPath = path.join(tmpHome, '.gemini', 'settings.json');
+    fs.mkdirSync(path.dirname(geminiPath), { recursive: true });
+    fs.writeFileSync(geminiPath, JSON.stringify({ selectedAuthType: 'oauth' }), 'utf-8');
+
+    const ocPath = path.join(tmpHome, '.config', 'opencode', 'opencode.json');
+    fs.mkdirSync(path.dirname(ocPath), { recursive: true });
+    fs.writeFileSync(ocPath, JSON.stringify({ model: 'claude' }), 'utf-8');
+
+    // Initial detection: all 4 detected, none installed
+    const before = listGatewayClients(endpoint, token, true, tmpHome);
+    assert.equal(before.length, 8);
+    const qoderBefore = before.find((c) => c.id === 'qoder');
+    assert.equal(qoderBefore?.detected, true);
+    assert.equal(qoderBefore?.installed, false);
+    assert.equal(qoderBefore?.connectionState, 'not_installed');
+    assert.equal(qoderBefore?.otherServerCount, 1);
+
+    // Inject into Qoder, Codex, Gemini, OpenCode
+    for (const id of ['qoder', 'codex', 'gemini', 'opencode']) {
+      const res = injectGatewayToClient(id, endpoint, token, true, tmpHome);
+      assert.equal(res.ok, true, `inject ${id} failed: ${res.error}`);
+      assert.equal(res.client?.installed, true);
+      assert.equal(res.client?.urlMatches, true);
+      assert.equal(res.client?.tokenMatches, true);
+      assert.equal(res.client?.connectionState, 'ready');
+    }
+
+    // Verify format specifics & preserved fields
+    const qoderJson = JSON.parse(fs.readFileSync(qoderPath, 'utf-8'));
+    assert.equal(qoderJson.theme, 'dark');
+    assert.ok(qoderJson.mcpServers.keep_me);
+    assert.equal(qoderJson.mcpServers.servicedeck.url, endpoint);
+    assert.equal(qoderJson.mcpServers.servicedeck.headers.Authorization, `Bearer ${token}`);
+
+    const geminiJson = JSON.parse(fs.readFileSync(geminiPath, 'utf-8'));
+    assert.equal(geminiJson.selectedAuthType, 'oauth');
+    assert.equal(geminiJson.mcpServers.servicedeck.httpUrl, endpoint);
+
+    const ocJson = JSON.parse(fs.readFileSync(ocPath, 'utf-8'));
+    assert.equal(ocJson.model, 'claude');
+    assert.equal(ocJson.mcp.servicedeck.type, 'remote');
+    assert.equal(ocJson.mcp.servicedeck.url, endpoint);
+
+    // Token rotation -> needs_update; gateway disabled -> gateway_disabled
+    const rotated = listGatewayClients(endpoint, 'tok-new-999', true, tmpHome);
+    assert.equal(rotated.find((c) => c.id === 'qoder')?.connectionState, 'needs_update');
+    assert.equal(rotated.find((c) => c.id === 'qoder')?.tokenMatches, false);
+
+    const disabledGw = listGatewayClients(endpoint, token, false, tmpHome);
+    assert.equal(disabledGw.find((c) => c.id === 'codex')?.connectionState, 'gateway_disabled');
+
+    // Remove from Qoder & Codex -> preserves unrelated settings & other MCPs
+    const rmQoder = removeGatewayFromClient('qoder', endpoint, token, true, tmpHome);
+    assert.equal(rmQoder.ok, true);
+    assert.equal(rmQoder.client?.installed, false);
+    assert.equal(rmQoder.client?.otherServerCount, 1);
+    const qoderAfter = JSON.parse(fs.readFileSync(qoderPath, 'utf-8'));
+    assert.equal(qoderAfter.theme, 'dark');
+    assert.ok(qoderAfter.mcpServers.keep_me);
+    assert.equal(qoderAfter.mcpServers.servicedeck, undefined);
+
+    const rmCodex = removeGatewayFromClient('codex', endpoint, token, true, tmpHome);
+    assert.equal(rmCodex.ok, true);
+    assert.equal(rmCodex.client?.installed, false);
+    const codexRaw = fs.readFileSync(codexPath, 'utf-8');
+    assert.ok(codexRaw.includes('model = "gpt-5"'));
+    assert.ok(codexRaw.includes('[mcp_servers.node_repl]'));
+    assert.ok(!codexRaw.includes('servicedeck'));
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });

@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   ManagedMcpServer,
+  McpGatewayClientConnectionState,
+  McpGatewayClientStatus,
   McpHubClientInfo,
   McpHubConfig,
   McpHubSyncClientResult,
@@ -17,6 +19,7 @@ export interface HubClientSpec {
   category: 'cli' | 'ide';
   format: HubClientFormat;
   relPath: string[];
+  detectRelDir?: string[];
 }
 
 export const HUB_CLIENT_SPECS: HubClientSpec[] = [
@@ -26,6 +29,7 @@ export const HUB_CLIENT_SPECS: HubClientSpec[] = [
     category: 'cli',
     format: 'json_mcpServers',
     relPath: ['.claude.json'],
+    detectRelDir: ['.claude'],
   },
   {
     id: 'codex',
@@ -33,6 +37,7 @@ export const HUB_CLIENT_SPECS: HubClientSpec[] = [
     category: 'cli',
     format: 'codex_toml',
     relPath: ['.codex', 'config.toml'],
+    detectRelDir: ['.codex'],
   },
   {
     id: 'gemini',
@@ -40,6 +45,15 @@ export const HUB_CLIENT_SPECS: HubClientSpec[] = [
     category: 'cli',
     format: 'json_mcpServers',
     relPath: ['.gemini', 'settings.json'],
+    detectRelDir: ['.gemini'],
+  },
+  {
+    id: 'qoder',
+    name: 'Qoder CLI',
+    category: 'cli',
+    format: 'json_mcpServers',
+    relPath: ['.qoder', 'settings.json'],
+    detectRelDir: ['.qoder'],
   },
   {
     id: 'opencode',
@@ -47,13 +61,7 @@ export const HUB_CLIENT_SPECS: HubClientSpec[] = [
     category: 'cli',
     format: 'opencode_json',
     relPath: ['.config', 'opencode', 'opencode.json'],
-  },
-  {
-    id: 'qoder',
-    name: 'Qoder CLI',
-    category: 'cli',
-    format: 'json_mcpServers',
-    relPath: ['.qoder', 'mcp.json'],
+    detectRelDir: ['.config', 'opencode'],
   },
   {
     id: 'cursor',
@@ -61,6 +69,7 @@ export const HUB_CLIENT_SPECS: HubClientSpec[] = [
     category: 'ide',
     format: 'json_mcpServers',
     relPath: ['.cursor', 'mcp.json'],
+    detectRelDir: ['.cursor'],
   },
   {
     id: 'windsurf',
@@ -68,13 +77,15 @@ export const HUB_CLIENT_SPECS: HubClientSpec[] = [
     category: 'ide',
     format: 'json_mcpServers',
     relPath: ['.codeium', 'windsurf', 'mcp_config.json'],
+    detectRelDir: ['.codeium', 'windsurf'],
   },
   {
     id: 'antigravity',
     name: 'Antigravity',
     category: 'ide',
     format: 'json_mcpServers',
-    relPath: ['.gemini', 'antigravity', 'mcp_config.json'],
+    relPath: ['.gemini', 'config', 'mcp_config.json'],
+    detectRelDir: ['.gemini', 'config'],
   },
 ];
 
@@ -469,7 +480,11 @@ function serverAppliesToClient(server: ManagedMcpServer, clientId: string): bool
   return server.targetClientIds.includes(clientId);
 }
 
-function buildJsonEntry(server: ManagedMcpServer, format: HubClientFormat): Record<string, unknown> {
+function buildJsonEntry(
+  server: ManagedMcpServer,
+  format: HubClientFormat,
+  clientId?: string
+): Record<string, unknown> {
   if (format === 'opencode_json') {
     if (server.transport === 'http') {
       const obj: Record<string, unknown> = {
@@ -498,6 +513,15 @@ function buildJsonEntry(server: ManagedMcpServer, format: HubClientFormat): Reco
   }
 
   if (server.transport === 'http') {
+    if (clientId === 'gemini') {
+      const obj: Record<string, unknown> = {
+        httpUrl: (server.url || '').trim(),
+      };
+      if (server.headers && Object.keys(server.headers).length > 0) {
+        obj.headers = server.headers;
+      }
+      return obj;
+    }
     const obj: Record<string, unknown> = {
       type: 'http',
       url: (server.url || '').trim(),
@@ -588,7 +612,7 @@ export function syncToHubClientPath(
       }
     }
     for (const srv of toWrite) {
-      section[srv.name.trim()] = buildJsonEntry(srv, spec.format);
+      section[srv.name.trim()] = buildJsonEntry(srv, spec.format, spec.id);
     }
     atomicWriteFileSync(filePath, `${JSON.stringify(root, null, 2)}\n`);
     return {
@@ -653,4 +677,204 @@ export function scanHubServersFromClients(
     }
   }
   return found;
+}
+
+function normalizeEndpointForCompare(raw?: string): string {
+  const s = (raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    const host =
+      u.hostname === 'localhost' || u.hostname === '[::1]' || u.hostname === '::1'
+        ? '127.0.0.1'
+        : u.hostname.toLowerCase();
+    const portPart = u.port ? `:${u.port}` : '';
+    const pathname = u.pathname.replace(/\/+$/, '');
+    return `${u.protocol}//${host}${portPart}${pathname}`;
+  } catch {
+    return s.toLowerCase();
+  }
+}
+
+function extractBearerFromHeaders(headers?: Record<string, string>): string | null {
+  if (!headers) return null;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'authorization') {
+      const trimmed = String(v || '').trim();
+      if (trimmed.toLowerCase().startsWith('bearer ')) {
+        return trimmed.slice(7).trim();
+      }
+      return trimmed || null;
+    }
+  }
+  return null;
+}
+
+export function inspectGatewayClient(
+  spec: HubClientSpec,
+  endpoint: string,
+  authToken: string,
+  gatewayEnabled: boolean,
+  homeDir = os.homedir()
+): McpGatewayClientStatus {
+  const configPath = resolveHubClientPath(spec, homeDir);
+  const fileExists = fs.existsSync(configPath);
+  const detectDirPath = spec.detectRelDir
+    ? path.join(homeDir, ...spec.detectRelDir)
+    : path.dirname(configPath);
+  const detected = fileExists || fs.existsSync(detectDirPath);
+
+  const servers = readClientServers(configPath, spec.format);
+  const entry = servers.find((s) => s.name.trim().toLowerCase() === 'servicedeck');
+  const otherServerCount = servers.filter(
+    (s) => s.name.trim().toLowerCase() !== 'servicedeck'
+  ).length;
+
+  if (!entry) {
+    return {
+      id: spec.id,
+      name: spec.name,
+      category: spec.category,
+      format: spec.format,
+      configPath,
+      detected,
+      fileExists,
+      installed: false,
+      enabledInClient: false,
+      transport: null,
+      urlMatches: false,
+      tokenMatches: false,
+      connectionState: 'not_installed',
+      statusNote: detected
+        ? '已检测到该 CLI，尚未注入 ServiceDeck 网关'
+        : '未检测到配置目录（仍可一键预写入）',
+      otherServerCount,
+    };
+  }
+
+  const enabledInClient = entry.enabled !== false;
+  const transport = entry.transport === 'http' ? 'http' : 'stdio';
+  const configuredUrl = entry.url?.trim() || undefined;
+  const urlMatches =
+    transport === 'http' &&
+    normalizeEndpointForCompare(configuredUrl) === normalizeEndpointForCompare(endpoint);
+  const bearer = extractBearerFromHeaders(entry.headers);
+  const tokenMatches = transport === 'http' && Boolean(authToken) && bearer === authToken;
+
+  let connectionState: McpGatewayClientConnectionState;
+  let statusNote: string;
+
+  if (transport !== 'http') {
+    connectionState = 'needs_update';
+    statusNote = '当前为旧版 Stdio 接入，建议更新为统一 HTTP 网关';
+  } else if (!enabledInClient) {
+    connectionState = 'needs_update';
+    statusNote = '该 CLI 中 servicedeck 已被禁用，点击更新注入以重新启用';
+  } else if (!urlMatches && !tokenMatches) {
+    connectionState = 'needs_update';
+    statusNote = '网关地址与鉴权 Token 均已变化，需点击更新注入';
+  } else if (!urlMatches) {
+    connectionState = 'needs_update';
+    statusNote = `网关端口/地址已变化（当前: ${configuredUrl || '空'}），需更新注入`;
+  } else if (!tokenMatches) {
+    connectionState = 'needs_update';
+    statusNote = '鉴权 Token 已变化或缺失，需点击更新注入';
+  } else if (!gatewayEnabled) {
+    connectionState = 'gateway_disabled';
+    statusNote = '配置已一致，但 ServiceDeck MCP 网关总开关已关闭';
+  } else {
+    connectionState = 'ready';
+    statusNote = 'URL 与 Token 与当前网关一致，链路就绪';
+  }
+
+  return {
+    id: spec.id,
+    name: spec.name,
+    category: spec.category,
+    format: spec.format,
+    configPath,
+    detected,
+    fileExists,
+    installed: true,
+    enabledInClient,
+    transport,
+    configuredUrl,
+    urlMatches,
+    tokenMatches,
+    connectionState,
+    statusNote,
+    otherServerCount,
+  };
+}
+
+export function listGatewayClients(
+  endpoint: string,
+  authToken: string,
+  gatewayEnabled: boolean,
+  homeDir = os.homedir()
+): McpGatewayClientStatus[] {
+  return HUB_CLIENT_SPECS.map((spec) =>
+    inspectGatewayClient(spec, endpoint, authToken, gatewayEnabled, homeDir)
+  );
+}
+
+export function injectGatewayToClient(
+  clientId: string,
+  endpoint: string,
+  authToken: string,
+  gatewayEnabled: boolean,
+  homeDir = os.homedir()
+): { ok: boolean; client?: McpGatewayClientStatus; message?: string; error?: string } {
+  const spec = HUB_CLIENT_SPECS.find((s) => s.id === clientId);
+  if (!spec) {
+    return { ok: false, error: `不支持的 CLI/IDE 客户端: ${clientId}` };
+  }
+  const filePath = resolveHubClientPath(spec, homeDir);
+  const gatewayServer: ManagedMcpServer = {
+    id: 'servicedeck-gateway',
+    name: 'servicedeck',
+    transport: 'http',
+    enabled: true,
+    url: endpoint,
+    headers: {
+      Authorization: `Bearer ${authToken}`,
+    },
+    updatedAt: Date.now(),
+  };
+  const syncRes = syncToHubClientPath(filePath, spec, [gatewayServer], []);
+  if (!syncRes.ok) {
+    return { ok: false, error: syncRes.error || '写入配置文件失败' };
+  }
+  const client = inspectGatewayClient(spec, endpoint, authToken, gatewayEnabled, homeDir);
+  return {
+    ok: true,
+    client,
+    message: `已将 ServiceDeck 统一网关注入 ${spec.name}（${filePath}）`,
+  };
+}
+
+export function removeGatewayFromClient(
+  clientId: string,
+  endpoint: string,
+  authToken: string,
+  gatewayEnabled: boolean,
+  homeDir = os.homedir()
+): { ok: boolean; client?: McpGatewayClientStatus; message?: string; error?: string } {
+  const spec = HUB_CLIENT_SPECS.find((s) => s.id === clientId);
+  if (!spec) {
+    return { ok: false, error: `不支持的 CLI/IDE 客户端: ${clientId}` };
+  }
+  const filePath = resolveHubClientPath(spec, homeDir);
+  if (fs.existsSync(filePath)) {
+    const syncRes = syncToHubClientPath(filePath, spec, [], ['servicedeck']);
+    if (!syncRes.ok) {
+      return { ok: false, error: syncRes.error || '移除配置失败' };
+    }
+  }
+  const client = inspectGatewayClient(spec, endpoint, authToken, gatewayEnabled, homeDir);
+  return {
+    ok: true,
+    client,
+    message: `已从 ${spec.name} 移除 servicedeck 网关入口`,
+  };
 }

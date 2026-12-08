@@ -29,6 +29,8 @@ import {
 } from 'lucide-react';
 import type {
   ManagedMcpServer,
+  McpGatewayClientStatus,
+  McpGatewayProbeResult,
   McpGatewaySummary,
   McpHubConfig,
   McpServerTransport,
@@ -36,6 +38,7 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { McpGatewayClientsSection } from './McpGatewayClientsSection';
 import { McpTemplatesGallery, type McpTemplateItem } from './McpTemplatesGallery';
 
 interface McpHubPanelProps {
@@ -166,6 +169,13 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     enabledServerCount: 0,
   });
   const [statuses, setStatuses] = useState<Record<string, McpUpstreamServerStatus>>({});
+  const [clients, setClients] = useState<McpGatewayClientStatus[]>([]);
+  const [showClientsPanel, setShowClientsPanel] = useState(true);
+  const [refreshingClients, setRefreshingClients] = useState(false);
+  const [busyClientId, setBusyClientId] = useState<string | null>(null);
+  const [batchInjecting, setBatchInjecting] = useState(false);
+  const [probeResult, setProbeResult] = useState<McpGatewayProbeResult | null>(null);
+  const [probingGateway, setProbingGateway] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -177,7 +187,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
   const [showTemplates, setShowTemplates] = useState(false);
   const [installingTemplateName, setInstallingTemplateName] = useState<string | null>(null);
   const [showGatewayGuide, setShowGatewayGuide] = useState(false);
-  const [snippetTab, setSnippetTab] = useState<'json' | 'claude' | 'codex'>('json');
+  const [snippetTab, setSnippetTab] = useState<'json' | 'claude' | 'qoder' | 'codex'>('json');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [expandedServerIds, setExpandedServerIds] = useState<Set<string>>(new Set());
   const [expandedErrorIds, setExpandedErrorIds] = useState<Set<string>>(new Set());
@@ -209,6 +219,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
       setHub(res.hub || { servers: [] });
       setGateway(res.gateway);
       setStatuses(res.statuses || {});
+      setClients(res.clients || []);
     } catch (err: unknown) {
       onShowToast?.(
         tr(`加载 MCP 网关失败: ${err instanceof Error ? err.message : String(err)}`, 'Failed to load MCP Gateway'),
@@ -218,6 +229,126 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
       setLoading(false);
     }
   }, [onShowToast, tr]);
+
+  const handleRefreshClients = useCallback(async () => {
+    setRefreshingClients(true);
+    try {
+      const res = await api.getMcpHubClients();
+      setClients(res.clients || []);
+      if (res.gateway) setGateway(res.gateway);
+    } catch (err: unknown) {
+      onShowToast?.(
+        tr(`检测 CLI 状态失败: ${err instanceof Error ? err.message : String(err)}`, 'Failed to scan CLI status'),
+        true
+      );
+    } finally {
+      setRefreshingClients(false);
+    }
+  }, [onShowToast, tr]);
+
+  const handlePingGateway = useCallback(async () => {
+    setProbingGateway(true);
+    try {
+      const res = await api.pingMcpHubGateway();
+      setProbeResult(res);
+      if (res.ok) {
+        onShowToast?.(
+          tr(
+            `网关连通正常 (${res.latencyMs}ms${res.totalTools !== undefined ? ` · ${res.totalTools} 个工具` : ''})`,
+            `Gateway reachable (${res.latencyMs}ms)`
+          )
+        );
+      } else {
+        onShowToast?.(
+          tr(`网关探测失败: ${res.error || '未知错误'}`, `Gateway probe failed: ${res.error}`),
+          true
+        );
+      }
+    } catch (err: unknown) {
+      onShowToast?.(
+        tr(`网关探测异常: ${err instanceof Error ? err.message : String(err)}`, 'Gateway probe error'),
+        true
+      );
+    } finally {
+      setProbingGateway(false);
+    }
+  }, [onShowToast, tr]);
+
+  const handleInjectClient = useCallback(
+    async (client: McpGatewayClientStatus) => {
+      setBusyClientId(client.id);
+      try {
+        const res = await api.injectMcpGatewayToClient(client.id);
+        setClients(res.clients || []);
+        onShowToast?.(res.message || tr(`已注入 ${client.name}`, `Injected into ${client.name}`));
+      } catch (err: unknown) {
+        onShowToast?.(
+          tr(`注入 ${client.name} 失败: ${err instanceof Error ? err.message : String(err)}`, 'Inject failed'),
+          true
+        );
+      } finally {
+        setBusyClientId(null);
+      }
+    },
+    [onShowToast, tr]
+  );
+
+  const handleRemoveClient = useCallback(
+    async (client: McpGatewayClientStatus) => {
+      setBusyClientId(client.id);
+      try {
+        const res = await api.removeMcpGatewayFromClient(client.id);
+        setClients(res.clients || []);
+        onShowToast?.(res.message || tr(`已从 ${client.name} 移除`, `Removed from ${client.name}`));
+      } catch (err: unknown) {
+        onShowToast?.(
+          tr(`移除失败: ${err instanceof Error ? err.message : String(err)}`, 'Remove failed'),
+          true
+        );
+      } finally {
+        setBusyClientId(null);
+      }
+    },
+    [onShowToast, tr]
+  );
+
+  const handleBatchInjectClients = useCallback(
+    async (clientIds?: string[], onlyDetected = true) => {
+      setBatchInjecting(true);
+      try {
+        const res = await api.injectMcpGatewayToClientsBatch({ clientIds, onlyDetected });
+        setClients(res.clients || []);
+        if (res.failedCount === 0) {
+          onShowToast?.(
+            tr(
+              `已一键将 ServiceDeck 网关写入 ${res.injectedCount} 个 CLI / IDE`,
+              `Injected gateway into ${res.injectedCount} client(s)`
+            )
+          );
+        } else {
+          const failedNames = res.results
+            .filter((r) => !r.ok)
+            .map((r) => `${r.clientName}: ${r.error || '失败'}`)
+            .join('; ');
+          onShowToast?.(
+            tr(
+              `注入完成：成功 ${res.injectedCount} 个，失败 ${res.failedCount} 个（${failedNames}）`,
+              `Injected ${res.injectedCount}, failed ${res.failedCount}`
+            ),
+            true
+          );
+        }
+      } catch (err: unknown) {
+        onShowToast?.(
+          tr(`批量注入失败: ${err instanceof Error ? err.message : String(err)}`, 'Batch inject failed'),
+          true
+        );
+      } finally {
+        setBatchInjecting(false);
+      }
+    },
+    [onShowToast, tr]
+  );
 
   useEffect(() => {
     void loadHub();
@@ -594,6 +725,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
         2
       ),
       claude: `claude mcp add --transport http servicedeck ${gateway.endpoint} --header "Authorization: Bearer ${tok}"`,
+      qoder: `qodercli mcp add -s user -t http servicedeck ${gateway.endpoint} -H "Authorization: Bearer ${tok}"`,
       codex: `[mcp_servers.servicedeck]\nurl = "${gateway.endpoint}"\nhttp_headers = { Authorization = "Bearer ${tok}" }`,
     };
   }, [gateway.endpoint, gateway.authToken]);
@@ -624,6 +756,14 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
   }, [hub.servers, searchQuery, filterMode, statuses]);
 
   const totalExposedTools = gateway.builtinToolCount + gateway.upstreamToolCount;
+  const readyClientsCount = useMemo(
+    () => clients.filter((c) => c.connectionState === 'ready').length,
+    [clients]
+  );
+  const outdatedClientsCount = useMemo(
+    () => clients.filter((c) => c.connectionState === 'needs_update').length,
+    [clients]
+  );
 
   const toggleExpandTools = (id: string) => {
     setExpandedServerIds((prev) => {
@@ -746,11 +886,32 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                       `${gateway.builtinToolCount} built-in + ${gateway.upstreamToolCount} upstream tools`
                     )}
                   </span>
+                  {clients.length > 0 && (
+                    <span
+                      className={`px-2 py-0.5 rounded-full border text-[10.5px] font-medium ${
+                        outdatedClientsCount > 0
+                          ? 'bg-[#fbbf24]/15 border-[#fbbf24]/35 text-[#fbbf24]'
+                          : readyClientsCount > 0
+                            ? 'bg-[#4ade80]/12 border-[#4ade80]/30 text-[#4ade80]'
+                            : 'bg-[#282c35] border-white/[0.08] text-[#9aa0ae]'
+                      }`}
+                    >
+                      {outdatedClientsCount > 0
+                        ? tr(
+                            `已接入 ${readyClientsCount}/${clients.length} CLI · ${outdatedClientsCount} 个需更新`,
+                            `${readyClientsCount}/${clients.length} CLIs ready · ${outdatedClientsCount} outdated`
+                          )
+                        : tr(
+                            `已接入 ${readyClientsCount}/${clients.length} CLI`,
+                            `${readyClientsCount}/${clients.length} CLIs connected`
+                          )}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => handleCopy('url', gateway.endpoint, tr('网关地址', 'Endpoint URL'))}
@@ -762,6 +923,22 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                   <Copy className="w-3 h-3 text-[#9aa0ae]" />
                 )}
                 <span>{tr('复制地址', 'Copy URL')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowClientsPanel((v) => !v)}
+                className={`px-2.5 h-7 rounded-lg border text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                  showClientsPanel
+                    ? 'bg-[#3574f0]/20 border-[#3574f0] text-[#70b8ff] font-medium'
+                    : 'bg-[#282c35] hover:bg-[#323744] border-white/[0.08] text-[#e6e8ee]'
+                }`}
+              >
+                {showClientsPanel ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                <span>{tr('一键注入 CLI 与状态', 'CLI Inject & Status')}</span>
               </button>
               <button
                 type="button"
@@ -777,10 +954,27 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                 ) : (
                   <ChevronRight className="w-3.5 h-3.5" />
                 )}
-                <span>{tr('其他 CLI 一次接入示例', 'CLI Connection Snippet')}</span>
+                <span>{tr('手动配置示例', 'Manual Snippet')}</span>
               </button>
             </div>
           </div>
+
+          {showClientsPanel && (
+            <McpGatewayClientsSection
+              clients={clients}
+              gateway={gateway}
+              probeResult={probeResult}
+              probing={probingGateway}
+              refreshingClients={refreshingClients}
+              busyClientId={busyClientId}
+              batchInjecting={batchInjecting}
+              onPingGateway={() => void handlePingGateway()}
+              onRefreshClients={() => void handleRefreshClients()}
+              onInjectClient={(c) => void handleInjectClient(c)}
+              onRemoveClient={(c) => void handleRemoveClient(c)}
+              onBatchInject={(ids, onlyDetected) => void handleBatchInjectClients(ids, onlyDetected)}
+            />
+          )}
 
           {showGatewayGuide && (
             <div className="pt-2.5 border-t border-white/[0.07] space-y-2.5">
@@ -788,8 +982,9 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                 <div className="flex items-center gap-1 bg-[#181a1f] p-0.5 rounded-lg border border-white/[0.07] text-[11px]">
                   {(
                     [
-                      ['json', tr('通用 JSON (Cursor/Windsurf/Gemini/Claude)', 'Standard JSON')],
-                      ['claude', 'Claude CLI 命令'],
+                      ['json', tr('通用 JSON (Qoder/Cursor/Windsurf/Claude)', 'Standard JSON')],
+                      ['claude', 'Claude CLI'],
+                      ['qoder', 'Qoder CLI'],
                       ['codex', 'Codex TOML'],
                     ] as const
                   ).map(([k, label]) => (

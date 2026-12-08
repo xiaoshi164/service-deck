@@ -14,6 +14,9 @@ import type {
   McpCallRecord,
   McpClientStatus,
   McpConfig,
+  McpGatewayClientInjectBatchItem,
+  McpGatewayClientStatus,
+  McpGatewayProbeResult,
   McpGatewaySummary,
   McpHubConfig,
   McpOnlineSearchItem,
@@ -673,7 +676,54 @@ export const api = {
       hub: McpHubConfig;
       gateway: McpGatewaySummary;
       statuses: Record<string, McpUpstreamServerStatus>;
+      clients: McpGatewayClientStatus[];
     }>('/api/mcp-hub'),
+
+  getMcpHubClients: () =>
+    request<{
+      clients: McpGatewayClientStatus[];
+      gateway: McpGatewaySummary;
+    }>('/api/mcp-hub/clients'),
+
+  injectMcpGatewayToClient: (clientId: string) =>
+    request<{
+      ok: boolean;
+      client: McpGatewayClientStatus;
+      clients: McpGatewayClientStatus[];
+      message: string;
+    }>(`/api/mcp-hub/clients/${encodeURIComponent(clientId)}/inject`, {
+      method: 'POST',
+    }),
+
+  removeMcpGatewayFromClient: (clientId: string) =>
+    request<{
+      ok: boolean;
+      client: McpGatewayClientStatus;
+      clients: McpGatewayClientStatus[];
+      message: string;
+    }>(`/api/mcp-hub/clients/${encodeURIComponent(clientId)}/inject`, {
+      method: 'DELETE',
+    }),
+
+  injectMcpGatewayToClientsBatch: (payload?: {
+    clientIds?: string[];
+    onlyDetected?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      injectedCount: number;
+      failedCount: number;
+      results: McpGatewayClientInjectBatchItem[];
+      clients: McpGatewayClientStatus[];
+    }>('/api/mcp-hub/clients/inject-all', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+
+  pingMcpHubGateway: () =>
+    request<McpGatewayProbeResult>('/api/mcp-hub/gateway/ping', {
+      method: 'POST',
+    }),
 
   updateMcpHub: (hub: McpHubConfig) =>
     request<{

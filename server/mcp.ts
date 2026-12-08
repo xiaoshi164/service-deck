@@ -1055,6 +1055,11 @@ export function createMcpController(deps: {
       });
     },
 
+    getCallStats: () => ({
+      count: recentCalls.length,
+      lastCallAt: recentCalls[0]?.ts,
+    }),
+
     updateConfig: async (req: Request, res: Response) => {
       const body = (req.body || {}) as Partial<McpConfig>;
       try {

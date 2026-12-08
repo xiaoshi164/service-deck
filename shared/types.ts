@@ -743,6 +743,50 @@ export interface McpUpstreamServerStatus {
   suggestion?: string;
 }
 
+export type McpGatewayClientConnectionState =
+  | 'ready'
+  | 'needs_update'
+  | 'gateway_disabled'
+  | 'not_installed';
+
+export interface McpGatewayClientStatus {
+  id: string;
+  name: string;
+  category: 'cli' | 'ide';
+  format: 'json_mcpServers' | 'codex_toml' | 'opencode_json';
+  configPath: string;
+  detected: boolean;
+  fileExists: boolean;
+  installed: boolean;
+  enabledInClient: boolean;
+  transport: 'http' | 'stdio' | null;
+  configuredUrl?: string;
+  urlMatches: boolean;
+  tokenMatches: boolean;
+  connectionState: McpGatewayClientConnectionState;
+  statusNote: string;
+  otherServerCount: number;
+}
+
+export interface McpGatewayClientInjectBatchItem {
+  clientId: string;
+  clientName: string;
+  ok: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface McpGatewayProbeResult {
+  ok: boolean;
+  endpoint: string;
+  statusCode?: number;
+  latencyMs: number;
+  serverVersion?: string;
+  totalTools?: number;
+  error?: string;
+  checkedAt: number;
+}
+
 export interface McpGatewaySummary {
   enabled: boolean;
   endpoint: string;
@@ -751,6 +795,8 @@ export interface McpGatewaySummary {
   upstreamToolCount: number;
   connectedServerCount: number;
   enabledServerCount: number;
+  recentCallCount?: number;
+  lastCallAt?: number;
 }
 
 export interface McpOnlineSearchItem {
