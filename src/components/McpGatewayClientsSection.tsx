@@ -345,7 +345,7 @@ export const McpGatewayClientsSection: React.FC<McpGatewayClientsSectionProps> =
               <div
                 key={client.id}
                 className={`transition-colors ${
-                  isExpanded ? 'bg-[#1b1e26]/65' : 'hover:bg-white/[0.02]'
+                  isExpanded ? 'bg-[#181a1f]' : 'hover:bg-white/[0.02]'
                 }`}
               >
                 {/* Primary Compact Row */}
@@ -497,7 +497,7 @@ export const McpGatewayClientsSection: React.FC<McpGatewayClientsSectionProps> =
 
                 {/* On-Demand Expandable Diagnostics & Config Path Drawer */}
                 {isExpanded && (
-                  <div className="px-4 pb-3 pt-2 border-t border-white/[0.05] bg-[#181a1f]/70 space-y-2 text-[12px]">
+                  <div className="px-4 pb-3 pt-2 border-t border-white/[0.05] bg-[#181a1f] space-y-2 text-[12px]">
                     <div className="flex flex-wrap items-start gap-2">
                       <span className="text-[#7c8393] shrink-0">
                         {tr('状态说明：', 'Status: ')}

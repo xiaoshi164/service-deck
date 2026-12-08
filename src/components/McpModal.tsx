@@ -314,10 +314,10 @@ export const McpModal: React.FC<McpModalProps> = ({
 
           {/* Enable + Permission Mode Controls */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-            <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] flex items-center justify-between">
+            <div className="p-3 rounded-xl bg-[#21242c] border border-white/[0.08] flex items-center justify-between">
               <div>
-                <div className="text-xs font-semibold text-white">MCP 服务开关</div>
-                <div className="text-[11px] text-[#7c8393] mt-0.5">
+                <div className="text-[12.5px] font-semibold text-white">MCP 服务开关</div>
+                <div className="text-[11.5px] text-[#7c8393] mt-0.5">
                   {mcpConfig.enabled ? '允许本机授权 AI 工具接入' : '已拒绝外部 MCP 请求'}
                 </div>
               </div>
@@ -342,14 +342,14 @@ export const McpModal: React.FC<McpModalProps> = ({
               className={`p-3 rounded-xl border text-left cursor-pointer transition-colors ${
                 mcpConfig.mode === 'readonly'
                   ? 'bg-[#3574f0]/18 border-[#3574f0]/60'
-                  : 'bg-[#181a1f] border-white/[0.08] hover:border-white/[0.18]'
+                  : 'bg-[#21242c] border-white/[0.08] hover:border-white/[0.18]'
               }`}
             >
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+              <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-white">
                 <Eye className="w-3.5 h-3.5 text-[#4ade80]" />
                 只读模式（默认安全）
               </div>
-              <div className="text-[11px] text-[#8d94a3] mt-0.5">
+              <div className="text-[11.5px] text-[#8d94a3] mt-0.5">
                 AI 只能查服务状态、读日志和端口，不能启停服务或清端口
               </div>
             </button>
@@ -360,28 +360,28 @@ export const McpModal: React.FC<McpModalProps> = ({
               className={`p-3 rounded-xl border text-left cursor-pointer transition-colors ${
                 mcpConfig.mode === 'full'
                   ? 'bg-[#3574f0]/18 border-[#3574f0]/60'
-                  : 'bg-[#181a1f] border-white/[0.08] hover:border-white/[0.18]'
+                  : 'bg-[#21242c] border-white/[0.08] hover:border-white/[0.18]'
               }`}
             >
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+              <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-white">
                 <ShieldCheck className="w-3.5 h-3.5 text-[#56a8f5]" />
                 完整控制模式 (Full)
               </div>
-              <div className="text-[11px] text-[#8d94a3] mt-0.5">
+              <div className="text-[11.5px] text-[#8d94a3] mt-0.5">
                 显式授权后，允许 AI 自动启停/重启服务、清日志与释放端口
               </div>
             </button>
           </div>
 
           {/* Endpoint + Auth Token + Test */}
-          <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2.5">
+          <div className="p-3 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-white">MCP 接入地址 (Streamable HTTP)</span>
+              <span className="text-[12.5px] font-semibold text-white">MCP 接入地址 (Streamable HTTP)</span>
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => void copyText('endpoint', endpoint)}
-                  className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-white flex items-center gap-1 cursor-pointer"
+                  className="px-2.5 h-[30px] rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[12px] text-white flex items-center gap-1 cursor-pointer"
                 >
                   {copiedKey === 'endpoint' ? (
                     <Check className="w-3.5 h-3.5 text-[#4ade80]" />
@@ -394,14 +394,14 @@ export const McpModal: React.FC<McpModalProps> = ({
                   type="button"
                   disabled={testing}
                   onClick={() => void handleTestPing()}
-                  className="px-2.5 h-7 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-45 text-xs text-white flex items-center gap-1 cursor-pointer"
+                  className="px-2.5 h-[30px] rounded-lg bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-45 text-[12px] text-white flex items-center gap-1 cursor-pointer"
                 >
                   <Activity className="w-3.5 h-3.5" />
                   {testing ? '检测中...' : '自检握手'}
                 </button>
               </div>
             </div>
-            <div className="px-3 py-2 rounded-lg bg-[#141518] border border-white/[0.07] font-mono text-xs text-[#70b8ff]">
+            <div className="px-3 py-2 rounded-lg bg-[#181a1f] border border-white/[0.07] font-mono text-[12px] text-[#70b8ff]">
               {endpoint}
             </div>
 
@@ -453,15 +453,15 @@ export const McpModal: React.FC<McpModalProps> = ({
           </div>
 
           {/* One-Click AI Client Auto-Install */}
-          <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2.5">
+          <div className="p-3 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-[#56a8f5]" />
-                <span className="text-xs font-semibold text-white">
+                <span className="text-[12.5px] font-semibold text-white">
                   一键写入 AI 编程助手配置
                 </span>
               </div>
-              <div className="flex items-center gap-1 bg-[#141518] p-0.5 rounded-lg border border-white/[0.07]">
+              <div className="flex items-center gap-1 bg-[#181a1f] p-0.5 rounded-lg border border-white/[0.07]">
                 <button
                   type="button"
                   onClick={() => setInstallTransport('http')}
@@ -496,12 +496,12 @@ export const McpModal: React.FC<McpModalProps> = ({
                     className={`p-2.5 rounded-lg border flex items-center justify-between gap-2 ${
                       c.installed
                         ? 'bg-[#4ade80]/8 border-[#4ade80]/30'
-                        : 'bg-[#141518] border-white/[0.07]'
+                        : 'bg-[#181a1f] border-white/[0.07]'
                     }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-semibold text-white">{c.name}</span>
+                        <span className="text-[12.5px] font-semibold text-white">{c.name}</span>
                         {c.installed ? (
                           <span className="px-1.5 py-[0.5px] rounded-full bg-[#4ade80]/18 text-[#4ade80] text-[10px] font-medium">
                             已配置{c.transport ? ` · ${c.transport.toUpperCase()}` : ''}
@@ -557,7 +557,7 @@ export const McpModal: React.FC<McpModalProps> = ({
           </div>
 
           {/* Client Config Snippets */}
-          <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2.5">
+          <div className="p-3 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1 flex-wrap">
                 {(['http', 'claude', 'codex', 'stdio'] as const).map((k) => (
@@ -591,7 +591,7 @@ export const McpModal: React.FC<McpModalProps> = ({
             {displaySnippets[snippetTab].note && (
               <div className="text-[11px] text-[#9aa0ae]">{displaySnippets[snippetTab].note}</div>
             )}
-            <pre className="p-3 rounded-lg bg-[#141518] border border-white/[0.07] font-mono text-[11.5px] text-[#d5d8e0] overflow-x-auto m-0">
+            <pre className="p-3 rounded-lg bg-[#181a1f] border border-white/[0.07] font-mono text-[11.5px] text-[#d5d8e0] overflow-x-auto m-0">
               {displaySnippets[snippetTab].code}
             </pre>
           </div>
@@ -601,13 +601,13 @@ export const McpModal: React.FC<McpModalProps> = ({
             {TOOL_GROUPS.map((grp) => (
               <div
                 key={grp.title}
-                className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2"
+                className="p-3 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2"
               >
                 <div className="flex items-center gap-2">
                   <span className={`px-1.5 py-[1px] rounded text-[9.5px] font-bold border ${grp.color}`}>
                     {grp.badge}
                   </span>
-                  <span className="text-xs font-semibold text-white">{grp.title}</span>
+                  <span className="text-[12.5px] font-semibold text-white">{grp.title}</span>
                 </div>
                 <div className="space-y-1.5">
                   {grp.tools.map((t) => (
@@ -622,9 +622,9 @@ export const McpModal: React.FC<McpModalProps> = ({
           </div>
 
           {/* Live Recent AI Tool Call Audit Log */}
-          <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2">
+          <div className="p-3 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+              <span className="text-[12.5px] font-semibold text-white flex items-center gap-1.5">
                 <Terminal className="w-3.5 h-3.5 text-[#f0c674]" />
                 最近 AI 工具调用记录 ({recentCalls.length})
               </span>
@@ -645,7 +645,7 @@ export const McpModal: React.FC<McpModalProps> = ({
                 {recentCalls.map((c) => (
                   <div
                     key={c.id}
-                    className="px-2.5 py-1.5 bg-[#141518] flex items-center gap-2 text-[11px] font-mono"
+                    className="px-2.5 py-1.5 bg-[#181a1f] flex items-center gap-2 text-[11px] font-mono"
                   >
                     <span className="text-[#666c7a] shrink-0">{fmtTime(c.ts)}</span>
                     <span className={c.ok ? 'text-[#4ade80]' : 'text-[#ff8b96]'}>

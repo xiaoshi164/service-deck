@@ -145,7 +145,7 @@ const ReleaseNotesView: React.FC<{ notes: string }> = ({ notes }) => {
               return (
                 <div
                   key={i}
-                  className="text-[11.5px] font-semibold text-[#e6edf7] pt-1.5 first:pt-0 flex items-center gap-1.5"
+                  className="text-[12.5px] font-semibold text-white pt-1.5 first:pt-0 flex items-center gap-1.5"
                 >
                   <span className="w-1 h-3 rounded-full bg-[#3574f0]" />
                   <span>{renderInlineMarkdown(blk.text)}</span>
@@ -156,15 +156,15 @@ const ReleaseNotesView: React.FC<{ notes: string }> = ({ notes }) => {
               return (
                 <div
                   key={i}
-                  className="flex items-start gap-2 pl-2 text-[11.5px] text-[#c3cad8] leading-relaxed"
+                  className="flex items-start gap-2 pl-2 text-[12px] text-[#e6e8ee] leading-relaxed"
                 >
-                  <span className="mt-[7px] w-1.5 h-1.5 rounded-full bg-[#70b8ff]/75 shrink-0" />
+                  <span className="mt-[7px] w-1.5 h-1.5 rounded-full bg-[#3574f0] shrink-0" />
                   <span className="min-w-0 flex-1">{renderInlineMarkdown(blk.text)}</span>
                 </div>
               );
             }
             return (
-              <p key={i} className="text-[11.5px] text-[#b7bcc8] leading-relaxed m-0">
+              <p key={i} className="text-[12px] text-[#b4bfd6] leading-relaxed m-0">
                 {renderInlineMarkdown(blk.text)}
               </p>
             );
@@ -183,7 +183,7 @@ const ReleaseNotesView: React.FC<{ notes: string }> = ({ notes }) => {
             href={compareInfo.url}
             target="_blank"
             rel="noreferrer"
-            className="px-2 py-0.5 rounded-md bg-[#3574f0]/15 hover:bg-[#3574f0]/25 border border-[#3574f0]/35 text-[#8cc4ff] font-mono inline-flex items-center gap-1 transition-colors"
+            className="px-2 py-0.5 rounded-md bg-[#3574f0]/15 hover:bg-[#3574f0]/25 border border-[#3574f0]/35 text-[#70b8ff] font-mono inline-flex items-center gap-1 transition-colors"
           >
             <span>{compareInfo.rangeLabel}</span>
             <ExternalLink className="w-3 h-3" />
@@ -349,15 +349,15 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3.5 min-h-0">
           {/* Version Summary Card */}
-          <div className="p-3.5 rounded-xl bg-[#181a1f] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+          <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1">
-              <div className="flex items-center gap-2 text-xs">
+              <div className="flex items-center gap-2 text-[12.5px]">
                 <span className="text-[#8d94a3]">当前版本：</span>
                 <span className="font-mono font-semibold text-white">
                   v{checkResult?.currentVersion || currentVersion}
                 </span>
                 {checkResult?.installKind && (
-                  <span className="px-1.5 py-[1px] rounded bg-white/[0.06] text-[10px] text-[#9aa0ae]">
+                  <span className="px-1.5 py-[1px] rounded bg-white/[0.06] text-[11px] text-[#9aa0ae]">
                     {checkResult.installKind === 'portable'
                       ? '便携版'
                       : checkResult.installKind === 'installed'
@@ -366,7 +366,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   </span>
                 )}
               </div>
-              <div className="flex items-center gap-2 text-xs">
+              <div className="flex items-center gap-2 text-[12.5px]">
                 <span className="text-[#8d94a3]">最新版本：</span>
                 {checking ? (
                   <span className="inline-flex items-center gap-1 text-[#70b8ff]">
@@ -378,11 +378,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       v{checkResult.latestVersion}
                     </span>
                     {checkResult.hasUpdate ? (
-                      <span className="px-1.5 py-[1px] rounded-full bg-[#3574f0]/25 border border-[#3574f0]/50 text-[#70b8ff] text-[10px] font-medium">
+                      <span className="px-1.5 py-[1px] rounded-full bg-[#3574f0]/25 border border-[#3574f0]/50 text-[#70b8ff] text-[11px] font-medium">
                         有新版本可用
                       </span>
                     ) : (
-                      <span className="px-1.5 py-[1px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/35 text-[#4ade80] text-[10px] font-medium inline-flex items-center gap-0.5">
+                      <span className="px-1.5 py-[1px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/35 text-[#4ade80] text-[11px] font-medium inline-flex items-center gap-0.5">
                         <CheckCircle2 className="w-3 h-3" /> 已是最新
                       </span>
                     )}
@@ -392,7 +392,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 )}
               </div>
               {checkResult?.publishedAt && (
-                <div className="text-[11px] text-[#666c7a]">
+                <div className="text-[11.5px] text-[#666c7a]">
                   发布时间：{formatDate(checkResult.publishedAt)}
                 </div>
               )}
@@ -403,7 +403,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 type="button"
                 disabled={checking || isBusy}
                 onClick={() => void runCheck(true)}
-                className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-45 border border-white/[0.08] text-xs text-[#e6e8ee] flex items-center gap-1 cursor-pointer"
+                className="px-2.5 h-[30px] rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-45 border border-white/[0.08] text-[12px] text-[#e6e8ee] flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 text-[#56a8f5] ${checking ? 'animate-spin' : ''}`} />
                 重新检查
@@ -413,7 +413,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   href={checkResult.releaseUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#9aa0ae] hover:text-white flex items-center gap-1"
+                  className="px-2.5 h-[30px] rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[12px] text-[#9aa0ae] hover:text-white flex items-center gap-1"
                 >
                   Release
                   <ExternalLink className="w-3 h-3" />
@@ -430,10 +430,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
           {/* Package Variant Selector */}
           {checkResult && (checkResult.portableAsset || checkResult.setupAsset) && (
-            <div className="p-3.5 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2.5">
+            <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-white">选择更新包类型</span>
-                <label className="flex items-center gap-1.5 text-[11px] text-[#9aa0ae] cursor-pointer">
+                <span className="text-[12.5px] font-semibold text-white">选择更新包类型</span>
+                <label className="flex items-center gap-1.5 text-[11.5px] text-[#9aa0ae] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={useMirror}
@@ -454,19 +454,19 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     className={`p-2.5 rounded-lg border text-left cursor-pointer transition-colors ${
                       variant === 'portable'
                         ? 'bg-[#3574f0]/18 border-[#3574f0]/60'
-                        : 'bg-[#141518] border-white/[0.07] hover:border-white/[0.16]'
+                        : 'bg-[#181a1f] border-white/[0.07] hover:border-white/[0.16]'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-xs font-medium text-white">
+                    <div className="flex items-center justify-between text-[12.5px] font-medium text-white">
                       <span>便携单文件版 (Portable)</span>
-                      <span className="text-[10.5px] font-mono text-[#8d94a3]">
+                      <span className="text-[11px] font-mono text-[#8d94a3]">
                         {formatBytes(checkResult.portableAsset.size)}
                       </span>
                     </div>
-                    <div className="text-[10.5px] text-[#8d94a3] mt-0.5 truncate font-mono">
+                    <div className="text-[11px] text-[#8d94a3] mt-0.5 truncate font-mono">
                       {checkResult.portableAsset.name}
                     </div>
-                    <div className="text-[10.5px] text-[#4ade80] mt-1">
+                    <div className="text-[11px] text-[#4ade80] mt-1">
                       支持原地自动替换并重启，免安装
                     </div>
                   </button>
@@ -480,19 +480,19 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     className={`p-2.5 rounded-lg border text-left cursor-pointer transition-colors ${
                       variant === 'setup'
                         ? 'bg-[#3574f0]/18 border-[#3574f0]/60'
-                        : 'bg-[#141518] border-white/[0.07] hover:border-white/[0.16]'
+                        : 'bg-[#181a1f] border-white/[0.07] hover:border-white/[0.16]'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-xs font-medium text-white">
+                    <div className="flex items-center justify-between text-[12.5px] font-medium text-white">
                       <span>标准安装版 (Setup)</span>
-                      <span className="text-[10.5px] font-mono text-[#8d94a3]">
+                      <span className="text-[11px] font-mono text-[#8d94a3]">
                         {formatBytes(checkResult.setupAsset.size)}
                       </span>
                     </div>
-                    <div className="text-[10.5px] text-[#8d94a3] mt-0.5 truncate font-mono">
+                    <div className="text-[11px] text-[#8d94a3] mt-0.5 truncate font-mono">
                       {checkResult.setupAsset.name}
                     </div>
-                    <div className="text-[10.5px] text-[#70b8ff] mt-1">
+                    <div className="text-[11px] text-[#70b8ff] mt-1">
                       下载完成后自动退出并拉起安装向导
                     </div>
                   </button>
@@ -503,7 +503,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
           {/* Applying Update Live Stepper Card */}
           {isApplying && (
-            <div className="p-3.5 rounded-xl bg-[#162033]/85 border border-[#3574f0]/45 space-y-2.5">
+            <div className="p-3.5 rounded-xl bg-[#3574f0]/15 border border-[#3574f0]/45 space-y-2.5">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="inline-flex items-center gap-2 font-medium text-[#93c5fd] min-w-0">
                   <Loader2 className="w-4 h-4 animate-spin text-[#56a8f5] shrink-0" />
@@ -562,7 +562,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
           {/* Download Progress / Ready State */}
           {task.status !== 'idle' && !isApplying && (
-            <div className="p-3.5 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2">
+            <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span
                   className={
@@ -606,17 +606,17 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
           {/* Release Notes */}
           {checkResult?.releaseNotes && (
-            <div className="p-3.5 rounded-xl bg-gradient-to-b from-[#1a1d24] to-[#15171d] border border-white/[0.09] space-y-2.5">
+            <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
-                <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                <div className="text-[12.5px] font-semibold text-white flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5 text-[#70b8ff]" />
                   <span>更新内容</span>
-                  <span className="px-1.5 py-[1px] rounded bg-[#3574f0]/20 border border-[#3574f0]/35 text-[10.5px] font-mono text-[#93c5fd]">
+                  <span className="px-1.5 py-[1px] rounded bg-[#3574f0]/20 border border-[#3574f0]/35 text-[11px] font-mono text-[#70b8ff]">
                     {checkResult.releaseName}
                   </span>
                 </div>
                 {checkResult.publishedAt && (
-                  <span className="text-[10.5px] font-mono text-[#7c8393]">
+                  <span className="text-[11px] font-mono text-[#7c8393]">
                     {formatDate(checkResult.publishedAt)}
                   </span>
                 )}
@@ -638,7 +638,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <button
                 type="button"
                 onClick={() => void handleOpenFolder()}
-                className="px-2.5 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-xs text-[#e6e8ee] flex items-center gap-1 cursor-pointer"
+                className="px-2.5 h-[32px] rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[12px] text-[#e6e8ee] flex items-center gap-1 cursor-pointer"
               >
                 <FolderOpen className="w-3.5 h-3.5 text-[#f0c674]" />
                 打开目录
@@ -649,7 +649,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <button
                 type="button"
                 disabled
-                className="px-3.5 h-8 rounded-lg bg-[#283a59] border border-[#3574f0]/40 text-xs font-medium text-[#93c5fd] flex items-center gap-1.5 cursor-wait"
+                className="px-3.5 h-[32px] rounded-lg bg-[#3574f0]/20 border border-[#3574f0]/40 text-[12px] font-medium text-[#70b8ff] flex items-center gap-1.5 cursor-wait"
               >
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 <span>正在安装更新 ({applyingElapsedSec}s)...</span>
@@ -659,7 +659,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 type="button"
                 disabled={isApplying}
                 onClick={() => void handleApply()}
-                className="px-3.5 h-8 rounded-lg bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] disabled:opacity-45 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 h-[32px] rounded-lg bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] disabled:opacity-45 text-[12px] font-medium text-white flex items-center gap-1.5 cursor-pointer"
               >
                 <Rocket className="w-3.5 h-3.5" />
                 <span>
@@ -675,7 +675,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 type="button"
                 disabled={!selectedAsset || isBusy || checking}
                 onClick={() => void handleDownload()}
-                className="px-3.5 h-8 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-45 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 h-[32px] rounded-lg bg-[#3574f0] hover:bg-[#4682f5] disabled:opacity-45 text-[12px] font-medium text-white flex items-center gap-1.5 cursor-pointer"
               >
                 {task.status === 'downloading' ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />

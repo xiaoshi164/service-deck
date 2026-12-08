@@ -657,22 +657,22 @@ export const McpTemplatesGallery: React.FC<McpTemplatesGalleryProps> = ({
                           ) : (
                             <Terminal className="w-3.5 h-3.5 text-[#4ade80] shrink-0" />
                           )}
-                          <span className="text-xs font-semibold text-white truncate" title={tpl.title}>
+                          <span className="text-[12.5px] font-semibold text-white truncate" title={tpl.title}>
                             {tpl.title}
                           </span>
                         </div>
                         {alreadyAdded && (
-                          <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/12 border border-[#4ade80]/30 text-[10px] text-[#4ade80] inline-flex items-center gap-0.5 shrink-0">
+                          <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/12 border border-[#4ade80]/30 text-[10.5px] text-[#4ade80] inline-flex items-center gap-0.5 shrink-0">
                             <Check className="w-2.5 h-2.5" />
                             {tr('已装载', 'Added')}
                           </span>
                         )}
                       </div>
-                      <div className="text-[11px] text-[#9aa0ae] line-clamp-2 leading-relaxed">
+                      <div className="text-[11.5px] text-[#9aa0ae] line-clamp-2 leading-relaxed">
                         {tpl.description}
                       </div>
                       <div
-                        className="text-[10px] font-mono text-[#7c8393] truncate pt-0.5"
+                        className="text-[10.5px] font-mono text-[#7c8393] truncate pt-0.5"
                         title={cmdPreview}
                       >
                         {cmdPreview}
@@ -680,7 +680,7 @@ export const McpTemplatesGallery: React.FC<McpTemplatesGalleryProps> = ({
                     </div>
 
                     <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-white/[0.06]">
-                      <span className="text-[10px] font-mono text-[#7c8393]">{tpl.name}</span>
+                      <span className="text-[11px] font-mono text-[#7c8393]">{tpl.name}</span>
                       <div className="flex items-center gap-1">
                         {!tpl.requiresConfig && !alreadyAdded ? (
                           <>
@@ -688,7 +688,7 @@ export const McpTemplatesGallery: React.FC<McpTemplatesGalleryProps> = ({
                               type="button"
                               onClick={() => onCustomizeInstall(tpl)}
                               title={tr('先修改参数再装载', 'Customize before adding')}
-                              className="p-1 rounded bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
+                              className="p-1.5 rounded bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
                             >
                               <Pencil className="w-3 h-3" />
                             </button>
@@ -696,7 +696,7 @@ export const McpTemplatesGallery: React.FC<McpTemplatesGalleryProps> = ({
                               type="button"
                               disabled={isInstalling}
                               onClick={() => onQuickInstall(tpl)}
-                              className="px-2 h-6 rounded bg-[#3574f0] hover:bg-[#4582f7] disabled:opacity-50 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                              className="px-2.5 h-[28px] rounded bg-[#3574f0] hover:bg-[#4582f7] disabled:opacity-50 text-white text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer"
                             >
                               {isInstalling ? (
                                 <Loader2 className="w-3 h-3 animate-spin" />
@@ -710,7 +710,7 @@ export const McpTemplatesGallery: React.FC<McpTemplatesGalleryProps> = ({
                           <button
                             type="button"
                             onClick={() => onCustomizeInstall(tpl)}
-                            className="px-2 h-6 rounded bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] hover:text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                            className="px-2.5 h-[28px] rounded bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] hover:text-white text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer"
                           >
                             <Plus className="w-3 h-3 text-[#70b8ff]" />
                             <span>
@@ -843,7 +843,7 @@ export const McpTemplatesGallery: React.FC<McpTemplatesGalleryProps> = ({
                           ) : (
                             <Terminal className="w-3.5 h-3.5 text-[#4ade80] shrink-0" />
                           )}
-                          <span className="text-xs font-semibold text-white truncate" title={item.title}>
+                          <span className="text-[12.5px] font-semibold text-white truncate" title={item.title}>
                             {item.title}
                           </span>
                         </div>

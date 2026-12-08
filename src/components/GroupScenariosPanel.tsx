@@ -641,7 +641,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     </option>
                   ))}
                 </select>
-                <ChevronDown className="w-3.5 h-3.5 text-[#8d94a3] absolute right-2.5 top-2 pointer-events-none" />
+                <ChevronDown className="w-3.5 h-3.5 text-[#8d94a3] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               </div>
             </div>
 
@@ -811,7 +811,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       </option>
                     ))}
                   </select>
-                  <ChevronDown className="w-3.5 h-3.5 text-[#8d94a3] absolute right-2 top-2 pointer-events-none" />
+                  <ChevronDown className="w-3.5 h-3.5 text-[#8d94a3] absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
                 </div>
                 <button
                   type="button"

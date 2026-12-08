@@ -842,10 +842,10 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
               </span>
             )}
 
-            <div className="inline-flex items-center gap-1 bg-[#181a1f] border border-white/[0.08] rounded-lg pl-2 pr-1 h-[30px] max-w-full">
+            <div className="inline-flex items-center gap-1 bg-[#12141a] border border-white/[0.08] rounded-lg pl-2 pr-1 h-[30px] max-w-full">
               <Radio className="w-3.5 h-3.5 text-[#70b8ff] shrink-0" />
               <code
-                className="font-mono text-[12px] text-[#70b8ff] truncate max-w-[230px]"
+                className="font-mono text-[12px] text-[#70b8ff] truncate max-w-[22rem]"
                 title={gateway.endpoint}
               >
                 {gateway.endpoint}
@@ -919,7 +919,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
         {/* Row 2: Three Distinct Status Metrics (Configured / Config Alignment / Live Reachability) */}
         <div className="px-4 pb-2.5 flex flex-wrap items-center gap-2 text-[12px]">
           {/* 1. Written Client Configs ("已接入" — exact same count & explicit denominator as client list) */}
-          <span className="px-2.5 py-0.5 rounded-md bg-[#181a1f] border border-white/[0.07] text-[#e6e8ee] inline-flex items-center gap-1.5">
+          <span className="px-2.5 py-0.5 rounded-md bg-[#21242c] border border-white/[0.07] text-[#e6e8ee] inline-flex items-center gap-1.5">
             <span className="text-[#9aa0ae]">{tr('已写入配置', 'Configured')}</span>
             <span className="font-mono font-medium">
               {clientSummary.installed}/{clientSummary.total} {tr('支持', 'supported')}
@@ -938,7 +938,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                 ? 'bg-[#fbbf24]/12 border-[#fbbf24]/35 text-[#fbbf24]'
                 : clientSummary.installed > 0
                   ? 'bg-[#4ade80]/10 border-[#4ade80]/28 text-[#4ade80]'
-                  : 'bg-[#181a1f] border-white/[0.07] text-[#9aa0ae]'
+                  : 'bg-[#21242c] border-white/[0.07] text-[#9aa0ae]'
             }`}
           >
             <span>{tr('配置一致', 'Config Match')}</span>
@@ -992,7 +992,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
               </span>
             </span>
           ) : (
-            <span className="px-2.5 py-0.5 rounded-md bg-[#181a1f] border border-white/[0.07] text-[#9aa0ae] inline-flex items-center gap-1.5">
+            <span className="px-2.5 py-0.5 rounded-md bg-[#21242c] border border-white/[0.07] text-[#9aa0ae] inline-flex items-center gap-1.5">
               <Wrench className="w-3.5 h-3.5 text-[#70b8ff]" />
               <span>
                 {tr(
@@ -1004,7 +1004,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
           )}
 
           {gateway.enabled && gateway.lastCallAt && (
-            <span className="px-2 py-0.5 rounded-md bg-[#181a1f] border border-white/[0.07] text-[#9aa0ae] inline-flex items-center gap-1.5">
+            <span className="px-2 py-0.5 rounded-md bg-[#21242c] border border-white/[0.07] text-[#9aa0ae] inline-flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-[#4ade80]" />
               {tr(
                 `最近调用 ${formatRelativeTime(gateway.lastCallAt)}（${gateway.recentCallCount ?? 0} 次）`,
@@ -1015,7 +1015,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
         </div>
 
         {/* Row 3: Primary Task Switcher Tabs — Always Visible Without Scrolling */}
-        <div className="px-4 flex items-center gap-1 border-t border-white/[0.06] bg-[#1b1e26]">
+        <div className="px-4 flex items-center gap-1 border-t border-white/[0.06] bg-[#21242c]">
           <button
             type="button"
             role="tab"
@@ -1339,7 +1339,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                           </div>
 
                           {srv.description && (
-                            <div className="text-xs text-[#9aa0ae]">{srv.description}</div>
+                            <div className="text-[12px] text-[#9aa0ae]">{srv.description}</div>
                           )}
 
                           <div
@@ -1460,7 +1460,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                               ? tr('停用该 MCP（本机网关将实时下线其工具）', 'Disable MCP')
                               : tr('启用该 MCP（本机网关将实时暴露其工具）', 'Enable MCP')
                           }
-                          className={`px-2.5 h-7 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50 ${
+                          className={`px-2.5 h-[30px] rounded-lg border text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50 ${
                             srv.enabled
                               ? 'bg-[#282c35] hover:bg-[#472128] border-white/[0.08] hover:border-[#f75464]/35 text-[#9aa0ae] hover:text-[#ff8b96]'
                               : 'bg-[#2f7d4b] hover:bg-[#379258] border-[#4ade80]/30 text-white'
@@ -1484,7 +1484,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                             disabled={isTesting}
                             onClick={() => void handleTestServer(srv)}
                             title={tr('测试连接并拉取该 MCP 提供的工具列表', 'Test & Discover Tools')}
-                            className="px-2.5 h-7 rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-50 border border-white/[0.08] text-[11px] text-[#e6e8ee] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                            className="px-2.5 h-[30px] rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-50 border border-white/[0.08] text-[12px] text-[#e6e8ee] inline-flex items-center gap-1 cursor-pointer transition-colors"
                           >
                             {isTesting ? (
                               <Loader2 className="w-3 h-3 animate-spin text-[#70b8ff]" />

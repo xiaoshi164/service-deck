@@ -403,6 +403,8 @@ select optgroup {
 [data-theme] .bg-\[\#11131a\],
 [data-theme] .bg-\[\#11131a\]\/95,
 [data-theme] .bg-\[\#12141a\],
+[data-theme] .bg-\[\#12141a\]\/60,
+[data-theme] .bg-\[\#12161e\],
 [data-theme] .bg-\[\#13161d\],
 [data-theme] .bg-\[\#13161d\]\/50,
 [data-theme] .bg-\[\#141518\],
@@ -419,6 +421,7 @@ select optgroup {
 }
 
 [data-theme] .bg-\[\#181a1f\],
+[data-theme] .bg-\[\#181a1f\]\/70,
 [data-theme] .bg-\[\#181b22\],
 [data-theme] .bg-\[\#191b20\],
 [data-theme] .bg-\[\#1a1c22\],
@@ -431,6 +434,7 @@ select optgroup {
 [data-theme] .bg-\[\#191b22\],
 [data-theme] .bg-\[\#1b1e25\],
 [data-theme] .bg-\[\#1b1e26\],
+[data-theme] .bg-\[\#1b1e26\]\/65,
 [data-theme] .bg-\[\#1c1e24\],
 [data-theme] .bg-\[\#1c1e25\],
 [data-theme] .bg-\[\#1c2029\],
@@ -454,6 +458,7 @@ select optgroup {
 }
 
 [data-theme] .bg-\[\#282c35\],
+[data-theme] .bg-\[\#2a2e39\],
 [data-theme] .bg-\[\#2c303b\],
 [data-theme] .bg-\[\#2d2f35\],
 [data-theme] .bg-\[\#2f3340\],
@@ -468,12 +473,15 @@ select optgroup {
   background-color: var(--bg-elevated) !important;
 }
 
+[data-theme] .hover\:bg-\[\#1e2128\]:hover,
 [data-theme] .hover\:bg-\[\#2c303b\]:hover,
 [data-theme] .hover\:bg-\[\#2f3340\]:hover,
 [data-theme] .hover\:bg-\[\#303442\]:hover,
 [data-theme] .hover\:bg-\[\#303543\]:hover,
+[data-theme] .hover\:bg-\[\#313338\]:hover,
 [data-theme] .hover\:bg-\[\#323744\]:hover,
 [data-theme] .hover\:bg-\[\#333846\]:hover,
+[data-theme] .hover\:bg-\[\#373c4a\]:hover,
 [data-theme] .hover\:bg-\[\#393b40\]:hover {
   background-color: var(--bg-hover) !important;
 }
@@ -501,6 +509,7 @@ select optgroup {
 [data-theme] .from-\[\#3c7df5\] {
   background-image: linear-gradient(to bottom, var(--accent-hover), var(--accent)) !important;
 }
+[data-theme] .bg-\[\#3574f0\]\/35,
 [data-theme] .bg-\[\#3574f0\]\/30,
 [data-theme] .bg-\[\#3574f0\]\/28,
 [data-theme] .bg-\[\#3574f0\]\/25,
@@ -514,19 +523,58 @@ select optgroup {
 [data-theme] .bg-\[\#2e436e\] {
   background-color: var(--accent-soft) !important;
 }
+[data-theme] .hover\:bg-\[\#3574f0\]\/25:hover,
+[data-theme] .hover\:bg-\[\#3574f0\]\/28:hover,
+[data-theme] .hover\:bg-\[\#3574f0\]\/30:hover,
+[data-theme] .hover\:bg-\[\#3574f0\]\/32:hover,
+[data-theme] .hover\:bg-\[\#3574f0\]\/35:hover {
+  background-color: var(--accent-ring) !important;
+}
+[data-theme] .bg-\[\#70b8ff\]\/75 {
+  background-color: var(--accent) !important;
+}
 [data-theme] .border-\[\#3574f0\],
+[data-theme] .hover\:border-\[\#3574f0\]:hover,
 [data-theme] .focus\:border-\[\#3574f0\]:focus,
 [data-theme] .focus-within\:border-\[\#3574f0\]:focus-within {
   border-color: var(--accent) !important;
+}
+[data-theme] .border-\[\#3574f0\]\/30,
+[data-theme] .border-\[\#3574f0\]\/35,
+[data-theme] .border-\[\#3574f0\]\/40,
+[data-theme] .border-\[\#3574f0\]\/45,
+[data-theme] .border-\[\#3574f0\]\/50,
+[data-theme] .border-\[\#3574f0\]\/60,
+[data-theme] .hover\:border-\[\#3574f0\]\/70:hover {
+  border-color: var(--accent-ring) !important;
 }
 [data-theme] .ring-\[\#3574f0\]\/40,
 [data-theme] .ring-\[\#3574f0\]\/50 {
   --tw-ring-color: var(--accent-ring) !important;
 }
+[data-theme] .accent-\[\#3574f0\] {
+  accent-color: var(--accent) !important;
+}
+
+/* Harmonize accent text & dividers across ALL 6 themes (including Tokyo Night & Catppuccin) */
+:is([data-theme="tokyo"], [data-theme="catppuccin"]) :is(
+  .text-\[\#70b8ff\],
+  .text-\[\#56a8f5\],
+  .text-\[\#8cc4ff\],
+  .text-\[\#93c5fd\]
+) {
+  color: var(--accent-text) !important;
+}
+[data-theme] .divide-white\/\[0\.05\] > :not([hidden]) ~ :not([hidden]),
+[data-theme] .divide-white\/\[0\.06\] > :not([hidden]) ~ :not([hidden]) {
+  border-color: var(--border-subtle) !important;
+}
 
 /* Dark theme text & border harmony */
 :is([data-theme="obsidian"], [data-theme="tokyo"], [data-theme="catppuccin"]) :is(
   .text-\[\#e6e8ee\],
+  .text-\[\#e6edf7\],
+  .text-\[\#e2e8f0\],
   .text-\[\#dfe1e5\],
   .text-\[\#d5d8e0\],
   .text-\[\#cfd5e2\]
@@ -534,6 +582,8 @@ select optgroup {
   color: var(--text-primary) !important;
 }
 :is([data-theme="obsidian"], [data-theme="tokyo"], [data-theme="catppuccin"]) :is(
+  .text-\[\#c3cad8\],
+  .text-\[\#cbd5e1\],
   .text-\[\#b4bfd6\],
   .text-\[\#9aa0ae\],
   .text-\[\#8d94a3\]
@@ -572,8 +622,11 @@ select optgroup {
 :is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
   .rounded-xl.bg-\[\#1b1e26\],
   .rounded-xl.bg-\[\#21242c\],
-  .rounded-lg.bg-\[\#26282c\]
+  .rounded-lg.bg-\[\#21242c\],
+  .rounded-lg.bg-\[\#26282c\],
+  .from-\[\#1a1d24\]
 ) {
+  background-image: none !important;
   background-color: var(--bg-panel) !important;
   box-shadow: var(--card-shadow);
 }
@@ -596,9 +649,12 @@ select optgroup {
 }
 
 :is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
+  .bg-\[\#162033\]\/85,
   .bg-\[\#1a2438\],
   .bg-\[\#1a2438\]\/70,
-  .bg-\[\#1d3557\]
+  .bg-\[\#1a2b3c\],
+  .bg-\[\#1d3557\],
+  .bg-\[\#283a59\]
 ) {
   background-color: var(--accent-soft) !important;
 }
@@ -623,11 +679,13 @@ select optgroup {
   background-color: rgba(220, 38, 38, 0.1) !important;
 }
 :is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
+  .hover\:bg-\[\#472128\]:hover,
   .hover\:bg-\[\#5e2a34\]:hover,
+  .hover\:bg-\[\#692f37\]:hover,
   .hover\:bg-\[\#783440\]:hover,
   .hover\:bg-\[\#7a3340\]:hover
 ) {
-  background-color: rgba(220, 38, 38, 0.18) !important;
+  background-color: rgba(220, 38, 38, 0.16) !important;
 }
 
 :is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
@@ -683,7 +741,9 @@ select optgroup {
   .text-white,
   .text-\[\#f1f3f8\],
   .text-\[\#eef0f4\],
+  .text-\[\#e6edf7\],
   .text-\[\#e6e8ee\],
+  .text-\[\#e2e8f0\],
   .text-\[\#dfe1e5\],
   .text-\[\#d5d8e0\],
   .text-\[\#cfd5e2\],
@@ -696,6 +756,8 @@ select optgroup {
 :is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
   .text-\[\#c8cbd2\],
   .text-\[\#c8cdd8\],
+  .text-\[\#c3cad8\],
+  .text-\[\#cbd5e1\],
   .text-\[\#b7bcc8\],
   .text-\[\#b4bfd6\],
   .text-\[\#9da0a8\],
@@ -724,6 +786,7 @@ select optgroup {
   .text-\[\#6aab73\],
   .text-\[\#4ade80\],
   .text-\[\#86efac\],
+  .text-\[\#bbf7d0\],
   .text-\[\#d5f5e3\],
   .text-\[\#d8ffe5\]
 ) {
@@ -736,7 +799,9 @@ select optgroup {
   .text-\[\#38bdf8\],
   .text-\[\#7dd3fc\],
   .text-\[\#82c0ff\],
+  .text-\[\#8cc4ff\],
   .text-\[\#93c5fd\],
+  .text-\[\#bae6fd\],
   .text-\[\#dbe7ff\],
   .text-\[\#dbeafe\]
 ) {
@@ -748,6 +813,7 @@ select optgroup {
   .text-\[\#e9d5ff\],
   .text-\[\#f3e8ff\],
   .text-\[\#a78bfa\],
+  .text-\[\#c084fc\],
   .text-\[\#c4b5fd\],
   .text-\[\#e5a8db\],
   .text-\[\#c77dbb\]
@@ -776,7 +842,10 @@ select optgroup {
   .text-\[\#ffd6da\],
   .text-\[\#f5b4bc\],
   .text-\[\#f87171\],
-  .text-\[\#fca5a5\]
+  .text-\[\#fca5a5\],
+  .hover\:text-\[\#f75464\]:hover,
+  .hover\:text-\[\#f87171\]:hover,
+  .hover\:text-\[\#ff8b96\]:hover
 ) {
   color: #dc2626 !important;
 }
@@ -785,6 +854,7 @@ select optgroup {
 :is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
   .bg-\[\#3574f0\],
   .bg-\[var\(--accent\)\],
+  .bg-\[\#0c4a6e\],
   .bg-\[\#2f7d4b\],
   .bg-\[\#2f8853\],
   .bg-\[\#2a6e43\],
@@ -795,11 +865,15 @@ select optgroup {
   .from-\[\#3c7df5\],
   .hover\:bg-\[\#3574f0\]:hover,
   .hover\:bg-\[\#4582f7\]:hover,
+  .hover\:bg-\[\#4682f5\]:hover,
   .hover\:bg-\[var\(--accent-hover\)\]:hover,
+  .hover\:bg-\[\#075985\]:hover,
   .hover\:bg-\[\#2f7d4b\]:hover,
+  .hover\:bg-\[\#379258\]:hover,
   .hover\:bg-\[\#389d61\]:hover,
   .hover\:bg-\[\#d93f4c\]:hover,
   .hover\:bg-\[\#eb4e5b\]:hover,
+  .hover\:bg-\[\#eb4f5c\]:hover,
   .hover\:bg-\[\#f59e0b\]:hover
 ) {
   color: #ffffff !important;
@@ -808,6 +882,7 @@ select optgroup {
 :is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
   .bg-\[\#3574f0\] *,
   .bg-\[var\(--accent\)\] *,
+  .bg-\[\#0c4a6e\] *,
   .bg-\[\#2f7d4b\] *,
   .bg-\[\#2f8853\] *,
   .bg-\[\#d93f4c\] *,
@@ -831,6 +906,11 @@ select optgroup {
   .border-white\/\[0\.1\],
   .border-white\/\[0\.12\],
   .border-white\/\[0\.14\],
+  .border-white\/\[0\.15\],
+  .border-white\/\[0\.16\],
+  .border-white\/\[0\.18\],
+  .border-white\/\[0\.2\],
+  .border-white\/\[0\.22\],
   .border-white\/10,
   .border-white\/15,
   .border-\[\#34363b\],
@@ -839,6 +919,16 @@ select optgroup {
   .border-\[\#4e5157\]
 ) {
   border-color: var(--border-subtle) !important;
+}
+
+:is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
+  .hover\:border-white\/\[0\.14\]:hover,
+  .hover\:border-white\/\[0\.15\]:hover,
+  .hover\:border-white\/\[0\.16\]:hover,
+  .hover\:border-white\/\[0\.18\]:hover,
+  .hover\:border-white\/\[0\.22\]:hover
+) {
+  border-color: var(--border-strong) !important;
 }
 
 :is([data-theme="alabaster"], [data-theme="rose"], [data-theme="sage"]) :is(
@@ -862,9 +952,18 @@ select optgroup {
 .text-\[13\.5px\] { font-size: calc(13.5px * var(--ui-font-scale, 1)) !important; }
 .text-\[14px\]    { font-size: calc(14px   * var(--ui-font-scale, 1)) !important; }
 
-/* Keep frameless topbar proportional when UI font scale increases */
+/* Keep frameless topbar, interactive buttons, tabs & activity rail proportional when UI font scale increases */
+.h-\[24px\] { height: calc(24px * var(--ui-font-scale, 1)) !important; }
+.h-\[26px\] { height: calc(26px * var(--ui-font-scale, 1)) !important; }
+.h-\[28px\] { height: calc(28px * var(--ui-font-scale, 1)) !important; }
+.h-\[30px\] { height: calc(30px * var(--ui-font-scale, 1)) !important; }
+.h-\[32px\] { height: calc(32px * var(--ui-font-scale, 1)) !important; }
+.h-\[36px\] { height: calc(36px * var(--ui-font-scale, 1)) !important; }
 .h-\[50px\] {
   height: calc(50px * var(--ui-font-scale, 1)) !important;
+}
+[data-theme] nav.sd-activity-rail {
+  width: calc(58px * max(1, var(--ui-font-scale, 1))) !important;
 }
 
 /* ============================================================================
