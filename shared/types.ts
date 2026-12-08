@@ -739,6 +739,8 @@ export interface McpUpstreamServerStatus {
   lastCheckedAt?: number;
   latencyMs?: number;
   error?: string;
+  errorDetail?: string;
+  suggestion?: string;
 }
 
 export interface McpGatewaySummary {

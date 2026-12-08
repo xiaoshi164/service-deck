@@ -942,6 +942,31 @@ rl.on('line', (line) => {
     assert.equal(callRes.content[0].text, 'echo: 你好网关');
     assert.equal(normalizeOnlineMcpQuery('数据库 mysql'), 'sql database mysql');
     assert.equal(normalizeOnlineMcpQuery('浏览器'), 'browser playwright');
+
+    // Verify failing Stdio MCP captures stderr, exit code, errorDetail, and actionable suggestion
+    const failingScript = path.join(tmpDir, 'fail-mcp.mjs');
+    fs.writeFileSync(
+      failingScript,
+      `
+console.error("FATAL: Access denied for user 'root'@'localhost' (using password: YES)");
+process.exit(2);
+`,
+      'utf-8'
+    );
+    const failSrv = {
+      id: 'srv-fail-db',
+      name: 'mysql_bad',
+      transport: 'stdio',
+      enabled: true,
+      command: process.execPath,
+      args: [failingScript],
+    };
+    const failStatus = await gw.refreshServer(failSrv, true);
+    assert.equal(failStatus.state, 'error');
+    assert.match(failStatus.error || '', /Access denied/);
+    assert.match(failStatus.errorDetail || '', /stderr 输出/);
+    assert.match(failStatus.errorDetail || '', /exitCode=2/);
+    assert.match(failStatus.suggestion || '', /数据库连接或鉴权失败/);
   } finally {
     gw.shutdownAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });

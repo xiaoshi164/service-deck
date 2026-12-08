@@ -1,7 +1,7 @@
 use crate::models::{now_ms, ManagedMcpServer};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +34,237 @@ pub struct McpUpstreamServerStatus {
     pub latency_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
+struct GatewayErr {
+    message: String,
+    detail: Option<String>,
+    suggestion: Option<String>,
+}
+
+impl GatewayErr {
+    fn simple(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            detail: None,
+            suggestion: None,
+        }
+    }
+}
+
+fn decode_line_bytes(bytes: &[u8]) -> String {
+    let trimmed = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes);
+    if let Ok(s) = std::str::from_utf8(trimmed) {
+        return s.to_string();
+    }
+    let (cow, _, _) = encoding_rs::GB18030.decode(trimmed);
+    cow.into_owned()
+}
+
+fn suggest_mcp_fix(srv: &ManagedMcpServer, combined: &str) -> Option<String> {
+    let lower = combined.to_ascii_lowercase();
+    let cmd_lower = srv
+        .command
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let not_found_cmd = combined.contains("不是内部或外部命令")
+        || lower.contains("is not recognized")
+        || lower.contains("command not found")
+        || lower.contains("os error 2")
+        || lower.contains("enoent");
+
+    if not_found_cmd && (lower.contains("uvx") || cmd_lower == "uvx") {
+        return Some(
+            "本机未安装 uv / uvx：请先安装 Python uv（或在 PowerShell 执行 irm https://astral.sh/uv/install.ps1 | iex），或改用 npx 版本的 MCP。"
+                .into(),
+        );
+    }
+    if not_found_cmd && (lower.contains("npx") || lower.contains("node") || cmd_lower == "npx") {
+        return Some(
+            "系统 PATH 中未找到 Node.js / npx：请确认已安装 Node.js 并将目录加入系统 PATH，或把 command 改为 npx.cmd 的完整路径。"
+                .into(),
+        );
+    }
+    if not_found_cmd && (lower.contains("docker") || cmd_lower == "docker") {
+        return Some("未检测到 Docker 命令或 Docker Desktop 未启动，请先启动 Docker Desktop。".into());
+    }
+    if lower.contains("e404") || lower.contains("404 not found - get https://registry") {
+        return Some(
+            "npm 仓库中找不到该包名（404）：请点击「编辑」核对 args 中的 npm 包名是否拼写正确。"
+                .into(),
+        );
+    }
+    if lower.contains("access denied")
+        || lower.contains("authentication failed")
+        || lower.contains("password authentication")
+        || lower.contains("login failed for user")
+        || lower.contains("invalid dsn")
+        || lower.contains("unknown database")
+    {
+        return Some(
+            "数据库连接或鉴权失败：请点击「编辑」检查 DSN 连接串或数据库账号、密码、库名环境变量是否正确。"
+                .into(),
+        );
+    }
+    if lower.contains("econnrefused")
+        || lower.contains("actively refused")
+        || lower.contains("connection refused")
+        || combined.contains("积极拒绝")
+    {
+        if srv.transport == "http" {
+            return Some(
+                "目标 HTTP MCP 端口拒绝连接：请确认远程/本地 MCP 服务已启动且 URL 端口正确。"
+                    .into(),
+            );
+        }
+        return Some(
+            "连接被拒绝（ECONNREFUSED）：请确认该 MCP 依赖的本地服务（如 MySQL / PostgreSQL / Redis / Docker）已经启动。"
+                .into(),
+        );
+    }
+    if lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+    {
+        return Some(
+            "远程 MCP 鉴权失败（HTTP 401/403）：请点击「编辑」检查 Authorization / API Key 请求头是否填写正确且未过期。"
+                .into(),
+        );
+    }
+    if lower.contains("http 404") || lower.contains("http 405") {
+        return Some(
+            "远程 MCP 接口返回 404/405：请核对 URL 路径是否正确（常见后缀为 /mcp 或 /sse）。"
+                .into(),
+        );
+    }
+    if lower.contains("missing required")
+        || lower.contains("api_key")
+        || lower.contains("token is required")
+        || lower.contains("must be set")
+    {
+        return Some(
+            "缺少必填的环境变量或启动参数：请点击「编辑」补全对应 API Key / Token 或 args 参数。"
+                .into(),
+        );
+    }
+    if combined.contains("超时")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("etimedout")
+    {
+        if srv.transport == "http" {
+            return Some(
+                "请求远程 MCP 超时：请检查网络连通性、代理设置或目标服务响应状态。".into(),
+            );
+        }
+        return Some(
+            "启动或首次拉取依赖超时：npx / uvx 首次下载包可能较慢，请稍后重试「测试」，或先在命令行手动运行一次该命令查看下载/代理情况。"
+                .into(),
+        );
+    }
+    if lower.contains("dns") || lower.contains("enotfound") || lower.contains("failed to lookup") {
+        return Some("域名解析失败（DNS）：请检查 URL 域名拼写以及本机网络 / 代理配置。".into());
+    }
+    if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") {
+        return Some(
+            "HTTPS/TLS 证书校验失败：请检查目标地址证书是否有效或公司代理是否拦截了 HTTPS。"
+                .into(),
+        );
+    }
+    None
+}
+
+fn pick_key_error_line(stderr_lines: &[String], stdout_noise: &[String]) -> Option<String> {
+    for line in stderr_lines.iter().chain(stdout_noise.iter()).rev() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error")
+            || lower.contains("err!")
+            || lower.contains("exception")
+            || lower.contains("failed")
+            || lower.contains("denied")
+            || lower.contains("refused")
+            || lower.contains("not found")
+            || lower.contains("not recognized")
+            || line.contains("不是内部或外部命令")
+            || lower.contains("unauthorized")
+            || lower.contains("invalid")
+            || lower.contains("missing")
+        {
+            return Some(line.clone());
+        }
+    }
+    stderr_lines
+        .last()
+        .or_else(|| stdout_noise.last())
+        .cloned()
+}
+
+fn build_stdio_error(
+    srv: &ManagedMcpServer,
+    headline: &str,
+    stderr_lines: &[String],
+    stdout_noise: &[String],
+    exit_info: Option<&str>,
+) -> GatewayErr {
+    let mut cmd_parts = Vec::new();
+    if let Some(c) = srv.command.as_deref() {
+        cmd_parts.push(c.to_string());
+    }
+    if let Some(ref args) = srv.args {
+        cmd_parts.extend(args.iter().cloned());
+    }
+    let cmd_display = cmd_parts.join(" ");
+
+    let key_line = pick_key_error_line(stderr_lines, stdout_noise);
+    let full_headline = match key_line {
+        Some(ref kl) if !headline.contains(kl.as_str()) => {
+            let short: String = kl.chars().take(220).collect();
+            format!("{}: {}", headline, short)
+        }
+        _ => headline.to_string(),
+    };
+
+    let mut sections = vec![format!("启动命令: {}", cmd_display)];
+    if let Some(ei) = exit_info {
+        sections.push(format!("进程状态: {}", ei));
+    }
+    if !stderr_lines.is_empty() {
+        sections.push(format!(
+            "--- stderr 输出 ({} 行) ---\n{}",
+            stderr_lines.len(),
+            stderr_lines.join("\n")
+        ));
+    }
+    if !stdout_noise.is_empty() {
+        sections.push(format!(
+            "--- 非 JSON stdout 输出 ({} 行) ---\n{}",
+            stdout_noise.len(),
+            stdout_noise.join("\n")
+        ));
+    }
+    if stderr_lines.is_empty() && stdout_noise.is_empty() {
+        sections.push(
+            "（进程未输出任何 stderr / stdout 日志，可能是命令无响应或被安全软件/网络拦截）".into(),
+        );
+    }
+    let detail = sections.join("\n");
+    let suggestion = suggest_mcp_fix(srv, &format!("{}\n{}", full_headline, detail));
+    GatewayErr {
+        message: full_headline,
+        detail: Some(detail),
+        suggestion,
+    }
 }
 
 pub fn sanitize_mcp_prefix(name: &str) -> String {
@@ -108,6 +339,8 @@ struct StdioProc {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    stdout_noise: VecDeque<String>,
     next_id: u64,
     initialized: bool,
 }
@@ -117,6 +350,14 @@ impl StdioProc {
         let pid = self.child.id();
         let _ = self.child.start_kill();
         kill_child_tree(pid);
+    }
+
+    async fn snapshot_stderr(&self) -> Vec<String> {
+        self.stderr_lines.lock().await.iter().cloned().collect()
+    }
+
+    fn snapshot_stdout_noise(&self) -> Vec<String> {
+        self.stdout_noise.iter().cloned().collect()
     }
 }
 
@@ -138,13 +379,17 @@ pub struct McpGateway {
     pool: RwLock<HashMap<String, Arc<RwLock<PoolEntry>>>>,
 }
 
-fn spawn_stdio_proc(srv: &ManagedMcpServer) -> Result<StdioProc, String> {
+fn spawn_stdio_proc(srv: &ManagedMcpServer) -> Result<StdioProc, GatewayErr> {
     let cmd_str = srv
         .command
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Stdio MCP 缺少 command 配置".to_string())?;
+        .ok_or_else(|| GatewayErr {
+            message: "Stdio MCP 缺少 command 配置".into(),
+            detail: Some("请填写启动命令（例如 npx、uvx、node 或可执行文件路径）".into()),
+            suggestion: Some("请点击「编辑」填写启动命令 (command)。".into()),
+        })?;
     let args = srv.args.clone().unwrap_or_default();
 
     let mut command = {
@@ -184,35 +429,64 @@ fn spawn_stdio_proc(srv: &ManagedMcpServer) -> Result<StdioProc, String> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("启动上游 MCP 进程失败 ({}): {}", cmd_str, e))?;
+    let mut child = command.spawn().map_err(|e| {
+        let msg = format!("启动上游 MCP 进程失败 ({}): {}", cmd_str, e);
+        build_stdio_error(srv, &msg, &[], &[], Some(&e.to_string()))
+    })?;
     let stdin = child
         .stdin
         .take()
-        .ok_or_else(|| "无法获取上游 MCP stdin 管道".to_string())?;
+        .ok_or_else(|| GatewayErr::simple("无法获取上游 MCP stdin 管道"))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "无法获取上游 MCP stdout 管道".to_string())?;
+        .ok_or_else(|| GatewayErr::simple("无法获取上游 MCP stdout 管道"))?;
+
+    let stderr_lines = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let buf_ref = Arc::clone(&stderr_lines);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = decode_line_bytes(&raw).trim().to_string();
+                        if !line.is_empty() {
+                            let mut guard = buf_ref.lock().await;
+                            guard.push_back(line);
+                            while guard.len() > 40 {
+                                guard.pop_front();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     Ok(StdioProc {
         child,
         stdin,
         stdout: BufReader::new(stdout),
+        stderr_lines,
+        stdout_noise: VecDeque::new(),
         next_id: 1,
         initialized: false,
     })
 }
 
 async fn stdio_rpc(
+    srv: &ManagedMcpServer,
     proc: &mut StdioProc,
     method: &str,
     params: Value,
     timeout_secs: u64,
-) -> Result<Value, String> {
+) -> Result<Value, GatewayErr> {
     let id = proc.next_id;
     proc.next_id += 1;
     let payload = format!(
@@ -224,29 +498,51 @@ async fn stdio_rpc(
             "params": params
         })
     );
-    proc.stdin
-        .write_all(payload.as_bytes())
-        .await
-        .map_err(|e| format!("写入上游 MCP 失败: {}", e))?;
-    proc.stdin
-        .flush()
-        .await
-        .map_err(|e| format!("刷新上游 MCP 管道失败: {}", e))?;
+    if let Err(e) = proc.stdin.write_all(payload.as_bytes()).await {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let stderr = proc.snapshot_stderr().await;
+        let noise = proc.snapshot_stdout_noise();
+        return Err(build_stdio_error(
+            srv,
+            &format!("写入上游 MCP 失败: {}", e),
+            &stderr,
+            &noise,
+            None,
+        ));
+    }
+    if let Err(e) = proc.stdin.flush().await {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let stderr = proc.snapshot_stderr().await;
+        let noise = proc.snapshot_stdout_noise();
+        return Err(build_stdio_error(
+            srv,
+            &format!("刷新上游 MCP 管道失败: {}", e),
+            &stderr,
+            &noise,
+            None,
+        ));
+    }
 
     let read_fut = async {
-        let mut line = String::new();
+        let mut raw_buf = Vec::new();
         loop {
-            line.clear();
-            let n = proc
-                .stdout
-                .read_line(&mut line)
-                .await
-                .map_err(|e| format!("读取上游 MCP 响应失败: {}", e))?;
+            raw_buf.clear();
+            let n = match proc.stdout.read_until(b'\n', &mut raw_buf).await {
+                Ok(n) => n,
+                Err(e) => return Err(format!("读取上游 MCP 响应失败: {}", e)),
+            };
             if n == 0 {
-                return Err("上游 MCP 进程已提前退出".to_string());
+                return Err("EOF".to_string());
             }
-            let trimmed = line.trim();
+            let decoded = decode_line_bytes(&raw_buf);
+            let trimmed = decoded.trim();
             if !trimmed.starts_with('{') {
+                if !trimmed.is_empty() {
+                    proc.stdout_noise.push_back(trimmed.to_string());
+                    while proc.stdout_noise.len() > 20 {
+                        proc.stdout_noise.pop_front();
+                    }
+                }
                 continue;
             }
             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
@@ -257,17 +553,59 @@ async fn stdio_rpc(
                             .and_then(|v| v.as_str())
                             .map(str::to_string)
                             .unwrap_or_else(|| err.to_string());
-                        return Err(msg);
+                        return Err(format!("上游 MCP 返回协议错误: {}", msg));
                     }
                     return Ok(val.get("result").cloned().unwrap_or_else(|| json!({})));
+                }
+            } else {
+                proc.stdout_noise.push_back(trimmed.to_string());
+                while proc.stdout_noise.len() > 20 {
+                    proc.stdout_noise.pop_front();
                 }
             }
         }
     };
 
-    tokio::time::timeout(Duration::from_secs(timeout_secs), read_fut)
-        .await
-        .map_err(|_| format!("调用上游 MCP ({}) 超时 ({}s)", method, timeout_secs))?
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), read_fut).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(reason)) => {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let exit_status = proc
+                .child
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(|st| format!("{}", st));
+            let stderr = proc.snapshot_stderr().await;
+            let noise = proc.snapshot_stdout_noise();
+            let headline = if reason == "EOF" {
+                match exit_status {
+                    Some(ref st) => format!("上游 MCP 进程已退出 ({})", st),
+                    None => "上游 MCP 进程已提前退出".to_string(),
+                }
+            } else {
+                reason
+            };
+            Err(build_stdio_error(
+                srv,
+                &headline,
+                &stderr,
+                &noise,
+                exit_status.as_deref(),
+            ))
+        }
+        Err(_) => {
+            let stderr = proc.snapshot_stderr().await;
+            let noise = proc.snapshot_stdout_noise();
+            Err(build_stdio_error(
+                srv,
+                &format!("调用上游 MCP ({}) 超时 ({}s)", method, timeout_secs),
+                &stderr,
+                &noise,
+                Some("超时无响应"),
+            ))
+        }
+    }
 }
 
 async fn stdio_notify(proc: &mut StdioProc, method: &str, params: Value) {
@@ -283,11 +621,15 @@ async fn stdio_notify(proc: &mut StdioProc, method: &str, params: Value) {
     let _ = proc.stdin.flush().await;
 }
 
-async fn ensure_stdio_initialized(proc: &mut StdioProc) -> Result<(), String> {
+async fn ensure_stdio_initialized(
+    srv: &ManagedMcpServer,
+    proc: &mut StdioProc,
+) -> Result<(), GatewayErr> {
     if proc.initialized {
         return Ok(());
     }
     let _ = stdio_rpc(
+        srv,
         proc,
         "initialize",
         json!({
@@ -295,7 +637,7 @@ async fn ensure_stdio_initialized(proc: &mut StdioProc) -> Result<(), String> {
             "capabilities": {},
             "clientInfo": { "name": "ServiceDeck-Gateway", "version": "1.0.0" }
         }),
-        25,
+        45,
     )
     .await?;
     stdio_notify(proc, "notifications/initialized", json!({})).await;
@@ -332,9 +674,33 @@ fn parse_http_mcp_body(content_type: &str, raw: &str, expected_id: Option<u64>) 
                 }
             }
         }
-        return last_obj.ok_or_else(|| "上游 SSE 响应中未包含有效 JSON-RPC 结果".to_string());
+        let snippet: String = trimmed.chars().take(300).collect();
+        return last_obj.ok_or_else(|| format!("上游 SSE 响应中未包含有效 JSON-RPC 结果: {}", snippet));
     }
-    serde_json::from_str::<Value>(trimmed).map_err(|e| format!("解析上游 JSON 失败: {}", e))
+    serde_json::from_str::<Value>(trimmed).map_err(|e| {
+        let snippet: String = trimmed.chars().take(300).collect();
+        format!("上游返回了非 JSON 响应 ({}): {} | 内容: {}", content_type, e, snippet)
+    })
+}
+
+fn build_http_error(srv: &ManagedMcpServer, method: &str, headline: &str, extra_body: Option<&str>) -> GatewayErr {
+    let url = srv.url.as_deref().unwrap_or("").trim();
+    let mut parts = vec![
+        format!("请求地址: POST {}", url),
+        format!("RPC 方法: {}", method),
+        format!("错误信息: {}", headline),
+    ];
+    if let Some(body) = extra_body.filter(|s| !s.trim().is_empty()) {
+        let snippet: String = body.trim().chars().take(600).collect();
+        parts.push(format!("--- 响应内容 ---\n{}", snippet));
+    }
+    let detail = parts.join("\n");
+    let suggestion = suggest_mcp_fix(srv, &format!("{}\n{}", headline, detail));
+    GatewayErr {
+        message: headline.to_string(),
+        detail: Some(detail),
+        suggestion,
+    }
 }
 
 async fn http_post_jsonrpc(
@@ -342,13 +708,22 @@ async fn http_post_jsonrpc(
     srv: &ManagedMcpServer,
     body: Value,
     timeout_secs: u64,
-) -> Result<Value, String> {
+) -> Result<Value, GatewayErr> {
+    let method = body
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
     let url = srv
         .url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "HTTP MCP 缺少 url 配置".to_string())?;
+        .ok_or_else(|| GatewayErr {
+            message: "HTTP MCP 缺少 url 配置".into(),
+            detail: Some("请填写有效的 http:// 或 https:// MCP 服务端点地址".into()),
+            suggestion: Some("请点击「编辑」填写远程 MCP URL。".into()),
+        })?;
 
     let mut req = session
         .client
@@ -367,11 +742,9 @@ async fn http_post_jsonrpc(
         req = req.header("Mcp-Session-Id", sid.as_str());
     }
     let expected_id = body.get("id").and_then(|v| v.as_u64());
-    let resp = req
-        .body(body.to_string())
-        .send()
-        .await
-        .map_err(|e| format!("请求上游 HTTP MCP 失败: {}", e))?;
+    let resp = req.body(body.to_string()).send().await.map_err(|e| {
+        build_http_error(srv, &method, &format!("请求上游 HTTP MCP 失败: {}", e), None)
+    })?;
 
     if let Some(sid) = resp
         .headers()
@@ -390,19 +763,27 @@ async fn http_post_jsonrpc(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取上游 HTTP 响应体失败: {}", e))?;
+    let text = resp.text().await.map_err(|e| {
+        build_http_error(srv, &method, &format!("读取上游 HTTP 响应体失败: {}", e), None)
+    })?;
 
     if !status.is_success() {
-        let snippet: String = text.chars().take(240).collect();
-        return Err(format!("HTTP {}: {}", status.as_u16(), snippet));
+        let short_body: String = text.trim().chars().take(160).collect();
+        let headline = if short_body.is_empty() {
+            format!("HTTP {}", status.as_u16())
+        } else {
+            format!("HTTP {}: {}", status.as_u16(), short_body)
+        };
+        return Err(build_http_error(srv, &method, &headline, Some(&text)));
     }
     parse_http_mcp_body(&content_type, &text, expected_id)
+        .map_err(|e| build_http_error(srv, &method, &e, Some(&text)))
 }
 
-async fn ensure_http_initialized(session: &mut HttpSession, srv: &ManagedMcpServer) -> Result<(), String> {
+async fn ensure_http_initialized(
+    session: &mut HttpSession,
+    srv: &ManagedMcpServer,
+) -> Result<(), GatewayErr> {
     if session.initialized {
         return Ok(());
     }
@@ -421,7 +802,7 @@ async fn ensure_http_initialized(session: &mut HttpSession, srv: &ManagedMcpServ
                 "clientInfo": { "name": "ServiceDeck-Gateway", "version": "1.0.0" }
             }
         }),
-        20,
+        25,
     )
     .await?;
     if let Some(err) = res.get("error") {
@@ -430,7 +811,7 @@ async fn ensure_http_initialized(session: &mut HttpSession, srv: &ManagedMcpServ
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| err.to_string());
-        return Err(msg);
+        return Err(build_http_error(srv, "initialize", &msg, None));
     }
     let _ = http_post_jsonrpc(
         session,
@@ -449,7 +830,7 @@ async fn http_rpc(
     method: &str,
     params: Value,
     timeout_secs: u64,
-) -> Result<Value, String> {
+) -> Result<Value, GatewayErr> {
     ensure_http_initialized(session, srv).await?;
     let id = session.next_id;
     session.next_id += 1;
@@ -486,7 +867,7 @@ async fn http_rpc(
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| err.to_string());
-        return Err(msg);
+        return Err(build_http_error(srv, method, &msg, None));
     }
     Ok(resp.get("result").cloned().unwrap_or_else(|| json!({})))
 }
@@ -515,6 +896,8 @@ fn new_pool_entry(srv: &ManagedMcpServer) -> Arc<RwLock<PoolEntry>> {
             last_checked_at: None,
             latency_ms: None,
             error: None,
+            error_detail: None,
+            suggestion: None,
         },
     }))
 }
@@ -591,6 +974,8 @@ impl McpGateway {
                         last_checked_at: None,
                         latency_ms: None,
                         error: None,
+                        error_detail: None,
+                        suggestion: None,
                     },
                 );
                 continue;
@@ -609,6 +994,8 @@ impl McpGateway {
                         last_checked_at: None,
                         latency_ms: None,
                         error: None,
+                        error_detail: None,
+                        suggestion: None,
                     },
                 );
             }
@@ -664,6 +1051,8 @@ impl McpGateway {
                 last_checked_at: None,
                 latency_ms: None,
                 error: None,
+                error_detail: None,
+                suggestion: None,
             };
         }
 
@@ -678,6 +1067,12 @@ impl McpGateway {
                 last_checked_at: Some(now_ms()),
                 latency_ms: Some(0),
                 error: Some("检测到循环引用：不能把 ServiceDeck 自身网关地址添加为上游 MCP".into()),
+                error_detail: Some(format!(
+                    "配置 URL ({}) 指向了当前 ServiceDeck 本机网关端口 {}，会导致无限递归调用。",
+                    srv.url.as_deref().unwrap_or(""),
+                    self_port
+                )),
+                suggestion: Some("请删除该条目，或改为其他真实的外部/第三方 MCP 地址。".into()),
             };
             entry.write().await.status = err_status.clone();
             return err_status;
@@ -696,12 +1091,14 @@ impl McpGateway {
             let mut g = entry.write().await;
             g.status.state = "connecting".into();
             g.status.error = None;
+            g.status.error_detail = None;
+            g.status.suggestion = None;
         }
 
-        let res: Result<Value, String> = if srv.transport == "http" {
+        let res: Result<Value, GatewayErr> = if srv.transport == "http" {
             let http_lock = { entry.read().await.http.clone() };
             let mut guard = http_lock.lock().await;
-            http_rpc(&mut guard, srv, "tools/list", json!({}), 25).await
+            http_rpc(&mut guard, srv, "tools/list", json!({}), 30).await
         } else {
             let stdio_lock = { entry.read().await.stdio.clone() };
             let mut guard = stdio_lock.lock().await;
@@ -717,7 +1114,9 @@ impl McpGateway {
                             tools: Vec::new(),
                             last_checked_at: Some(now_ms()),
                             latency_ms: Some(now_ms().saturating_sub(started)),
-                            error: Some(e),
+                            error: Some(e.message),
+                            error_detail: e.detail,
+                            suggestion: e.suggestion,
                         };
                         entry.write().await.status = status.clone();
                         return status;
@@ -725,8 +1124,8 @@ impl McpGateway {
                 }
             }
             let proc = guard.as_mut().unwrap();
-            match ensure_stdio_initialized(proc).await {
-                Ok(()) => stdio_rpc(proc, "tools/list", json!({}), 25).await,
+            match ensure_stdio_initialized(srv, proc).await {
+                Ok(()) => stdio_rpc(srv, proc, "tools/list", json!({}), 30).await,
                 Err(e) => Err(e),
             }
         };
@@ -770,6 +1169,8 @@ impl McpGateway {
                     last_checked_at: Some(now_ms()),
                     latency_ms: Some(elapsed),
                     error: None,
+                    error_detail: None,
+                    suggestion: None,
                 };
                 entry.write().await.status = status.clone();
                 status
@@ -784,7 +1185,9 @@ impl McpGateway {
                     tools: Vec::new(),
                     last_checked_at: Some(now_ms()),
                     latency_ms: Some(elapsed),
-                    error: Some(err),
+                    error: Some(err.message),
+                    error_detail: err.detail,
+                    suggestion: err.suggestion,
                 };
                 entry.write().await.status = status.clone();
                 status
@@ -909,19 +1312,21 @@ impl McpGateway {
                 60,
             )
             .await
+            .map_err(|e| e.message)
         } else {
             let stdio_lock = { entry.read().await.stdio.clone() };
             let mut guard = stdio_lock.lock().await;
             if guard.is_none() {
-                *guard = Some(spawn_stdio_proc(srv)?);
+                *guard = Some(spawn_stdio_proc(srv).map_err(|e| e.message)?);
             }
             let proc = guard.as_mut().unwrap();
-            if let Err(e) = ensure_stdio_initialized(proc).await {
+            if let Err(e) = ensure_stdio_initialized(srv, proc).await {
                 proc.kill_and_drop();
                 *guard = None;
-                return Err(e);
+                return Err(e.message);
             }
             match stdio_rpc(
+                srv,
                 proc,
                 "tools/call",
                 json!({ "name": orig_name, "arguments": args }),
@@ -933,7 +1338,7 @@ impl McpGateway {
                 Err(e) => {
                     proc.kill_and_drop();
                     *guard = None;
-                    Err(e)
+                    Err(e.message)
                 }
             }
         }?;

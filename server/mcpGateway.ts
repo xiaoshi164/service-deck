@@ -4,6 +4,7 @@ import type {
   McpUpstreamServerStatus,
   McpUpstreamToolInfo,
 } from '../shared/types.js';
+import { decodeTextBytes } from './textDecoder.js';
 
 export function sanitizeMcpPrefix(name: string): string {
   const cleaned = name
@@ -59,6 +60,121 @@ function killProcessTreeSync(pid: number | undefined): void {
   }
 }
 
+export function suggestMcpFix(srv: ManagedMcpServer, combinedText: string): string | undefined {
+  const lower = combinedText.toLowerCase();
+  const cmdLower = (srv.command || '').trim().toLowerCase();
+
+  if (
+    (lower.includes('不是内部或外部命令') || lower.includes('is not recognized') || lower.includes('command not found') || lower.includes('enoent')) &&
+    (lower.includes('uvx') || cmdLower === 'uvx')
+  ) {
+    return '本机未安装 uv / uvx：请先安装 Python uv（或在 PowerShell 执行 irm https://astral.sh/uv/install.ps1 | iex），或改用 npx 版本的 MCP。';
+  }
+  if (
+    (lower.includes('不是内部或外部命令') || lower.includes('is not recognized') || lower.includes('command not found') || lower.includes('enoent')) &&
+    (lower.includes('npx') || lower.includes('node') || cmdLower === 'npx')
+  ) {
+    return '系统 PATH 中未找到 Node.js / npx：请确认已安装 Node.js 并将目录加入系统 PATH，或把 command 改为 npx.cmd 的完整路径。';
+  }
+  if (
+    (lower.includes('不是内部或外部命令') || lower.includes('is not recognized') || lower.includes('command not found') || lower.includes('enoent')) &&
+    (lower.includes('docker') || cmdLower === 'docker')
+  ) {
+    return '未检测到 Docker 命令或 Docker Desktop 未启动，请先启动 Docker Desktop。';
+  }
+  if (lower.includes('e404') || lower.includes('404 not found - get https://registry')) {
+    return 'npm 仓库中找不到该包名（404）：请点击「编辑」核对 args 中的 npm 包名是否拼写正确。';
+  }
+  if (
+    lower.includes('access denied') ||
+    lower.includes('authentication failed') ||
+    lower.includes('password authentication') ||
+    lower.includes('login failed for user') ||
+    lower.includes('invalid dsn') ||
+    lower.includes('unknown database')
+  ) {
+    return '数据库连接或鉴权失败：请点击「编辑」检查 DSN 连接串或数据库账号、密码、库名环境变量是否正确。';
+  }
+  if (lower.includes('econnrefused') || lower.includes('actively refused') || lower.includes('connection refused')) {
+    return srv.transport === 'http'
+      ? '目标 HTTP MCP 端口拒绝连接：请确认远程/本地 MCP 服务已启动且 URL 端口正确。'
+      : '连接被拒绝（ECONNREFUSED）：请确认该 MCP 依赖的本地服务（如 MySQL / PostgreSQL / Redis / Docker）已经启动。';
+  }
+  if (lower.includes('http 401') || lower.includes('http 403') || lower.includes('unauthorized') || lower.includes('forbidden')) {
+    return '远程 MCP 鉴权失败（HTTP 401/403）：请点击「编辑」检查 Authorization / API Key 请求头是否填写正确且未过期。';
+  }
+  if (lower.includes('http 404') || lower.includes('http 405')) {
+    return '远程 MCP 接口返回 404/405：请核对 URL 路径是否正确（常见后缀为 /mcp 或 /sse）。';
+  }
+  if (lower.includes('missing required') || lower.includes('api_key') || lower.includes('token is required') || lower.includes('must be set')) {
+    return '缺少必填的环境变量或启动参数：请点击「编辑」补全对应 API Key / Token 或 args 参数。';
+  }
+  if (lower.includes('超时') || lower.includes('timed out') || lower.includes('etimedout') || lower.includes('abort')) {
+    return srv.transport === 'http'
+      ? '请求远程 MCP 超时：请检查网络连通性、代理设置或目标服务响应状态。'
+      : '启动或首次拉取依赖超时：npx / uvx 首次下载包可能较慢，请稍后重试「测试」，或先在命令行手动运行一次该命令查看下载/代理情况。';
+  }
+  if (lower.includes('enotfound') || lower.includes('getaddrinfo') || lower.includes('dns')) {
+    return '域名解析失败（DNS）：请检查 URL 域名拼写以及本机网络 / 代理配置。';
+  }
+  if (lower.includes('certificate') || lower.includes('self-signed') || lower.includes('tls') || lower.includes('ssl')) {
+    return 'HTTPS/TLS 证书校验失败：请检查目标地址证书是否有效或公司代理是否拦截了 HTTPS。';
+  }
+  return undefined;
+}
+
+class McpGatewayError extends Error {
+  constructor(
+    message: string,
+    public readonly errorDetail?: string,
+    public readonly suggestion?: string
+  ) {
+    super(message);
+    this.name = 'McpGatewayError';
+  }
+}
+
+function pickKeyErrorLine(stderrLines: string[], stdoutNoise: string[]): string | undefined {
+  const all = [...stderrLines, ...stdoutNoise];
+  for (let i = all.length - 1; i >= 0; i--) {
+    const line = all[i];
+    if (/error|err!|exception|failed|denied|refused|not found|not recognized|不是内部或外部命令|unauthorized|invalid|missing/i.test(line)) {
+      return line;
+    }
+  }
+  return stderrLines[stderrLines.length - 1] || stdoutNoise[stdoutNoise.length - 1];
+}
+
+function formatStdioDiagnostics(
+  srv: ManagedMcpServer,
+  headline: string,
+  stderrLines: string[],
+  stdoutNoise: string[],
+  exitInfo?: string
+): McpGatewayError {
+  const cmdDisplay = [srv.command || '', ...(srv.args || [])].join(' ').trim();
+  const keyLine = pickKeyErrorLine(stderrLines, stdoutNoise);
+  const fullHeadline =
+    keyLine && !headline.includes(keyLine)
+      ? `${headline}: ${keyLine.slice(0, 220)}`
+      : headline;
+
+  const sections: string[] = [`启动命令: ${cmdDisplay}`];
+  if (exitInfo) sections.push(`进程状态: ${exitInfo}`);
+  if (stderrLines.length > 0) {
+    sections.push(`--- stderr 输出 (${stderrLines.length} 行) ---\n${stderrLines.join('\n')}`);
+  }
+  if (stdoutNoise.length > 0) {
+    sections.push(`--- 非 JSON stdout 输出 (${stdoutNoise.length} 行) ---\n${stdoutNoise.join('\n')}`);
+  }
+  if (stderrLines.length === 0 && stdoutNoise.length === 0) {
+    sections.push('（进程未输出任何 stderr / stdout 日志，可能是命令无响应或被安全软件/网络拦截）');
+  }
+  const detail = sections.join('\n');
+  const suggestion = suggestMcpFix(srv, `${fullHeadline}\n${detail}`);
+  return new McpGatewayError(fullHeadline, detail, suggestion);
+}
+
 interface PendingRpc {
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
@@ -68,23 +184,48 @@ interface PendingRpc {
 class StdioUpstreamSession {
   private child: ChildProcessWithoutNullStreams | null = null;
   private nextId = 1;
-  private buffer = '';
+  private stdoutChunks: Buffer[] = [];
+  private stdoutLineBuf = '';
   private stderrTail: string[] = [];
+  private stdoutNoise: string[] = [];
+  private lastExitInfo: string | undefined;
   private pending = new Map<number, PendingRpc>();
   private initialized = false;
   private dead = false;
 
   constructor(private readonly server: ManagedMcpServer) {}
 
+  private pushStderrText(text: string): void {
+    for (const l of text.split(/\r?\n/)) {
+      const t = l.trim();
+      if (t) {
+        this.stderrTail.push(t);
+        if (this.stderrTail.length > 40) this.stderrTail.shift();
+      }
+    }
+  }
+
+  private pushStdoutNoise(line: string): void {
+    const t = line.trim();
+    if (!t) return;
+    this.stdoutNoise.push(t);
+    if (this.stdoutNoise.length > 20) this.stdoutNoise.shift();
+  }
+
   private ensureSpawned(): void {
     if (this.child && !this.dead) return;
     const cmd = (this.server.command || '').trim();
-    if (!cmd) throw new Error('Stdio MCP 缺少 command 配置');
+    if (!cmd) {
+      throw new McpGatewayError(
+        'Stdio MCP 缺少 command 配置',
+        '请填写启动命令（例如 npx、uvx、node 或可执行文件路径）',
+        '请点击「编辑」填写启动命令 (command)。'
+      );
+    }
     const args = this.server.args || [];
     const env: NodeJS.ProcessEnv = { ...process.env, ...(this.server.env || {}) };
 
-    const useWinCmd =
-      process.platform === 'win32' && !cmd.toLowerCase().endsWith('.exe');
+    const useWinCmd = process.platform === 'win32' && !cmd.toLowerCase().endsWith('.exe');
     const child = useWinCmd
       ? spawn('cmd.exe', ['/d', '/s', '/c', cmd, ...args], {
           env,
@@ -100,16 +241,19 @@ class StdioUpstreamSession {
     this.child = child;
     this.dead = false;
     this.initialized = false;
-    this.buffer = '';
+    this.stdoutChunks = [];
+    this.stdoutLineBuf = '';
     this.stderrTail = [];
+    this.stdoutNoise = [];
+    this.lastExitInfo = undefined;
 
-    child.stdout.setEncoding('utf-8');
-    child.stdout.on('data', (chunk: string) => {
-      this.buffer += chunk;
-      let idx = this.buffer.indexOf('\n');
+    child.stdout.on('data', (chunk: Buffer) => {
+      const text = decodeTextBytes(chunk);
+      this.stdoutLineBuf += text;
+      let idx = this.stdoutLineBuf.indexOf('\n');
       while (idx !== -1) {
-        const line = this.buffer.slice(0, idx).trim();
-        this.buffer = this.buffer.slice(idx + 1);
+        const line = this.stdoutLineBuf.slice(0, idx).trim();
+        this.stdoutLineBuf = this.stdoutLineBuf.slice(idx + 1);
         if (line.startsWith('{')) {
           try {
             const msg = JSON.parse(line) as Record<string, unknown>;
@@ -119,56 +263,93 @@ class StdioUpstreamSession {
               clearTimeout(p.timer);
               if (msg.error && typeof msg.error === 'object') {
                 const errObj = msg.error as Record<string, unknown>;
-                p.reject(new Error(String(errObj.message || JSON.stringify(errObj))));
+                const errMsg = String(errObj.message || JSON.stringify(errObj));
+                p.reject(
+                  formatStdioDiagnostics(
+                    this.server,
+                    `上游 MCP 返回协议错误: ${errMsg}`,
+                    this.stderrTail,
+                    this.stdoutNoise
+                  )
+                );
               } else {
                 p.resolve(msg.result);
               }
             }
           } catch {
-            // ignore non-JSON stdout noise
+            this.pushStdoutNoise(line);
           }
+        } else if (line) {
+          this.pushStdoutNoise(line);
         }
-        idx = this.buffer.indexOf('\n');
+        idx = this.stdoutLineBuf.indexOf('\n');
       }
     });
 
-    child.stderr.setEncoding('utf-8');
-    child.stderr.on('data', (chunk: string) => {
-      for (const l of chunk.split(/\r?\n/)) {
-        const t = l.trim();
-        if (t) {
-          this.stderrTail.push(t);
-          if (this.stderrTail.length > 20) this.stderrTail.shift();
-        }
-      }
+    child.stderr.on('data', (chunk: Buffer) => {
+      this.pushStderrText(decodeTextBytes(chunk));
     });
 
-    const failAll = (reason: string) => {
+    const failAll = (reason: string, exitInfo?: string) => {
       this.dead = true;
       this.initialized = false;
-      const tail = this.stderrTail.length > 0 ? ` | stderr: ${this.stderrTail.slice(-4).join(' ; ')}` : '';
-      for (const [id, p] of this.pending.entries()) {
-        clearTimeout(p.timer);
-        p.reject(new Error(`${reason}${tail}`));
-        this.pending.delete(id);
-      }
+      if (exitInfo) this.lastExitInfo = exitInfo;
+      // Delay briefly so any trailing stderr chunk on Windows flushes into stderrTail
+      setTimeout(() => {
+        if (this.stdoutLineBuf.trim()) {
+          this.pushStdoutNoise(this.stdoutLineBuf);
+          this.stdoutLineBuf = '';
+        }
+        for (const [id, p] of this.pending.entries()) {
+          clearTimeout(p.timer);
+          p.reject(
+            formatStdioDiagnostics(
+              this.server,
+              reason,
+              this.stderrTail,
+              this.stdoutNoise,
+              this.lastExitInfo
+            )
+          );
+          this.pending.delete(id);
+        }
+      }, 60);
     };
 
-    child.on('error', (err) => failAll(`启动上游 MCP 进程失败: ${err.message}`));
+    child.on('error', (err) => failAll(`启动上游 MCP 进程失败 (${err.message})`, err.message));
     child.on('exit', (code, sig) =>
-      failAll(`上游 MCP 进程已退出 (code=${code ?? 'null'}, sig=${sig ?? 'null'})`)
+      failAll(
+        `上游 MCP 进程已退出 (退出码 ${code ?? 'null'})`,
+        `exitCode=${code ?? 'null'}, signal=${sig ?? 'none'}`
+      )
     );
   }
 
-  async rpc(method: string, params: Record<string, unknown> = {}, timeoutMs = 25000): Promise<unknown> {
+  async rpc(method: string, params: Record<string, unknown> = {}, timeoutMs = 30000): Promise<unknown> {
     this.ensureSpawned();
-    if (!this.child || this.dead) throw new Error('上游 MCP 进程未运行');
+    if (!this.child || this.dead) {
+      throw formatStdioDiagnostics(
+        this.server,
+        '上游 MCP 进程未运行',
+        this.stderrTail,
+        this.stdoutNoise,
+        this.lastExitInfo
+      );
+    }
     const id = this.nextId++;
     const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`调用上游 MCP "${this.server.name}" (${method}) 超时 (${timeoutMs}ms)`));
+        reject(
+          formatStdioDiagnostics(
+            this.server,
+            `调用上游 MCP (${method}) 超时 (${Math.round(timeoutMs / 1000)}s)`,
+            this.stderrTail,
+            this.stdoutNoise,
+            '超时无响应'
+          )
+        );
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
@@ -176,7 +357,15 @@ class StdioUpstreamSession {
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
-        reject(err instanceof Error ? err : new Error(String(err)));
+        reject(
+          formatStdioDiagnostics(
+            this.server,
+            `写入上游 MCP 失败: ${err instanceof Error ? err.message : String(err)}`,
+            this.stderrTail,
+            this.stdoutNoise,
+            this.lastExitInfo
+          )
+        );
       }
     });
   }
@@ -199,7 +388,7 @@ class StdioUpstreamSession {
         capabilities: {},
         clientInfo: { name: 'ServiceDeck-Gateway', version: '1.0.0' },
       },
-      25000
+      45000
     );
     this.notify('notifications/initialized', {});
     this.initialized = true;
@@ -208,9 +397,10 @@ class StdioUpstreamSession {
   close(): void {
     this.dead = true;
     this.initialized = false;
+    this.stdoutChunks = [];
     for (const [, p] of this.pending.entries()) {
       clearTimeout(p.timer);
-      p.reject(new Error('上游 MCP 连接已关闭'));
+      p.reject(new McpGatewayError('上游 MCP 连接已关闭'));
     }
     this.pending.clear();
     if (this.child) {
@@ -244,9 +434,15 @@ function parseHttpMcpBody(contentType: string, rawText: string, expectedId?: num
       }
     }
     if (lastObj) return lastObj;
-    throw new Error('上游 SSE 响应中未包含有效的 JSON-RPC 结果');
+    throw new Error(`上游 SSE 响应中未包含有效的 JSON-RPC 结果: ${trimmed.slice(0, 300)}`);
   }
-  return JSON.parse(trimmed) as Record<string, unknown>;
+  try {
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  } catch (e) {
+    throw new Error(
+      `上游返回了非 JSON 内容 (${contentType || 'unknown'}): ${trimmed.slice(0, 300)}`
+    );
+  }
 }
 
 class HttpUpstreamSession {
@@ -256,12 +452,39 @@ class HttpUpstreamSession {
 
   constructor(private readonly server: ManagedMcpServer) {}
 
+  private wrapHttpError(method: string, err: unknown): McpGatewayError {
+    if (err instanceof McpGatewayError) return err;
+    const url = (this.server.url || '').trim();
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    const cause =
+      err instanceof Error && err.cause && typeof err.cause === 'object'
+        ? (err.cause as { code?: string; message?: string })
+        : undefined;
+    const causeStr = cause
+      ? [cause.code, cause.message].filter(Boolean).join(' - ')
+      : '';
+    const headline = causeStr ? `${baseMsg} (${causeStr})` : baseMsg;
+    const detail = [
+      `请求地址: POST ${url}`,
+      `RPC 方法: ${method}`,
+      `错误信息: ${headline}`,
+    ].join('\n');
+    return new McpGatewayError(headline, detail, suggestMcpFix(this.server, `${headline}\n${detail}`));
+  }
+
   private async postJsonRpc(
     body: Record<string, unknown>,
     timeoutMs = 25000
   ): Promise<{ status: number; json: Record<string, unknown> }> {
     const url = (this.server.url || '').trim();
-    if (!url) throw new Error('HTTP MCP 缺少 url 配置');
+    const method = String(body.method || 'unknown');
+    if (!url) {
+      throw new McpGatewayError(
+        'HTTP MCP 缺少 url 配置',
+        '请填写有效的 http:// 或 https:// MCP 服务端点地址',
+        '请点击「编辑」填写远程 MCP URL。'
+      );
+    }
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
@@ -284,7 +507,19 @@ class HttpUpstreamSession {
       if (sid) this.sessionId = sid;
       const text = await resp.text();
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}: ${text.slice(0, 240)}`);
+        const snippet = text.trim().slice(0, 600);
+        const headline = `HTTP ${resp.status} ${resp.statusText || ''}`.trim();
+        const detail = [
+          `请求地址: POST ${url}`,
+          `RPC 方法: ${method}`,
+          `响应状态: ${headline}`,
+          snippet ? `--- 响应内容 ---\n${snippet}` : '（无响应体）',
+        ].join('\n');
+        throw new McpGatewayError(
+          snippet ? `${headline}: ${snippet.slice(0, 160)}` : headline,
+          detail,
+          suggestMcpFix(this.server, `${headline}\n${detail}`)
+        );
       }
       if (!text.trim()) {
         return { status: resp.status, json: {} };
@@ -292,6 +527,8 @@ class HttpUpstreamSession {
       const ct = resp.headers.get('content-type') || '';
       const parsed = parseHttpMcpBody(ct, text, typeof body.id === 'number' ? body.id : undefined);
       return { status: resp.status, json: parsed };
+    } catch (err) {
+      throw this.wrapHttpError(method, err);
     } finally {
       clearTimeout(timer);
     }
@@ -311,11 +548,11 @@ class HttpUpstreamSession {
           clientInfo: { name: 'ServiceDeck-Gateway', version: '1.0.0' },
         },
       },
-      20000
+      25000
     );
     if (json.error && typeof json.error === 'object') {
       const errObj = json.error as Record<string, unknown>;
-      throw new Error(String(errObj.message || JSON.stringify(errObj)));
+      throw this.wrapHttpError('initialize', new Error(String(errObj.message || JSON.stringify(errObj))));
     }
     try {
       await this.postJsonRpc(
@@ -335,20 +572,21 @@ class HttpUpstreamSession {
       const { json } = await this.postJsonRpc({ jsonrpc: '2.0', id, method, params }, timeoutMs);
       if (json.error && typeof json.error === 'object') {
         const errObj = json.error as Record<string, unknown>;
-        throw new Error(String(errObj.message || JSON.stringify(errObj)));
+        throw this.wrapHttpError(method, new Error(String(errObj.message || JSON.stringify(errObj))));
       }
       return json.result;
     };
     try {
       return await runOnce();
     } catch (err) {
-      // Retry once if remote session expired
       this.initialized = false;
       this.sessionId = null;
-      await this.ensureInitialized();
-      return await runOnce().catch(() => {
+      try {
+        await this.ensureInitialized();
+        return await runOnce();
+      } catch {
         throw err;
-      });
+      }
     }
   }
 
@@ -476,6 +714,8 @@ export class McpGatewayManager {
         tools: [],
         lastCheckedAt: Date.now(),
         error: '检测到循环引用：不能把 ServiceDeck 自身网关地址添加为上游 MCP',
+        errorDetail: `配置 URL (${srv.url}) 指向了当前 ServiceDeck 本机网关端口 ${this.getSelfPort()}，会导致无限递归调用。`,
+        suggestion: '请删除该条目，或改为其他真实的外部/第三方 MCP 地址。',
       };
       const entry = this.getOrCreateEntry(srv);
       entry.status = errStatus;
@@ -496,16 +736,22 @@ export class McpGatewayManager {
 
     const run = (async (): Promise<McpUpstreamServerStatus> => {
       const started = Date.now();
-      entry.status = { ...entry.status, state: 'connecting', error: undefined };
+      entry.status = {
+        ...entry.status,
+        state: 'connecting',
+        error: undefined,
+        errorDetail: undefined,
+        suggestion: undefined,
+      };
       try {
         let rawResult: unknown;
         if (entry.stdio) {
           await entry.stdio.ensureInitialized();
-          rawResult = await entry.stdio.rpc('tools/list', {}, 25000);
+          rawResult = await entry.stdio.rpc('tools/list', {}, 30000);
         } else if (entry.http) {
-          rawResult = await entry.http.rpc('tools/list', {}, 25000);
+          rawResult = await entry.http.rpc('tools/list', {}, 30000);
         } else {
-          throw new Error('未知的 MCP 传输类型');
+          throw new McpGatewayError('未知的 MCP 传输类型');
         }
         const toolsArr = Array.isArray((rawResult as Record<string, unknown>)?.tools)
           ? ((rawResult as Record<string, unknown>).tools as Array<Record<string, unknown>>)
@@ -538,6 +784,11 @@ export class McpGatewayManager {
       } catch (err) {
         entry.stdio?.close();
         entry.http?.close();
+        const msg = err instanceof Error ? err.message : String(err);
+        const detail = err instanceof McpGatewayError ? err.errorDetail : undefined;
+        const suggestion =
+          (err instanceof McpGatewayError ? err.suggestion : undefined) ||
+          suggestMcpFix(srv, `${msg}\n${detail || ''}`);
         entry.status = {
           serverId: srv.id,
           serverName: srv.name,
@@ -546,7 +797,9 @@ export class McpGatewayManager {
           tools: [],
           lastCheckedAt: Date.now(),
           latencyMs: Date.now() - started,
-          error: err instanceof Error ? err.message : String(err),
+          error: msg,
+          errorDetail: detail,
+          suggestion,
         };
         return entry.status;
       } finally {
@@ -570,7 +823,6 @@ export class McpGatewayManager {
   ): Promise<Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>> {
     this.reconcile(servers);
     const enabled = servers.filter((s) => s.enabled);
-    // Lazily discover any enabled server that hasn't been probed yet
     const toProbe = enabled.filter((s) => {
       const st = this.pool.get(s.id)?.status.state;
       return !st || st === 'idle';

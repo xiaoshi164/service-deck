@@ -180,6 +180,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
   const [snippetTab, setSnippetTab] = useState<'json' | 'claude' | 'codex'>('json');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [expandedServerIds, setExpandedServerIds] = useState<Set<string>>(new Set());
+  const [expandedErrorIds, setExpandedErrorIds] = useState<Set<string>>(new Set());
 
   // Add/Edit Modal state
   const [editorOpen, setEditorOpen] = useState(false);
@@ -268,6 +269,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
           setExpandedServerIds((prev) => new Set(prev).add(srv.id));
         }
       } else {
+        setExpandedErrorIds((prev) => new Set(prev).add(srv.id));
         onShowToast?.(
           tr(`「${srv.name}」连接失败: ${res.status.error || '未知错误'}`, `Failed: ${res.status.error}`),
           true
@@ -287,8 +289,19 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     setRefreshingAll(true);
     try {
       const res = await api.refreshMcpHubGateway();
-      setStatuses(res.statuses || {});
+      const nextStatuses = res.statuses || {};
+      setStatuses(nextStatuses);
       setGateway(res.gateway);
+      const errIds = Object.values(nextStatuses)
+        .filter((s) => s.state === 'error')
+        .map((s) => s.serverId);
+      if (errIds.length > 0) {
+        setExpandedErrorIds((prev) => {
+          const next = new Set(prev);
+          for (const id of errIds) next.add(id);
+          return next;
+        });
+      }
       onShowToast?.(
         tr(
           `刷新完成：${res.gateway.connectedServerCount}/${res.gateway.enabledServerCount} 个上游已连接，共聚合 ${res.gateway.upstreamToolCount} 个工具`,
@@ -1050,8 +1063,82 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                           </div>
 
                           {state === 'error' && st?.error && (
-                            <div className="px-2.5 py-1.5 rounded-md bg-[#472128] border border-[#f75464]/35 text-[11px] text-[#ff8b96] break-all">
-                              {st.error}
+                            <div className="rounded-lg bg-[#472128] border border-[#f75464]/35 p-2.5 space-y-2 text-[11px]">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-start gap-1.5 min-w-0 text-[#ff8b96] font-medium break-all">
+                                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                                  <span>{st.error}</span>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {st.errorDetail && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedErrorIds((prev) => {
+                                          const next = new Set(prev);
+                                          if (next.has(srv.id)) next.delete(srv.id);
+                                          else next.add(srv.id);
+                                          return next;
+                                        })
+                                      }
+                                      className="px-2 py-0.5 rounded bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] inline-flex items-center gap-0.5 cursor-pointer"
+                                    >
+                                      {expandedErrorIds.has(srv.id) ? (
+                                        <ChevronDown className="w-3 h-3" />
+                                      ) : (
+                                        <ChevronRight className="w-3 h-3" />
+                                      )}
+                                      <span>
+                                        {expandedErrorIds.has(srv.id)
+                                          ? tr('收起日志', 'Hide Log')
+                                          : tr('详细日志', 'Details')}
+                                      </span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const dump = [
+                                        `MCP: ${srv.name} (${srv.transport})`,
+                                        `错误: ${st.error}`,
+                                        st.suggestion ? `建议: ${st.suggestion}` : '',
+                                        st.errorDetail || '',
+                                      ]
+                                        .filter(Boolean)
+                                        .join('\n');
+                                      handleCopy(`err-${srv.id}`, dump, tr('排错日志', 'diagnostics'));
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    {copiedKey === `err-${srv.id}` ? (
+                                      <Check className="w-3 h-3 text-[#4ade80]" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                    <span>{tr('复制', 'Copy')}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditModal(srv)}
+                                    className="px-2 py-0.5 rounded bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[#e6e8ee] cursor-pointer"
+                                  >
+                                    {tr('编辑配置', 'Edit')}
+                                  </button>
+                                </div>
+                              </div>
+
+                              {st.suggestion && (
+                                <div className="px-2 py-1.5 rounded bg-[#f0c674]/12 border border-[#f0c674]/30 text-[#f0c674] leading-relaxed">
+                                  💡 {tr('排查建议：', 'Suggestion: ')}
+                                  {st.suggestion}
+                                </div>
+                              )}
+
+                              {st.errorDetail && expandedErrorIds.has(srv.id) && (
+                                <pre className="p-2.5 rounded-md bg-[#181a1f] border border-white/[0.08] font-mono text-[10.5px] text-[#e6e8ee] whitespace-pre-wrap break-all max-h-56 overflow-y-auto select-text leading-relaxed">
+                                  {st.errorDetail}
+                                </pre>
+                              )}
                             </div>
                           )}
 
