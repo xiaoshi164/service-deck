@@ -760,7 +760,8 @@ select optgroup {
   .text-\[\#e5c07b\],
   .text-\[\#f2d08a\],
   .text-\[\#f5d58e\],
-  .text-\[\#fff2cc\]
+  .text-\[\#fff2cc\],
+  .text-\[\#fbbf24\]
 ) {
   color: #b45309 !important;
 }
@@ -773,7 +774,9 @@ select optgroup {
   .text-\[\#f3b6bd\],
   .text-\[\#f75464\],
   .text-\[\#ffd6da\],
-  .text-\[\#f5b4bc\]
+  .text-\[\#f5b4bc\],
+  .text-\[\#f87171\],
+  .text-\[\#fca5a5\]
 ) {
   color: #dc2626 !important;
 }
@@ -786,6 +789,7 @@ select optgroup {
   .bg-\[\#2f8853\],
   .bg-\[\#2a6e43\],
   .bg-\[\#d93f4c\],
+  .bg-\[\#d97706\],
   .from-\[\#2f7d4b\],
   .from-\[\#2f8853\],
   .from-\[\#3c7df5\],
@@ -795,7 +799,8 @@ select optgroup {
   .hover\:bg-\[\#2f7d4b\]:hover,
   .hover\:bg-\[\#389d61\]:hover,
   .hover\:bg-\[\#d93f4c\]:hover,
-  .hover\:bg-\[\#eb4e5b\]:hover
+  .hover\:bg-\[\#eb4e5b\]:hover,
+  .hover\:bg-\[\#f59e0b\]:hover
 ) {
   color: #ffffff !important;
 }
@@ -806,10 +811,12 @@ select optgroup {
   .bg-\[\#2f7d4b\] *,
   .bg-\[\#2f8853\] *,
   .bg-\[\#d93f4c\] *,
+  .bg-\[\#d97706\] *,
   .from-\[\#2f7d4b\] *,
   .from-\[\#2f8853\] *,
   .from-\[\#3c7df5\] *,
-  .hover\:bg-\[\#d93f4c\]:hover *
+  .hover\:bg-\[\#d93f4c\]:hover *,
+  .hover\:bg-\[\#f59e0b\]:hover *
 ) {
   color: #ffffff !important;
 }
@@ -849,6 +856,7 @@ select optgroup {
 .text-\[10\.5px\] { font-size: calc(10.5px * var(--ui-font-scale, 1)) !important; }
 .text-\[11px\]    { font-size: calc(11px   * var(--ui-font-scale, 1)) !important; }
 .text-\[11\.5px\] { font-size: calc(11.5px * var(--ui-font-scale, 1)) !important; }
+.text-\[12px\]    { font-size: calc(12px   * var(--ui-font-scale, 1)) !important; }
 .text-\[12\.5px\] { font-size: calc(12.5px * var(--ui-font-scale, 1)) !important; }
 .text-\[13px\]    { font-size: calc(13px   * var(--ui-font-scale, 1)) !important; }
 .text-\[13\.5px\] { font-size: calc(13.5px * var(--ui-font-scale, 1)) !important; }

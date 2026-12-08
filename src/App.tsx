@@ -111,6 +111,10 @@ export function App() {
   const [serviceTab, setServiceTab] = useState<'console' | 'files'>('console');
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState(282);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1420
+  );
+  const [scenariosSidebarOverride, setScenariosSidebarOverride] = useState<boolean | null>(null);
   const [nowTick, setNowTick] = useState(Date.now());
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
   const [detectedAiClis, setDetectedAiClis] = useState<DetectedAiCli[]>([]);
@@ -173,6 +177,13 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Track viewport width to auto-collapse global sidebar in narrow Scenario Testing view
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
   }, []);
 
   // Load initial state
@@ -785,6 +796,10 @@ export function App() {
 
   const effectiveRailTab: 'console' | 'scenarios' | 'mcp_hub' = activeTab;
   const mcpHubServerCount = config.mcpHub?.servers?.length || 0;
+  const isNarrowViewport = viewportWidth < 1200;
+  const hideGlobalSidebar =
+    activeTab === 'scenarios' &&
+    (scenariosSidebarOverride !== null ? scenariosSidebarOverride : isNarrowViewport);
   const hasSettingsNotice =
     Boolean(updateCheck?.hasUpdate) ||
     conflictByServiceId.size > 0 ||
@@ -875,6 +890,9 @@ export function App() {
             if (activeScenarioGroup && target?.kind !== 'group') {
               setTarget({ kind: 'group', id: activeScenarioGroup.id });
             }
+            if (activeTab !== 'scenarios') {
+              setScenariosSidebarOverride(null);
+            }
             setActiveTab('scenarios');
           }}
           onSelectMcpHub={() => setActiveTab('mcp_hub')}
@@ -903,120 +921,129 @@ export function App() {
           }}
         />
 
-        <ServicesSidebar
-          config={config}
-          runtimes={runtimes}
-          effectivePorts={effectivePorts}
-          target={target}
-          width={sidebarWidth}
-          onSelectTarget={(t) => {
-            setTarget(t);
-            if (t?.kind === 'service' || activeTab === 'mcp_hub') setActiveTab('console');
-            setGroupTab('console');
-          }}
-          onStartService={(id) => void handleStartService(id)}
-          onStopService={(id) => void handleStopService(id)}
-          onRestartService={(id) => void handleRestartService(id)}
-          onEditService={(svc) =>
-            setServiceModal({ open: true, editing: svc, prefill: null, defaultGroupId: null })
-          }
-          onDeleteService={handleDeleteService}
-          onCreateGroup={() => setGroupModal({ open: true, editing: null })}
-          onCreateServiceInGroup={(groupId) =>
-            setAddQuickModal({ open: true, defaultGroupId: groupId })
-          }
-          onAddServiceToGroup={(grp, serviceId) => {
-            if (grp.items.some((it) => it.serviceId === serviceId)) return;
-            const nextItems = [...grp.items, { serviceId, waitForReady: true, delayMs: 300 }];
-            void api
-              .updateGroup(grp.id, { items: nextItems })
-              .then((updated) => {
-                setConfig((prev) => ({
-                  ...prev,
-                  groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
-                }));
-                showToast(`已将服务加入分组「${grp.name}」`);
-              })
-              .catch((err: unknown) =>
-                showToast(`加入分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
-              );
-          }}
-          onRemoveServiceFromGroup={(grp, serviceId) => {
-            const nextItems = grp.items.filter((it) => it.serviceId !== serviceId);
-            void api
-              .updateGroup(grp.id, { items: nextItems })
-              .then((updated) => {
-                setConfig((prev) => ({
-                  ...prev,
-                  groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
-                }));
-                showToast(`已从分组「${grp.name}」移出`);
-              })
-              .catch((err: unknown) =>
-                showToast(`移出分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
-              );
-          }}
-          onStartGroup={(grp) => {
-            setTarget({ kind: 'group', id: grp.id });
-            setGroupTab('console');
-            void api
-              .startGroup(grp.id, grp.defaultPresetName || undefined)
-              .catch((err: unknown) =>
-                showToast(`启动分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
-              );
-          }}
-          onStopGroup={(grp) =>
-            void api
-              .stopGroup(grp.id)
-              .catch((err: unknown) =>
-                showToast(`停止分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
-              )
-          }
-          onOpenGroupScenarios={(grp) => {
-            setTarget({ kind: 'group', id: grp.id });
-            setActiveTab('scenarios');
-          }}
-          onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
-          onDeleteGroup={(grp) => {
-            if (window.confirm(`确定删除分组「${grp.name}」吗？（不会删除里面的服务本身）`)) {
-              void api
-                .deleteGroup(grp.id)
-                .then(() => {
-                  setConfig((prev) => ({
-                    ...prev,
-                    groups: prev.groups.filter((g) => g.id !== grp.id),
-                  }));
-                  if (target?.kind === 'group' && target.id === grp.id) setTarget(null);
-                })
-                .catch((err: unknown) =>
-                  showToast(`删除分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
-                );
-            }
-          }}
-          onBatchAction={(action, ids) => {
-            void api
-              .batchAction(action, ids)
-              .then(() => {
-                showToast(
-                  `已执行批量${action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启'} (${ids.length} 个服务)`
-                );
-              })
-              .catch((err: unknown) =>
-                showToast(`批量操作失败: ${err instanceof Error ? err.message : String(err)}`, true)
-              );
-          }}
-        />
+        {!hideGlobalSidebar && (
+          <>
+            <ServicesSidebar
+              config={config}
+              runtimes={runtimes}
+              effectivePorts={effectivePorts}
+              target={target}
+              width={sidebarWidth}
+              onSelectTarget={(t) => {
+                setTarget(t);
+                if (t?.kind === 'service' || activeTab === 'mcp_hub') setActiveTab('console');
+                setGroupTab('console');
+              }}
+              onStartService={(id) => void handleStartService(id)}
+              onStopService={(id) => void handleStopService(id)}
+              onRestartService={(id) => void handleRestartService(id)}
+              onEditService={(svc) =>
+                setServiceModal({ open: true, editing: svc, prefill: null, defaultGroupId: null })
+              }
+              onDeleteService={handleDeleteService}
+              onCreateGroup={() => setGroupModal({ open: true, editing: null })}
+              onCreateServiceInGroup={(groupId) =>
+                setAddQuickModal({ open: true, defaultGroupId: groupId })
+              }
+              onAddServiceToGroup={(grp, serviceId) => {
+                if (grp.items.some((it) => it.serviceId === serviceId)) return;
+                const nextItems = [...grp.items, { serviceId, waitForReady: true, delayMs: 300 }];
+                void api
+                  .updateGroup(grp.id, { items: nextItems })
+                  .then((updated) => {
+                    setConfig((prev) => ({
+                      ...prev,
+                      groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                    }));
+                    showToast(`已将服务加入分组「${grp.name}」`);
+                  })
+                  .catch((err: unknown) =>
+                    showToast(`加入分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                  );
+              }}
+              onRemoveServiceFromGroup={(grp, serviceId) => {
+                const nextItems = grp.items.filter((it) => it.serviceId !== serviceId);
+                void api
+                  .updateGroup(grp.id, { items: nextItems })
+                  .then((updated) => {
+                    setConfig((prev) => ({
+                      ...prev,
+                      groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                    }));
+                    showToast(`已从分组「${grp.name}」移出`);
+                  })
+                  .catch((err: unknown) =>
+                    showToast(`移出分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                  );
+              }}
+              onStartGroup={(grp) => {
+                setTarget({ kind: 'group', id: grp.id });
+                setGroupTab('console');
+                void api
+                  .startGroup(grp.id, grp.defaultPresetName || undefined)
+                  .catch((err: unknown) =>
+                    showToast(`启动分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                  );
+              }}
+              onStopGroup={(grp) =>
+                void api
+                  .stopGroup(grp.id)
+                  .catch((err: unknown) =>
+                    showToast(`停止分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                  )
+              }
+              onOpenGroupScenarios={(grp) => {
+                setTarget({ kind: 'group', id: grp.id });
+                if (activeTab !== 'scenarios') {
+                  setScenariosSidebarOverride(null);
+                }
+                setActiveTab('scenarios');
+              }}
+              onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
+              onDeleteGroup={(grp) => {
+                if (window.confirm(`确定删除分组「${grp.name}」吗？（不会删除里面的服务本身）`)) {
+                  void api
+                    .deleteGroup(grp.id)
+                    .then(() => {
+                      setConfig((prev) => ({
+                        ...prev,
+                        groups: prev.groups.filter((g) => g.id !== grp.id),
+                      }));
+                      if (target?.kind === 'group' && target.id === grp.id) setTarget(null);
+                    })
+                    .catch((err: unknown) =>
+                      showToast(`删除分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                    );
+                }
+              }}
+              onBatchAction={(action, ids) => {
+                void api
+                  .batchAction(action, ids)
+                  .then(() => {
+                    showToast(
+                      `已执行批量${action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启'} (${ids.length} 个服务)`
+                    );
+                  })
+                  .catch((err: unknown) =>
+                    showToast(`批量操作失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                  );
+              }}
+            />
 
-        {/* Subtle Drag Resizer */}
-        <div
-          onMouseDown={startResizingSidebar}
-          className="w-[3px] shrink-0 cursor-col-resize bg-transparent hover:bg-[#3574f0]/80 transition-colors"
-        />
+            {/* Subtle Drag Resizer */}
+            <div
+              onMouseDown={startResizingSidebar}
+              className="w-[3px] shrink-0 cursor-col-resize bg-transparent hover:bg-[#3574f0]/80 transition-colors"
+            />
+          </>
+        )}
 
         {/* Right Detail & Log Console Area */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#141518]">
           {activeTab === 'mcp_hub' ? (
             <McpHubPanel
+              mcpEnabled={config.mcp?.enabled !== false}
+              mcpMode={config.mcp?.mode}
               onOpenBuiltinMcpSettings={() => setSettingsModal({ open: true, tab: 'mcp' })}
               onShowToast={showToast}
             />
@@ -1030,6 +1057,8 @@ export function App() {
               logsByService={logsByService}
               runsByGroup={groupScenarioRunsByGroup}
               aiCliLabel={configuredAiCliLabel}
+              globalSidebarCollapsed={hideGlobalSidebar}
+              onToggleGlobalSidebar={() => setScenariosSidebarOverride(!hideGlobalSidebar)}
               onSelectGroup={(gid) => setTarget({ kind: 'group', id: gid })}
               onCreateGroup={() => setGroupModal({ open: true, editing: null })}
               onAddServiceToGroup={(gid) =>

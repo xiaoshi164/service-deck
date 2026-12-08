@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookmarkCheck,
@@ -13,8 +13,11 @@ import {
   FlaskConical,
   FolderPlus,
   Layers,
+  List,
   Loader2,
   Maximize2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Plus,
   RefreshCw,
@@ -56,6 +59,8 @@ interface GroupScenariosPanelProps {
   logsByService: Record<string, LogEntry[]>;
   runsByGroup: Record<string, GroupScenarioRunRecord[]>;
   aiCliLabel: string | null;
+  globalSidebarCollapsed?: boolean;
+  onToggleGlobalSidebar?: () => void;
   onSelectGroup: (groupId: string) => void;
   onCreateGroup: () => void;
   onAddServiceToGroup: (groupId: string) => void;
@@ -82,6 +87,8 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   logsByService,
   runsByGroup,
   aiCliLabel,
+  globalSidebarCollapsed = false,
+  onToggleGlobalSidebar,
   onSelectGroup,
   onCreateGroup,
   onAddServiceToGroup,
@@ -126,6 +133,26 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   const [exportingReport, setExportingReport] = useState(false);
   const [showRawLog, setShowRawLog] = useState(false);
   const [lightboxShot, setLightboxShot] = useState<BrowserScreenshotArtifact | null>(null);
+  const panelRootRef = useRef<HTMLDivElement | null>(null);
+  const [panelWidth, setPanelWidth] = useState<number>(1000);
+  const [scenarioListOverride, setScenarioListOverride] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    const el = panelRootRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setPanelWidth(entry.contentRect.width);
+      }
+    });
+    ro.observe(el);
+    setPanelWidth(el.clientWidth || 1000);
+    return () => ro.disconnect();
+  }, [selectedGroup?.id]);
+
+  const isTightContainer = panelWidth > 0 && panelWidth < 720;
+  const scenarioListCollapsed =
+    scenarioListOverride !== null ? scenarioListOverride : isTightContainer;
 
   const serviceMap = useMemo(() => new Map(services.map((s) => [s.id, s])), [services]);
 
@@ -536,190 +563,286 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   // Empty state if user has no groups yet
   if (groups.length === 0 || !selectedGroup) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-[#141518]">
-        <div className="w-14 h-14 rounded-2xl bg-[#3574f0]/15 border border-[#3574f0]/35 flex items-center justify-center mb-4">
-          <FlaskConical className="w-7 h-7 text-[#70b8ff]" />
+      <div className="flex-1 flex flex-col bg-[#141518] min-h-0">
+        {onToggleGlobalSidebar && (
+          <div className="shrink-0 px-4 py-2 bg-[#1b1e26] border-b border-white/[0.07] flex items-center">
+            <button
+              type="button"
+              onClick={onToggleGlobalSidebar}
+              className="h-[30px] px-2.5 rounded-lg bg-[#252832] hover:bg-[#2f3340] border border-white/[0.08] text-[#c8cdd8] text-[12px] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              {globalSidebarCollapsed ? (
+                <>
+                  <PanelLeftOpen className="w-3.5 h-3.5 text-[#70b8ff]" />
+                  <span>展开服务树</span>
+                </>
+              ) : (
+                <>
+                  <PanelLeftClose className="w-3.5 h-3.5" />
+                  <span>收起服务树</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
+        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+          <div className="w-14 h-14 rounded-2xl bg-[#3574f0]/15 border border-[#3574f0]/35 flex items-center justify-center mb-4">
+            <FlaskConical className="w-7 h-7 text-[#70b8ff]" />
+          </div>
+          <h2 className="text-base font-semibold text-white mb-2">
+            分组级 AI 全链路场景测试
+          </h2>
+          <p className="text-xs text-[#9aa0ae] max-w-md mb-6 leading-relaxed">
+            将同一业务下的后端 API、管理端、H5 端等服务归入同一个分组，直接用自然语言描述测试需求（例如「测试用户报名及权限范围控制」），AI 将自动分析依赖、检查连通性、拉起缺失服务并驱动真实浏览器完成跨端验收与截图留证。
+          </p>
+          <button
+            type="button"
+            onClick={onCreateGroup}
+            className="px-4 h-9 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-lg shadow-[#3574f0]/25"
+          >
+            <FolderPlus className="w-4 h-4" />
+            新建服务分组并开始创建场景
+          </button>
         </div>
-        <h2 className="text-base font-semibold text-white mb-2">
-          分组级 AI 全链路场景测试
-        </h2>
-        <p className="text-xs text-[#9aa0ae] max-w-md mb-6 leading-relaxed">
-          将同一业务下的后端 API、管理端、H5 端等服务归入同一个分组，直接用自然语言描述测试需求（例如「测试用户报名及权限范围控制」），AI 将自动分析依赖、检查连通性、拉起缺失服务并驱动真实浏览器完成跨端验收与截图留证。
-        </p>
-        <button
-          type="button"
-          onClick={onCreateGroup}
-          className="px-4 h-9 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-lg shadow-[#3574f0]/25"
-        >
-          <FolderPlus className="w-4 h-4" />
-          新建服务分组并开始创建场景
-        </button>
       </div>
     );
   }
 
   return (
-    <div className="flex-1 flex min-h-0 overflow-hidden bg-[#141518]">
-      {/* Left Scenario List Sub-Sidebar */}
-      <div className="w-[264px] shrink-0 bg-[#191b22] border-r border-white/[0.07] flex flex-col min-h-0">
-        <div className="p-3 border-b border-white/[0.07] space-y-2.5">
-          {/* Group Selector */}
-          <div>
-            <div className="text-[10px] uppercase tracking-wider text-[#7c8393] font-semibold mb-1">
-              当前测试服务分组
+    <div ref={panelRootRef} className="flex-1 flex min-h-0 overflow-hidden bg-[#141518]">
+      {/* Left Scenario List Sub-Sidebar (Collapsible on Tight Viewports) */}
+      {!scenarioListCollapsed && (
+        <div className="w-[238px] shrink-0 bg-[#191b22] border-r border-white/[0.07] flex flex-col min-h-0">
+          <div className="p-3 border-b border-white/[0.07] space-y-2.5">
+            {/* Group Selector + Collapse Scenario List */}
+            <div>
+              <div className="flex items-center justify-between gap-1 mb-1">
+                <span className="text-[10.5px] uppercase tracking-wider text-[#7c8393] font-semibold">
+                  当前测试服务分组
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setScenarioListOverride(true)}
+                  title="收起场景列表，为编辑区腾出更多空间"
+                  className="p-1 rounded hover:bg-white/[0.06] text-[#8d94a3] hover:text-white cursor-pointer"
+                >
+                  <PanelLeftClose className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="relative">
+                <select
+                  value={selectedGroup.id}
+                  onChange={(e) => onSelectGroup(e.target.value)}
+                  className="w-full h-[30px] pl-2.5 pr-7 rounded-lg bg-[#12141a] border border-white/[0.1] text-[12px] font-medium text-white outline-none focus:border-[#3574f0] appearance-none cursor-pointer"
+                >
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}（{g.items.length} 个服务）
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="w-3.5 h-3.5 text-[#8d94a3] absolute right-2.5 top-2 pointer-events-none" />
+              </div>
             </div>
-            <div className="relative">
-              <select
-                value={selectedGroup.id}
-                onChange={(e) => onSelectGroup(e.target.value)}
-                className="w-full h-8 pl-2.5 pr-7 rounded-lg bg-[#12141a] border border-white/[0.1] text-xs font-medium text-white outline-none focus:border-[#3574f0] appearance-none cursor-pointer"
-              >
-                {groups.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.name}（{g.items.length} 个服务）
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="w-3.5 h-3.5 text-[#8d94a3] absolute right-2.5 top-2.5 pointer-events-none" />
-            </div>
+
+            {/* AI CLI Readiness Pill */}
+            <button
+              type="button"
+              onClick={onOpenAiCliSettings}
+              className={`w-full px-2.5 py-1.5 rounded-lg border text-[11.5px] flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
+                aiCliLabel
+                  ? 'bg-[#4ade80]/10 border-[#4ade80]/28 text-[#86efac] hover:bg-[#4ade80]/16'
+                  : 'bg-[#f0c674]/12 border-[#f0c674]/35 text-[#f0c674] hover:bg-[#f0c674]/20'
+              }`}
+            >
+              <span className="truncate flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  {aiCliLabel
+                    ? `CLI: ${aiCliLabel} · 关联 ${groupMemberServices.length} 服务`
+                    : '未配置 AI CLI · 点击配置'}
+                </span>
+              </span>
+              <Settings className="w-3 h-3 shrink-0 opacity-75" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleStartCreateNew}
+              className="w-full h-[30px] rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-[12px] font-medium flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              新建业务需求场景
+            </button>
           </div>
 
-          {/* AI CLI Readiness Pill */}
-          <button
-            type="button"
-            onClick={onOpenAiCliSettings}
-            className={`w-full px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
-              aiCliLabel
-                ? 'bg-[#4ade80]/10 border-[#4ade80]/28 text-[#86efac] hover:bg-[#4ade80]/16'
-                : 'bg-[#f0c674]/12 border-[#f0c674]/35 text-[#f0c674] hover:bg-[#f0c674]/20'
-            }`}
-          >
-            <span className="truncate flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">
-                {aiCliLabel
-                  ? `CLI: ${aiCliLabel} · 关联 ${groupMemberServices.length} 服务`
-                  : '未配置 AI CLI · 点击配置'}
-              </span>
-            </span>
-            <Settings className="w-3 h-3 shrink-0 opacity-75" />
-          </button>
+          {/* Scenario Items */}
+          <div className="flex-1 overflow-y-auto p-2 space-y-1">
+            {isCreatingNew && (
+              <div className="p-2.5 rounded-lg bg-[#3574f0]/20 border border-[#3574f0]/45 text-white">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold">
+                  <Sparkles className="w-3.5 h-3.5 text-[#70b8ff]" />
+                  <span className="truncate">{draftName.trim() || '新建需求测试场景...'}</span>
+                </div>
+                <div className="text-[11px] text-[#b4bfd6] mt-1 line-clamp-2">
+                  {draftGoal.trim() || '输入业务需求后由 AI 自动分析需要拉起哪些服务并执行全链路测试'}
+                </div>
+              </div>
+            )}
 
-          <button
-            type="button"
-            onClick={handleStartCreateNew}
-            className="w-full h-8 rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            新建业务需求场景
-          </button>
+            {scenarios.map((scn) => {
+              const isSelected = !isCreatingNew && selectedScenarioId === scn.id;
+              const scnRun = groupRuns.find((r) => r.scenarioId === scn.id);
+              const hasFrozen = Boolean(scn.frozenActions && scn.frozenActions.length > 0);
+              const hasPwSpec = Boolean(scn.playwrightSpec && scn.playwrightSpec.trim());
+
+              return (
+                <div
+                  key={scn.id}
+                  onClick={() => loadScenarioIntoDraft(scn)}
+                  className={`group p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                    isSelected
+                      ? 'bg-[#3574f0]/20 border-[#3574f0]/45 text-white'
+                      : 'bg-white/[0.02] border-white/[0.05] text-[#d5d8e0] hover:bg-white/[0.05]'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-1.5">
+                    <span className="text-[12px] font-medium leading-snug line-clamp-1">
+                      {scn.name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteScenario(scn);
+                      }}
+                      title="删除该场景"
+                      className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                  <div className="text-[11px] text-[#8d94a3] mt-1 line-clamp-2 leading-relaxed">
+                    {scn.goal}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                    {scnRun?.status === 'running' && (
+                      <span className="px-1.5 py-[1px] rounded bg-[#3574f0]/25 text-[#70b8ff] text-[10px] inline-flex items-center gap-1">
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        执行中
+                      </span>
+                    )}
+                    {scnRun?.status === 'passed' && (
+                      <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/15 text-[#4ade80] text-[10px] font-medium">
+                        ✓ 通过
+                      </span>
+                    )}
+                    {scnRun?.status === 'failed' && (
+                      <span className="px-1.5 py-[1px] rounded bg-[#f75464]/20 text-[#ff8b96] text-[10px] font-medium">
+                        ✕ 未通过
+                      </span>
+                    )}
+                    {hasPwSpec && (
+                      <span className="px-1.5 py-[1px] rounded bg-[#38bdf8]/18 text-[#7dd3fc] text-[10px]">
+                        Playwright 脚本
+                      </span>
+                    )}
+                    {hasFrozen && (
+                      <span className="px-1.5 py-[1px] rounded bg-[#a855f7]/18 text-[#d8b4fe] text-[10px]">
+                        💾 已固化({scn.frozenActions!.length}步)
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
-
-        {/* Scenario Items */}
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {isCreatingNew && (
-            <div className="p-2.5 rounded-lg bg-[#3574f0]/20 border border-[#3574f0]/45 text-white">
-              <div className="flex items-center gap-1.5 text-xs font-semibold">
-                <Sparkles className="w-3.5 h-3.5 text-[#70b8ff]" />
-                <span className="truncate">{draftName.trim() || '新建需求测试场景...'}</span>
-              </div>
-              <div className="text-[11px] text-[#b4bfd6] mt-1 line-clamp-2">
-                {draftGoal.trim() || '输入业务需求后由 AI 自动分析需要拉起哪些服务并执行全链路测试'}
-              </div>
-            </div>
-          )}
-
-          {scenarios.map((scn) => {
-            const isSelected = !isCreatingNew && selectedScenarioId === scn.id;
-            const scnRun = groupRuns.find((r) => r.scenarioId === scn.id);
-            const hasFrozen = Boolean(scn.frozenActions && scn.frozenActions.length > 0);
-            const hasPwSpec = Boolean(scn.playwrightSpec && scn.playwrightSpec.trim());
-
-            return (
-              <div
-                key={scn.id}
-                onClick={() => loadScenarioIntoDraft(scn)}
-                className={`group p-2.5 rounded-lg border cursor-pointer transition-colors ${
-                  isSelected
-                    ? 'bg-[#3574f0]/20 border-[#3574f0]/45 text-white'
-                    : 'bg-white/[0.02] border-white/[0.05] text-[#d5d8e0] hover:bg-white/[0.05]'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-1.5">
-                  <span className="text-xs font-medium leading-snug line-clamp-1">
-                    {scn.name}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleDeleteScenario(scn);
-                    }}
-                    title="删除该场景"
-                    className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer shrink-0"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
-                <div className="text-[11px] text-[#8d94a3] mt-1 line-clamp-2 leading-relaxed">
-                  {scn.goal}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                  {scnRun?.status === 'running' && (
-                    <span className="px-1.5 py-[1px] rounded bg-[#3574f0]/25 text-[#70b8ff] text-[10px] inline-flex items-center gap-1">
-                      <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                      执行中
-                    </span>
-                  )}
-                  {scnRun?.status === 'passed' && (
-                    <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/15 text-[#4ade80] text-[10px] font-medium">
-                      ✓ 通过
-                    </span>
-                  )}
-                  {scnRun?.status === 'failed' && (
-                    <span className="px-1.5 py-[1px] rounded bg-[#f75464]/20 text-[#ff8b96] text-[10px] font-medium">
-                      ✕ 未通过
-                    </span>
-                  )}
-                  {hasPwSpec && (
-                    <span className="px-1.5 py-[1px] rounded bg-[#38bdf8]/18 text-[#7dd3fc] text-[10px]">
-                      Playwright 脚本
-                    </span>
-                  )}
-                  {hasFrozen && (
-                    <span className="px-1.5 py-[1px] rounded bg-[#a855f7]/18 text-[#d8b4fe] text-[10px]">
-                      💾 已固化({scn.frozenActions!.length}步)
-                    </span>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
+      )}
 
       {/* Right Main Area */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         {/* Top Sub-Header */}
-        <div className="shrink-0 px-5 py-2.5 bg-[#1b1e26] border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Layers className="w-4 h-4 text-[#c77dbb] shrink-0" />
-            <span className="text-xs font-semibold text-white truncate">
-              {selectedGroup.name}
-            </span>
-            <span className="text-white/15">/</span>
-            <span className="text-xs text-[#b4bfd6] truncate">
-              {isCreatingNew ? '新建业务需求测试' : activeScenario?.name || '场景详情'}
-            </span>
+        <div className="shrink-0 px-4 py-2 bg-[#1b1e26] border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            {onToggleGlobalSidebar && (
+              <button
+                type="button"
+                onClick={onToggleGlobalSidebar}
+                title={globalSidebarCollapsed ? '展开左侧全局服务树' : '收起左侧全局服务树'}
+                className="h-[30px] px-2.5 rounded-lg bg-[#252832] hover:bg-[#2f3340] border border-white/[0.08] text-[#c8cdd8] hover:text-white text-[12px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                {globalSidebarCollapsed ? (
+                  <>
+                    <PanelLeftOpen className="w-3.5 h-3.5 text-[#70b8ff]" />
+                    <span>展开服务树</span>
+                  </>
+                ) : (
+                  <>
+                    <PanelLeftClose className="w-3.5 h-3.5" />
+                    <span>收起服务树</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setScenarioListOverride(!scenarioListCollapsed)}
+              title={scenarioListCollapsed ? '展开场景列表面板' : '收起场景列表面板'}
+              className="h-[30px] px-2.5 rounded-lg bg-[#252832] hover:bg-[#2f3340] border border-white/[0.08] text-[#c8cdd8] hover:text-white text-[12px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+            >
+              <List className="w-3.5 h-3.5 text-[#70b8ff]" />
+              <span>{scenarioListCollapsed ? `场景列表 (${scenarios.length})` : '收起列表'}</span>
+            </button>
+
+            {scenarioListCollapsed ? (
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <div className="relative">
+                  <select
+                    aria-label="当前测试服务分组"
+                    value={selectedGroup.id}
+                    onChange={(e) => onSelectGroup(e.target.value)}
+                    className="h-[30px] pl-2.5 pr-7 rounded-lg bg-[#12141a] border border-white/[0.1] text-[12px] font-medium text-white outline-none focus:border-[#3574f0] appearance-none cursor-pointer max-w-[180px]"
+                  >
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}（{g.items.length}）
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="w-3.5 h-3.5 text-[#8d94a3] absolute right-2 top-2 pointer-events-none" />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleStartCreateNew}
+                  className="h-[30px] px-2.5 rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>新建</span>
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 min-w-0">
+                <Layers className="w-4 h-4 text-[#c77dbb] shrink-0" />
+                <span className="text-[12.5px] font-semibold text-white truncate">
+                  {selectedGroup.name}
+                </span>
+                <span className="text-white/15">/</span>
+                <span className="text-[12.5px] text-[#b4bfd6] truncate">
+                  {isCreatingNew ? '新建业务需求测试' : activeScenario?.name || '场景详情'}
+                </span>
+              </div>
+            )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             {latestRun && !isCreatingNew && (
               <div className="flex items-center bg-[#12141a] p-0.5 rounded-lg border border-white/[0.08]">
                 <button
                   type="button"
                   onClick={() => setViewMode('setup')}
-                  className={`px-2.5 py-1 rounded-md text-[11px] cursor-pointer transition-colors ${
+                  className={`px-2.5 h-[26px] rounded-md text-[12px] cursor-pointer transition-colors whitespace-nowrap ${
                     viewMode === 'setup'
                       ? 'bg-[#3574f0]/30 text-white font-medium'
                       : 'text-[#8d94a3] hover:text-white'
@@ -730,13 +853,13 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setViewMode('report')}
-                  className={`px-2.5 py-1 rounded-md text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                  className={`px-2.5 h-[26px] rounded-md text-[12px] inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
                     viewMode === 'report'
                       ? 'bg-[#3574f0]/30 text-white font-medium'
                       : 'text-[#8d94a3] hover:text-white'
                   }`}
                 >
-                  <span>测试过程与截图报告</span>
+                  <span>测试过程与报告</span>
                   {latestRun.screenshots.length > 0 && (
                     <span className="px-1 rounded bg-white/10 text-[10px] font-mono">
                       📸{latestRun.screenshots.length}
@@ -749,10 +872,10 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             <button
               type="button"
               onClick={() => onJumpToConsole(selectedGroup.id)}
-              className="h-7 px-2.5 rounded-lg bg-[#252832] hover:bg-[#2f3340] border border-white/[0.08] text-[#c8cdd8] text-[11px] inline-flex items-center gap-1 cursor-pointer"
+              className="h-[30px] px-2.5 rounded-lg bg-[#252832] hover:bg-[#2f3340] border border-white/[0.08] text-[#c8cdd8] hover:text-white text-[12px] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Terminal className="w-3.5 h-3.5" />
-              分组控制台
+              <span>分组控制台</span>
             </button>
           </div>
         </div>
@@ -823,19 +946,19 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="md:col-span-1">
-                  <label className="block text-[11px] text-[#8d94a3] mb-1">
+              <div className="flex flex-wrap items-end justify-between gap-2.5">
+                <div className="flex-1 min-w-[200px]">
+                  <label className="block text-[11.5px] text-[#8d94a3] mb-1">
                     场景名称（留空可由 AI 自动提炼）
                   </label>
                   <input
                     value={draftName}
                     onChange={(e) => setDraftName(e.target.value)}
                     placeholder="例如：用户报名及权限范围控制"
-                    className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white outline-none"
+                    className="w-full h-[32px] px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-[12.5px] text-white outline-none"
                   />
                 </div>
-                <div className="md:col-span-2 flex items-end justify-end gap-2">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
                     disabled={saving || !draftGoal.trim()}
@@ -844,26 +967,27 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                         if (s) onShowToast('场景已保存到当前分组');
                       })
                     }
-                    className="h-8 px-3 rounded-lg bg-[#252832] hover:bg-[#2f3340] disabled:opacity-40 border border-white/[0.09] text-xs text-[#dfe1e5] inline-flex items-center gap-1.5 cursor-pointer"
+                    className="h-[32px] px-3 rounded-lg bg-[#252832] hover:bg-[#2f3340] disabled:opacity-40 border border-white/[0.09] text-[12px] text-[#dfe1e5] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                   >
-                    <Save className="w-3.5 h-3.5" />
-                    保存草稿
+                    <Save className="w-3.5 h-3.5 shrink-0" />
+                    <span>保存草稿</span>
                   </button>
                   <button
                     type="button"
                     disabled={analyzing || !draftGoal.trim()}
                     onClick={() => void handlePreflight()}
-                    className="h-8 px-3.5 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-md shadow-[#3574f0]/20"
+                    title="AI 分析所需服务与前置检查"
+                    className="h-[32px] px-3.5 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] disabled:opacity-45 text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-md shadow-[#3574f0]/20 whitespace-nowrap"
                   >
                     {analyzing ? (
                       <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        AI 正在读取组内代码与分析前置条件...
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span>AI 正在分析前置条件...</span>
                       </>
                     ) : (
                       <>
-                        <Sparkles className="w-3.5 h-3.5" />
-                        {draftPreflight ? '重新 AI 前置分析' : 'AI 分析所需服务与前置检查'}
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                        <span>{draftPreflight ? '重新 AI 分析' : 'AI 分析所需服务与前置检查'}</span>
                       </>
                     )}
                   </button>
@@ -872,11 +996,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
               <div>
                 <textarea
-                  rows={3}
+                  rows={4}
                   value={draftGoal}
                   onChange={(e) => setDraftGoal(e.target.value)}
                   placeholder="直接用自然语言描述你想验证的跨端业务场景。例如：我想测试用户报名及权限范围控制的场景——先在管理端创建一个仅限内部员工报名的活动，再到 H5 端分别验证外部访客被拦截、内部员工报名成功，并在管理端核对报名名单。"
-                  className="w-full p-3 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white leading-relaxed outline-none resize-y"
+                  className="w-full min-h-[92px] p-3 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-[12.5px] text-white leading-relaxed outline-none resize-y"
                 />
                 {!draftGoal.trim() && (
                   <div className="flex flex-wrap items-center gap-1.5 mt-2">
