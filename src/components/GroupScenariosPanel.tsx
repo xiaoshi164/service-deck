@@ -48,6 +48,10 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 import { exportGroupScenarioReportHtml } from '../lib/exportGroupScenarioReport';
+import {
+  CreateScenarioModal,
+  type CreateScenarioSelection,
+} from './CreateScenarioModal';
 import { ScenarioAuthVaultCard } from './ScenarioAuthVaultCard';
 
 interface GroupScenariosPanelProps {
@@ -63,6 +67,7 @@ interface GroupScenariosPanelProps {
   onToggleGlobalSidebar?: () => void;
   onSelectGroup: (groupId: string) => void;
   onCreateGroup: () => void;
+  onGroupCreated?: (group: ServiceGroup) => void;
   onAddServiceToGroup: (groupId: string) => void;
   onOpenAiCliSettings: () => void;
   onSaveGroupScenarios: (groupId: string, scenarios: GroupScenario[]) => Promise<void>;
@@ -91,6 +96,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   onToggleGlobalSidebar,
   onSelectGroup,
   onCreateGroup,
+  onGroupCreated,
   onAddServiceToGroup,
   onOpenAiCliSettings,
   onSaveGroupScenarios,
@@ -133,6 +139,8 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   const [exportingReport, setExportingReport] = useState(false);
   const [showRawLog, setShowRawLog] = useState(false);
   const [lightboxShot, setLightboxShot] = useState<BrowserScreenshotArtifact | null>(null);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const pendingCreateInitRef = useRef<CreateScenarioSelection | null>(null);
   const panelRootRef = useRef<HTMLDivElement | null>(null);
   const [panelWidth, setPanelWidth] = useState<number>(1000);
   const [scenarioListOverride, setScenarioListOverride] = useState<boolean | null>(null);
@@ -163,9 +171,33 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       .filter((s): s is ServiceConfig => Boolean(s));
   }, [selectedGroup, serviceMap]);
 
+  const applyNewScenarioSelection = (sel: CreateScenarioSelection) => {
+    setIsCreatingNew(true);
+    setSelectedScenarioId(null);
+    setDraftName(sel.name);
+    setDraftGoal(sel.goal);
+    setDraftExpectedOutcome('');
+    setDraftStartServiceId('');
+    setDraftStartUrl('/');
+    setDraftPlaywrightSpec('');
+    setShowSpecEditor(false);
+    setDraftPreflight(null);
+    setSelectedServiceIds(new Set(sel.serviceIds));
+    setOverrideToggleMap({});
+    setInputValues({});
+    setCustomParams([]);
+    setViewMode('setup');
+  };
+
   // Sync selection when switching groups
   useEffect(() => {
     if (!selectedGroup) return;
+    if (pendingCreateInitRef.current && pendingCreateInitRef.current.groupId === selectedGroup.id) {
+      const pending = pendingCreateInitRef.current;
+      pendingCreateInitRef.current = null;
+      applyNewScenarioSelection(pending);
+      return;
+    }
     const list = selectedGroup.scenarios || [];
     if (list.length === 0) {
       setIsCreatingNew(true);
@@ -240,23 +272,17 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   };
 
   const handleStartCreateNew = () => {
-    setIsCreatingNew(true);
-    setSelectedScenarioId(null);
-    setDraftName('');
-    setDraftGoal('');
-    setDraftExpectedOutcome('');
-    setDraftStartServiceId('');
-    setDraftStartUrl('/');
-    setDraftPlaywrightSpec('');
-    setShowSpecEditor(false);
-    setDraftPreflight(null);
-    setSelectedServiceIds(
-      new Set((selectedGroup?.items || []).map((it) => it.serviceId))
-    );
-    setOverrideToggleMap({});
-    setInputValues({});
-    setCustomParams([]);
-    setViewMode('setup');
+    setCreateModalOpen(true);
+  };
+
+  const handleConfirmCreateModal = (sel: CreateScenarioSelection) => {
+    setCreateModalOpen(false);
+    if (selectedGroup && sel.groupId === selectedGroup.id) {
+      applyNewScenarioSelection(sel);
+    } else {
+      pendingCreateInitRef.current = sel;
+      onSelectGroup(sel.groupId);
+    }
   };
 
   const activeScenario = useMemo(
@@ -595,15 +621,45 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
           <p className="text-xs text-[#9aa0ae] max-w-md mb-6 leading-relaxed">
             将同一业务下的后端 API、管理端、H5 端等服务归入同一个分组，直接用自然语言描述测试需求（例如「测试用户报名及权限范围控制」），AI 将自动分析依赖、检查连通性、拉起缺失服务并驱动真实浏览器完成跨端验收与截图留证。
           </p>
-          <button
-            type="button"
-            onClick={onCreateGroup}
-            className="px-4 h-9 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-lg shadow-[#3574f0]/25"
-          >
-            <FolderPlus className="w-4 h-4" />
-            新建服务分组并开始创建场景
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {services.length > 0 && (
+              <button
+                type="button"
+                onClick={handleStartCreateNew}
+                className="sd-press sd-solid-cta px-4 h-9 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+              >
+                <Plus className="w-4 h-4" />
+                新建业务需求场景（选择服务）
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onCreateGroup}
+              className={`sd-press px-4 h-9 rounded-full text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                services.length > 0
+                  ? 'bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)]'
+                  : 'sd-solid-cta bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white shadow-sm'
+              }`}
+            >
+              <FolderPlus className="w-4 h-4" />
+              新建服务分组
+            </button>
+          </div>
         </div>
+        {createModalOpen && (
+          <CreateScenarioModal
+            groups={groups}
+            selectedGroupId={null}
+            services={services}
+            runtimes={runtimes}
+            effectivePorts={effectivePorts}
+            onClose={() => setCreateModalOpen(false)}
+            onGroupCreated={onGroupCreated}
+            onCreateGroupModal={onCreateGroup}
+            onConfirm={handleConfirmCreateModal}
+            onShowToast={onShowToast}
+          />
+        )}
       </div>
     );
   }
@@ -1862,6 +1918,20 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {createModalOpen && (
+        <CreateScenarioModal
+          groups={groups}
+          selectedGroupId={selectedGroup.id}
+          services={services}
+          runtimes={runtimes}
+          effectivePorts={effectivePorts}
+          onClose={() => setCreateModalOpen(false)}
+          onGroupCreated={onGroupCreated}
+          onCreateGroupModal={onCreateGroup}
+          onConfirm={handleConfirmCreateModal}
+          onShowToast={onShowToast}
+        />
       )}
     </div>
   );

@@ -1162,6 +1162,15 @@ export function App() {
               aiCliLabel={configuredAiCliLabel}
               onSelectGroup={(gid) => setScenarioGroupId(gid)}
               onCreateGroup={() => setGroupModal({ open: true, editing: null })}
+              onGroupCreated={(created) => {
+                setConfig((prev) => ({
+                  ...prev,
+                  groups: prev.groups.some((g) => g.id === created.id)
+                    ? prev.groups.map((g) => (g.id === created.id ? created : g))
+                    : [...prev.groups, created],
+                }));
+                setScenarioGroupId(created.id);
+              }}
               onAddServiceToGroup={(gid) =>
                 setAddQuickModal({ open: true, defaultGroupId: gid })
               }
