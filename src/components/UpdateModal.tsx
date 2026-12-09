@@ -663,14 +663,14 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   );
 
   const isSetupSelfUpdate = Boolean(checkResult?.canSelfUpdate);
-  const confirmTitle = isSetupSelfUpdate ? '确认退出并运行安装程序' : '确认启动新版安装程序';
-  const confirmCta = isSetupSelfUpdate ? '退出并运行安装程序' : '立即启动安装程序';
+  const confirmTitle = isSetupSelfUpdate ? '确认一键自动升级并重启' : '确认启动新版安装程序';
+  const confirmCta = isSetupSelfUpdate ? '立即升级并重启' : '立即启动安装程序';
   const confirmSteps = isSetupSelfUpdate
     ? [
         '自动安全停止运行中的托管服务并退出当前窗口',
-        '重新校验安装包 SHA-256 并拉起新版安装向导，本地配置与数据保留',
+        '重新校验安装包 SHA-256，自动静默卸载旧版并安装新版，完成后自动重新启动',
       ]
-    : ['重新校验 SHA-256 后启动已下载的新版安装程序，不影响当前开发进程'];
+    : ['重新校验 SHA-256 后自动卸载旧版并安装新版，不影响当前开发进程'];
 
   const confirmDialog =
     confirmOpen && typeof document !== 'undefined'

@@ -178,7 +178,25 @@ export function buildSetupUpdatePsScript(params: {
     `      Set-Content -LiteralPath $env:SERVICEDECK_UPDATER_MARKER_FILE -Value 'VERIFIED' -Encoding ASCII\r\n` +
     `    }\r\n` +
     `    if ($env:SERVICEDECK_UPDATER_NO_LAUNCH -ne '1') {\r\n` +
-    `      Start-Process -FilePath $setupExe\r\n` +
+    `      $prevDir = ''\r\n` +
+    `      try {\r\n` +
+    `        $regPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ServiceDeck'\r\n` +
+    `        if (Test-Path -LiteralPath $regPath) {\r\n` +
+    `          $props = Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue\r\n` +
+    `          $uninstRaw = [string]$props.UninstallString\r\n` +
+    `          $uninstExe = $uninstRaw.Trim().Trim('"')\r\n` +
+    `          $locRaw = [string]$props.InstallLocation\r\n` +
+    `          $prevDir = $locRaw.Trim().Trim('"')\r\n` +
+    `          if (-not $prevDir -and $uninstExe) { $prevDir = Split-Path -Parent $uninstExe }\r\n` +
+    `          if ($uninstExe -and (Test-Path -LiteralPath $uninstExe) -and $prevDir) {\r\n` +
+    `            Start-Process -FilePath $uninstExe -ArgumentList ('/S /UPDATE _?=' + $prevDir) -Wait -WindowStyle Hidden\r\n` +
+    `            Remove-Item -LiteralPath $uninstExe -Force -ErrorAction SilentlyContinue\r\n` +
+    `          }\r\n` +
+    `        }\r\n` +
+    `      } catch {}\r\n` +
+    `      $installArgs = '/P /R /UPDATE'\r\n` +
+    `      if ($prevDir) { $installArgs = '/P /R /UPDATE /D=' + $prevDir }\r\n` +
+    `      Start-Process -FilePath $setupExe -ArgumentList $installArgs\r\n` +
     `    }\r\n` +
     `  }\r\n` +
     `}\r\n` +

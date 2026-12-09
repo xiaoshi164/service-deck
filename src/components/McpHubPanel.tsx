@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import type {
   ManagedMcpServer,
+  McpConfig,
   McpGatewayClientStatus,
   McpGatewayProbeResult,
   McpGatewaySummary,
@@ -49,6 +50,7 @@ import { McpTemplatesGallery, type McpTemplateItem } from './McpTemplatesGallery
 interface McpHubPanelProps {
   mcpEnabled?: boolean;
   mcpMode?: 'readonly' | 'full';
+  onMcpConfigChanged?: (cfg: McpConfig) => void;
   onOpenBuiltinMcpSettings?: () => void;
   onShowToast?: (msg: string, isError?: boolean) => void;
 }
@@ -174,6 +176,7 @@ function formatRelativeTime(ts?: number): string {
 export const McpHubPanel: React.FC<McpHubPanelProps> = ({
   mcpEnabled,
   mcpMode,
+  onMcpConfigChanged,
   onOpenBuiltinMcpSettings,
   onShowToast,
 }) => {
@@ -196,6 +199,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
   const [batchInjecting, setBatchInjecting] = useState(false);
   const [probeResult, setProbeResult] = useState<McpGatewayProbeResult | null>(null);
   const [probingGateway, setProbingGateway] = useState(false);
+  const [togglingGateway, setTogglingGateway] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -250,6 +254,42 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
       setLoading(false);
     }
   }, [onShowToast, tr]);
+
+  const handleToggleGateway = useCallback(
+    async (nextEnabled: boolean) => {
+      if (togglingGateway) return;
+      setTogglingGateway(true);
+      try {
+        const res = await api.updateMcpConfig({
+          enabled: nextEnabled,
+          mode: mcpMode || 'full',
+          modeConfirmedByUser: true,
+        });
+        onMcpConfigChanged?.(res.config);
+        setGateway((prev) => ({ ...prev, enabled: res.config.enabled }));
+        if (!res.config.enabled) {
+          setProbeResult(null);
+        }
+        await loadHub();
+        onShowToast?.(
+          res.config.enabled
+            ? tr('MCP 统一网关已启用', 'MCP Gateway enabled')
+            : tr('MCP 统一网关已关闭', 'MCP Gateway disabled')
+        );
+      } catch (err: unknown) {
+        onShowToast?.(
+          tr(
+            `${nextEnabled ? '启用' : '关闭'} MCP 网关失败: ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to ${nextEnabled ? 'enable' : 'disable'} MCP Gateway`
+          ),
+          true
+        );
+      } finally {
+        setTogglingGateway(false);
+      }
+    },
+    [loadHub, mcpMode, onMcpConfigChanged, onShowToast, togglingGateway, tr]
+  );
 
   const handleRefreshClients = useCallback(async () => {
     setRefreshingClients(true);
@@ -868,13 +908,34 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            {!gateway.enabled && onOpenBuiltinMcpSettings && (
+            {gateway.enabled ? (
               <button
                 type="button"
-                onClick={onOpenBuiltinMcpSettings}
-                className="px-3 h-[30px] rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-sm transition-colors"
+                disabled={togglingGateway}
+                onClick={() => void handleToggleGateway(false)}
+                title={tr('直接关闭本机 MCP 统一网关', 'Disable local MCP Gateway')}
+                className="sd-press px-3 h-[30px] rounded-full bg-[var(--err-container)] hover:brightness-110 disabled:opacity-50 text-[var(--err-text)] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Power className="w-3.5 h-3.5" />
+                {togglingGateway ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <PowerOff className="w-3.5 h-3.5" />
+                )}
+                <span>{tr('关闭网关', 'Disable Gateway')}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={togglingGateway}
+                onClick={() => void handleToggleGateway(true)}
+                title={tr('直接启用本机 MCP 统一网关', 'Enable local MCP Gateway')}
+                className="sd-press sd-solid-cta px-3.5 h-[30px] rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+              >
+                {togglingGateway ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Power className="w-3.5 h-3.5" />
+                )}
                 <span>{tr('启用网关', 'Enable Gateway')}</span>
               </button>
             )}
@@ -887,28 +948,28 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                   ? tr('向本机 /mcp 端口发起真实 JSON-RPC 握手并获取工具数', 'Probe local /mcp endpoint via JSON-RPC')
                   : tr('网关已关闭，请先启用网关后再检测连通', 'Enable gateway before probing')
               }
-              className="px-2.5 h-[30px] rounded-lg bg-[#282c35] hover:bg-[#323744] disabled:opacity-45 disabled:cursor-not-allowed border border-white/[0.08] text-[12px] text-[#e6e8ee] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              className="sd-press px-3 h-[30px] rounded-full bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[12px] text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
             >
               {probingGateway ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#70b8ff]" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)]" />
               ) : (
-                <Activity className="w-3.5 h-3.5 text-[#4ade80]" />
+                <Activity className="w-3.5 h-3.5 text-[var(--ok-text)]" />
               )}
               <span>{tr('检测网关连通', 'Ping Gateway')}</span>
             </button>
             <button
               type="button"
               onClick={() => setShowGatewayGuide(true)}
-              className="px-2.5 h-[30px] rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[12px] text-[#e6e8ee] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              className="sd-press px-3 h-[30px] rounded-full bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] text-[12px] text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <Code2 className="w-3.5 h-3.5 text-[#70b8ff]" />
+              <Code2 className="w-3.5 h-3.5 text-[var(--accent-text)]" />
               <span>{tr('手动配置', 'Manual Config')}</span>
             </button>
             {onOpenBuiltinMcpSettings && (
               <button
                 type="button"
                 onClick={onOpenBuiltinMcpSettings}
-                className="px-2.5 h-[30px] rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[12px] text-[#9aa0ae] hover:text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                className="sd-press px-3 h-[30px] rounded-full bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Settings2 className="w-3.5 h-3.5" />
                 <span>{tr('网关设置', 'Settings')}</span>
@@ -1075,6 +1136,8 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
             onInjectClient={(c) => void handleInjectClient(c)}
             onRemoveClient={(c) => void handleRemoveClient(c)}
             onBatchInject={(ids, onlyDetected) => void handleBatchInjectClients(ids, onlyDetected)}
+            togglingGateway={togglingGateway}
+            onToggleGateway={(nextEnabled) => void handleToggleGateway(nextEnabled)}
             onOpenGatewaySettings={onOpenBuiltinMcpSettings}
             onOpenManualGuide={() => setShowGatewayGuide(true)}
             onCopyPath={(p) => handleCopy(`path-${p}`, p, tr('配置文件路径', 'config path'))}

@@ -1148,6 +1148,7 @@ export function App() {
               <McpHubPanel
                 mcpEnabled={config.mcp?.enabled !== false}
                 mcpMode={config.mcp?.mode}
+                onMcpConfigChanged={(mcp) => setConfig((prev) => ({ ...prev, mcp }))}
                 onOpenBuiltinMcpSettings={() => setSettingsModal({ open: true, tab: 'mcp' })}
                 onShowToast={showToast}
               />

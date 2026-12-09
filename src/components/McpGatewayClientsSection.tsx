@@ -30,6 +30,8 @@ interface McpGatewayClientsSectionProps {
   onInjectClient: (client: McpGatewayClientStatus) => void;
   onRemoveClient: (client: McpGatewayClientStatus) => void;
   onBatchInject: (clientIds?: string[], onlyDetected?: boolean) => void;
+  togglingGateway?: boolean;
+  onToggleGateway?: (enabled: boolean) => void;
   onOpenGatewaySettings?: () => void;
   onOpenManualGuide?: () => void;
   onCopyPath?: (path: string) => void;
@@ -54,6 +56,8 @@ export const McpGatewayClientsSection: React.FC<McpGatewayClientsSectionProps> =
   onInjectClient,
   onRemoveClient,
   onBatchInject,
+  togglingGateway = false,
+  onToggleGateway,
   onOpenGatewaySettings,
   onOpenManualGuide,
   onCopyPath,
@@ -141,13 +145,21 @@ export const McpGatewayClientsSection: React.FC<McpGatewayClientsSectionProps> =
               )}
             </span>
           </div>
-          {onOpenGatewaySettings && (
+          {(onToggleGateway || onOpenGatewaySettings) && (
             <button
               type="button"
-              onClick={onOpenGatewaySettings}
-              className="px-3 h-[30px] rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+              disabled={togglingGateway}
+              onClick={() => {
+                if (onToggleGateway) onToggleGateway(true);
+                else onOpenGatewaySettings?.();
+              }}
+              className="sd-press sd-solid-cta px-3.5 h-[30px] rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 shadow-sm"
             >
-              <Power className="w-3.5 h-3.5" />
+              {togglingGateway ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Power className="w-3.5 h-3.5" />
+              )}
               <span>{tr('启用网关', 'Enable Gateway')}</span>
             </button>
           )}
