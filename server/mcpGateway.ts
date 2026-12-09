@@ -6,6 +6,25 @@ import type {
 } from '../shared/types.js';
 import { decodeTextBytes } from './textDecoder.js';
 
+const QUERY_TOOL_GUIDANCE =
+  'Only SELECT is allowed (no SHOW/DESC). Always call describe_table first to verify exact column names.';
+
+function isToolExecutionRpcError(code?: number): boolean {
+  return code === -32602 || code === -32603;
+}
+
+export function formatExposedToolDescription(serverName: string, tool: McpUpstreamToolInfo): string {
+  const base = (tool.description?.trim() || tool.name).trim();
+  const withPrefix = `[${serverName}] ${base}`;
+  if (
+    tool.name.trim().toLowerCase() === 'query' &&
+    !base.includes('Only SELECT is allowed (no SHOW/DESC)')
+  ) {
+    return `${withPrefix} ${QUERY_TOOL_GUIDANCE}`;
+  }
+  return withPrefix;
+}
+
 export function sanitizeMcpPrefix(name: string): string {
   const cleaned = name
     .trim()
@@ -127,7 +146,8 @@ class McpGatewayError extends Error {
   constructor(
     message: string,
     public readonly errorDetail?: string,
-    public readonly suggestion?: string
+    public readonly suggestion?: string,
+    public readonly rpcCode?: number
   ) {
     super(message);
     this.name = 'McpGatewayError';
@@ -179,6 +199,7 @@ interface PendingRpc {
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
+  method: string;
 }
 
 class StdioUpstreamSession {
@@ -263,15 +284,20 @@ class StdioUpstreamSession {
               clearTimeout(p.timer);
               if (msg.error && typeof msg.error === 'object') {
                 const errObj = msg.error as Record<string, unknown>;
+                const errCode = typeof errObj.code === 'number' ? errObj.code : undefined;
                 const errMsg = String(errObj.message || JSON.stringify(errObj));
-                p.reject(
-                  formatStdioDiagnostics(
-                    this.server,
-                    `上游 MCP 返回协议错误: ${errMsg}`,
-                    this.stderrTail,
-                    this.stdoutNoise
-                  )
-                );
+                if (p.method === 'tools/call' && isToolExecutionRpcError(errCode)) {
+                  p.reject(new McpGatewayError(errMsg, undefined, undefined, errCode));
+                } else {
+                  p.reject(
+                    formatStdioDiagnostics(
+                      this.server,
+                      `上游 MCP 返回协议错误: ${errMsg}`,
+                      this.stderrTail,
+                      this.stdoutNoise
+                    )
+                  );
+                }
               } else {
                 p.resolve(msg.result);
               }
@@ -351,7 +377,7 @@ class StdioUpstreamSession {
           )
         );
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, method });
       try {
         this.child!.stdin.write(payload, 'utf-8');
       } catch (err) {
@@ -572,13 +598,21 @@ class HttpUpstreamSession {
       const { json } = await this.postJsonRpc({ jsonrpc: '2.0', id, method, params }, timeoutMs);
       if (json.error && typeof json.error === 'object') {
         const errObj = json.error as Record<string, unknown>;
-        throw this.wrapHttpError(method, new Error(String(errObj.message || JSON.stringify(errObj))));
+        const errCode = typeof errObj.code === 'number' ? errObj.code : undefined;
+        const errMsg = String(errObj.message || JSON.stringify(errObj));
+        if (method === 'tools/call' && isToolExecutionRpcError(errCode)) {
+          throw new McpGatewayError(errMsg, undefined, undefined, errCode);
+        }
+        throw this.wrapHttpError(method, new Error(errMsg));
       }
       return json.result;
     };
     try {
       return await runOnce();
     } catch (err) {
+      if (err instanceof McpGatewayError && isToolExecutionRpcError(err.rpcCode)) {
+        throw err;
+      }
       this.initialized = false;
       this.sessionId = null;
       try {
@@ -849,7 +883,7 @@ export class McpGatewayManager {
       for (const tool of entry.status.tools) {
         out.push({
           name: tool.exposedName,
-          description: `[${s.name}] ${tool.description || tool.name}`,
+          description: formatExposedToolDescription(s.name, tool),
           inputSchema: tool.inputSchema || { type: 'object', properties: {} },
         });
       }
@@ -892,21 +926,31 @@ export class McpGatewayManager {
 
     const entry = this.getOrCreateEntry(server);
     let rawResult: unknown;
-    if (entry.stdio) {
-      await entry.stdio.ensureInitialized();
-      rawResult = await entry.stdio.rpc(
-        'tools/call',
-        { name: originalToolName, arguments: args },
-        60000
-      );
-    } else if (entry.http) {
-      rawResult = await entry.http.rpc(
-        'tools/call',
-        { name: originalToolName, arguments: args },
-        60000
-      );
-    } else {
-      throw new Error('未知的上游 MCP 传输类型');
+    try {
+      if (entry.stdio) {
+        await entry.stdio.ensureInitialized();
+        rawResult = await entry.stdio.rpc(
+          'tools/call',
+          { name: originalToolName, arguments: args },
+          60000
+        );
+      } else if (entry.http) {
+        rawResult = await entry.http.rpc(
+          'tools/call',
+          { name: originalToolName, arguments: args },
+          60000
+        );
+      } else {
+        throw new Error('未知的上游 MCP 传输类型');
+      }
+    } catch (err) {
+      if (err instanceof McpGatewayError && isToolExecutionRpcError(err.rpcCode)) {
+        return {
+          content: [{ type: 'text', text: err.message }],
+          isError: true,
+        };
+      }
+      throw err;
     }
 
     if (rawResult && typeof rawResult === 'object') {

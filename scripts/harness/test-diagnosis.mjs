@@ -51,8 +51,10 @@ import {
   resolveVarValue,
   sealConfigSecrets,
 } from '../../dist-server/server/secrets.js';
+import http from 'node:http';
 import {
   McpGatewayManager,
+  formatExposedToolDescription,
   sanitizeMcpPrefix,
 } from '../../dist-server/server/mcpGateway.js';
 import { normalizeOnlineMcpQuery } from '../../dist-server/server/mcpRegistrySearch.js';
@@ -1091,6 +1093,176 @@ test('McpGatewayManager tools/list returns within bounded time even if one upstr
     assert.ok(elapsed < 7000, `Expected bounded tools/list wait (<7s), got ${elapsed}ms`);
   } finally {
     gw.shutdownAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('McpGatewayManager enriches query tool description and maps -32602/-32603 SQL errors to standard isError tool results', async () => {
+  const guidance =
+    'Only SELECT is allowed (no SHOW/DESC). Always call describe_table first to verify exact column names.';
+
+  // 1. Direct formatter check (enriches query, deduplicates, leaves non-query untouched)
+  assert.equal(
+    formatExposedToolDescription('mysql', {
+      name: 'query',
+      exposedName: 'mysql__query',
+      description: 'Execute SQL.',
+    }),
+    `[mysql] Execute SQL. ${guidance}`
+  );
+  assert.equal(
+    formatExposedToolDescription('mysql', {
+      name: 'query',
+      exposedName: 'mysql__query',
+      description: `Execute SQL. ${guidance}`,
+    }),
+    `[mysql] Execute SQL. ${guidance}`
+  );
+  assert.equal(
+    formatExposedToolDescription('mysql', {
+      name: 'describe_table',
+      exposedName: 'mysql__describe_table',
+      description: 'Inspect schema.',
+    }),
+    '[mysql] Inspect schema.'
+  );
+
+  // 2. End-to-end Stdio upstream: query description enrichment + -32602/-32603 converted to isError without killing session
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-mcpgw-sql-'));
+  const mockSqlScript = path.join(tmpDir, 'mock-sql-mcp.mjs');
+  fs.writeFileSync(
+    mockSqlScript,
+    `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+let callCount = 0;
+rl.on('line', (line) => {
+  const t = line.trim();
+  if (!t) return;
+  const msg = JSON.parse(t);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'mock-sql', version: '1.0' } } }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [
+      { name: 'query', description: 'Run a read-only SQL query.', inputSchema: { type: 'object', properties: { sql: { type: 'string' } } } },
+      { name: 'describe_table', description: 'Describe a table.', inputSchema: { type: 'object', properties: { table: { type: 'string' } } } }
+    ] } }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    callCount += 1;
+    const sql = String(msg.params?.arguments?.sql || '');
+    if (/^SHOW\\b/i.test(sql)) {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Only SELECT queries are permitted' } }) + '\\n');
+    } else if (sql.includes('bad_col')) {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: "Unknown column 'bad_col' in 'field list'" } }) + '\\n');
+    } else if (sql === 'PROTOCOL_ERR') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');
+    } else {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'ok:pid=' + process.pid + ':calls=' + callCount }] } }) + '\\n');
+    }
+  }
+});
+`,
+    'utf-8'
+  );
+
+  // 3. End-to-end HTTP upstream: -32602/-32603 converted to isError without retrying or resetting session
+  let httpToolCalls = 0;
+  const httpServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => {
+      raw += c;
+    });
+    req.on('end', () => {
+      const msg = JSON.parse(raw || '{}');
+      res.setHeader('Content-Type', 'application/json');
+      if (msg.method === 'initialize') {
+        res.setHeader('Mcp-Session-Id', 'sess-sql-1');
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} } } }));
+      } else if (msg.method === 'notifications/initialized') {
+        res.end(JSON.stringify({}));
+      } else if (msg.method === 'tools/list') {
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { tools: [{ name: 'query', description: 'HTTP SQL query.' }] },
+        }));
+      } else if (msg.method === 'tools/call') {
+        httpToolCalls += 1;
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32603, message: "Unknown column 'missing_col' in 'where clause'" },
+        }));
+      } else {
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+      }
+    });
+  });
+
+  const gw = new McpGatewayManager(() => 19527);
+  try {
+    await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const addr = httpServer.address();
+    const httpUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+    const servers = [
+      {
+        id: 'srv-sql-stdio',
+        name: 'mysql_local',
+        transport: 'stdio',
+        enabled: true,
+        command: process.execPath,
+        args: [mockSqlScript],
+      },
+      {
+        id: 'srv-sql-http',
+        name: 'mysql_http',
+        transport: 'http',
+        enabled: true,
+        url: httpUrl,
+      },
+    ];
+
+    const defs = await gw.listAggregatedToolDefs(servers);
+    const stdioQuery = defs.find((d) => d.name === 'mysql_local__query');
+    const stdioDesc = defs.find((d) => d.name === 'mysql_local__describe_table');
+    const httpQuery = defs.find((d) => d.name === 'mysql_http__query');
+    assert.ok(stdioQuery?.description.includes(guidance));
+    assert.ok(httpQuery?.description.includes(guidance));
+    assert.ok(!stdioDesc?.description.includes(guidance));
+
+    // Stdio -32602 -> standard tool error, NOT "协议错误"
+    const resInvalid = await gw.callUpstreamTool(servers, 'mysql_local__query', { sql: 'SHOW TABLES' });
+    assert.equal(resInvalid.isError, true);
+    assert.equal(resInvalid.content[0].text, 'Only SELECT queries are permitted');
+    assert.ok(!resInvalid.content[0].text.includes('协议错误'));
+
+    // Stdio -32603 -> standard tool error, NOT "协议错误"
+    const resSqlErr = await gw.callUpstreamTool(servers, 'mysql_local__query', { sql: 'SELECT bad_col FROM users' });
+    assert.equal(resSqlErr.isError, true);
+    assert.equal(resSqlErr.content[0].text, "Unknown column 'bad_col' in 'field list'");
+    assert.ok(!resSqlErr.content[0].text.includes('协议错误'));
+
+    // Subprocess remained alive across both errors (calls === 3)
+    const resOk = await gw.callUpstreamTool(servers, 'mysql_local__query', { sql: 'SELECT 1' });
+    assert.equal(resOk.isError, false);
+    assert.match(resOk.content[0].text, /:calls=3$/);
+
+    // Non-SQL JSON-RPC error (-32601) still rejects as protocol error
+    await assert.rejects(
+      () => gw.callUpstreamTool(servers, 'mysql_local__query', { sql: 'PROTOCOL_ERR' }),
+      /上游 MCP 返回协议错误/
+    );
+
+    // HTTP -32603 -> standard tool error with NO duplicate retry (httpToolCalls === 1)
+    const httpErr = await gw.callUpstreamTool(servers, 'mysql_http__query', { sql: 'SELECT missing_col FROM t' });
+    assert.equal(httpErr.isError, true);
+    assert.equal(httpErr.content[0].text, "Unknown column 'missing_col' in 'where clause'");
+    assert.ok(!httpErr.content[0].text.includes('协议错误'));
+    assert.equal(httpToolCalls, 1, 'HTTP SQL tool error must not trigger session reset/retry');
+  } finally {
+    gw.shutdownAll();
+    await new Promise((resolve) => httpServer.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

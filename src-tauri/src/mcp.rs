@@ -1363,16 +1363,33 @@ pub async fn mcp_post_handler(
                     .call_upstream_tool(&servers, tool_name, &args, port)
                     .await;
                 let duration_ms = now_ms().saturating_sub(started);
-                let safe_error = up_res
+                let is_tool_err = up_res
                     .as_ref()
-                    .err()
-                    .map(|e| redact_text(e, &state.auth_token));
+                    .ok()
+                    .and_then(|v| v.get("isError"))
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                let safe_error = match &up_res {
+                    Err(e) => Some(redact_text(e, &state.auth_token)),
+                    Ok(v) if is_tool_err => v
+                        .get("content")
+                        .and_then(|c| c.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .map(|s| redact_text(&s, &state.auth_token)),
+                    Ok(_) => None,
+                };
                 let record = McpCallRecord {
                     id: state.next_mcp_call_id.fetch_add(1, Ordering::Relaxed),
                     ts: started,
                     tool: tool_name.to_string(),
                     summary: summarize_args(&args, &state.auth_token),
-                    ok: up_res.is_ok(),
+                    ok: up_res.is_ok() && !is_tool_err,
                     duration_ms,
                     error: safe_error,
                 };

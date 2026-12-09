@@ -980,6 +980,17 @@ export function createMcpController(deps: {
               toolName,
               toolArgs
             );
+            const firstText =
+              upstreamResult.isError && Array.isArray(upstreamResult.content)
+                ? upstreamResult.content
+                    .map((item) =>
+                      item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string'
+                        ? (item as { text: string }).text
+                        : ''
+                    )
+                    .filter(Boolean)
+                    .join('\n')
+                : undefined;
             recentCalls.unshift({
               id: nextCallId++,
               ts: started,
@@ -987,6 +998,7 @@ export function createMcpController(deps: {
               summary,
               ok: !upstreamResult.isError,
               durationMs: Date.now() - started,
+              error: firstText ? redactText(firstText, authToken) : undefined,
             });
             if (recentCalls.length > 30) recentCalls.pop();
             res.json({

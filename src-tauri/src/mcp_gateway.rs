@@ -40,10 +40,35 @@ pub struct McpUpstreamServerStatus {
     pub suggestion: Option<String>,
 }
 
+const QUERY_TOOL_GUIDANCE: &str =
+    "Only SELECT is allowed (no SHOW/DESC). Always call describe_table first to verify exact column names.";
+
+fn is_tool_execution_rpc_error(code: Option<i64>) -> bool {
+    matches!(code, Some(-32602 | -32603))
+}
+
+fn format_exposed_tool_description(server_name: &str, tool: &McpUpstreamToolInfo) -> String {
+    let base = tool
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(tool.name.trim());
+    let with_prefix = format!("[{}] {}", server_name, base);
+    if tool.name.trim().eq_ignore_ascii_case("query")
+        && !base.contains("Only SELECT is allowed (no SHOW/DESC)")
+    {
+        format!("{} {}", with_prefix, QUERY_TOOL_GUIDANCE)
+    } else {
+        with_prefix
+    }
+}
+
 struct GatewayErr {
     message: String,
     detail: Option<String>,
     suggestion: Option<String>,
+    rpc_code: Option<i64>,
 }
 
 impl GatewayErr {
@@ -52,6 +77,16 @@ impl GatewayErr {
             message: msg.into(),
             detail: None,
             suggestion: None,
+            rpc_code: None,
+        }
+    }
+
+    fn tool_rpc(code: i64, msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            detail: None,
+            suggestion: None,
+            rpc_code: Some(code),
         }
     }
 }
@@ -264,6 +299,7 @@ fn build_stdio_error(
         message: full_headline,
         detail: Some(detail),
         suggestion,
+        rpc_code: None,
     }
 }
 
@@ -389,6 +425,7 @@ fn spawn_stdio_proc(srv: &ManagedMcpServer) -> Result<StdioProc, GatewayErr> {
             message: "Stdio MCP 缺少 command 配置".into(),
             detail: Some("请填写启动命令（例如 npx、uvx、node 或可执行文件路径）".into()),
             suggestion: Some("请点击「编辑」填写启动命令 (command)。".into()),
+            rpc_code: None,
         })?;
     let args = srv.args.clone().unwrap_or_default();
 
@@ -523,16 +560,21 @@ async fn stdio_rpc(
         ));
     }
 
+    enum StdioReadErr {
+        ToolRpc { code: i64, message: String },
+        Fatal(String),
+    }
+
     let read_fut = async {
         let mut raw_buf = Vec::new();
         loop {
             raw_buf.clear();
             let n = match proc.stdout.read_until(b'\n', &mut raw_buf).await {
                 Ok(n) => n,
-                Err(e) => return Err(format!("读取上游 MCP 响应失败: {}", e)),
+                Err(e) => return Err(StdioReadErr::Fatal(format!("读取上游 MCP 响应失败: {}", e))),
             };
             if n == 0 {
-                return Err("EOF".to_string());
+                return Err(StdioReadErr::Fatal("EOF".to_string()));
             }
             let decoded = decode_line_bytes(&raw_buf);
             let trimmed = decoded.trim();
@@ -548,12 +590,19 @@ async fn stdio_rpc(
             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
                 if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
                     if let Some(err) = val.get("error") {
+                        let code = err.get("code").and_then(|v| v.as_i64());
                         let msg = err
                             .get("message")
                             .and_then(|v| v.as_str())
                             .map(str::to_string)
                             .unwrap_or_else(|| err.to_string());
-                        return Err(format!("上游 MCP 返回协议错误: {}", msg));
+                        if method == "tools/call" && is_tool_execution_rpc_error(code) {
+                            return Err(StdioReadErr::ToolRpc {
+                                code: code.unwrap(),
+                                message: msg,
+                            });
+                        }
+                        return Err(StdioReadErr::Fatal(format!("上游 MCP 返回协议错误: {}", msg)));
                     }
                     return Ok(val.get("result").cloned().unwrap_or_else(|| json!({})));
                 }
@@ -568,7 +617,8 @@ async fn stdio_rpc(
 
     match tokio::time::timeout(Duration::from_secs(timeout_secs), read_fut).await {
         Ok(Ok(val)) => Ok(val),
-        Ok(Err(reason)) => {
+        Ok(Err(StdioReadErr::ToolRpc { code, message })) => Err(GatewayErr::tool_rpc(code, message)),
+        Ok(Err(StdioReadErr::Fatal(reason))) => {
             tokio::time::sleep(Duration::from_millis(80)).await;
             let exit_status = proc
                 .child
@@ -700,6 +750,7 @@ fn build_http_error(srv: &ManagedMcpServer, method: &str, headline: &str, extra_
         message: headline.to_string(),
         detail: Some(detail),
         suggestion,
+        rpc_code: None,
     }
 }
 
@@ -723,6 +774,7 @@ async fn http_post_jsonrpc(
             message: "HTTP MCP 缺少 url 配置".into(),
             detail: Some("请填写有效的 http:// 或 https:// MCP 服务端点地址".into()),
             suggestion: Some("请点击「编辑」填写远程 MCP URL。".into()),
+            rpc_code: None,
         })?;
 
     let mut req = session
@@ -862,11 +914,15 @@ async fn http_rpc(
         }
     };
     if let Some(err) = resp.get("error") {
+        let code = err.get("code").and_then(|v| v.as_i64());
         let msg = err
             .get("message")
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| err.to_string());
+        if method == "tools/call" && is_tool_execution_rpc_error(code) {
+            return Err(GatewayErr::tool_rpc(code.unwrap(), msg));
+        }
         return Err(build_http_error(srv, method, &msg, None));
     }
     Ok(resp.get("result").cloned().unwrap_or_else(|| json!({})))
@@ -1275,7 +1331,7 @@ impl McpGateway {
                 for tool in &g.status.tools {
                     out.push(json!({
                         "name": tool.exposed_name,
-                        "description": format!("[{}] {}", srv.name, tool.description.as_deref().unwrap_or(&tool.name)),
+                        "description": format_exposed_tool_description(&srv.name, tool),
                         "inputSchema": tool.input_schema.clone().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
                     }));
                 }
@@ -1321,7 +1377,7 @@ impl McpGateway {
         let res = if srv.transport == "http" {
             let http_lock = { entry.read().await.http.clone() };
             let mut guard = http_lock.lock().await;
-            http_rpc(
+            match http_rpc(
                 &mut guard,
                 srv,
                 "tools/call",
@@ -1329,7 +1385,16 @@ impl McpGateway {
                 60,
             )
             .await
-            .map_err(|e| e.message)
+            {
+                Ok(v) => Ok(v),
+                Err(e) if is_tool_execution_rpc_error(e.rpc_code) => {
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": e.message }],
+                        "isError": true
+                    }));
+                }
+                Err(e) => Err(e.message),
+            }
         } else {
             let stdio_lock = { entry.read().await.stdio.clone() };
             let mut guard = stdio_lock.lock().await;
@@ -1352,6 +1417,13 @@ impl McpGateway {
             .await
             {
                 Ok(v) => Ok(v),
+                Err(e) if is_tool_execution_rpc_error(e.rpc_code) => {
+                    // Preserve healthy stdio subprocess; return standard MCP tool error
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": e.message }],
+                        "isError": true
+                    }));
+                }
                 Err(e) => {
                     proc.kill_and_drop();
                     *guard = None;
@@ -1394,5 +1466,47 @@ mod tests {
         assert!(is_loopback_http_url(Some("http://[::1]:9000/mcp")));
         assert!(!is_loopback_http_url(Some("https://mcp.example.com/mcp")));
         assert!(!is_loopback_http_url(None));
+    }
+
+    #[test]
+    fn query_tool_description_appends_select_guidance_without_duplication() {
+        let query_tool = McpUpstreamToolInfo {
+            name: "query".into(),
+            exposed_name: "mysql__query".into(),
+            description: Some("Execute a read-only SQL query.".into()),
+            input_schema: None,
+        };
+        let desc = format_exposed_tool_description("mysql", &query_tool);
+        assert!(desc.contains("[mysql] Execute a read-only SQL query."));
+        assert!(desc.contains(QUERY_TOOL_GUIDANCE));
+
+        // Do not duplicate if already present
+        let pre_guided = McpUpstreamToolInfo {
+            name: "query".into(),
+            exposed_name: "mysql__query".into(),
+            description: Some(format!("Run SQL. {}", QUERY_TOOL_GUIDANCE)),
+            input_schema: None,
+        };
+        let deduped = format_exposed_tool_description("mysql", &pre_guided);
+        assert_eq!(deduped.matches("Only SELECT is allowed (no SHOW/DESC)").count(), 1);
+
+        // Non-query tool remains untouched
+        let other = McpUpstreamToolInfo {
+            name: "describe_table".into(),
+            exposed_name: "mysql__describe_table".into(),
+            description: Some("Describe columns of a table.".into()),
+            input_schema: None,
+        };
+        let other_desc = format_exposed_tool_description("mysql", &other);
+        assert_eq!(other_desc, "[mysql] Describe columns of a table.");
+    }
+
+    #[test]
+    fn tool_execution_rpc_error_matches_only_32602_and_32603() {
+        assert!(is_tool_execution_rpc_error(Some(-32602)));
+        assert!(is_tool_execution_rpc_error(Some(-32603)));
+        assert!(!is_tool_execution_rpc_error(Some(-32601)));
+        assert!(!is_tool_execution_rpc_error(Some(-32700)));
+        assert!(!is_tool_execution_rpc_error(None));
     }
 }
