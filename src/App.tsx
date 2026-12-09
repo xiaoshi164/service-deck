@@ -133,15 +133,12 @@ export function App() {
   const [wsConnected, setWsConnected] = useState(false);
 
   const [target, setTarget] = useState<ActiveTarget>(null);
+  const [scenarioGroupId, setScenarioGroupId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'console' | 'scenarios' | 'mcp_hub'>('console');
   const [groupTab, setGroupTab] = useState<'console' | 'config'>('console');
   const [serviceTab, setServiceTab] = useState<'console' | 'files'>('console');
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState(282);
-  const [viewportWidth, setViewportWidth] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth : 1420
-  );
-  const [scenariosSidebarOverride, setScenariosSidebarOverride] = useState<boolean | null>(null);
   const [nowTick, setNowTick] = useState(Date.now());
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
   const [detectedAiClis, setDetectedAiClis] = useState<DetectedAiCli[]>([]);
@@ -208,13 +205,6 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
-  // Track viewport width to auto-collapse global sidebar in narrow Scenario Testing view
-  useEffect(() => {
-    const onResize = () => setViewportWidth(window.innerWidth);
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
   }, []);
 
   // Load initial state
@@ -551,6 +541,10 @@ export function App() {
     target?.kind === 'group' ? config.groups.find((g) => g.id === target.id) : undefined;
 
   const activeScenarioGroup = useMemo(() => {
+    if (scenarioGroupId) {
+      const explicit = config.groups.find((g) => g.id === scenarioGroupId);
+      if (explicit) return explicit;
+    }
     if (target?.kind === 'group') {
       return config.groups.find((g) => g.id === target.id) || config.groups[0] || null;
     }
@@ -561,7 +555,7 @@ export function App() {
       return owning || config.groups[0] || null;
     }
     return config.groups[0] || null;
-  }, [target, config.groups]);
+  }, [scenarioGroupId, target, config.groups]);
 
   useEffect(() => {
     if (!activeScenarioGroup) return;
@@ -889,10 +883,8 @@ export function App() {
 
   const effectiveRailTab: 'console' | 'scenarios' | 'mcp_hub' = activeTab;
   const mcpHubServerCount = config.mcpHub?.servers?.length || 0;
-  const isNarrowViewport = viewportWidth < 1200;
-  const hideGlobalSidebar =
-    activeTab === 'scenarios' &&
-    (scenariosSidebarOverride !== null ? scenariosSidebarOverride : isNarrowViewport);
+  // Services sidebar belongs strictly to Console; Scenarios & MCP Hub are clean dedicated workspaces
+  const showServicesSidebar = activeTab === 'console';
   const hasSettingsNotice =
     Boolean(updateCheck?.hasUpdate) ||
     conflictByServiceId.size > 0 ||
@@ -911,8 +903,12 @@ export function App() {
         isMaximized={isMaximized}
         onSelectTarget={(t) => {
           setTarget(t);
-          if (t?.kind === 'group' || activeTab === 'mcp_hub') setActiveTab('console');
-          setGroupTab('console');
+          if (activeTab === 'scenarios' && t?.kind === 'group') {
+            setScenarioGroupId(t.id);
+          }
+          if (activeTab === 'console') {
+            setGroupTab('console');
+          }
         }}
         onSelectServicePreset={(sid, pid) => void handleSelectServicePreset(sid, pid)}
         onSelectGroupPresetName={setSelectedGroupPresetName}
@@ -980,11 +976,8 @@ export function App() {
           latestUpdateVersion={updateCheck?.hasUpdate ? updateCheck.latestVersion : undefined}
           onSelectConsole={() => setActiveTab('console')}
           onSelectScenarios={() => {
-            if (activeScenarioGroup && target?.kind !== 'group') {
-              setTarget({ kind: 'group', id: activeScenarioGroup.id });
-            }
-            if (activeTab !== 'scenarios') {
-              setScenariosSidebarOverride(null);
+            if (!scenarioGroupId && activeScenarioGroup) {
+              setScenarioGroupId(activeScenarioGroup.id);
             }
             setActiveTab('scenarios');
           }}
@@ -1014,7 +1007,7 @@ export function App() {
           }}
         />
 
-        {!hideGlobalSidebar && (
+        {showServicesSidebar && (
           <>
             <ServicesSidebar
               config={config}
@@ -1024,7 +1017,6 @@ export function App() {
               width={sidebarWidth}
               onSelectTarget={(t) => {
                 setTarget(t);
-                if (t?.kind === 'service' || activeTab === 'mcp_hub') setActiveTab('console');
                 setGroupTab('console');
               }}
               onStartService={(id) => void handleStartService(id)}
@@ -1086,10 +1078,7 @@ export function App() {
                   )
               }
               onOpenGroupScenarios={(grp) => {
-                setTarget({ kind: 'group', id: grp.id });
-                if (activeTab !== 'scenarios') {
-                  setScenariosSidebarOverride(null);
-                }
+                setScenarioGroupId(grp.id);
                 setActiveTab('scenarios');
               }}
               onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
@@ -1171,9 +1160,7 @@ export function App() {
               logsByService={logsByService}
               runsByGroup={groupScenarioRunsByGroup}
               aiCliLabel={configuredAiCliLabel}
-              globalSidebarCollapsed={hideGlobalSidebar}
-              onToggleGlobalSidebar={() => setScenariosSidebarOverride(!hideGlobalSidebar)}
-              onSelectGroup={(gid) => setTarget({ kind: 'group', id: gid })}
+              onSelectGroup={(gid) => setScenarioGroupId(gid)}
               onCreateGroup={() => setGroupModal({ open: true, editing: null })}
               onAddServiceToGroup={(gid) =>
                 setAddQuickModal({ open: true, defaultGroupId: gid })
@@ -1559,7 +1546,10 @@ export function App() {
               groupTab={groupTab}
               logFontSize={typography.logFontSize}
               onChangeGroupTab={setGroupTab}
-              onOpenScenarios={() => setActiveTab('scenarios')}
+              onOpenScenarios={() => {
+                setScenarioGroupId(activeGroup.id);
+                setActiveTab('scenarios');
+              }}
               onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
               onJumpToService={(sid) => {
                 setTarget({ kind: 'service', id: sid });
