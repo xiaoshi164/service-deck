@@ -1,6 +1,6 @@
 {
   "name": "service-deck",
-  "version": "2.20.4",
+  "version": "2.20.5",
   "private": true,
   "license": "MIT",
   "author": "ServiceDeck",
@@ -12,6 +12,7 @@
     "dev:client": "vite",
     "build:web": "vite build",
     "build": "vite build && tsc -p tsconfig.server.json",
+    "nsis:assets": "node scripts/generate-nsis-assets.mjs",
     "start": "node dist-server/server/index.js",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
     "harness:invariants": "node scripts/harness/check-invariants.mjs",

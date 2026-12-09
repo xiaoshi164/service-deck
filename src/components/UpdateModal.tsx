@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
+  AlertTriangle,
   ArrowDownToLine,
+  ArrowRight,
   CheckCircle2,
   ExternalLink,
   FolderOpen,
@@ -18,6 +21,7 @@ interface UpdateModalProps {
   currentVersion: string;
   checkResult: UpdateCheckResult | null;
   task: UpdateDownloadTask;
+  runningServiceCount?: number;
   embedded?: boolean;
   onCheckResult: (res: UpdateCheckResult) => void;
   onTaskUpdate: (task: UpdateDownloadTask) => void;
@@ -198,6 +202,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   currentVersion,
   checkResult,
   task,
+  runningServiceCount = 0,
   embedded = false,
   onCheckResult,
   onTaskUpdate,
@@ -209,6 +214,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     checkResult?.installKind === 'installed' && checkResult.setupAsset ? 'setup' : 'portable'
   );
   const [useMirror, setUseMirror] = useState(true);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [applying, setApplying] = useState(false);
   const [applyingElapsedSec, setApplyingElapsedSec] = useState(0);
 
@@ -273,6 +279,20 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     return () => clearInterval(t);
   }, [task.status, isApplying, onTaskUpdate]);
 
+  // Close confirmation dialog cleanly on Escape
+  useEffect(() => {
+    if (!confirmOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [confirmOpen]);
+
   const handleDownload = async () => {
     setError(null);
     try {
@@ -283,16 +303,12 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     }
   };
 
-  const handleApply = async () => {
-    const isPortableSelfReplace =
-      checkResult?.canSelfUpdate && (task.variant || variant) === 'portable';
-    const confirmMsg = isPortableSelfReplace
-      ? '将自动停止当前运行中的服务、替换为最新版程序并自动重启 ServiceDeck，是否立即继续？'
-      : checkResult?.canSelfUpdate
-        ? '将退出当前 ServiceDeck 并自动启动新版安装程序，是否立即继续？'
-        : '将直接启动已下载的最新版本程序，是否继续？';
-    if (!window.confirm(confirmMsg)) return;
+  const handleApply = () => {
+    setConfirmOpen(true);
+  };
 
+  const executeApply = async () => {
+    setConfirmOpen(false);
     setApplying(true);
     setError(null);
     try {
@@ -658,7 +674,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <button
                 type="button"
                 disabled={isApplying}
-                onClick={() => void handleApply()}
+                onClick={handleApply}
                 className="px-3.5 h-[32px] rounded-lg bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] disabled:opacity-45 text-[12px] font-medium text-white flex items-center gap-1.5 cursor-pointer"
               >
                 <Rocket className="w-3.5 h-3.5" />
@@ -698,10 +714,161 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       </div>
   );
 
-  if (embedded) return inner;
+  const effectiveVariant = task.variant || variant;
+  const isPortableSelfReplace = Boolean(
+    checkResult?.canSelfUpdate && effectiveVariant === 'portable'
+  );
+  const isSetupSelfUpdate = Boolean(
+    checkResult?.canSelfUpdate && effectiveVariant === 'setup'
+  );
+  const confirmTitle = isPortableSelfReplace
+    ? '确认更新并重启 ServiceDeck'
+    : isSetupSelfUpdate
+      ? '确认退出并运行安装程序'
+      : '确认启动新版程序';
+  const confirmCta = isPortableSelfReplace
+    ? '立即更新并重启'
+    : isSetupSelfUpdate
+      ? '退出并运行安装程序'
+      : '立即启动新版';
+  const confirmSteps = isPortableSelfReplace
+    ? [
+        '自动安全停止当前运行中的托管服务',
+        '校验并用最新版程序原地替换当前可执行文件',
+        '自动重启新版 ServiceDeck，配置与数据完整保留',
+      ]
+    : isSetupSelfUpdate
+      ? [
+          '自动安全停止运行中的托管服务并退出当前窗口',
+          '拉起新版安装向导完成升级，本地配置与数据保留',
+        ]
+      : ['直接启动已下载的新版程序，不影响当前运行中的进程'];
+
+  const confirmDialog =
+    confirmOpen && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            className="fixed inset-0 z-[80] bg-black/55 backdrop-blur-[3px] flex items-center justify-center p-4"
+            onClick={() => setConfirmOpen(false)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="sd-update-confirm-title"
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-[440px] popover-surface rounded-2xl overflow-hidden flex flex-col"
+            >
+              {/* Dialog Header */}
+              <div className="px-5 pt-5 pb-3.5 flex items-start gap-3.5">
+                <div className="w-10 h-10 rounded-xl bg-[#3574f0]/18 border border-[#3574f0]/35 flex items-center justify-center shrink-0">
+                  <Rocket className="w-5 h-5 text-[#70b8ff]" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <h3
+                    id="sd-update-confirm-title"
+                    className="text-[14px] font-semibold text-white leading-snug"
+                  >
+                    {confirmTitle}
+                  </h3>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11.5px] font-mono">
+                    <span className="px-1.5 py-[1px] rounded bg-white/[0.06] border border-white/[0.08] text-[#9aa0ae]">
+                      v{checkResult?.currentVersion || currentVersion}
+                    </span>
+                    {checkResult?.latestVersion && (
+                      <>
+                        <ArrowRight className="w-3 h-3 text-[#7c8393] shrink-0" />
+                        <span className="px-1.5 py-[1px] rounded bg-[#3574f0]/20 border border-[#3574f0]/40 text-[#70b8ff] font-semibold">
+                          v{checkResult.latestVersion}
+                        </span>
+                      </>
+                    )}
+                    <span className="px-1.5 py-[1px] rounded bg-white/[0.05] text-[10.5px] font-sans text-[#8d94a3]">
+                      {effectiveVariant === 'setup' ? '标准安装版' : '便携版'}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setConfirmOpen(false)}
+                  aria-label="关闭"
+                  className="p-1 rounded-lg hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer shrink-0 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Dialog Body */}
+              <div className="px-5 pb-4 space-y-3">
+                {runningServiceCount > 0 && checkResult?.canSelfUpdate && (
+                  <div className="px-3 py-2 rounded-xl bg-[#2a2218] border border-[#f0c674]/30 flex items-center gap-2 text-[12px] text-[#f0c674]">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      当前有 <strong className="font-mono">{runningServiceCount}</strong>{' '}
+                      个托管服务运行中，更新前将自动安全停止。
+                    </span>
+                  </div>
+                )}
+
+                <div className="p-3 rounded-xl bg-[#181a1f] border border-white/[0.08] space-y-2">
+                  <div className="text-[11px] font-medium text-[#8d94a3]">接下来将自动完成：</div>
+                  {confirmSteps.map((step, i) => (
+                    <div
+                      key={i}
+                      className="flex items-start gap-2.5 text-[12px] text-[#e6e8ee] leading-relaxed"
+                    >
+                      <span className="mt-[2px] w-4 h-4 rounded-full bg-[#3574f0]/20 border border-[#3574f0]/35 text-[#70b8ff] text-[10px] font-mono font-semibold flex items-center justify-center shrink-0">
+                        {i + 1}
+                      </span>
+                      <span className="flex-1 min-w-0">{step}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1.5 text-[11px] text-[#8d94a3]">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#4ade80] shrink-0" />
+                  <span>所有服务配置、环境变量与密钥保险库均不会丢失</span>
+                </div>
+              </div>
+
+              {/* Dialog Footer */}
+              <div className="px-5 py-3.5 border-t border-white/[0.08] bg-[#1e2027] flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmOpen(false)}
+                  className="px-4 h-[36px] rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[12.5px] font-medium text-[#e6e8ee] cursor-pointer transition-colors"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  autoFocus
+                  onClick={() => void executeApply()}
+                  className="px-4 h-[36px] rounded-lg bg-[#3574f0] hover:bg-[#4682f5] text-[12.5px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Rocket className="w-3.5 h-3.5" />
+                  <span>{confirmCta}</span>
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )
+      : null;
+
+  if (embedded) {
+    return (
+      <>
+        {inner}
+        {confirmDialog}
+      </>
+    );
+  }
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
-      {inner}
-    </div>
+    <>
+      <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
+        {inner}
+      </div>
+      {confirmDialog}
+    </>
   );
 };

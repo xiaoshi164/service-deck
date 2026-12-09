@@ -806,6 +806,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 currentVersion={currentVersion}
                 checkResult={updateCheck}
                 task={updateTask}
+                runningServiceCount={
+                  Object.values(runtimes || {}).filter(
+                    (rt) => rt.status === 'running' || rt.status === 'starting'
+                  ).length
+                }
                 onCheckResult={onUpdateCheckResult}
                 onTaskUpdate={onUpdateTaskChange}
                 onClose={onClose}

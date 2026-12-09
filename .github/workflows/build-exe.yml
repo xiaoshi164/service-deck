@@ -40,6 +40,9 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Generate NSIS installer brand assets
+        run: npm run nsis:assets
+
       - name: Typecheck, Build & Harness Verification
         run: |
           npm run harness:all
