@@ -1441,7 +1441,8 @@ pub async fn ping_mcp_hub_gateway(State(state): State<Arc<AppState>>) -> Respons
     let checked_at = now_ms();
 
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
+        .no_proxy()
+        .timeout(Duration::from_secs(12))
         .build()
     {
         Ok(c) => c,

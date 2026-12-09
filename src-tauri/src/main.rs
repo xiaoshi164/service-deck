@@ -140,6 +140,7 @@ fn run_stdio_mcp_bridge() {
         .expect("Failed to build Tokio runtime for MCP stdio bridge");
 
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(60))
         .build()
         .expect("Failed to build HTTP client for MCP stdio bridge");

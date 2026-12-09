@@ -1067,3 +1067,30 @@ test('Gateway CLI injection supports Qoder/Codex/Gemini/OpenCode, detects drift,
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('McpGatewayManager tools/list returns within bounded time even if one upstream hangs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-mcpgw-hang-'));
+  const hangScript = path.join(tmpDir, 'hang-mcp.mjs');
+  fs.writeFileSync(hangScript, 'setInterval(() => {}, 60000);\n', 'utf-8');
+
+  const gw = new McpGatewayManager(() => 19527);
+  try {
+    const started = Date.now();
+    const tools = await gw.listAggregatedToolDefs([
+      {
+        id: 'srv-hang-1',
+        name: 'hanging_mcp',
+        transport: 'stdio',
+        enabled: true,
+        command: process.execPath,
+        args: [hangScript],
+      },
+    ]);
+    const elapsed = Date.now() - started;
+    assert.deepEqual(tools, []);
+    assert.ok(elapsed < 7000, `Expected bounded tools/list wait (<7s), got ${elapsed}ms`);
+  } finally {
+    gw.shutdownAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

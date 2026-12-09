@@ -828,7 +828,18 @@ export class McpGatewayManager {
       return !st || st === 'idle';
     });
     if (toProbe.length > 0) {
-      await Promise.allSettled(toProbe.map((s) => this.refreshServer(s, false)));
+      // Wait up to 4s so fast/healthy upstreams appear immediately, while slow or broken
+      // upstreams continue finishing in the background without timing out tools/list.
+      const probes = Promise.allSettled(toProbe.map((s) => this.refreshServer(s, false)));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        probes,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 4000);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
     }
 
     const out: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> = [];

@@ -311,6 +311,7 @@ async fn run_loopback_http_probe(
     };
     let clamped_timeout = timeout_ms.clamp(500, 15_000);
     let client = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(clamped_timeout))
         .build()
@@ -1489,7 +1490,7 @@ pub async fn get_mcp_status(State(state): State<Arc<AppState>>) -> impl IntoResp
         "port": port,
         "endpoint": format!("http://127.0.0.1:{}/mcp", port),
         "authToken": state.auth_token,
-        "toolCount": 13,
+        "toolCount": tool_definitions().as_array().map(|a| a.len()).unwrap_or(16),
         "recentCalls": recent_calls,
     }))
 }

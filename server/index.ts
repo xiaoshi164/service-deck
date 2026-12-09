@@ -641,24 +641,28 @@ app.post('/api/mcp-hub/gateway/ping', async (_req, res) => {
     if (sessionId) listHeaders['Mcp-Session-Id'] = sessionId;
 
     let totalTools: number | undefined;
-    const listResp = await fetch(gateway.endpoint, {
-      method: 'POST',
-      headers: listHeaders,
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/list',
-        params: {},
-      }),
-      signal: AbortSignal.timeout(10000),
-    });
-    if (listResp.ok) {
-      const listJson = (await listResp.json().catch(() => null)) as {
-        result?: { tools?: unknown[] };
-      } | null;
-      if (Array.isArray(listJson?.result?.tools)) {
-        totalTools = listJson.result.tools.length;
+    try {
+      const listResp = await fetch(gateway.endpoint, {
+        method: 'POST',
+        headers: listHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/list',
+          params: {},
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (listResp.ok) {
+        const listJson = (await listResp.json().catch(() => null)) as {
+          result?: { tools?: unknown[] };
+        } | null;
+        if (Array.isArray(listJson?.result?.tools)) {
+          totalTools = listJson.result.tools.length;
+        }
       }
+    } catch {
+      // Non-fatal: initialize already succeeded
     }
 
     res.json({

@@ -872,12 +872,24 @@ async fn http_rpc(
     Ok(resp.get("result").cloned().unwrap_or_else(|| json!({})))
 }
 
+fn is_loopback_http_url(raw_url: Option<&str>) -> bool {
+    let Some(raw) = raw_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+}
+
 fn new_pool_entry(srv: &ManagedMcpServer) -> Arc<RwLock<PoolEntry>> {
     let prefix = sanitize_mcp_prefix(&srv.name);
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    if is_loopback_http_url(srv.url.as_deref()) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
     Arc::new(RwLock::new(PoolEntry {
         fingerprint: server_fingerprint(srv),
         stdio: Arc::new(Mutex::new(None)),
@@ -1242,9 +1254,14 @@ impl McpGateway {
                     gw.refresh_server(&srv, self_port, false).await
                 }));
             }
-            for h in handles {
-                let _ = h.await;
-            }
+            // Wait up to 4s so fast/healthy upstreams appear immediately, while slow or broken
+            // upstreams finish in the background without timing out tools/list or gateway probes.
+            let _ = tokio::time::timeout(Duration::from_secs(4), async move {
+                for h in handles {
+                    let _ = h.await;
+                }
+            })
+            .await;
         }
 
         let map = self.pool.read().await;
@@ -1363,5 +1380,19 @@ impl McpGateway {
         for e in entries {
             drop_entry_resources(&e).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_http_url_detection_handles_v4_localhost_and_v6() {
+        assert!(is_loopback_http_url(Some("http://127.0.0.1:19527/mcp")));
+        assert!(is_loopback_http_url(Some("http://localhost:8080/sse")));
+        assert!(is_loopback_http_url(Some("http://[::1]:9000/mcp")));
+        assert!(!is_loopback_http_url(Some("https://mcp.example.com/mcp")));
+        assert!(!is_loopback_http_url(None));
     }
 }
