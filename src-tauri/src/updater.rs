@@ -966,7 +966,7 @@ pub async fn apply_downloaded_update(state: Arc<AppState>) -> Result<String, Str
         }
     });
 
-    Ok(variant)
+    Ok("setup".to_string())
 }
 
 pub fn open_updates_folder(saved_path: Option<&str>) -> Result<(), String> {

@@ -3689,7 +3689,7 @@ dependencies = [
 
 [[package]]
 name = "service-deck"
-version = "2.21.0"
+version = "2.21.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
