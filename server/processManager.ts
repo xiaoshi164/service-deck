@@ -6,6 +6,7 @@ import type {
   LogLevel,
   ServiceConfig,
   ServiceGroup,
+  ServiceGroupItem,
   ServiceRuntime,
 } from '../shared/types.js';
 import { resolveServiceExecution } from './envResolver.js';
@@ -199,6 +200,34 @@ export class ProcessManager {
       return list.slice(list.length - limit);
     }
     return list;
+  }
+
+  public getLogsSince(
+    serviceId: string,
+    options?: { limit?: number; afterId?: number }
+  ): { entries: LogEntry[]; reset: boolean } {
+    const list = this.logs.get(serviceId) || [];
+    const limit = options?.limit && options.limit > 0 ? options.limit : undefined;
+    const afterId = options?.afterId && options.afterId > 0 ? options.afterId : undefined;
+
+    if (!afterId) {
+      const entries = limit && list.length > limit ? list.slice(list.length - limit) : list;
+      return { entries, reset: false };
+    }
+    if (list.length === 0) {
+      return { entries: [], reset: true };
+    }
+    const lastServerId = list[list.length - 1].id;
+    const anchorPresent = list.some((e) => e.id === afterId);
+    if (lastServerId < afterId || (list.length < MAX_LOG_LINES && !anchorPresent)) {
+      const entries = limit && list.length > limit ? list.slice(list.length - limit) : list;
+      return { entries, reset: true };
+    }
+    let filtered = list.filter((e) => e.id > afterId);
+    if (limit && filtered.length > limit) {
+      filtered = filtered.slice(filtered.length - limit);
+    }
+    return { entries: filtered, reset: false };
   }
 
   public clearLogs(serviceId: string): void {
@@ -572,6 +601,7 @@ export class ProcessManager {
               currentRt.status = 'running';
               this.onStatusChange({ ...currentRt });
             }
+            managed.readyResolvers.splice(0).forEach((fn) => fn());
             this.pushLog(
               service.id,
               `\x1b[33m⚠ 外层启动进程已退出，但托管子进程仍在运行 (PID: ${surviving.join(', ')})，继续跟踪中\x1b[0m`,
@@ -584,7 +614,6 @@ export class ProcessManager {
         }
 
         this.processes.delete(service.id);
-        managed.readyResolvers.splice(0).forEach((fn) => fn());
 
         const currentRt = this.runtimes.get(service.id);
         if (currentRt) {
@@ -594,6 +623,7 @@ export class ProcessManager {
           currentRt.status = code === 0 || code === null ? 'stopped' : 'error';
           this.onStatusChange({ ...currentRt });
         }
+        managed.readyResolvers.splice(0).forEach((fn) => fn());
 
         const exitText =
           code === 0
@@ -729,13 +759,18 @@ export class ProcessManager {
 
     return new Promise((resolve) => {
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const done = () => {
         if (settled) return;
         settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
         resolve();
       };
       managed.readyResolvers.push(done);
-      setTimeout(done, timeoutMs);
+      timer = setTimeout(done, timeoutMs);
     });
   }
 
@@ -747,9 +782,151 @@ export class ProcessManager {
     const targetPresetName = presetNameOverride || group.defaultPresetName;
     const serviceMap = new Map(config.services.map((s) => [s.id, s]));
 
+    // Deduplicate group items by serviceId while preserving declaration order
+    const seenIds = new Set<string>();
+    const uniqueItems: ServiceGroupItem[] = [];
+    for (const item of group.items) {
+      if (!seenIds.has(item.serviceId)) {
+        seenIds.add(item.serviceId);
+        uniqueItems.push(item);
+      }
+    }
+
+    const depsMap = sanitizeGroupDependencies(uniqueItems);
+    const hasExplicitDeps = Array.from(depsMap.values()).some((deps) => deps.length > 0);
+
+    if (hasExplicitDeps) {
+      type UpstreamOutcome = { ok: boolean; reason?: string };
+      const dependedBySomeone = new Set<string>();
+      for (const deps of depsMap.values()) {
+        for (const d of deps) dependedBySomeone.add(d);
+      }
+
+      const resolvers = new Map<string, (res: UpstreamOutcome) => void>();
+      const outcomes = new Map<string, Promise<UpstreamOutcome>>();
+      for (const item of uniqueItems) {
+        outcomes.set(
+          item.serviceId,
+          new Promise<UpstreamOutcome>((resolve) => {
+            resolvers.set(item.serviceId, resolve);
+          })
+        );
+      }
+
+      const logSys = (sid: string, msg: string) => {
+        if (typeof this.pushLog === 'function') {
+          this.pushLog(sid, msg, 'system');
+        }
+      };
+
+      const markBlockedRuntime = (sid: string, errMsg: string) => {
+        if (this.runtimes instanceof Map) {
+          const cur = this.getRuntime(sid);
+          if (cur.status === 'stopped') {
+            cur.lastError = errMsg;
+            this.runtimes.set(sid, cur);
+            if (typeof this.onStatusChange === 'function') {
+              this.onStatusChange({ ...cur });
+            }
+          }
+        }
+      };
+
+      await Promise.all(
+        uniqueItems.map(async (item) => {
+          const finish = (res: UpstreamOutcome) => {
+            resolvers.get(item.serviceId)?.(res);
+          };
+          const svc = serviceMap.get(item.serviceId);
+          if (!svc) {
+            finish({ ok: false, reason: '服务配置不存在' });
+            return;
+          }
+
+          const myDeps = depsMap.get(svc.id) || [];
+          if (myDeps.length > 0) {
+            const depInfos = myDeps.map((depId) => {
+              const depSvc = serviceMap.get(depId);
+              const label = depSvc
+                ? depSvc.port
+                  ? `${depSvc.name} (:${depSvc.port})`
+                  : depSvc.name
+                : depId;
+              return { depId, label };
+            });
+
+            logSys(
+              svc.id,
+              `\x1b[36m⏳ 编排依赖：等待上游服务 [${depInfos.map((d) => d.label).join('、')}] 就绪...\x1b[0m`
+            );
+
+            const failedDeps: string[] = [];
+            for (const { depId, label } of depInfos) {
+              const outcome = (await outcomes.get(depId)) || { ok: false, reason: '未知状态' };
+              if (!outcome.ok) {
+                failedDeps.push(outcome.reason ? `${label}（${outcome.reason}）` : label);
+              }
+            }
+
+            if (failedDeps.length > 0) {
+              const reasonText = `上游依赖 [${failedDeps.join('、')}] 未就绪`;
+              logSys(
+                svc.id,
+                `\x1b[31m⛔ 编排阻塞：${reasonText}，已跳过启动当前服务\x1b[0m`
+              );
+              markBlockedRuntime(svc.id, reasonText);
+              finish({ ok: false, reason: '上游依赖未就绪' });
+              return;
+            }
+
+            logSys(svc.id, '\x1b[32m✓ 上游依赖已满足，开始启动当前服务\x1b[0m');
+          }
+
+          const curStatus = this.getRuntime(svc.id).status;
+          if (curStatus !== 'running' && curStatus !== 'starting') {
+            try {
+              await this.startService(svc, config, {
+                presetId: item.presetId,
+                presetName: item.presetId ? undefined : targetPresetName,
+              });
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : String(err);
+              finish({ ok: false, reason: `启动失败: ${msg}` });
+              return;
+            }
+          }
+
+          const mustWaitReady = dependedBySomeone.has(svc.id) || Boolean(item.waitForReady);
+          if (mustWaitReady) {
+            await this.waitForServiceReady(svc.id, 60000);
+            const afterStatus = this.getRuntime(svc.id).status;
+            if (afterStatus !== 'running') {
+              finish({
+                ok: false,
+                reason: afterStatus === 'starting' ? '等待就绪超时' : '启动异常退出',
+              });
+              return;
+            }
+          } else {
+            const afterStatus = this.getRuntime(svc.id).status;
+            if (afterStatus === 'error') {
+              finish({ ok: false, reason: '启动异常退出' });
+              return;
+            }
+          }
+
+          if (item.delayMs && item.delayMs > 0) {
+            await new Promise((r) => setTimeout(r, item.delayMs));
+          }
+          finish({ ok: true });
+        })
+      );
+      return;
+    }
+
     if (group.launchMode === 'parallel') {
       await Promise.all(
-        group.items.map(async (item) => {
+        uniqueItems.map(async (item) => {
           const svc = serviceMap.get(item.serviceId);
           if (!svc) return;
           const st = this.getRuntime(svc.id).status;
@@ -767,7 +944,7 @@ export class ProcessManager {
       return;
     }
 
-    for (const item of group.items) {
+    for (const item of uniqueItems) {
       const svc = serviceMap.get(item.serviceId);
       if (!svc) continue;
       const st = this.getRuntime(svc.id).status;
@@ -824,6 +1001,51 @@ export class ProcessManager {
     if (this.statsTimer) clearInterval(this.statsTimer);
     if (this.flushTimer) clearTimeout(this.flushTimer);
   }
+}
+
+export function sanitizeGroupDependencies(items: ServiceGroupItem[]): Map<string, string[]> {
+  const memberIds = new Set(items.map((it) => it.serviceId));
+  const depsMap = new Map<string, string[]>();
+
+  for (const it of items) {
+    const clean: string[] = [];
+    for (const dep of it.dependsOn || []) {
+      if (dep !== it.serviceId && memberIds.has(dep) && !clean.includes(dep)) {
+        clean.push(dep);
+      }
+    }
+    depsMap.set(it.serviceId, clean);
+  }
+
+  // Break cycles greedily using 3-color DFS marking (0=unvisited, 1=visiting, 2=done)
+  const state = new Map<string, number>();
+  const dfs = (node: string) => {
+    state.set(node, 1);
+    const neighbors = depsMap.get(node) || [];
+    const kept: string[] = [];
+    for (const nb of neighbors) {
+      const st = state.get(nb) ?? 0;
+      if (st === 1) {
+        // Drop back-edge to prevent deadlock
+        continue;
+      }
+      if (st === 0) {
+        kept.push(nb);
+        dfs(nb);
+      } else {
+        kept.push(nb);
+      }
+    }
+    depsMap.set(node, kept);
+    state.set(node, 2);
+  };
+
+  for (const it of items) {
+    if ((state.get(it.serviceId) ?? 0) === 0) {
+      dfs(it.serviceId);
+    }
+  }
+  return depsMap;
 }
 
 function safeRegExp(pattern: string): RegExp | null {

@@ -172,10 +172,16 @@ export const api = {
     }),
 
   // Logs
-  getLogs: (id: string, limit?: number) =>
-    request<{ entries: LogEntry[] }>(
-      `/api/services/${encodeURIComponent(id)}/logs${limit ? `?limit=${limit}` : ''}`
-    ),
+  getLogs: (id: string, options?: number | { limit?: number; afterId?: number }) => {
+    const opts = typeof options === 'number' ? { limit: options } : options || {};
+    const params = new URLSearchParams();
+    if (opts.limit && opts.limit > 0) params.set('limit', String(opts.limit));
+    if (opts.afterId && opts.afterId > 0) params.set('afterId', String(opts.afterId));
+    const qs = params.toString();
+    return request<{ entries: LogEntry[]; reset?: boolean }>(
+      `/api/services/${encodeURIComponent(id)}/logs${qs ? `?${qs}` : ''}`
+    );
+  },
 
   clearLogs: (id: string) =>
     request<{ ok: boolean }>(`/api/services/${encodeURIComponent(id)}/logs/clear`, {
@@ -629,7 +635,7 @@ export const api = {
   checkForUpdates: (force = false) =>
     request<UpdateCheckResult>(`/api/update/check${force ? '?force=true' : ''}`),
 
-  downloadUpdate: (payload?: { variant?: 'portable' | 'setup'; useMirror?: boolean }) =>
+  downloadUpdate: (payload?: { useMirror?: boolean }) =>
     request<UpdateDownloadTask>('/api/update/download', {
       method: 'POST',
       body: JSON.stringify(payload || {}),

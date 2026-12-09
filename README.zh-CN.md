@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  基于 <strong>Rust + Tauri v2 + React</strong> · 单文件便携版约 10 MB · 多版本运行环境管家 · 系统凭据密钥 · 多 CLI 统一 MCP 同步
+  基于 <strong>Rust + Tauri v2 + React</strong> · 轻量级 Windows 安装包（约 4 MB） · 多版本运行环境管家 · 系统凭据密钥 · 多 CLI 统一 MCP 同步
 </p>
 
 <p align="center">
@@ -104,8 +104,7 @@
 
 | 形态 | 技术栈 | 说明 |
 | :--- | :--- | :--- |
-| **`ServiceDeck-Tauri-Portable-*.exe`**（约 10 MB） | Rust + Tauri v2 + Axum + `rust-embed` 内嵌前端 | 官方单文件绿色免安装版，双击即用 |
-| **`ServiceDeck-Tauri-Setup-*.exe`**（约 3.7 MB） | Rust + Tauri v2 NSIS 安装包 | 官方标准 Windows 安装包，含快捷方式 |
+| **`ServiceDeck-Tauri-Setup-*.exe`**（约 4 MB） | Rust + Tauri v2 NSIS 安装包（`rust-embed` 内嵌前端） | 官方标准 Windows 安装包，含快捷方式与在线升级 |
 | **`npm run dev`**（开发调试模式） | Node Express (`server/`) + Vite React (`src/`) | 用于前端/接口快速联调与黑盒测试，并非正式打包形态 |
 
 前往 [**GitHub Releases**](https://github.com/xiaoshi164/service-deck/releases/latest) 下载最新版 Windows 安装包。

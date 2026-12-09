@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AppConfig, ConfigLoadWarning, McpConfig } from '../shared/types.js';
+import type { AppConfig, ConfigLoadWarning, McpConfig, McpHubConfig } from '../shared/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -156,28 +156,44 @@ export function saveConfigSerialized(config: AppConfig): Promise<void> {
   return task;
 }
 
-export function saveConfig(config: AppConfig): void {
-  atomicWriteFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+export function saveConfig(config: AppConfig, customDataDir?: string): void {
+  const targetFile = customDataDir
+    ? path.join(path.resolve(customDataDir), 'config.json')
+    : CONFIG_FILE;
+  atomicWriteFileSync(targetFile, JSON.stringify(config, null, 2));
 }
 
-export function loadConfigDetailed(): ConfigLoadResult {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (!fs.existsSync(CONFIG_FILE)) {
+function normalizeLoadedMcpHub(raw?: Partial<McpHubConfig> | null): McpHubConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  return {
+    servers: Array.isArray(raw.servers) ? raw.servers : [],
+    ...(Array.isArray(raw.enabledClientIds) ? { enabledClientIds: raw.enabledClientIds } : {}),
+  };
+}
+
+export function loadConfigDetailed(customDataDir?: string): ConfigLoadResult {
+  const targetDir = customDataDir ? path.resolve(customDataDir) : DATA_DIR;
+  const targetFile = customDataDir ? path.join(targetDir, 'config.json') : CONFIG_FILE;
+  fs.mkdirSync(targetDir, { recursive: true });
+  if (!fs.existsSync(targetFile)) {
     const initial = createEmptyConfig();
-    saveConfig(initial);
+    if (customDataDir) {
+      initial.runtimeStorageDir = path.join(targetDir, 'runtimes');
+    }
+    saveConfig(initial, customDataDir);
     return { config: initial, warning: null };
   }
 
   let raw: string;
   try {
-    raw = fs.readFileSync(CONFIG_FILE, 'utf-8');
+    raw = fs.readFileSync(targetFile, 'utf-8');
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return {
       config: createEmptyConfig(),
       warning: {
         kind: 'read_error',
-        path: CONFIG_FILE,
+        path: targetFile,
         message: `无法读取配置文件: ${msg}`,
         recoveryHint: '已保留原配置文件且未覆盖。请检查文件权限或磁盘状态，修复后重启，或点击「备份并重置」。',
       },
@@ -189,6 +205,16 @@ export function loadConfigDetailed(): ConfigLoadResult {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('配置根节点必须是 JSON 对象');
     }
+    const mcpHub = normalizeLoadedMcpHub(parsed.mcpHub);
+    const aiCli =
+      parsed.aiCli && typeof parsed.aiCli === 'object' && !Array.isArray(parsed.aiCli)
+        ? parsed.aiCli
+        : undefined;
+    const npmRegistry =
+      typeof parsed.npmRegistry === 'string' && parsed.npmRegistry.trim().length > 0
+        ? parsed.npmRegistry.trim()
+        : undefined;
+
     const config: AppConfig = {
       version: parsed.version ?? 1,
       services: Array.isArray(parsed.services) ? parsed.services : [],
@@ -198,9 +224,12 @@ export function loadConfigDetailed(): ConfigLoadResult {
         ? parsed.globalPresetNames
         : ['dev', 'test', 'prod'],
       recentScanPaths: Array.isArray(parsed.recentScanPaths) ? parsed.recentScanPaths : [],
-      runtimeStorageDir: parsed.runtimeStorageDir || path.join(DATA_DIR, 'runtimes'),
+      runtimeStorageDir: parsed.runtimeStorageDir || path.join(targetDir, 'runtimes'),
       customRuntimes: Array.isArray(parsed.customRuntimes) ? parsed.customRuntimes : [],
       mcp: normalizeMcpConfig(parsed.mcp),
+      ...(mcpHub ? { mcpHub } : {}),
+      ...(aiCli ? { aiCli } : {}),
+      ...(npmRegistry ? { npmRegistry } : {}),
     };
     return { config, warning: null };
   } catch (err: unknown) {
@@ -209,7 +238,7 @@ export function loadConfigDetailed(): ConfigLoadResult {
       config: createEmptyConfig(),
       warning: {
         kind: 'parse_error',
-        path: CONFIG_FILE,
+        path: targetFile,
         message: `配置文件 JSON 格式损坏: ${msg}`,
         recoveryHint: '已原样保留损坏的 config.json 且禁止覆盖写入。请手动修复该文件后重启，或点击「备份损坏文件并重置」。',
       },
@@ -591,8 +620,18 @@ setInterval(() => {
       launchMode: 'sequential',
       items: [
         { serviceId: 'demo-spring-auth', waitForReady: true, delayMs: 300 },
-        { serviceId: 'demo-spring-order', waitForReady: true, delayMs: 300 },
-        { serviceId: 'demo-node-web', waitForReady: false, delayMs: 200 },
+        {
+          serviceId: 'demo-spring-order',
+          waitForReady: true,
+          delayMs: 300,
+          dependsOn: ['demo-spring-auth'],
+        },
+        {
+          serviceId: 'demo-node-web',
+          waitForReady: false,
+          delayMs: 200,
+          dependsOn: ['demo-spring-order'],
+        },
       ],
     });
   }

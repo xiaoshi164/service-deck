@@ -4,8 +4,9 @@ use crate::server::AppState;
 use crate::storage::data_dir;
 use futures_util::StreamExt;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,25 +46,10 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
 }
 
 fn detect_install_kind() -> (String, Option<String>) {
-    let Ok(exe) = std::env::current_exe() else {
-        return ("portable".into(), None);
-    };
-    let exe_str = exe.to_string_lossy().to_string();
-    let lower = exe_str.to_ascii_lowercase();
-    let has_uninstaller = exe
-        .parent()
-        .map(|p| p.join("uninstall.exe").exists())
-        .unwrap_or(false);
-    let in_install_dir = lower.contains("\\program files")
-        || lower.contains("\\appdata\\local\\programs")
-        || lower.contains("\\appdata\\local\\servicedeck");
-
-    let kind = if has_uninstaller || in_install_dir {
-        "installed".to_string()
-    } else {
-        "portable".to_string()
-    };
-    (kind, Some(exe_str))
+    let current_exe_path = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    ("installed".to_string(), current_exe_path)
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -78,26 +64,252 @@ fn sanitize_filename(name: &str) -> String {
         .collect()
 }
 
-fn verify_pe_exe(path: &Path, expected_size: u64) -> Result<(), String> {
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+struct Sha256Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256Hasher {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+            Self::compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress_block(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            Self::compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.state, &self.buf);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{:08x}", word);
+        }
+        out
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn sha256_bytes_hex(data: &[u8]) -> String {
+    let mut h = Sha256Hasher::new();
+    h.update(data);
+    h.finalize_hex()
+}
+
+pub(crate) fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("无法打开文件计算 SHA-256: {}", e))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件计算 SHA-256 失败: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+pub(crate) fn normalize_sha256_digest(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    let stripped = s
+        .strip_prefix("sha256:")
+        .or_else(|| s.strip_prefix("SHA256:"))
+        .unwrap_or(s)
+        .trim();
+    if stripped.len() == 64 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(stripped.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_sha256sums_manifest(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash_part) = parts.next() else {
+            continue;
+        };
+        let Some(name_part) = parts.next() else {
+            continue;
+        };
+        if let Some(norm) = normalize_sha256_digest(Some(hash_part)) {
+            let clean_name = name_part.trim_start_matches('*');
+            if let Some(base) = Path::new(clean_name).file_name().and_then(|s| s.to_str()) {
+                map.insert(base.to_string(), norm);
+            }
+        }
+    }
+    map
+}
+
+pub(crate) fn verify_update_exe(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: Option<&str>,
+) -> Result<String, String> {
+    if expected_size == 0 {
+        return Err("缺少更新包预期文件大小信息，出于安全考虑已拒绝应用未校验文件".into());
+    }
+    let Some(expected_hash) = normalize_sha256_digest(expected_sha256) else {
+        return Err("缺少官方 SHA-256 完整性摘要，出于安全考虑已拒绝应用未校验更新包".into());
+    };
+
     let meta = fs::metadata(path).map_err(|e| format!("无法读取已下载文件: {}", e))?;
-    if meta.len() < 2 {
+    if meta.len() < 64 {
         return Err("下载文件过小或为空".into());
     }
-    if expected_size > 0 && meta.len() != expected_size {
+    if meta.len() != expected_size {
         return Err(format!(
             "文件大小校验失败（期望 {} 字节，实际 {} 字节）",
             expected_size,
             meta.len()
         ));
     }
+
     let mut f = File::open(path).map_err(|e| format!("无法打开已下载文件: {}", e))?;
-    let mut magic = [0u8; 2];
-    f.read_exact(&mut magic)
+    let mut hdr = [0u8; 64];
+    f.read_exact(&mut hdr)
         .map_err(|e| format!("读取文件头失败: {}", e))?;
-    if &magic != b"MZ" {
+    if &hdr[0..2] != b"MZ" {
         return Err("文件校验失败：不是有效的 Windows 可执行文件 (MZ)".into());
     }
-    Ok(())
+    let pe_offset = u32::from_le_bytes([hdr[0x3c], hdr[0x3d], hdr[0x3e], hdr[0x3f]]) as u64;
+    if pe_offset < 0x40 || pe_offset + 4 > meta.len() {
+        return Err("文件校验失败：PE 头部偏移无效".into());
+    }
+    f.seek(SeekFrom::Start(pe_offset))
+        .map_err(|e| format!("定位 PE 签名失败: {}", e))?;
+    let mut pe_sig = [0u8; 4];
+    f.read_exact(&mut pe_sig)
+        .map_err(|e| format!("读取 PE 签名失败: {}", e))?;
+    if &pe_sig != b"PE\0\0" {
+        return Err("文件校验失败：缺少有效的 Windows PE 签名".into());
+    }
+    drop(f);
+
+    let actual_hash = compute_file_sha256(path)?;
+    if actual_hash != expected_hash {
+        return Err(format!(
+            "SHA-256 完整性校验失败（期望 {}...，实际 {}...），文件可能损坏或被篡改",
+            &expected_hash[..12],
+            &actual_hash[..12]
+        ));
+    }
+    Ok(actual_hash)
 }
 
 fn build_release_api_url() -> String {
@@ -186,9 +398,9 @@ pub async fn check_for_updates(
         .unwrap_or("https://github.com/xiaoshi164/service-deck/releases")
         .to_string();
 
-    let mut portable_asset: Option<UpdateAssetInfo> = None;
     let mut setup_asset: Option<UpdateAssetInfo> = None;
-    let mut first_exe: Option<UpdateAssetInfo> = None;
+    let mut fallback_exe: Option<UpdateAssetInfo> = None;
+    let mut checksum_manifest_url: Option<String> = None;
 
     if let Some(assets) = v.get("assets").and_then(|x| x.as_array()) {
         for a in assets {
@@ -198,10 +410,15 @@ pub async fn check_for_updates(
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
             let size = a.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+            let sha256 = normalize_sha256_digest(a.get("digest").and_then(|x| x.as_str()));
             if name.is_empty() || dl.is_empty() {
                 continue;
             }
             let lower = name.to_ascii_lowercase();
+            if lower == "sha256sums.txt" || lower == "checksums.txt" {
+                checksum_manifest_url = Some(dl.to_string());
+                continue;
+            }
             if !lower.ends_with(".exe") {
                 continue;
             }
@@ -209,21 +426,39 @@ pub async fn check_for_updates(
                 name: name.to_string(),
                 size,
                 download_url: dl.to_string(),
+                sha256,
             };
-            if first_exe.is_none() {
-                first_exe = Some(info.clone());
-            }
-            if lower.contains("portable") && portable_asset.is_none() {
-                portable_asset = Some(info);
-            } else if (lower.contains("setup") || lower.contains("installer"))
-                && setup_asset.is_none()
-            {
+            if (lower.contains("setup") || lower.contains("installer")) && setup_asset.is_none() {
                 setup_asset = Some(info);
+            } else if !lower.contains("portable") && fallback_exe.is_none() {
+                fallback_exe = Some(info);
             }
         }
     }
-    if portable_asset.is_none() {
-        portable_asset = first_exe;
+    if setup_asset.is_none() {
+        setup_asset = fallback_exe;
+    }
+
+    // Fallback: populate SHA-256 from official SHA256SUMS.txt if release API lacked asset.digest
+    let needs_manifest = setup_asset
+        .as_ref()
+        .map(|a| a.sha256.is_none())
+        .unwrap_or(false);
+    if needs_manifest {
+        if let Some(ref sum_url) = checksum_manifest_url {
+            if let Ok(sum_resp) = client.get(sum_url).send().await {
+                if sum_resp.status().is_success() {
+                    if let Ok(sum_text) = sum_resp.text().await {
+                        let manifest = parse_sha256sums_manifest(&sum_text);
+                        if let Some(ref mut sa) = setup_asset {
+                            if sa.sha256.is_none() {
+                                sa.sha256 = manifest.get(&sa.name).cloned();
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let (install_kind, current_exe_path) = detect_install_kind();
@@ -238,7 +473,6 @@ pub async fn check_for_updates(
         install_kind,
         can_self_update: true,
         current_exe_path,
-        portable_asset,
         setup_asset,
         checked_at: now_ms(),
     };
@@ -252,9 +486,13 @@ async fn publish_task(state: &Arc<AppState>, task: UpdateDownloadTask) {
     state.broadcast(&WsServerMessage::AppUpdate { task });
 }
 
-fn build_download_candidates(raw_url: &str, use_mirror: bool) -> Vec<(String, &'static str)> {
+fn build_download_candidates(
+    raw_url: &str,
+    use_mirror: bool,
+    has_verified_sha256: bool,
+) -> Vec<(String, &'static str)> {
     let mut urls = Vec::new();
-    if use_mirror && raw_url.starts_with("https://github.com/") {
+    if use_mirror && has_verified_sha256 && raw_url.starts_with("https://github.com/") {
         urls.push((format!("https://gh-proxy.com/{}", raw_url), "加速镜像 #1"));
         urls.push((format!("https://ghfast.top/{}", raw_url), "加速镜像 #2"));
     }
@@ -264,7 +502,6 @@ fn build_download_candidates(raw_url: &str, use_mirror: bool) -> Vec<(String, &'
 
 pub async fn start_update_download(
     state: Arc<AppState>,
-    variant: String,
     use_mirror: bool,
 ) -> Result<UpdateDownloadTask, String> {
     {
@@ -279,25 +516,27 @@ pub async fn start_update_download(
         None => check_for_updates(&state, false).await?,
     };
 
-    let (chosen_variant, asset) = if variant == "setup" {
-        match check.setup_asset.clone() {
-            Some(a) => ("setup".to_string(), a),
-            None => return Err("当前 Release 未提供 Setup 安装包，请改用便携版下载".into()),
-        }
-    } else {
-        match check.portable_asset.clone() {
-            Some(a) => ("portable".to_string(), a),
-            None => return Err("当前 Release 未找到可下载的便携版 EXE 文件".into()),
-        }
+    let chosen_variant = "setup".to_string();
+    let Some(asset) = check.setup_asset.clone() else {
+        return Err("当前 Release 未提供 Windows 安装包".into());
     };
+
+    let Some(expected_sha256) = normalize_sha256_digest(asset.sha256.as_deref()) else {
+        return Err("官方发布元数据缺少 SHA-256 校验摘要，出于安全考虑已中止下载".into());
+    };
+    if asset.size == 0 {
+        return Err("官方发布元数据缺少有效文件大小，出于安全考虑已中止下载".into());
+    }
 
     let dir = updates_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {}", e))?;
     let safe_name = sanitize_filename(&asset.name);
     let final_path = dir.join(&safe_name);
 
-    // Reuse already-downloaded & verified binary if present
-    if final_path.exists() && verify_pe_exe(&final_path, asset.size).is_ok() {
+    // Reuse already-downloaded & SHA-256 verified binary if present
+    if final_path.exists()
+        && verify_update_exe(&final_path, asset.size, Some(&expected_sha256)).is_ok()
+    {
         let ready = UpdateDownloadTask {
             status: "ready".into(),
             variant: Some(chosen_variant),
@@ -307,7 +546,11 @@ pub async fn start_update_download(
             total_bytes: asset.size,
             percent: 100,
             saved_path: Some(final_path.to_string_lossy().to_string()),
-            message: format!("v{} 已下载就绪，点击「立即更新并重启」即可完成升级", check.latest_version),
+            sha256: Some(expected_sha256),
+            message: format!(
+                "v{} 安装包已通过 SHA-256 校验就绪，点击「运行安装程序并退出」即可完成升级",
+                check.latest_version
+            ),
         };
         publish_task(&state, ready.clone()).await;
         return Ok(ready);
@@ -322,6 +565,7 @@ pub async fn start_update_download(
         total_bytes: asset.size,
         percent: 0,
         saved_path: None,
+        sha256: Some(expected_sha256.clone()),
         message: format!("正在准备下载 {}...", asset.name),
     };
     publish_task(&state, initial.clone()).await;
@@ -329,7 +573,7 @@ pub async fn start_update_download(
     let bg_state = Arc::clone(&state);
     let version_str = check.latest_version.clone();
     tokio::spawn(async move {
-        let candidates = build_download_candidates(&asset.download_url, use_mirror);
+        let candidates = build_download_candidates(&asset.download_url, use_mirror, true);
         let client = match reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(12))
             .timeout(Duration::from_secs(300))
@@ -349,6 +593,7 @@ pub async fn start_update_download(
                         total_bytes: asset.size,
                         percent: 0,
                         saved_path: None,
+                        sha256: Some(expected_sha256),
                         message: format!("创建下载客户端失败: {}", e),
                     },
                 )
@@ -373,6 +618,7 @@ pub async fn start_update_download(
                     total_bytes: asset.size,
                     percent: 0,
                     saved_path: None,
+                    sha256: Some(expected_sha256.clone()),
                     message: format!("正在通过 {} 下载 {}...", label, asset.name),
                 },
             )
@@ -435,6 +681,7 @@ pub async fn start_update_download(
                                     total_bytes: total,
                                     percent: pct,
                                     saved_path: None,
+                                    sha256: Some(expected_sha256.clone()),
                                     message: format!("正在通过 {} 下载 ({}%)...", label, pct),
                                 },
                             )
@@ -457,7 +704,9 @@ pub async fn start_update_download(
                 continue;
             }
 
-            if let Err(verr) = verify_pe_exe(&part_path, asset.size) {
+            if let Err(verr) =
+                verify_update_exe(&part_path, asset.size, Some(&expected_sha256))
+            {
                 last_err = format!("{} {}", label, verr);
                 let _ = fs::remove_file(&part_path);
                 continue;
@@ -481,10 +730,14 @@ pub async fn start_update_download(
                     version: Some(version_str.clone()),
                     asset_name: Some(asset.name),
                     downloaded_bytes: downloaded,
-                    total_bytes: if total > 0 { total } else { downloaded },
+                    total_bytes: asset.size,
                     percent: 100,
                     saved_path: Some(final_path.to_string_lossy().to_string()),
-                    message: format!("v{} 已下载并校验通过，点击即可完成更新", version_str),
+                    sha256: Some(expected_sha256),
+                    message: format!(
+                        "v{} 已下载并通过 SHA-256 完整性校验，点击即可完成更新",
+                        version_str
+                    ),
                 },
             )
             .await;
@@ -503,6 +756,7 @@ pub async fn start_update_download(
                 total_bytes: asset.size,
                 percent: 0,
                 saved_path: None,
+                sha256: Some(expected_sha256),
                 message: format!("下载更新失败：{}", last_err),
             },
         )
@@ -516,105 +770,97 @@ fn escape_ps_single_quoted(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+pub(crate) fn build_setup_update_ps_script(
+    old_pid: u32,
+    setup_exe: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<String, String> {
+    let Some(sha) = normalize_sha256_digest(Some(expected_sha256)) else {
+        return Err("生成安装版更新脚本失败：缺少有效的 SHA-256 摘要".into());
+    };
+    if expected_size == 0 {
+        return Err("生成安装版更新脚本失败：缺少有效的预期文件大小".into());
+    }
+    Ok(format!(
+        "\u{FEFF}$ErrorActionPreference = 'Stop'\r\n\
+         $oldPid = {}\r\n\
+         $setupExe = '{}'\r\n\
+         $expectedSize = {}\r\n\
+         $expectedSha256 = '{}'\r\n\
+         for ($i = 0; $i -lt 120; $i++) {{\r\n\
+           if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
+           Start-Sleep -Milliseconds 250\r\n\
+         }}\r\n\
+         Start-Sleep -Milliseconds 300\r\n\
+         function Get-FileSha256Hex([string]$FilePath) {{\r\n\
+           $sha = [System.Security.Cryptography.SHA256]::Create()\r\n\
+           $stream = [System.IO.File]::OpenRead($FilePath)\r\n\
+           try {{\r\n\
+             $bytes = $sha.ComputeHash($stream)\r\n\
+             return ([System.BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()\r\n\
+           }} finally {{\r\n\
+             $stream.Dispose()\r\n\
+             $sha.Dispose()\r\n\
+           }}\r\n\
+         }}\r\n\
+         if (Test-Path -LiteralPath $setupExe) {{\r\n\
+           $item = Get-Item -LiteralPath $setupExe -ErrorAction Stop\r\n\
+           $hash = Get-FileSha256Hex $setupExe\r\n\
+           if (($item.Length -eq $expectedSize) -and ($hash -ieq $expectedSha256)) {{\r\n\
+             if ($env:SERVICEDECK_UPDATER_MARKER_FILE) {{\r\n\
+               Set-Content -LiteralPath $env:SERVICEDECK_UPDATER_MARKER_FILE -Value 'VERIFIED' -Encoding ASCII\r\n\
+             }}\r\n\
+             if ($env:SERVICEDECK_UPDATER_NO_LAUNCH -ne '1') {{\r\n\
+               Start-Process -FilePath $setupExe\r\n\
+             }}\r\n\
+           }}\r\n\
+         }}\r\n\
+         if ($env:SERVICEDECK_UPDATER_KEEP_SCRIPT -ne '1') {{\r\n\
+           Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n\
+         }}\r\n",
+        old_pid,
+        escape_ps_single_quoted(setup_exe),
+        expected_size,
+        escape_ps_single_quoted(&sha),
+    ))
+}
+
 pub async fn apply_downloaded_update(state: Arc<AppState>) -> Result<String, String> {
     let task = state.update_task.read().await.clone();
     if task.status != "ready" {
-        return Err("请先下载完成更新包后再执行应用更新".into());
+        return Err("请先下载完成安装包后再执行应用更新".into());
     }
     let Some(saved_path_str) = task.saved_path.clone() else {
-        return Err("未找到已下载的更新文件路径".into());
+        return Err("未找到已下载的安装包文件路径".into());
     };
     let saved_path = PathBuf::from(&saved_path_str);
-    verify_pe_exe(&saved_path, 0)?;
+    let verified_sha = verify_update_exe(&saved_path, task.total_bytes, task.sha256.as_deref())?;
 
-    let variant = task.variant.clone().unwrap_or_else(|| "portable".into());
+    let variant = "setup".to_string();
     let current_pid = std::process::id();
-    let current_exe =
-        std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {}", e))?;
-
     let script_path = updates_dir().join(format!("apply-update-{}.ps1", now_ms()));
-    let ps_script = if variant == "setup" {
-        format!(
-            "\u{FEFF}$ErrorActionPreference = 'SilentlyContinue'\r\n\
-             $oldPid = {}\r\n\
-             $setupExe = '{}'\r\n\
-             for ($i = 0; $i -lt 120; $i++) {{\r\n\
-               if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
-               Start-Sleep -Milliseconds 250\r\n\
-             }}\r\n\
-             Start-Sleep -Milliseconds 300\r\n\
-             Start-Process -FilePath $setupExe\r\n\
-             Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n",
-            current_pid,
-            escape_ps_single_quoted(&saved_path_str),
-        )
-    } else {
-        let target_str = current_exe.to_string_lossy().to_string();
-        format!(
-            "\u{FEFF}$ErrorActionPreference = 'Stop'\r\n\
-             $oldPid = {}\r\n\
-             $newExe = '{}'\r\n\
-             $targetExe = '{}'\r\n\
-             $backupExe = \"$targetExe.old\"\r\n\
-             for ($i = 0; $i -lt 120; $i++) {{\r\n\
-               if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
-               Start-Sleep -Milliseconds 250\r\n\
-             }}\r\n\
-             Start-Sleep -Milliseconds 300\r\n\
-             $replaced = $false\r\n\
-             for ($attempt = 0; $attempt -lt 15; $attempt++) {{\r\n\
-               try {{\r\n\
-                 if (Test-Path -LiteralPath $backupExe) {{ Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue }}\r\n\
-                 if (Test-Path -LiteralPath $targetExe) {{ Move-Item -LiteralPath $targetExe -Destination $backupExe -Force }}\r\n\
-                 Copy-Item -LiteralPath $newExe -Destination $targetExe -Force\r\n\
-                 $replaced = $true\r\n\
-                 break\r\n\
-               }} catch {{\r\n\
-                 Start-Sleep -Milliseconds 350\r\n\
-               }}\r\n\
-             }}\r\n\
-             if ($replaced) {{\r\n\
-               Start-Process -FilePath $targetExe\r\n\
-               Start-Sleep -Seconds 2\r\n\
-               Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue\r\n\
-             }} else {{\r\n\
-               if ((Test-Path -LiteralPath $backupExe) -and (-not (Test-Path -LiteralPath $targetExe))) {{\r\n\
-                 Move-Item -LiteralPath $backupExe -Destination $targetExe -Force -ErrorAction SilentlyContinue\r\n\
-               }}\r\n\
-               Start-Process -FilePath $newExe\r\n\
-             }}\r\n\
-             Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n",
-            current_pid,
-            escape_ps_single_quoted(&saved_path_str),
-            escape_ps_single_quoted(&target_str),
-        )
-    };
+    let ps_script =
+        build_setup_update_ps_script(current_pid, &saved_path_str, task.total_bytes, &verified_sha)?;
 
     fs::write(&script_path, ps_script.as_bytes())
         .map_err(|e| format!("写入更新应用脚本失败: {}", e))?;
 
     let active_ids = state.pm.active_service_ids().await;
     let active_total = active_ids.len();
-    let version_label = task
-        .version
-        .clone()
-        .unwrap_or_else(|| "最新版".to_string());
 
     let mut applying = task.clone();
     applying.status = "applying".into();
     applying.percent = if active_total > 0 { 10 } else { 80 };
     applying.message = if active_total > 0 {
         format!("准备并行关闭 {} 个运行中的托管服务...", active_total)
-    } else if variant == "setup" {
-        "当前无运行中服务，正在启动新版安装程序...".into()
     } else {
-        format!("当前无运行中服务，准备替换为 v{} 并重启...", version_label)
+        "当前无运行中服务，正在启动新版安装程序...".into()
     };
     publish_task(&state, applying.clone()).await;
 
-    // Stop active services in parallel with live step-by-step progress, then spawn updater helper & exit
+    // Stop active services in parallel with live step-by-step progress, then spawn installer & exit
     let exit_state = Arc::clone(&state);
-    let variant_bg = variant.clone();
     tokio::spawn(async move {
         let mut progress_task = applying;
 
@@ -678,18 +924,14 @@ pub async fn apply_downloaded_update(state: Arc<AppState>) -> Result<String, Str
                         done, total, note, remaining
                     )
                 } else {
-                    format!("所有托管服务已关闭 ({}/{})，正在准备替换程序...", done, total)
+                    format!("所有托管服务已关闭 ({}/{})，正在准备拉起安装向导...", done, total)
                 };
                 publish_task(&exit_state, progress_task.clone()).await;
             }
         }
 
         progress_task.percent = 88;
-        progress_task.message = if variant_bg == "setup" {
-            "正在启动新版安装向导...".into()
-        } else {
-            format!("正在启动更新助手以替换为 v{}...", version_label)
-        };
+        progress_task.message = "正在启动新版安装向导...".into();
         publish_task(&exit_state, progress_task.clone()).await;
 
         let mut cmd = tokio::process::Command::new("powershell.exe");
@@ -706,17 +948,13 @@ pub async fn apply_downloaded_update(state: Arc<AppState>) -> Result<String, Str
         if let Err(e) = cmd.spawn() {
             let mut err_task = progress_task;
             err_task.status = "error".into();
-            err_task.message = format!("启动更新助手失败: {}", e);
+            err_task.message = format!("启动安装向导失败: {}", e);
             publish_task(&exit_state, err_task).await;
             return;
         }
 
         progress_task.percent = 96;
-        progress_task.message = if variant_bg == "setup" {
-            "正在退出当前程序，新版安装向导即将弹出...".into()
-        } else {
-            format!("正在退出旧版并自动启动 v{}，请稍候...", version_label)
-        };
+        progress_task.message = "正在退出当前程序，新版安装向导即将弹出...".into();
         publish_task(&exit_state, progress_task).await;
 
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -746,4 +984,93 @@ pub fn open_updates_folder(saved_path: Option<&str>) -> Result<(), String> {
     let dir = updates_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     open::that(&dir).map_err(|e| format!("打开更新目录失败: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_dummy_pe_bytes(payload: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 128];
+        buf[0] = b'M';
+        buf[1] = b'Z';
+        let pe_offset: u32 = 0x40;
+        buf[0x3c..0x40].copy_from_slice(&pe_offset.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    #[test]
+    fn sha256_matches_nist_test_vectors() {
+        assert_eq!(
+            sha256_bytes_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_bytes_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn verify_update_exe_enforces_size_pe_signature_and_sha256() {
+        let tmp = std::env::temp_dir().join(format!("sd-upd-test-{}.exe", now_ms()));
+        let valid_pe = build_dummy_pe_bytes(b"servicedeck-v2.20.6-payload");
+        let valid_sha = sha256_bytes_hex(&valid_pe);
+        fs::write(&tmp, &valid_pe).unwrap();
+
+        // Must reject size=0 or missing sha256
+        assert!(verify_update_exe(&tmp, 0, Some(&valid_sha)).is_err());
+        assert!(verify_update_exe(&tmp, valid_pe.len() as u64, None).is_err());
+
+        // Must reject wrong sha256 even when size & PE header match
+        let wrong_sha = "0".repeat(64);
+        assert!(verify_update_exe(&tmp, valid_pe.len() as u64, Some(&wrong_sha)).is_err());
+
+        // Valid PE + exact size + matching sha256 (with or without sha256: prefix) succeeds
+        let prefixed = format!("sha256:{}", valid_sha.to_uppercase());
+        assert_eq!(
+            verify_update_exe(&tmp, valid_pe.len() as u64, Some(&prefixed)).unwrap(),
+            valid_sha
+        );
+
+        // MZ without PE\0\0 signature must fail
+        let mut fake_mz = vec![0u8; 128];
+        fake_mz[0] = b'M';
+        fake_mz[1] = b'Z';
+        fake_mz[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+        let fake_sha = sha256_bytes_hex(&fake_mz);
+        fs::write(&tmp, &fake_mz).unwrap();
+        assert!(verify_update_exe(&tmp, fake_mz.len() as u64, Some(&fake_sha)).is_err());
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn setup_update_script_enforces_size_and_sha256_before_launch() {
+        let sha = "a".repeat(64);
+        let script = build_setup_update_ps_script(
+            1234,
+            "C:\\Temp\\ServiceDeck-Tauri-Setup-2.20.6.exe",
+            4_194_304,
+            &sha,
+        )
+        .unwrap();
+        assert!(script.contains("System.Security.Cryptography.SHA256"));
+        assert!(script.contains("($item.Length -eq $expectedSize) -and ($hash -ieq $expectedSha256)"));
+        assert!(script.contains("Start-Process -FilePath $setupExe"));
+
+        // Mirror candidates must be excluded by default or when sha256 is absent
+        let direct_only =
+            build_download_candidates("https://github.com/xiaoshi164/service-deck/a.exe", false, true);
+        assert_eq!(direct_only.len(), 1);
+        let unverified_no_mirror =
+            build_download_candidates("https://github.com/xiaoshi164/service-deck/a.exe", true, false);
+        assert_eq!(unverified_no_mirror.len(), 1);
+    }
 }

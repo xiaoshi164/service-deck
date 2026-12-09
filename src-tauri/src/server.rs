@@ -181,12 +181,18 @@ impl AppState {
             ));
         }
 
-        let mut candidate = self.config.read().await.clone();
+        let prev_cfg = self.config.read().await.clone();
+        let prev_secret_refs = crate::secrets::collect_owned_secret_refs(&prev_cfg);
+        let mut candidate = prev_cfg;
         let out = mutate(&mut candidate)?;
 
         let sealed_and_saved = tokio::task::spawn_blocking(move || -> Result<AppConfig, String> {
-            crate::secrets::seal_config_secrets(&mut candidate)?;
-            save_config(&candidate)?;
+            let tx = crate::secrets::prepare_config_secrets(&mut candidate, prev_secret_refs)?;
+            if let Err(e) = save_config(&candidate) {
+                tx.rollback_vault_writes();
+                return Err(e);
+            }
+            tx.commit_vault_cleanup(&candidate);
             Ok(candidate)
         })
         .await
@@ -1384,8 +1390,10 @@ async fn send_stdin(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LogsQuery {
     limit: Option<usize>,
+    after_id: Option<u64>,
 }
 
 async fn get_logs(
@@ -1393,8 +1401,8 @@ async fn get_logs(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<LogsQuery>,
 ) -> impl IntoResponse {
-    let entries = state.pm.get_logs(&id, q.limit).await;
-    Json(json!({ "entries": entries }))
+    let (entries, reset) = state.pm.get_logs_since(&id, q.limit, q.after_id).await;
+    Json(json!({ "entries": entries, "reset": reset }))
 }
 
 async fn clear_logs(

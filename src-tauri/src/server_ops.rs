@@ -511,7 +511,6 @@ pub async fn check_update(
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadUpdateReq {
-    variant: Option<String>,
     use_mirror: Option<bool>,
 }
 
@@ -520,9 +519,8 @@ pub async fn download_update(
     body: Option<Json<DownloadUpdateReq>>,
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let variant = req.variant.unwrap_or_else(|| "portable".into());
-    let use_mirror = req.use_mirror.unwrap_or(true);
-    match start_update_download(state, variant, use_mirror).await {
+    let use_mirror = req.use_mirror.unwrap_or(false);
+    match start_update_download(state, use_mirror).await {
         Ok(task) => Json(task).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }

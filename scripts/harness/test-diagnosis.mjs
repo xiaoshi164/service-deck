@@ -46,11 +46,30 @@ import {
 } from '../../dist-server/server/mcpHub.js';
 import {
   SECRET_MASK,
+  commitConfigSecretsWithSave,
   configOwnsSecretRef,
   getSecret,
   resolveVarValue,
   sealConfigSecrets,
 } from '../../dist-server/server/secrets.js';
+import {
+  createEmptyConfig,
+  loadConfigDetailed,
+  saveConfig,
+} from '../../dist-server/server/storage.js';
+import {
+  ProcessManager,
+  sanitizeGroupDependencies,
+} from '../../dist-server/server/processManager.js';
+import {
+  buildSetupUpdatePsScript,
+  computeFileSha256Sync,
+  normalizeSha256Digest,
+  parseSha256SumsManifest,
+  verifyUpdateExe,
+} from '../../dist-server/server/updater.js';
+import { mergeLogEntries } from '../../dist-server/shared/logSync.js';
+import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import {
   McpGatewayManager,
@@ -1264,5 +1283,429 @@ rl.on('line', (line) => {
     gw.shutdownAll();
     await new Promise((resolve) => httpServer.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Node storage loadConfigDetailed preserves aiCli, mcpHub, and npmRegistry across reload and unrelated saves', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-cfg-persist-'));
+  try {
+    const initial = createEmptyConfig();
+    initial.runtimeStorageDir = path.join(tmpDir, 'runtimes');
+    initial.aiCli = {
+      provider: 'codex',
+      command: 'codex',
+      extraArgs: '--full-auto',
+      timeoutSec: 150,
+    };
+    initial.mcpHub = {
+      servers: [
+        {
+          id: 'hub-srv-1',
+          name: 'sqlite_local',
+          transport: 'stdio',
+          enabled: true,
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-sqlite'],
+        },
+      ],
+      enabledClientIds: ['cursor', 'codex'],
+    };
+    initial.npmRegistry = 'https://registry.npmmirror.com';
+    saveConfig(initial, tmpDir);
+
+    // 1. Reload from disk -> all three settings must be preserved
+    const loaded1 = loadConfigDetailed(tmpDir);
+    assert.equal(loaded1.warning, null);
+    assert.deepEqual(loaded1.config.aiCli, initial.aiCli);
+    assert.deepEqual(loaded1.config.mcpHub, initial.mcpHub);
+    assert.equal(loaded1.config.npmRegistry, 'https://registry.npmmirror.com');
+
+    // 2. Modify an unrelated setting and save again -> must not wipe aiCli / mcpHub / npmRegistry
+    loaded1.config.recentScanPaths = ['D:\\DemoWorkspace'];
+    saveConfig(loaded1.config, tmpDir);
+
+    const loaded2 = loadConfigDetailed(tmpDir);
+    assert.equal(loaded2.warning, null);
+    assert.deepEqual(loaded2.config.recentScanPaths, ['D:\\DemoWorkspace']);
+    assert.deepEqual(loaded2.config.aiCli, initial.aiCli);
+    assert.deepEqual(loaded2.config.mcpHub, initial.mcpHub);
+    assert.equal(loaded2.config.npmRegistry, 'https://registry.npmmirror.com');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('commitConfigSecretsWithSave defers vault credential deletion until disk persistence succeeds', async () => {
+  const vaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-secrets-tx-'));
+  try {
+    const committed = createEmptyConfig();
+    committed.services.push({
+      id: 'svc-tx-1',
+      name: 'billing-api',
+      type: 'node',
+      cwd: vaultDir,
+      command: 'node app.js',
+      vars: [{ key: 'STRIPE_KEY', value: 'sk_live_中文_998877', enabled: true, secret: true }],
+      envGroupIds: [],
+      presets: [],
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    await commitConfigSecretsWithSave(committed, (cfg) => saveConfig(cfg, vaultDir), vaultDir, null);
+    const origRef = committed.services[0].vars[0].secretRef;
+    assert.ok(origRef);
+    assert.equal(getSecret(origRef, vaultDir), 'sk_live_中文_998877');
+
+    // 1. Unseal secret, but simulate disk write failure -> credential MUST remain intact in vault
+    const unsealDraft = structuredClone(committed);
+    unsealDraft.services[0].vars[0].secret = false;
+    unsealDraft.services[0].vars[0].value = SECRET_MASK;
+    await assert.rejects(
+      () =>
+        commitConfigSecretsWithSave(
+          unsealDraft,
+          () => {
+            throw new Error('ENOSPC: simulated disk full');
+          },
+          vaultDir,
+          committed
+        ),
+      /ENOSPC/
+    );
+    assert.equal(
+      getSecret(origRef, vaultDir),
+      'sk_live_中文_998877',
+      'Vault credential must survive failed config save when unsealing'
+    );
+
+    // 2. Rotate secret value, but simulate disk write failure -> old ref untouched, new ref rolled back
+    const rotateDraft = structuredClone(committed);
+    rotateDraft.services[0].vars[0].value = 'sk_live_rotated_new';
+    await assert.rejects(
+      () =>
+        commitConfigSecretsWithSave(
+          rotateDraft,
+          () => {
+            throw new Error('EACCES: simulated write lock');
+          },
+          vaultDir,
+          committed
+        ),
+      /EACCES/
+    );
+    const failedNewRef = rotateDraft.services[0].vars[0].secretRef;
+    assert.notEqual(failedNewRef, origRef);
+    assert.equal(getSecret(failedNewRef, vaultDir), undefined);
+    assert.equal(getSecret(origRef, vaultDir), 'sk_live_中文_998877');
+
+    // 3. Unseal succeeds on retry -> obsolete ref is now deleted from vault
+    const retryUnseal = structuredClone(committed);
+    retryUnseal.services[0].vars[0].secret = false;
+    retryUnseal.services[0].vars[0].value = SECRET_MASK;
+    await commitConfigSecretsWithSave(
+      retryUnseal,
+      (cfg) => saveConfig(cfg, vaultDir),
+      vaultDir,
+      committed
+    );
+    assert.equal(retryUnseal.services[0].vars[0].value, 'sk_live_中文_998877');
+    assert.equal(getSecret(origRef, vaultDir), undefined);
+  } finally {
+    fs.rmSync(vaultDir, { recursive: true, force: true });
+  }
+});
+
+test('StreamTextDecoder preserves GB18030 multi-byte characters across 8 KiB chunk boundaries', () => {
+  // Exact boundary reproduction: 8191 ASCII 'A' + GB18030 "不\n" ([0xb2, 0xbb, 0x0a])
+  const rawBu = Buffer.concat([Buffer.alloc(8191, 0x41), Buffer.from([0xb2, 0xbb, 0x0a])]);
+  const expectedBu = `${'A'.repeat(8191)}不\n`;
+  for (const cut of [8190, 8191, 8192, 8193]) {
+    const dec = new StreamTextDecoder();
+    const out = dec.push(rawBu.subarray(0, cut)) + dec.push(rawBu.subarray(cut)) + dec.finish();
+    assert.equal(out, expectedBu, `GB18030 "不" corrupted at cut=${cut}`);
+  }
+
+  // Long GB18030 line ending with "毛\n" ([0xc3, 0xab], which is also valid UTF-8 "ë")
+  // Prefix: 2048 * "测试" ([0xb2, 0xe2, 0xca, 0xd4]) = 8192 bytes
+  const ceShi = Buffer.from([0xb2, 0xe2, 0xca, 0xd4]);
+  const prefixBuf = Buffer.concat(Array.from({ length: 2048 }, () => ceShi));
+  const fullMaoBuf = Buffer.concat([prefixBuf, Buffer.from([0xc3, 0xab, 0x0a])]);
+  const splitBetweenMao = fullMaoBuf.length - 2; // split right between 0xc3 and 0xab
+  const decMao = new StreamTextDecoder();
+  const outMao =
+    decMao.push(fullMaoBuf.subarray(0, splitBetweenMao)) +
+    decMao.push(fullMaoBuf.subarray(splitBetweenMao)) +
+    decMao.finish();
+  assert.equal(outMao, `${'测试'.repeat(2048)}毛\n`);
+
+  // 4-byte GB18030 sequence ("😀" = [0x94, 0x39, 0xfc, 0x36]) split across 8192 boundary
+  const rawEmojiGb = Buffer.concat([
+    Buffer.alloc(8191, 0x42),
+    Buffer.from([0x94, 0x39, 0xfc, 0x36, 0x0a]),
+  ]);
+  const expectedEmoji = decodeTextBytes(rawEmojiGb);
+  for (const cut of [8191, 8192, 8193, 8194]) {
+    const dec = new StreamTextDecoder();
+    const out =
+      dec.push(rawEmojiGb.subarray(0, cut)) + dec.push(rawEmojiGb.subarray(cut)) + dec.finish();
+    assert.equal(out, expectedEmoji, `4-byte GB18030 corrupted at cut=${cut}`);
+  }
+});
+
+test('ProcessManager.startGroup enforces dependsOn readiness order in parallel mode and blocks downstreams on failure', async () => {
+  // 1. Cycle breaking check
+  const sanitized = sanitizeGroupDependencies([
+    { serviceId: 'a', dependsOn: ['a', 'unknown', 'b'] },
+    { serviceId: 'b', dependsOn: ['c'] },
+    { serviceId: 'c', dependsOn: ['a'] },
+  ]);
+  assert.deepEqual(sanitized.get('a'), ['b']);
+  assert.deepEqual(sanitized.get('b'), ['c']);
+  assert.deepEqual(sanitized.get('c'), []);
+
+  // 2. Ready ordering: api depends on db (even when api is listed first in parallel mode)
+  const events = [];
+  const states1 = new Map([
+    ['api', 'stopped'],
+    ['db', 'stopped'],
+    ['worker', 'stopped'],
+  ]);
+  const mockPm1 = {
+    getRuntime: (id) => ({ serviceId: id, status: states1.get(id) || 'stopped', detectedUrls: [], errorCount: 0, warnCount: 0, logCount: 0 }),
+    startService: async (svc) => {
+      events.push(`start:${svc.id}`);
+      states1.set(svc.id, 'starting');
+    },
+    waitForServiceReady: async (id) => {
+      await new Promise((r) => setTimeout(r, id === 'db' ? 40 : 5));
+      states1.set(id, 'running');
+      events.push(`ready:${id}`);
+    },
+  };
+
+  const cfg = {
+    ...createEmptyConfig(),
+    services: [
+      { id: 'api', name: 'API', type: 'node', cwd: '.', command: 'node api.js', vars: [], envGroupIds: [], presets: [], createdAt: 1, updatedAt: 1 },
+      { id: 'db', name: 'DB', type: 'custom', cwd: '.', command: 'db', vars: [], envGroupIds: [], presets: [], createdAt: 1, updatedAt: 1 },
+      { id: 'worker', name: 'Worker', type: 'node', cwd: '.', command: 'node w.js', vars: [], envGroupIds: [], presets: [], createdAt: 1, updatedAt: 1 },
+    ],
+  };
+
+  await ProcessManager.prototype.startGroup.call(
+    mockPm1,
+    {
+      id: 'g1',
+      name: 'Parallel DAG',
+      launchMode: 'parallel',
+      items: [
+        { serviceId: 'api', dependsOn: ['db'] },
+        { serviceId: 'db' },
+        { serviceId: 'worker' },
+      ],
+    },
+    cfg
+  );
+
+  assert.ok(events.indexOf('ready:db') !== -1);
+  assert.ok(
+    events.indexOf('ready:db') < events.indexOf('start:api'),
+    `Expected api to start only AFTER db is ready, got events=${JSON.stringify(events)}`
+  );
+  assert.ok(events.includes('start:worker'));
+
+  // 3. Upstream failure blocks downstream & transitive downstream while independent branch continues
+  const started2 = [];
+  const logs2 = [];
+  const states2 = new Map([
+    ['db', 'stopped'],
+    ['api', 'stopped'],
+    ['web', 'stopped'],
+    ['worker', 'stopped'],
+  ]);
+  const mockPm2 = {
+    runtimes: new Map(),
+    onStatusChange: () => {},
+    pushLog: (sid, msg) => logs2.push({ sid, msg }),
+    getRuntime: (id) => ({ serviceId: id, status: states2.get(id) || 'stopped', detectedUrls: [], errorCount: 0, warnCount: 0, logCount: 0 }),
+    startService: async (svc) => {
+      started2.push(svc.id);
+      states2.set(svc.id, svc.id === 'db' ? 'starting' : 'running');
+    },
+    waitForServiceReady: async (id) => {
+      if (id === 'db') {
+        states2.set('db', 'error'); // crash during startup
+      }
+    },
+  };
+
+  await ProcessManager.prototype.startGroup.call(
+    mockPm2,
+    {
+      id: 'g2',
+      name: 'Failure Blocking DAG',
+      launchMode: 'parallel',
+      items: [
+        { serviceId: 'web', dependsOn: ['api'] },
+        { serviceId: 'api', dependsOn: ['db'] },
+        { serviceId: 'db' },
+        { serviceId: 'worker' },
+      ],
+    },
+    {
+      ...cfg,
+      services: [
+        ...cfg.services,
+        { id: 'web', name: 'Web', type: 'node', cwd: '.', command: 'node web.js', vars: [], envGroupIds: [], presets: [], createdAt: 1, updatedAt: 1 },
+      ],
+    }
+  );
+
+  assert.ok(started2.includes('db'));
+  assert.ok(started2.includes('worker'), 'Independent service must still start');
+  assert.ok(!started2.includes('api'), 'Direct dependent must be blocked when upstream fails');
+  assert.ok(!started2.includes('web'), 'Transitive dependent must also be blocked');
+  assert.ok(
+    logs2.some((l) => l.sid === 'api' && l.msg.includes('编排阻塞')),
+    'Blocked downstream service must log clear blocking reason'
+  );
+  assert.ok(
+    !logs2.some((l) => l.sid === 'api' && l.msg.includes('上游依赖已满足')),
+    'Blocked downstream service must NOT log satisfied message'
+  );
+});
+
+test('Updater enforces PE + SHA-256 verification and setup PowerShell script gates execution on SHA-256', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-updater-test-'));
+  try {
+    const buildDummyPe = (tag) => {
+      const hdr = Buffer.alloc(128, 0);
+      hdr[0] = 0x4d; // 'M'
+      hdr[1] = 0x5a; // 'Z'
+      hdr.writeUInt32LE(0x40, 0x3c);
+      hdr[0x40] = 0x50; // 'P'
+      hdr[0x41] = 0x45; // 'E'
+      return Buffer.concat([hdr, Buffer.from(tag, 'utf-8')]);
+    };
+
+    const setupBytes = buildDummyPe('ServiceDeck-Tauri-Setup-2.20.6-verified');
+    const setupExe = path.join(tmpDir, 'ServiceDeck-Tauri-Setup-2.20.6.exe');
+    fs.writeFileSync(setupExe, setupBytes);
+
+    const setupSha = computeFileSha256Sync(setupExe);
+    assert.equal(normalizeSha256Digest(`sha256:${setupSha.toUpperCase()}`), setupSha);
+
+    const manifest = parseSha256SumsManifest(`${setupSha}  *ServiceDeck-Tauri-Setup-2.20.6.exe\n`);
+    assert.equal(manifest.get('ServiceDeck-Tauri-Setup-2.20.6.exe'), setupSha);
+
+    // 1. verifyUpdateExe strict checks
+    assert.throws(() => verifyUpdateExe(setupExe, 0, setupSha), /预期文件大小/);
+    assert.throws(() => verifyUpdateExe(setupExe, setupBytes.length, undefined), /SHA-256/);
+    assert.throws(() => verifyUpdateExe(setupExe, setupBytes.length, '0'.repeat(64)), /完整性校验失败/);
+    assert.equal(verifyUpdateExe(setupExe, setupBytes.length, `sha256:${setupSha}`), setupSha);
+
+    if (process.platform === 'win32') {
+      const markerFile = path.join(tmpDir, 'verified.marker');
+      const psEnv = {
+        ...process.env,
+        SERVICEDECK_UPDATER_NO_LAUNCH: '1',
+        SERVICEDECK_UPDATER_KEEP_SCRIPT: '0',
+        SERVICEDECK_UPDATER_MARKER_FILE: markerFile,
+      };
+
+      // 2a. Tampered setupExe (hash mismatch) -> must NOT pass verification gate
+      const badScriptPath = path.join(tmpDir, 'apply-setup-bad.ps1');
+      fs.writeFileSync(
+        badScriptPath,
+        buildSetupUpdatePsScript({
+          oldPid: 999999,
+          setupExe,
+          expectedSize: setupBytes.length,
+          expectedSha256: 'f'.repeat(64),
+        }),
+        'utf-8'
+      );
+      execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', badScriptPath],
+        { env: psEnv, stdio: 'ignore', timeout: 15000 }
+      );
+      assert.equal(fs.existsSync(markerFile), false, 'Tampered installer must not pass SHA-256 gate');
+
+      // 2b. Verified setupExe (exact size + SHA-256) -> passes .NET SHA-256 gate
+      const okScriptPath = path.join(tmpDir, 'apply-setup-ok.ps1');
+      fs.writeFileSync(
+        okScriptPath,
+        buildSetupUpdatePsScript({
+          oldPid: 999999,
+          setupExe,
+          expectedSize: setupBytes.length,
+          expectedSha256: setupSha,
+        }),
+        'utf-8'
+      );
+      execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', okScriptPath],
+        { env: psEnv, stdio: 'ignore', timeout: 15000 }
+      );
+      assert.equal(fs.existsSync(markerFile), true, 'Verified installer must pass SHA-256 gate');
+      assert.equal(fs.readFileSync(markerFile, 'utf-8').trim(), 'VERIFIED');
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('mergeLogEntries and ProcessManager.getLogsSince deduplicate and backfill reconnect gaps', () => {
+  // 1. Out-of-order & overlapping WS + HTTP backfill batches merge cleanly without duplicates
+  const existing = [mkEntry(1, 'stdout', 'INFO', 'boot 1'), mkEntry(2, 'stdout', 'INFO', 'boot 2'), mkEntry(5, 'stdout', 'INFO', 'live 5')];
+  const backfilled = [mkEntry(2, 'stdout', 'INFO', 'boot 2'), mkEntry(3, 'stdout', 'INFO', 'missed 3'), mkEntry(4, 'stdout', 'INFO', 'missed 4')];
+  const merged = mergeLogEntries(existing, backfilled, false);
+  assert.deepEqual(
+    merged.map((e) => e.id),
+    [1, 2, 3, 4, 5]
+  );
+
+  // Reset replaces stale pre-clear history
+  const afterReset = mergeLogEntries(merged, [mkEntry(10, 'stdout', 'INFO', 'fresh 10')], true);
+  assert.deepEqual(
+    afterReset.map((e) => e.id),
+    [10]
+  );
+
+  // 2. ProcessManager.getLogsSince incremental delta & clear reset detection
+  const pm = new ProcessManager({
+    onStatusChange: () => {},
+    onLogsBatch: () => {},
+    onLogsCleared: () => {},
+  });
+  try {
+    pm.appendExternalLog('svc-gap', 'alpha', 'stdout');
+    pm.appendExternalLog('svc-gap', 'beta', 'stdout');
+    pm.appendExternalLog('svc-gap', 'gamma', 'stdout');
+    const full = pm.getLogsSince('svc-gap');
+    assert.equal(full.reset, false);
+    assert.equal(full.entries.length, 3);
+
+    const anchor = full.entries[0].id;
+    const delta = pm.getLogsSince('svc-gap', { afterId: anchor });
+    assert.equal(delta.reset, false);
+    assert.deepEqual(
+      delta.entries.map((e) => e.plain),
+      ['beta', 'gamma']
+    );
+
+    pm.clearLogs('svc-gap');
+    pm.appendExternalLog('svc-gap', 'post-clear', 'stdout');
+    const postClear = pm.getLogsSince('svc-gap', { afterId: anchor });
+    assert.equal(postClear.reset, true);
+    assert.deepEqual(
+      postClear.entries.map((e) => e.plain),
+      ['post-clear']
+    );
+  } finally {
+    pm.dispose();
   }
 });

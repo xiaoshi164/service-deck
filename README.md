@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Built with <strong>Rust + Tauri v2 + React</strong> · ~10 MB Portable Single-EXE · Built-in Runtime Manager · OS Keychain Secrets · Unified Multi-CLI MCP Hub
+  Built with <strong>Rust + Tauri v2 + React</strong> · ~4 MB Native Windows Installer · Built-in Runtime Manager · OS Keychain Secrets · Unified Multi-CLI MCP Hub
 </p>
 
 <p align="center">
@@ -105,8 +105,7 @@
 
 | Distribution | Tech Stack | Purpose |
 | :--- | :--- | :--- |
-| **`ServiceDeck-Tauri-Portable-*.exe`** (~10 MB) | Rust + Tauri v2 + Axum + embedded React (`rust-embed`) | Official single-file portable binary, double-click to run |
-| **`ServiceDeck-Tauri-Setup-*.exe`** (~3.7 MB) | Rust + Tauri v2 NSIS installer | Official Windows installer with Start Menu & Desktop shortcuts |
+| **`ServiceDeck-Tauri-Setup-*.exe`** (~4 MB) | Rust + Tauri v2 NSIS installer (`rust-embed` frontend) | Official Windows installer with Start Menu & Desktop shortcuts |
 | **`npm run dev`** (Node + Vite) | Express + WebSocket (`server/`) + Vite React (`src/`) | Fast local UI/API development & automated Node harness verification |
 
 ---

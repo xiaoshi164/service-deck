@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -47,24 +48,144 @@ function sanitizeFilename(name: string): string {
   return name.replace(/[^A-Za-z0-9._-]/g, '_');
 }
 
-function verifyPeExe(filePath: string, expectedSize: number): void {
-  const stat = fs.statSync(filePath);
-  if (stat.size < 2) {
-    throw new Error('下载文件过小或为空');
+export function normalizeSha256Digest(raw?: string | null): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().replace(/^sha256:/i, '').trim().toLowerCase();
+  return /^[0-9a-f]{64}$/.test(cleaned) ? cleaned : undefined;
+}
+
+export function parseSha256SumsManifest(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = line.match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+    if (m) {
+      const hash = m[1].toLowerCase();
+      const fileName = path.basename(m[2].trim());
+      if (fileName) out.set(fileName, hash);
+    }
   }
-  if (expectedSize > 0 && stat.size !== expectedSize) {
-    throw new Error(`文件大小校验失败（期望 ${expectedSize} 字节，实际 ${stat.size} 字节）`);
-  }
+  return out;
+}
+
+export function computeFileSha256Sync(filePath: string): string {
+  const hash = crypto.createHash('sha256');
   const fd = fs.openSync(filePath, 'r');
   try {
-    const buf = Buffer.alloc(2);
-    fs.readSync(fd, buf, 0, 2, 0);
-    if (buf[0] !== 0x4d || buf[1] !== 0x5a) {
-      throw new Error('文件校验失败：不是有效的 Windows 可执行文件 (MZ)');
+    const buf = Buffer.alloc(65536);
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, bytesRead));
     }
   } finally {
     fs.closeSync(fd);
   }
+  return hash.digest('hex');
+}
+
+export function verifyUpdateExe(
+  filePath: string,
+  expectedSize: number,
+  expectedSha256?: string | null
+): string {
+  if (!Number.isFinite(expectedSize) || expectedSize <= 0) {
+    throw new Error('缺少更新包预期文件大小信息，已拒绝使用未校验的更新文件');
+  }
+  const normalizedSha = normalizeSha256Digest(expectedSha256);
+  if (!normalizedSha) {
+    throw new Error('缺少官方 SHA-256 完整性摘要，出于安全考虑已拒绝使用该更新包');
+  }
+
+  const stat = fs.statSync(filePath);
+  if (stat.size < 64) {
+    throw new Error('下载文件过小或为空');
+  }
+  if (stat.size !== expectedSize) {
+    throw new Error(`文件大小校验失败（期望 ${expectedSize} 字节，实际 ${stat.size} 字节）`);
+  }
+
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const hdr = Buffer.alloc(64);
+    fs.readSync(fd, hdr, 0, 64, 0);
+    if (hdr[0] !== 0x4d || hdr[1] !== 0x5a) {
+      throw new Error('文件校验失败：不是有效的 Windows 可执行文件 (MZ)');
+    }
+    const peOffset = hdr.readUInt32LE(0x3c);
+    if (peOffset < 0x40 || peOffset + 4 > stat.size) {
+      throw new Error('文件校验失败：PE 头部偏移无效');
+    }
+    const peSig = Buffer.alloc(4);
+    fs.readSync(fd, peSig, 0, 4, peOffset);
+    if (peSig[0] !== 0x50 || peSig[1] !== 0x45 || peSig[2] !== 0x00 || peSig[3] !== 0x00) {
+      throw new Error('文件校验失败：缺少有效的 Windows PE 签名');
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const actualSha = computeFileSha256Sync(filePath);
+  if (actualSha !== normalizedSha) {
+    throw new Error(
+      `SHA-256 完整性校验失败（期望 ${normalizedSha.slice(0, 12)}...，实际 ${actualSha.slice(0, 12)}...），文件可能损坏或被篡改`
+    );
+  }
+  return actualSha;
+}
+
+function escapePsSingleQuoted(s: string): string {
+  return s.replace(/'/g, "''");
+}
+
+export function buildSetupUpdatePsScript(params: {
+  oldPid: number;
+  setupExe: string;
+  expectedSize: number;
+  expectedSha256: string;
+}): string {
+  const sha = normalizeSha256Digest(params.expectedSha256);
+  if (!sha || params.expectedSize <= 0) {
+    throw new Error('生成安装版更新脚本失败：缺少有效的预期大小或 SHA-256 摘要');
+  }
+  return (
+    `\uFEFF$ErrorActionPreference = 'Stop'\r\n` +
+    `$oldPid = ${Math.floor(params.oldPid)}\r\n` +
+    `$setupExe = '${escapePsSingleQuoted(params.setupExe)}'\r\n` +
+    `$expectedSize = ${Math.floor(params.expectedSize)}\r\n` +
+    `$expectedSha256 = '${escapePsSingleQuoted(sha)}'\r\n` +
+    `for ($i = 0; $i -lt 120; $i++) {\r\n` +
+    `  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }\r\n` +
+    `  Start-Sleep -Milliseconds 250\r\n` +
+    `}\r\n` +
+    `Start-Sleep -Milliseconds 300\r\n` +
+    `function Get-FileSha256Hex([string]$FilePath) {\r\n` +
+    `  $sha = [System.Security.Cryptography.SHA256]::Create()\r\n` +
+    `  $stream = [System.IO.File]::OpenRead($FilePath)\r\n` +
+    `  try {\r\n` +
+    `    $bytes = $sha.ComputeHash($stream)\r\n` +
+    `    return ([System.BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()\r\n` +
+    `  } finally {\r\n` +
+    `    $stream.Dispose()\r\n` +
+    `    $sha.Dispose()\r\n` +
+    `  }\r\n` +
+    `}\r\n` +
+    `if (Test-Path -LiteralPath $setupExe) {\r\n` +
+    `  $item = Get-Item -LiteralPath $setupExe -ErrorAction Stop\r\n` +
+    `  $hash = Get-FileSha256Hex $setupExe\r\n` +
+    `  if (($item.Length -eq $expectedSize) -and ($hash -ieq $expectedSha256)) {\r\n` +
+    `    if ($env:SERVICEDECK_UPDATER_MARKER_FILE) {\r\n` +
+    `      Set-Content -LiteralPath $env:SERVICEDECK_UPDATER_MARKER_FILE -Value 'VERIFIED' -Encoding ASCII\r\n` +
+    `    }\r\n` +
+    `    if ($env:SERVICEDECK_UPDATER_NO_LAUNCH -ne '1') {\r\n` +
+    `      Start-Process -FilePath $setupExe\r\n` +
+    `    }\r\n` +
+    `  }\r\n` +
+    `}\r\n` +
+    `if ($env:SERVICEDECK_UPDATER_KEEP_SCRIPT -ne '1') {\r\n` +
+    `  Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n` +
+    `}\r\n`
+  );
 }
 
 function buildReleaseApiUrl(): string {
@@ -74,9 +195,13 @@ function buildReleaseApiUrl(): string {
   return `https://api.github.com/repos/${repo}/releases/latest`;
 }
 
-function buildDownloadCandidates(rawUrl: string, useMirror: boolean): Array<{ url: string; label: string }> {
+function buildDownloadCandidates(
+  rawUrl: string,
+  useMirror: boolean,
+  hasVerifiedSha256: boolean
+): Array<{ url: string; label: string }> {
   const list: Array<{ url: string; label: string }> = [];
-  if (useMirror && rawUrl.startsWith('https://github.com/')) {
+  if (useMirror && hasVerifiedSha256 && rawUrl.startsWith('https://github.com/')) {
     list.push({ url: `https://gh-proxy.com/${rawUrl}`, label: '加速镜像 #1' });
     list.push({ url: `https://ghfast.top/${rawUrl}`, label: '加速镜像 #2' });
   }
@@ -126,33 +251,60 @@ export function createUpdaterController(deps: {
         body?: string;
         published_at?: string;
         html_url?: string;
-        assets?: Array<{ name?: string; size?: number; browser_download_url?: string }>;
+        assets?: Array<{
+          name?: string;
+          size?: number;
+          digest?: string | null;
+          browser_download_url?: string;
+        }>;
       };
       const tag = (data.tag_name || '').trim();
       if (!tag) throw new Error('未在 GitHub Release 中找到有效版本号');
       const latestVersion = tag.replace(/^[vV]/, '');
       const currentVersion = getAppVersion();
 
-      let portableAsset: UpdateAssetInfo | undefined;
       let setupAsset: UpdateAssetInfo | undefined;
-      let firstExe: UpdateAssetInfo | undefined;
+      let fallbackExe: UpdateAssetInfo | undefined;
+      let checksumManifestUrl: string | undefined;
 
       for (const a of data.assets || []) {
         if (!a.name || !a.browser_download_url) continue;
         const lower = a.name.toLowerCase();
+        if (lower === 'sha256sums.txt' || lower === 'checksums.txt') {
+          checksumManifestUrl = a.browser_download_url;
+          continue;
+        }
         if (!lower.endsWith('.exe')) continue;
+        const sha256 = normalizeSha256Digest(a.digest);
         const info: UpdateAssetInfo = {
           name: a.name,
           size: Number(a.size || 0),
           downloadUrl: a.browser_download_url,
+          ...(sha256 ? { sha256 } : {}),
         };
-        if (!firstExe) firstExe = info;
-        if (lower.includes('portable') && !portableAsset) portableAsset = info;
-        else if ((lower.includes('setup') || lower.includes('installer')) && !setupAsset) {
+        if ((lower.includes('setup') || lower.includes('installer')) && !setupAsset) {
           setupAsset = info;
+        } else if (!lower.includes('portable') && !fallbackExe) {
+          fallbackExe = info;
         }
       }
-      if (!portableAsset) portableAsset = firstExe;
+      if (!setupAsset) setupAsset = fallbackExe;
+
+      if (checksumManifestUrl && setupAsset && !setupAsset.sha256) {
+        try {
+          const sumResp = await fetch(checksumManifestUrl, {
+            signal: ctrl.signal,
+            headers: { 'User-Agent': `ServiceDeck/${getAppVersion()}` },
+          });
+          if (sumResp.ok) {
+            const manifestMap = parseSha256SumsManifest(await sumResp.text());
+            const h = manifestMap.get(setupAsset.name);
+            if (h) setupAsset.sha256 = h;
+          }
+        } catch {
+          // fallback handled by strict verification on download
+        }
+      }
 
       cachedCheck = {
         currentVersion,
@@ -165,7 +317,6 @@ export function createUpdaterController(deps: {
           data.html_url || 'https://github.com/xiaoshi164/service-deck/releases',
         installKind: 'dev',
         canSelfUpdate: false,
-        portableAsset,
         setupAsset,
         checkedAt: Date.now(),
       };
@@ -179,22 +330,20 @@ export function createUpdaterController(deps: {
     }
   }
 
-  async function startDownload(
-    variant: 'portable' | 'setup',
-    useMirror = true
-  ): Promise<UpdateDownloadTask> {
+  async function startDownload(useMirror = false): Promise<UpdateDownloadTask> {
     if (currentTask.status === 'downloading' || currentTask.status === 'applying') {
       return currentTask;
     }
 
     const check = cachedCheck || (await checkForUpdates(false));
-    const asset = variant === 'setup' ? check.setupAsset : check.portableAsset;
+    const asset = check.setupAsset;
     if (!asset) {
-      throw new Error(
-        variant === 'setup'
-          ? '当前 Release 未提供 Setup 安装包，请改用便携版下载'
-          : '当前 Release 未找到可下载的便携版 EXE 文件'
-      );
+      throw new Error('当前 Release 未提供 Windows 安装包');
+    }
+    const variant = 'setup' as const;
+    const expectedSha256 = normalizeSha256Digest(asset.sha256);
+    if (!expectedSha256 || asset.size <= 0) {
+      throw new Error('官方发布元数据缺少 SHA-256 校验摘要或文件大小，出于安全考虑已中止下载');
     }
 
     fs.mkdirSync(UPDATES_DIR, { recursive: true });
@@ -203,7 +352,7 @@ export function createUpdaterController(deps: {
 
     if (fs.existsSync(finalPath)) {
       try {
-        verifyPeExe(finalPath, asset.size);
+        verifyUpdateExe(finalPath, asset.size, expectedSha256);
         const ready: UpdateDownloadTask = {
           status: 'ready',
           variant,
@@ -213,12 +362,13 @@ export function createUpdaterController(deps: {
           totalBytes: asset.size,
           percent: 100,
           savedPath: finalPath,
-          message: `v${check.latestVersion} 已下载就绪，可打开目录或直接运行`,
+          sha256: expectedSha256,
+          message: `v${check.latestVersion} 已通过 SHA-256 校验就绪，可打开目录或直接运行`,
         };
         publish(ready);
         return ready;
       } catch {
-        // re-download if existing file is corrupted
+        // re-download if existing file is corrupted or hash mismatches
       }
     }
 
@@ -230,12 +380,13 @@ export function createUpdaterController(deps: {
       downloadedBytes: 0,
       totalBytes: asset.size,
       percent: 0,
+      sha256: expectedSha256,
       message: `正在准备下载 ${asset.name}...`,
     };
     publish(initial);
 
     void (async () => {
-      const candidates = buildDownloadCandidates(asset.downloadUrl, useMirror);
+      const candidates = buildDownloadCandidates(asset.downloadUrl, useMirror, true);
       const partPath = path.join(UPDATES_DIR, `${safeName}.${Date.now()}.part`);
       let lastErr = '';
 
@@ -250,6 +401,7 @@ export function createUpdaterController(deps: {
             downloadedBytes: 0,
             totalBytes: asset.size,
             percent: 0,
+            sha256: expectedSha256,
             message: `正在通过 ${label} 下载 ${asset.name}...`,
           });
 
@@ -282,6 +434,7 @@ export function createUpdaterController(deps: {
                   downloadedBytes: downloaded,
                   totalBytes: total,
                   percent: pct,
+                  sha256: expectedSha256,
                   message: `正在通过 ${label} 下载 (${pct}%)...`,
                 });
               }
@@ -292,7 +445,7 @@ export function createUpdaterController(deps: {
             readable.pipe(ws);
           });
 
-          verifyPeExe(partPath, asset.size);
+          verifyUpdateExe(partPath, asset.size, expectedSha256);
           if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
           fs.renameSync(partPath, finalPath);
 
@@ -302,10 +455,11 @@ export function createUpdaterController(deps: {
             version: check.latestVersion,
             assetName: asset.name,
             downloadedBytes: downloaded,
-            totalBytes: total || downloaded,
+            totalBytes: asset.size,
             percent: 100,
             savedPath: finalPath,
-            message: `v${check.latestVersion} 已下载并校验通过`,
+            sha256: expectedSha256,
+            message: `v${check.latestVersion} 已下载并通过 SHA-256 完整性校验`,
           });
           return;
         } catch (err: unknown) {
@@ -326,6 +480,7 @@ export function createUpdaterController(deps: {
         downloadedBytes: 0,
         totalBytes: asset.size,
         percent: 0,
+        sha256: expectedSha256,
         message: `下载更新失败：${lastErr}`,
       });
     })();
@@ -337,14 +492,14 @@ export function createUpdaterController(deps: {
     if (currentTask.status !== 'ready' || !currentTask.savedPath) {
       throw new Error('请先下载完成更新包后再应用');
     }
-    verifyPeExe(currentTask.savedPath, 0);
-    // In Node dev mode, launch the downloaded EXE directly
+    verifyUpdateExe(currentTask.savedPath, currentTask.totalBytes, currentTask.sha256);
+    // In Node dev mode, launch the downloaded EXE directly after re-verifying size, PE, and SHA-256
     const child = spawn(currentTask.savedPath, [], {
       detached: true,
       stdio: 'ignore',
     });
     child.unref();
-    return { ok: true, mode: currentTask.variant || 'portable' };
+    return { ok: true, mode: 'setup' };
   }
 
   function openUpdatesFolder(): void {

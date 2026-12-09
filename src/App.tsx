@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Coffee,
@@ -34,6 +34,7 @@ import type {
   UpdateDownloadTask,
   WsServerMessage,
 } from '../shared/types';
+import { mergeLogEntries } from '../shared/logSync';
 import { api } from './lib/api';
 import { diagnoseLatestFailure, formatStartupDuration } from './lib/errorDiagnosis';
 import { useI18n } from './lib/i18n';
@@ -52,14 +53,33 @@ import { StatusBarFooter } from './components/StatusBarFooter';
 import { TopRunBar, type ActiveTarget } from './components/TopRunBar';
 import { ServicesSidebar } from './components/ServicesSidebar';
 import { LogConsole } from './components/LogConsole';
-import { ServiceFilesPanel } from './components/ServiceFilesPanel';
-import { GroupScenariosPanel } from './components/GroupScenariosPanel';
-import { McpHubPanel } from './components/McpHubPanel';
-import { AddServiceQuickModal, type AddServicePrefill } from './components/AddServiceQuickModal';
-import { ServiceEditorModal } from './components/ServiceEditorModal';
-import { GroupEditorModal } from './components/GroupEditorModal';
-import { CommandPalette } from './components/CommandPalette';
-import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+import type { AddServicePrefill } from './components/AddServiceQuickModal';
+import type { SettingsTab } from './components/SettingsModal';
+
+const ServiceFilesPanel = lazy(() =>
+  import('./components/ServiceFilesPanel').then((m) => ({ default: m.ServiceFilesPanel }))
+);
+const GroupScenariosPanel = lazy(() =>
+  import('./components/GroupScenariosPanel').then((m) => ({ default: m.GroupScenariosPanel }))
+);
+const McpHubPanel = lazy(() =>
+  import('./components/McpHubPanel').then((m) => ({ default: m.McpHubPanel }))
+);
+const AddServiceQuickModal = lazy(() =>
+  import('./components/AddServiceQuickModal').then((m) => ({ default: m.AddServiceQuickModal }))
+);
+const ServiceEditorModal = lazy(() =>
+  import('./components/ServiceEditorModal').then((m) => ({ default: m.ServiceEditorModal }))
+);
+const GroupEditorModal = lazy(() =>
+  import('./components/GroupEditorModal').then((m) => ({ default: m.GroupEditorModal }))
+);
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
 
 function formatUptime(startedAt?: number, nowMs = Date.now()): string {
   if (!startedAt) return '';
@@ -299,6 +319,56 @@ export function App() {
     return () => clearInterval(t);
   }, [runtimes]);
 
+  // Log history tracking & incremental gap-fill after WebSocket reconnect
+  const fetchedIdsRef = useRef<Set<string>>(new Set());
+  const inFlightLogsRef = useRef<Set<string>>(new Set());
+  const logsByServiceRef = useRef<Record<string, LogEntry[]>>({});
+  const targetRef = useRef<ActiveTarget>(null);
+  const groupsRef = useRef<ServiceGroup[]>([]);
+
+  useEffect(() => {
+    logsByServiceRef.current = logsByService;
+  }, [logsByService]);
+
+  useEffect(() => {
+    targetRef.current = target;
+  }, [target]);
+
+  useEffect(() => {
+    groupsRef.current = config.groups;
+  }, [config.groups]);
+
+  const fetchServiceLogs = useCallback(
+    async (serviceId: string, opts?: { incremental?: boolean }) => {
+      if (!serviceId || inFlightLogsRef.current.has(serviceId)) return;
+      inFlightLogsRef.current.add(serviceId);
+      try {
+        const cur = logsByServiceRef.current[serviceId] || [];
+        const afterId =
+          opts?.incremental && cur.length > 0 ? cur[cur.length - 1].id : undefined;
+        const res = await api.getLogs(serviceId, afterId ? { afterId } : undefined);
+        fetchedIdsRef.current.add(serviceId);
+        setLogsByService((prev) => {
+          const existing = prev[serviceId] || [];
+          const next = mergeLogEntries(
+            existing,
+            res.entries || [],
+            afterId ? Boolean(res.reset) : existing.length === 0
+          );
+          return next === existing ? prev : { ...prev, [serviceId]: next };
+        });
+      } catch {
+        // Leave out of fetchedIdsRef so re-selecting or reconnecting retries automatically
+        if (opts?.incremental) {
+          fetchedIdsRef.current.delete(serviceId);
+        }
+      } finally {
+        inFlightLogsRef.current.delete(serviceId);
+      }
+    },
+    []
+  );
+
   // WebSocket live log & status subscription
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -316,6 +386,20 @@ export function App() {
         if (hadDisconnect) {
           hadDisconnect = false;
           void loadBootstrap();
+
+          const syncIds = new Set<string>(fetchedIdsRef.current);
+          const curTarget = targetRef.current;
+          if (curTarget?.kind === 'service') {
+            syncIds.add(curTarget.id);
+          } else if (curTarget?.kind === 'group') {
+            const grp = groupsRef.current.find((g) => g.id === curTarget.id);
+            if (grp) {
+              for (const it of grp.items) syncIds.add(it.serviceId);
+            }
+          }
+          for (const sid of syncIds) {
+            void fetchServiceLogs(sid, { incremental: true });
+          }
         }
       };
       ws.onmessage = (ev) => {
@@ -339,11 +423,8 @@ export function App() {
           } else if (msg.type === 'logs') {
             setLogsByService((prev) => {
               const cur = prev[msg.serviceId] || [];
-              const merged = [...cur, ...msg.entries];
-              return {
-                ...prev,
-                [msg.serviceId]: merged.length > 10000 ? merged.slice(-10000) : merged,
-              };
+              const merged = mergeLogEntries(cur, msg.entries);
+              return merged === cur ? prev : { ...prev, [msg.serviceId]: merged };
             });
           } else if (msg.type === 'logs_cleared') {
             setLogsByService((prev) => ({ ...prev, [msg.serviceId]: [] }));
@@ -396,18 +477,14 @@ export function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [loadBootstrap, loadRuntimes, showToast]);
+  }, [fetchServiceLogs, loadBootstrap, loadRuntimes, showToast]);
 
-  // Fetch initial scrollback when selecting a service or group
-  const fetchedIdsRef = useRef<Set<string>>(new Set());
+  // Fetch initial scrollback when selecting a service or group (retries automatically if a prior attempt failed)
   useEffect(() => {
     if (!target) return;
     if (target.kind === 'service') {
       if (!fetchedIdsRef.current.has(target.id)) {
-        fetchedIdsRef.current.add(target.id);
-        void api.getLogs(target.id).then((res) => {
-          setLogsByService((prev) => ({ ...prev, [target.id]: res.entries }));
-        });
+        void fetchServiceLogs(target.id);
       }
     } else if (target.kind === 'group') {
       const grp = config.groups.find((g) => g.id === target.id);
@@ -421,15 +498,12 @@ export function App() {
           .catch(() => {});
         for (const it of grp.items) {
           if (!fetchedIdsRef.current.has(it.serviceId)) {
-            fetchedIdsRef.current.add(it.serviceId);
-            void api.getLogs(it.serviceId).then((res) => {
-              setLogsByService((prev) => ({ ...prev, [it.serviceId]: res.entries }));
-            });
+            void fetchServiceLogs(it.serviceId);
           }
         }
       }
     }
-  }, [target, config.groups]);
+  }, [target, config.groups, fetchServiceLogs]);
 
   // Resizable sidebar drag handler
   const startResizingSidebar = (e: React.MouseEvent) => {
@@ -1041,14 +1115,31 @@ export function App() {
         {/* Right Detail & Log Console Area */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#141518]">
           {activeTab === 'mcp_hub' ? (
-            <McpHubPanel
-              mcpEnabled={config.mcp?.enabled !== false}
-              mcpMode={config.mcp?.mode}
-              onOpenBuiltinMcpSettings={() => setSettingsModal({ open: true, tab: 'mcp' })}
-              onShowToast={showToast}
-            />
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center text-xs text-[#8d94a3]">
+                  <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#56a8f5]" />
+                  正在加载 MCP Hub...
+                </div>
+              }
+            >
+              <McpHubPanel
+                mcpEnabled={config.mcp?.enabled !== false}
+                mcpMode={config.mcp?.mode}
+                onOpenBuiltinMcpSettings={() => setSettingsModal({ open: true, tab: 'mcp' })}
+                onShowToast={showToast}
+              />
+            </Suspense>
           ) : activeTab === 'scenarios' ? (
-            <GroupScenariosPanel
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center text-xs text-[#8d94a3]">
+                  <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#56a8f5]" />
+                  正在加载场景测试工作台...
+                </div>
+              }
+            >
+              <GroupScenariosPanel
               groups={config.groups}
               selectedGroup={activeScenarioGroup}
               services={config.services}
@@ -1095,6 +1186,7 @@ export function App() {
               }}
               onShowToast={showToast}
             />
+            </Suspense>
           ) : activeService ? (
             <>
               {/* Service Status & Tab Header */}
@@ -1352,13 +1444,22 @@ export function App() {
               {/* Body: Console OR Built-in Workspace File Editor */}
               <div className="flex-1 min-h-0">
                 {serviceTab === 'files' ? (
-                  <ServiceFilesPanel
-                    service={activeService}
-                    isRunning={activeServiceRunning}
-                    fontSize={typography.logFontSize}
-                    onRestartService={() => handleRestartService(activeService.id)}
-                    onShowToast={showToast}
-                  />
+                  <Suspense
+                    fallback={
+                      <div className="h-full flex items-center justify-center text-xs text-[#8d94a3]">
+                        <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#56a8f5]" />
+                        正在加载工作区文件编辑器...
+                      </div>
+                    }
+                  >
+                    <ServiceFilesPanel
+                      service={activeService}
+                      isRunning={activeServiceRunning}
+                      fontSize={typography.logFontSize}
+                      onRestartService={() => handleRestartService(activeService.id)}
+                      onShowToast={showToast}
+                    />
+                  </Suspense>
                 ) : (
                   <LogConsole
                     entries={displayedLogs}
@@ -1456,6 +1557,7 @@ export function App() {
         onOpenUpdateModal={() => setSettingsModal({ open: true, tab: 'update' })}
       />
 
+      <Suspense fallback={null}>
       {/* Command Palette */}
       {paletteOpen && (
         <CommandPalette
@@ -1745,6 +1847,7 @@ export function App() {
           }}
         />
       )}
+      </Suspense>
 
       {/* Subtle Toast Notification */}
       {toast && (

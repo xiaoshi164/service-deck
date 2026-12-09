@@ -65,6 +65,11 @@ jobs:
             npx --yes @tauri-apps/cli@^2 build --bundles nsis
           }
 
+      - name: Black-Box E2E Verification against Built Rust Backend
+        shell: pwsh
+        run: |
+          node scripts/harness/verify-backend.mjs --rust-exe src-tauri/target/release/service-deck.exe
+
       - name: Upload generated Cargo.lock (for lockfile reproducibility)
         if: always()
         uses: actions/upload-artifact@v4
@@ -80,14 +85,23 @@ jobs:
           $ver = (Get-Content package.json | ConvertFrom-Json).version
           New-Item -ItemType Directory -Force -Path release-tauri | Out-Null
 
-          # 1. True single-file standalone portable EXE (~8-12MB, frontend embedded via rust-embed!)
-          Copy-Item "src-tauri/target/release/service-deck.exe" "release-tauri/ServiceDeck-Tauri-Portable-$ver.exe" -Force
-
-          # 2. Standard NSIS installer
+          # 1. Standard NSIS Windows installer
           $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*.exe" | Select-Object -First 1
-          if ($nsis) {
-            Copy-Item $nsis.FullName "release-tauri/ServiceDeck-Tauri-Setup-$ver.exe" -Force
+          if (-not $nsis) {
+            throw "NSIS installer not found in src-tauri/target/release/bundle/nsis"
           }
+          Copy-Item $nsis.FullName "release-tauri/ServiceDeck-Tauri-Setup-$ver.exe" -Force
+
+          # 2. Generate SHA256SUMS.txt integrity manifest for release installer
+          $sumLines = Get-ChildItem release-tauri -Filter "*.exe" | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          [System.IO.File]::WriteAllLines(
+            (Join-Path (Resolve-Path "release-tauri") "SHA256SUMS.txt"),
+            $sumLines,
+            [System.Text.UTF8Encoding]::new($false)
+          )
 
           Get-ChildItem release-tauri | Format-Table Name, @{Name='SizeMB';Expression={[math]::Round($_.Length/1MB, 2)}}
 
@@ -95,7 +109,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ServiceDeck-Tauri-Windows-EXE
-          path: release-tauri/*.exe
+          path: |
+            release-tauri/*.exe
+            release-tauri/SHA256SUMS.txt
           retention-days: 30
 
       - name: Generate Release Notes (on tag push)
@@ -133,3 +149,4 @@ jobs:
           body_path: release-tauri/RELEASE_NOTES.md
           files: |
             release-tauri/*.exe
+            release-tauri/SHA256SUMS.txt

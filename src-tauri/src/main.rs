@@ -288,5 +288,9 @@ fn main() {
         run_stdio_mcp_bridge();
         return;
     }
+    if std::env::args().any(|a| a == "--headless-server") {
+        service_deck_lib::run_headless_server();
+        return;
+    }
     service_deck_lib::run()
 }

@@ -1375,7 +1375,7 @@ async fn ensure_playwright_workspace(
         if let Some(ref mut s) = stderr {
             let _ = s.read_to_end(&mut buf).await;
         }
-        String::from_utf8_lossy(&buf).to_string()
+        crate::ai_cli::decode_bytes(&buf)
     });
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -1596,14 +1596,14 @@ export default defineConfig({{
         if let Some(ref mut s) = stdout {
             let _ = s.read_to_end(&mut buf).await;
         }
-        String::from_utf8_lossy(&buf).to_string()
+        crate::ai_cli::decode_bytes(&buf)
     });
     let err_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         if let Some(ref mut s) = stderr {
             let _ = s.read_to_end(&mut buf).await;
         }
-        String::from_utf8_lossy(&buf).to_string()
+        crate::ai_cli::decode_bytes(&buf)
     });
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);

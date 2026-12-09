@@ -15,6 +15,7 @@ import type {
   WsServerMessage,
 } from '../shared/types.js';
 import {
+  DATA_DIR,
   PROJECT_ROOT,
   backupCorruptedConfigAndReset,
   clearInstanceInfoIfOwned,
@@ -50,7 +51,7 @@ import {
   parseProjectAnalysisOutput,
 } from './aiCli.js';
 import { resolveServiceEffectivePort, resolveServiceExecution } from './envResolver.js';
-import { configOwnsSecretRef, getSecret, sealConfigSecrets } from './secrets.js';
+import { commitConfigSecretsWithSave, configOwnsSecretRef, getSecret } from './secrets.js';
 import {
   inspectProjectEnvironments,
   inspectProjectLaunchOptions,
@@ -348,8 +349,7 @@ function commitConfig<R>(mutate: (draft: AppConfig) => R): Promise<R> {
     const candidate = structuredClone(config);
     const result = mutate(candidate);
     try {
-      sealConfigSecrets(candidate);
-      await saveConfigSerialized(candidate);
+      await commitConfigSecretsWithSave(candidate, saveConfigSerialized, DATA_DIR, config);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new HttpCommitError(500, `保存配置失败: ${msg}`);
@@ -398,10 +398,9 @@ app.get('/api/update/check', async (req, res) => {
 });
 
 app.post('/api/update/download', async (req, res) => {
-  const variant = req.body?.variant === 'setup' ? 'setup' : 'portable';
-  const useMirror = req.body?.useMirror !== false;
+  const useMirror = req.body?.useMirror === true;
   try {
-    const task = await updater.startDownload(variant, useMirror);
+    const task = await updater.startDownload(useMirror);
     res.json(task);
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1267,7 +1266,12 @@ app.post('/api/services/:id/stdin', (req, res) => {
 // --- Logs ---
 app.get('/api/services/:id/logs', (req, res) => {
   const limit = req.query.limit ? Number(req.query.limit) : undefined;
-  res.json({ entries: pm.getLogs(req.params.id, limit) });
+  const afterId = req.query.afterId ? Number(req.query.afterId) : undefined;
+  if (afterId && Number.isFinite(afterId) && afterId > 0) {
+    res.json(pm.getLogsSince(req.params.id, { limit, afterId }));
+    return;
+  }
+  res.json({ entries: pm.getLogs(req.params.id, limit), reset: false });
 });
 
 app.post('/api/services/:id/logs/clear', (req, res) => {

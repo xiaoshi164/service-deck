@@ -40,6 +40,30 @@ export function decodeTextBytes(buf: Buffer | Uint8Array): string {
   }
 }
 
+type LineEncodingMode = 'undecided' | 'utf8' | 'gb18030';
+
+function isAllAscii(buf: Uint8Array): boolean {
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] >= 0x80) return false;
+  }
+  return true;
+}
+
+function decodeWithMode(buf: Buffer | Uint8Array, mode: LineEncodingMode): string {
+  if (buf.length === 0) return '';
+  if (mode === 'gb18030') {
+    return gbDecoder ? gbDecoder.decode(buf) : utf8LossyDecoder.decode(buf);
+  }
+  if (mode === 'utf8') {
+    try {
+      return utf8FatalDecoder.decode(buf);
+    } catch {
+      return utf8LossyDecoder.decode(buf);
+    }
+  }
+  return decodeTextBytes(buf);
+}
+
 function trailingIncompleteUtf8Len(buf: Buffer): number {
   const len = buf.length;
   if (len === 0) return 0;
@@ -59,16 +83,87 @@ function trailingIncompleteUtf8Len(buf: Buffer): number {
   return available < expected ? available : 0;
 }
 
+function trailingIncompleteGb18030Len(buf: Uint8Array): number {
+  let i = 0;
+  const len = buf.length;
+  while (i < len) {
+    const b1 = buf[i];
+    if (b1 <= 0x7f || b1 === 0x80 || b1 === 0xff) {
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= len) {
+      return 1;
+    }
+    const b2 = buf[i + 1];
+    if (b2 >= 0x30 && b2 <= 0x39) {
+      if (i + 2 >= len) {
+        return 2;
+      }
+      const b3 = buf[i + 2];
+      if (b3 >= 0x81 && b3 <= 0xfe) {
+        if (i + 3 >= len) {
+          return 3;
+        }
+        const b4 = buf[i + 3];
+        if (b4 >= 0x30 && b4 <= 0x39) {
+          i += 4;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+    if ((b2 >= 0x40 && b2 <= 0x7e) || (b2 >= 0x80 && b2 <= 0xfe)) {
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return 0;
+}
+
+function decideMidLineFlush(buf: Buffer): { mode: LineEncodingMode; flushLen: number } {
+  const utf8Keep = trailingIncompleteUtf8Len(buf);
+  const utf8FlushLen = Math.max(0, buf.length - utf8Keep);
+  const prefix = buf.subarray(0, utf8FlushLen);
+
+  if (isAllAscii(prefix)) {
+    // Pure ASCII prefix is identical in UTF-8 and GB18030; defer locking until non-ASCII completes
+    return { mode: 'undecided', flushLen: utf8FlushLen };
+  }
+
+  try {
+    utf8FatalDecoder.decode(prefix);
+    return { mode: 'utf8', flushLen: utf8FlushLen };
+  } catch {
+    const lossy = utf8LossyDecoder.decode(prefix);
+    let cjkCount = 0;
+    let replacementCount = 0;
+    for (const ch of lossy) {
+      const cp = ch.codePointAt(0) ?? 0;
+      if (cp === 0xfffd) replacementCount++;
+      else if (isUtf8CjkCodePoint(cp)) cjkCount++;
+    }
+    if (cjkCount >= 2 && cjkCount > replacementCount * 2) {
+      return { mode: 'utf8', flushLen: utf8FlushLen };
+    }
+    const gbKeep = trailingIncompleteGb18030Len(buf);
+    return { mode: 'gb18030', flushLen: Math.max(0, buf.length - gbKeep) };
+  }
+}
+
 /**
  * Streaming decoder for child-process stdout/stderr pipes that may emit
  * multi-byte UTF-8 (e.g. Chinese JSON from AI CLIs) or GB18030 (e.g. cmd.exe).
- * Buffers raw bytes until line boundaries (`\n`) — or valid UTF-8 boundaries
- * for very long single lines — so a multi-byte character split across OS pipe
- * chunks never triggers a bogus GB18030 fallback on valid UTF-8 text.
+ * Buffers raw bytes until line boundaries (`\n`) — or valid multi-byte boundaries
+ * for very long single lines — preserving cross-chunk encoding state so neither
+ * UTF-8 nor GB18030 characters split across OS pipe chunks can be corrupted.
  */
 export class StreamTextDecoder {
   private static readonly MAX_PENDING_WITHOUT_NEWLINE = 8192;
   private pending: Buffer = Buffer.alloc(0);
+  private lineEncoding: LineEncodingMode = 'undecided';
 
   public push(chunk: Buffer | Uint8Array): string {
     if (chunk.length === 0) return '';
@@ -79,7 +174,8 @@ export class StreamTextDecoder {
     let start = 0;
     for (let i = 0; i < this.pending.length; i++) {
       if (this.pending[i] === 0x0a) {
-        out += decodeTextBytes(this.pending.subarray(start, i + 1));
+        out += decodeWithMode(this.pending.subarray(start, i + 1), this.lineEncoding);
+        this.lineEncoding = 'undecided';
         start = i + 1;
       }
     }
@@ -88,10 +184,23 @@ export class StreamTextDecoder {
     }
 
     if (this.pending.length >= StreamTextDecoder.MAX_PENDING_WITHOUT_NEWLINE) {
-      const keep = trailingIncompleteUtf8Len(this.pending);
-      const flushLen = Math.max(0, this.pending.length - keep);
+      let flushLen = 0;
+      let flushMode: LineEncodingMode = this.lineEncoding;
+      if (this.lineEncoding === 'undecided') {
+        const decided = decideMidLineFlush(this.pending);
+        this.lineEncoding = decided.mode;
+        flushLen = decided.flushLen;
+        flushMode = decided.mode === 'undecided' ? 'utf8' : decided.mode;
+      } else if (this.lineEncoding === 'utf8') {
+        const keep = trailingIncompleteUtf8Len(this.pending);
+        flushLen = Math.max(0, this.pending.length - keep);
+      } else {
+        const keep = trailingIncompleteGb18030Len(this.pending);
+        flushLen = Math.max(0, this.pending.length - keep);
+      }
+
       if (flushLen > 0) {
-        out += decodeTextBytes(this.pending.subarray(0, flushLen));
+        out += decodeWithMode(this.pending.subarray(0, flushLen), flushMode);
         this.pending = this.pending.subarray(flushLen);
       }
     }
@@ -99,9 +208,13 @@ export class StreamTextDecoder {
   }
 
   public finish(): string {
-    if (this.pending.length === 0) return '';
-    const s = decodeTextBytes(this.pending);
+    if (this.pending.length === 0) {
+      this.lineEncoding = 'undecided';
+      return '';
+    }
+    const s = decodeWithMode(this.pending, this.lineEncoding);
     this.pending = Buffer.alloc(0);
+    this.lineEncoding = 'undecided';
     return s;
   }
 }

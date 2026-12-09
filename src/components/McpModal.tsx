@@ -250,7 +250,7 @@ export const McpModal: React.FC<McpModalProps> = ({
         {
           mcpServers: {
             servicedeck: {
-              command: exePath || 'D:\\path\\to\\ServiceDeck-Tauri-Portable.exe',
+              command: exePath || 'C:\\Users\\<用户名>\\AppData\\Local\\ServiceDeck\\service-deck.exe',
               args: ['--mcp'],
             },
           },

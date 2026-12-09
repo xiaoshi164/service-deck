@@ -210,10 +210,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 }) => {
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [variant, setVariant] = useState<'portable' | 'setup'>(
-    checkResult?.installKind === 'installed' && checkResult.setupAsset ? 'setup' : 'portable'
-  );
-  const [useMirror, setUseMirror] = useState(true);
+  const [useMirror, setUseMirror] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [applying, setApplying] = useState(false);
   const [applyingElapsedSec, setApplyingElapsedSec] = useState(0);
@@ -226,13 +223,6 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     try {
       const res = await api.checkForUpdates(force);
       onCheckResult(res);
-      if (res.installKind === 'installed' && res.setupAsset) {
-        setVariant('setup');
-      } else if (res.portableAsset) {
-        setVariant('portable');
-      } else if (res.setupAsset) {
-        setVariant('setup');
-      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -296,7 +286,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const handleDownload = async () => {
     setError(null);
     try {
-      const next = await api.downloadUpdate({ variant, useMirror });
+      const next = await api.downloadUpdate({ useMirror });
       onTaskUpdate(next);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
@@ -329,8 +319,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
   const isBusy = task.status === 'downloading' || isApplying;
   const isReady = task.status === 'ready' && !!task.savedPath;
-  const selectedAsset =
-    variant === 'setup' ? checkResult?.setupAsset : checkResult?.portableAsset;
+  const selectedAsset = checkResult?.setupAsset;
 
   const inner = (
     <div
@@ -374,11 +363,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 </span>
                 {checkResult?.installKind && (
                   <span className="px-1.5 py-[1px] rounded bg-white/[0.06] text-[11px] text-[#9aa0ae]">
-                    {checkResult.installKind === 'portable'
-                      ? '便携版'
-                      : checkResult.installKind === 'installed'
-                        ? '安装版'
-                        : '开发模式'}
+                    {checkResult.installKind === 'installed' ? '安装版' : '开发模式'}
                   </span>
                 )}
               </div>
@@ -444,11 +429,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             </div>
           )}
 
-          {/* Package Variant Selector */}
-          {checkResult && (checkResult.portableAsset || checkResult.setupAsset) && (
+          {/* Installer Package Info */}
+          {checkResult?.setupAsset && (
             <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[12.5px] font-semibold text-white">选择更新包类型</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[12.5px] font-semibold text-white">Windows 安装包 (Setup)</span>
                 <label className="flex items-center gap-1.5 text-[11.5px] text-[#9aa0ae] cursor-pointer">
                   <input
                     type="checkbox"
@@ -461,58 +446,25 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 </label>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {checkResult.portableAsset && (
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => setVariant('portable')}
-                    className={`p-2.5 rounded-lg border text-left cursor-pointer transition-colors ${
-                      variant === 'portable'
-                        ? 'bg-[#3574f0]/18 border-[#3574f0]/60'
-                        : 'bg-[#181a1f] border-white/[0.07] hover:border-white/[0.16]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between text-[12.5px] font-medium text-white">
-                      <span>便携单文件版 (Portable)</span>
-                      <span className="text-[11px] font-mono text-[#8d94a3]">
-                        {formatBytes(checkResult.portableAsset.size)}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-[#8d94a3] mt-0.5 truncate font-mono">
-                      {checkResult.portableAsset.name}
-                    </div>
-                    <div className="text-[11px] text-[#4ade80] mt-1">
-                      支持原地自动替换并重启，免安装
-                    </div>
-                  </button>
+              <div className="p-2.5 rounded-lg border bg-[#3574f0]/14 border-[#3574f0]/45 text-left">
+                <div className="flex items-center justify-between text-[12.5px] font-medium text-white">
+                  <span>标准安装版 (Setup)</span>
+                  <span className="text-[11px] font-mono text-[#8d94a3]">
+                    {formatBytes(checkResult.setupAsset.size)}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#8d94a3] mt-0.5 truncate font-mono">
+                  {checkResult.setupAsset.name}
+                </div>
+                {checkResult.setupAsset.sha256 && (
+                  <div className="text-[10.5px] text-[#6e7688] mt-0.5 truncate font-mono flex items-center gap-1">
+                    <ShieldCheck className="w-3 h-3 text-[#4ade80] shrink-0" />
+                    <span>SHA256: {checkResult.setupAsset.sha256.slice(0, 16)}...</span>
+                  </div>
                 )}
-
-                {checkResult.setupAsset && (
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => setVariant('setup')}
-                    className={`p-2.5 rounded-lg border text-left cursor-pointer transition-colors ${
-                      variant === 'setup'
-                        ? 'bg-[#3574f0]/18 border-[#3574f0]/60'
-                        : 'bg-[#181a1f] border-white/[0.07] hover:border-white/[0.16]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between text-[12.5px] font-medium text-white">
-                      <span>标准安装版 (Setup)</span>
-                      <span className="text-[11px] font-mono text-[#8d94a3]">
-                        {formatBytes(checkResult.setupAsset.size)}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-[#8d94a3] mt-0.5 truncate font-mono">
-                      {checkResult.setupAsset.name}
-                    </div>
-                    <div className="text-[11px] text-[#70b8ff] mt-1">
-                      下载完成后自动退出并拉起安装向导
-                    </div>
-                  </button>
-                )}
+                <div className="text-[11px] text-[#70b8ff] mt-1">
+                  下载并校验完成后自动停止托管服务并拉起安装向导
+                </div>
               </div>
             </div>
           )}
@@ -544,8 +496,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   const pct = task.percent || 10;
                   const steps = [
                     { label: '1. 并行关闭托管服务', done: pct >= 85, active: pct < 85 },
-                    { label: '2. 启动更新助手替换', done: pct >= 95, active: pct >= 85 && pct < 95 },
-                    { label: '3. 自动重启新版程序', done: false, active: pct >= 95 },
+                    { label: '2. 校验并准备安装向导', done: pct >= 95, active: pct >= 85 && pct < 95 },
+                    { label: '3. 退出并弹出安装程序', done: false, active: pct >= 95 },
                   ];
                   return steps.map((st, idx) => (
                     <div
@@ -646,7 +598,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         <div className="px-4 py-3 border-t border-white/[0.08] bg-[#1e2027] flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 text-[11px] text-[#8d94a3]">
             <ShieldCheck className="w-3.5 h-3.5 text-[#4ade80]" />
-            下载后自动校验 PE 文件头与官方字节大小
+            下载与执行前自动校验 PE 签名、文件大小与官方 SHA-256 摘要
           </span>
 
           <div className="flex items-center gap-2">
@@ -679,11 +631,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               >
                 <Rocket className="w-3.5 h-3.5" />
                 <span>
-                  {checkResult?.canSelfUpdate
-                    ? (task.variant || variant) === 'setup'
-                      ? '运行安装程序并退出'
-                      : '立即更新并重启'
-                    : '直接运行新版'}
+                  {checkResult?.canSelfUpdate ? '运行安装程序并退出' : '直接运行安装包'}
                 </span>
               </button>
             ) : (
@@ -714,35 +662,15 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       </div>
   );
 
-  const effectiveVariant = task.variant || variant;
-  const isPortableSelfReplace = Boolean(
-    checkResult?.canSelfUpdate && effectiveVariant === 'portable'
-  );
-  const isSetupSelfUpdate = Boolean(
-    checkResult?.canSelfUpdate && effectiveVariant === 'setup'
-  );
-  const confirmTitle = isPortableSelfReplace
-    ? '确认更新并重启 ServiceDeck'
-    : isSetupSelfUpdate
-      ? '确认退出并运行安装程序'
-      : '确认启动新版程序';
-  const confirmCta = isPortableSelfReplace
-    ? '立即更新并重启'
-    : isSetupSelfUpdate
-      ? '退出并运行安装程序'
-      : '立即启动新版';
-  const confirmSteps = isPortableSelfReplace
+  const isSetupSelfUpdate = Boolean(checkResult?.canSelfUpdate);
+  const confirmTitle = isSetupSelfUpdate ? '确认退出并运行安装程序' : '确认启动新版安装程序';
+  const confirmCta = isSetupSelfUpdate ? '退出并运行安装程序' : '立即启动安装程序';
+  const confirmSteps = isSetupSelfUpdate
     ? [
-        '自动安全停止当前运行中的托管服务',
-        '校验并用最新版程序原地替换当前可执行文件',
-        '自动重启新版 ServiceDeck，配置与数据完整保留',
+        '自动安全停止运行中的托管服务并退出当前窗口',
+        '重新校验安装包 SHA-256 并拉起新版安装向导，本地配置与数据保留',
       ]
-    : isSetupSelfUpdate
-      ? [
-          '自动安全停止运行中的托管服务并退出当前窗口',
-          '拉起新版安装向导完成升级，本地配置与数据保留',
-        ]
-      : ['直接启动已下载的新版程序，不影响当前运行中的进程'];
+    : ['重新校验 SHA-256 后启动已下载的新版安装程序，不影响当前开发进程'];
 
   const confirmDialog =
     confirmOpen && typeof document !== 'undefined'
@@ -783,7 +711,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       </>
                     )}
                     <span className="px-1.5 py-[1px] rounded bg-white/[0.05] text-[10.5px] font-sans text-[#8d94a3]">
-                      {effectiveVariant === 'setup' ? '标准安装版' : '便携版'}
+                      标准安装版
                     </span>
                   </div>
                 </div>

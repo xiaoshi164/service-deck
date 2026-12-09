@@ -60,6 +60,30 @@ pub(crate) fn decode_bytes(bytes: &[u8]) -> String {
     cow.into_owned()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineEncodingMode {
+    Undecided,
+    Utf8,
+    Gb18030,
+}
+
+fn decode_bytes_with_mode(bytes: &[u8], mode: LineEncodingMode) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    match mode {
+        LineEncodingMode::Gb18030 => {
+            let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
+            cow.into_owned()
+        }
+        LineEncodingMode::Utf8 => match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+        },
+        LineEncodingMode::Undecided => decode_bytes(bytes),
+    }
+}
+
 fn trailing_incomplete_utf8_len(bytes: &[u8]) -> usize {
     let check_start = bytes.len().saturating_sub(4);
     let tail = &bytes[check_start..];
@@ -75,8 +99,80 @@ fn trailing_incomplete_utf8_len(bytes: &[u8]) -> usize {
     0
 }
 
+fn trailing_incomplete_gb18030_len(bytes: &[u8]) -> usize {
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i < len {
+        let b1 = bytes[i];
+        if b1 <= 0x7F || b1 == 0x80 || b1 == 0xFF {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= len {
+            return 1;
+        }
+        let b2 = bytes[i + 1];
+        if (0x30..=0x39).contains(&b2) {
+            if i + 2 >= len {
+                return 2;
+            }
+            let b3 = bytes[i + 2];
+            if (0x81..=0xFE).contains(&b3) {
+                if i + 3 >= len {
+                    return 3;
+                }
+                let b4 = bytes[i + 3];
+                if (0x30..=0x39).contains(&b4) {
+                    i += 4;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if (0x40..=0x7E).contains(&b2) || (0x80..=0xFE).contains(&b2) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn decide_mid_line_flush(bytes: &[u8]) -> (LineEncodingMode, usize) {
+    let utf8_keep = trailing_incomplete_utf8_len(bytes);
+    let utf8_flush_len = bytes.len().saturating_sub(utf8_keep);
+    let prefix = &bytes[..utf8_flush_len];
+
+    if prefix.is_ascii() {
+        return (LineEncodingMode::Undecided, utf8_flush_len);
+    }
+
+    if std::str::from_utf8(prefix).is_ok() {
+        return (LineEncodingMode::Utf8, utf8_flush_len);
+    }
+
+    let lossy = String::from_utf8_lossy(prefix);
+    let mut cjk_count = 0usize;
+    let mut replacement_count = 0usize;
+    for c in lossy.chars() {
+        if c == '\u{FFFD}' {
+            replacement_count += 1;
+        } else if is_utf8_cjk_char(c) {
+            cjk_count += 1;
+        }
+    }
+    if cjk_count >= 2 && cjk_count > replacement_count.saturating_mul(2) {
+        return (LineEncodingMode::Utf8, utf8_flush_len);
+    }
+
+    let gb_keep = trailing_incomplete_gb18030_len(bytes);
+    (LineEncodingMode::Gb18030, bytes.len().saturating_sub(gb_keep))
+}
+
 pub(crate) struct StreamTextDecoder {
     pending: Vec<u8>,
+    line_encoding: LineEncodingMode,
 }
 
 impl StreamTextDecoder {
@@ -85,6 +181,7 @@ impl StreamTextDecoder {
     pub(crate) fn new() -> Self {
         Self {
             pending: Vec::new(),
+            line_encoding: LineEncodingMode::Undecided,
         }
     }
 
@@ -98,7 +195,11 @@ impl StreamTextDecoder {
         let mut start = 0usize;
         for (i, &b) in self.pending.iter().enumerate() {
             if b == b'\n' {
-                out.push_str(&decode_bytes(&self.pending[start..=i]));
+                out.push_str(&decode_bytes_with_mode(
+                    &self.pending[start..=i],
+                    self.line_encoding,
+                ));
+                self.line_encoding = LineEncodingMode::Undecided;
                 start = i + 1;
             }
         }
@@ -107,10 +208,34 @@ impl StreamTextDecoder {
         }
 
         if self.pending.len() >= Self::MAX_PENDING_WITHOUT_NEWLINE {
-            let keep = trailing_incomplete_utf8_len(&self.pending);
-            let flush_len = self.pending.len().saturating_sub(keep);
+            let (flush_mode, flush_len) = match self.line_encoding {
+                LineEncodingMode::Undecided => {
+                    let (mode, flen) = decide_mid_line_flush(&self.pending);
+                    self.line_encoding = mode;
+                    let eff = if mode == LineEncodingMode::Undecided {
+                        LineEncodingMode::Utf8
+                    } else {
+                        mode
+                    };
+                    (eff, flen)
+                }
+                LineEncodingMode::Utf8 => {
+                    let keep = trailing_incomplete_utf8_len(&self.pending);
+                    (LineEncodingMode::Utf8, self.pending.len().saturating_sub(keep))
+                }
+                LineEncodingMode::Gb18030 => {
+                    let keep = trailing_incomplete_gb18030_len(&self.pending);
+                    (
+                        LineEncodingMode::Gb18030,
+                        self.pending.len().saturating_sub(keep),
+                    )
+                }
+            };
             if flush_len > 0 {
-                out.push_str(&decode_bytes(&self.pending[..flush_len]));
+                out.push_str(&decode_bytes_with_mode(
+                    &self.pending[..flush_len],
+                    flush_mode,
+                ));
                 self.pending.drain(..flush_len);
             }
         }
@@ -119,10 +244,12 @@ impl StreamTextDecoder {
 
     pub(crate) fn finish(&mut self) -> String {
         if self.pending.is_empty() {
+            self.line_encoding = LineEncodingMode::Undecided;
             return String::new();
         }
-        let s = decode_bytes(&self.pending);
+        let s = decode_bytes_with_mode(&self.pending, self.line_encoding);
         self.pending.clear();
+        self.line_encoding = LineEncodingMode::Undecided;
         s
     }
 }
@@ -235,7 +362,7 @@ async fn where_binary(bin: &str) -> Option<String> {
         .await
         .ok()?
         .ok()?;
-    String::from_utf8_lossy(&out.stdout)
+    decode_bytes(&out.stdout)
         .lines()
         .map(str::trim)
         .find(|s| !s.is_empty() && Path::new(s).exists())
@@ -261,11 +388,7 @@ async fn probe_cli_version(bin_path: &str) -> Option<String> {
         .await
         .ok()?
         .ok()?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let combined = format!("{}\n{}", decode_bytes(&out.stdout), decode_bytes(&out.stderr));
     combined
         .lines()
         .map(|l| strip_ansi(l).trim().to_string())
@@ -1779,5 +1902,46 @@ mod tests {
         raw.push(0xFF);
         let decoded = decode_bytes(&raw);
         assert!(decoded.contains("场景前置分析结果：验证买家登录下单与通知链路正常"));
+    }
+
+    #[test]
+    fn stream_decoder_preserves_gb18030_characters_across_8kib_flush_boundary() {
+        // Exact boundary reproduction: 8191 ASCII 'A' + GB18030 "不\n" ([0xB2, 0xBB, 0x0A])
+        let mut raw = vec![b'A'; 8191];
+        raw.extend_from_slice(&[0xB2, 0xBB, 0x0A]);
+        let expected = format!("{}不\n", "A".repeat(8191));
+
+        for cut in [8190usize, 8191, 8192, 8193] {
+            let mut dec = StreamTextDecoder::new();
+            let mut out = String::new();
+            out.push_str(&dec.push(&raw[..cut]));
+            out.push_str(&dec.push(&raw[cut..]));
+            out.push_str(&dec.finish());
+            assert_eq!(out, expected, "GB18030 boundary corruption at cut={}", cut);
+        }
+
+        // Long GB18030 line ending with "毛\n" ([0xC3, 0xAB] which is also valid 2-byte UTF-8 "ë")
+        let prefix_text = "测试编码".repeat(1024); // 8192 bytes in GB18030
+        let full_text = format!("{}毛\n", prefix_text);
+        let (encoded, _, _) = encoding_rs::GB18030.encode(&full_text);
+        let split_at = encoded.len() - 2; // split right between 0xC3 and 0xAB!
+        let mut dec = StreamTextDecoder::new();
+        let mut out = String::new();
+        out.push_str(&dec.push(&encoded[..split_at]));
+        out.push_str(&dec.push(&encoded[split_at..]));
+        out.push_str(&dec.finish());
+        assert_eq!(out, full_text);
+
+        // 4-byte GB18030 supplementary plane character ("😀") split across 8192 boundary
+        let emoji_line = format!("{}😀\n", "B".repeat(8191));
+        let (emoji_gb, _, _) = encoding_rs::GB18030.encode(&emoji_line);
+        for cut in [8191usize, 8192, 8193, 8194] {
+            let mut dec = StreamTextDecoder::new();
+            let mut out = String::new();
+            out.push_str(&dec.push(&emoji_gb[..cut]));
+            out.push_str(&dec.push(&emoji_gb[cut..]));
+            out.push_str(&dec.finish());
+            assert_eq!(out, emoji_line, "4-byte GB18030 boundary mismatch at cut={}", cut);
+        }
     }
 }

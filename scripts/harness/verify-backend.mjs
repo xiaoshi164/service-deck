@@ -35,6 +35,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--url' && argv[i + 1]) args.url = argv[++i].replace(/\/+$/, '');
     else if (argv[i] === '--token' && argv[i + 1]) args.token = argv[++i];
+    else if (argv[i] === '--rust-exe' && argv[i + 1]) args.rustExe = path.resolve(argv[++i]);
   }
   return args;
 }
@@ -82,12 +83,34 @@ async function waitForFileJson(filePath, timeoutMs = 10000) {
   throw new Error(`Timed out waiting for ${filePath}`);
 }
 
-async function spawnIsolatedNodeServer(dataDir) {
-  const entry = path.join(ROOT, 'dist-server', 'server', 'index.js');
-  if (!fs.existsSync(entry)) {
-    throw new Error(`Compiled server not found at ${entry}. Run "npm run build" first.`);
+async function spawnIsolatedServer(dataDir, rustExePath) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const instPath = path.join(dataDir, 'instance.json');
+  if (fs.existsSync(instPath)) {
+    try {
+      fs.unlinkSync(instPath);
+    } catch {
+      // ignore
+    }
   }
-  const child = spawn(process.execPath, [entry], {
+
+  let command = process.execPath;
+  let spawnArgs = [];
+  if (rustExePath) {
+    if (!fs.existsSync(rustExePath)) {
+      throw new Error(`Compiled Rust binary not found at ${rustExePath}`);
+    }
+    command = rustExePath;
+    spawnArgs = ['--headless-server'];
+  } else {
+    const entry = path.join(ROOT, 'dist-server', 'server', 'index.js');
+    if (!fs.existsSync(entry)) {
+      throw new Error(`Compiled server not found at ${entry}. Run "npm run build" first.`);
+    }
+    spawnArgs = [entry];
+  }
+
+  const child = spawn(command, spawnArgs, {
     cwd: ROOT,
     env: {
       ...process.env,
@@ -109,7 +132,7 @@ async function spawnIsolatedNodeServer(dataDir) {
   });
 
   const instanceInfo = await Promise.race([
-    waitForFileJson(path.join(dataDir, 'instance.json'), 10000),
+    waitForFileJson(instPath, 15000),
     exitedEarly,
   ]);
   const token = fs.readFileSync(path.join(dataDir, 'auth.token'), 'utf-8').trim();
@@ -246,12 +269,15 @@ process.exit(1);
   let originalNpmRegistry = null;
   const results = [];
 
-  console.log(
-    `\n=== ServiceDeck Harness: Black-Box Backend Verification (${externalMode ? baseUrl : 'isolated Node server'}) ===`
-  );
+  const modeLabel = externalMode
+    ? baseUrl
+    : cli.rustExe
+      ? `isolated Rust server (${path.basename(cli.rustExe)})`
+      : 'isolated Node server';
+  console.log(`\n=== ServiceDeck Harness: Black-Box Backend Verification (${modeLabel}) ===`);
 
   try {
-    // Self-spawned only: verify corrupted config preservation before main suite
+    // Self-spawned only: verify corrupted config preservation & settings survival across server restart
     if (!externalMode) {
       await runTest(
         'Corrupted config.json is preserved without silent overwrite',
@@ -260,7 +286,7 @@ process.exit(1);
           fs.mkdirSync(corruptDir, { recursive: true });
           const rawBroken = '{ "version": 1, "services": [ BROKEN JSON';
           fs.writeFileSync(path.join(corruptDir, 'config.json'), rawBroken, 'utf-8');
-          const srv = await spawnIsolatedNodeServer(corruptDir);
+          const srv = await spawnIsolatedServer(corruptDir, cli.rustExe);
           try {
             const boot = await apiJson(srv.baseUrl, srv.token, 'GET', '/api/bootstrap');
             assert.equal(boot.status, 200);
@@ -277,8 +303,80 @@ process.exit(1);
         results
       );
 
+      await runTest(
+        'Settings (aiCli, mcpHub, npmRegistry) survive server restart and subsequent unrelated mutations',
+        async () => {
+          const persistDir = path.join(tmpRoot, 'persist-restart-data');
+          let srv = await spawnIsolatedServer(persistDir, cli.rustExe);
+          let createdDummyId = null;
+          try {
+            const aiRes = await apiJson(srv.baseUrl, srv.token, 'PUT', '/api/ai-cli/config', {
+              provider: 'codex',
+              command: 'codex',
+              extraArgs: '--full-auto',
+              timeoutSec: 165,
+            });
+            assert.equal(aiRes.status, 200);
+
+            const hubRes = await apiJson(srv.baseUrl, srv.token, 'PUT', '/api/mcp-hub', {
+              servers: [
+                {
+                  id: 'srv-persist-1',
+                  name: 'demo_hub_srv',
+                  transport: 'stdio',
+                  enabled: true,
+                  command: 'node',
+                  args: ['-v'],
+                },
+              ],
+              enabledClientIds: ['codex'],
+            });
+            assert.equal(hubRes.status, 200);
+
+            const regRes = await apiJson(
+              srv.baseUrl,
+              srv.token,
+              'PUT',
+              '/api/settings/npm-registry',
+              { npmRegistry: 'https://registry.npmmirror.com' }
+            );
+            assert.equal(regRes.status, 200);
+
+            // Restart server against the exact same dataDir
+            await srv.stop();
+            srv = await spawnIsolatedServer(persistDir, cli.rustExe);
+
+            // Perform an unrelated config mutation (creating a service) and re-read bootstrap
+            const svcRes = await apiJson(srv.baseUrl, srv.token, 'POST', '/api/services', {
+              name: 'unrelated-svc',
+              type: 'node',
+              cwd: fixturesDir,
+              command: 'node -v',
+            });
+            assert.equal(svcRes.status, 200);
+            createdDummyId = svcRes.json.id;
+
+            const boot = await apiJson(srv.baseUrl, srv.token, 'GET', '/api/bootstrap');
+            assert.equal(boot.status, 200);
+            assert.equal(boot.json.config.aiCli?.provider, 'codex');
+            assert.equal(boot.json.config.aiCli?.timeoutSec, 165);
+            assert.equal(boot.json.config.mcpHub?.servers?.length, 1);
+            assert.equal(boot.json.config.mcpHub?.servers?.[0]?.name, 'demo_hub_srv');
+            assert.equal(boot.json.config.npmRegistry, 'https://registry.npmmirror.com');
+          } finally {
+            if (createdDummyId) {
+              await apiJson(srv.baseUrl, srv.token, 'DELETE', `/api/services/${createdDummyId}`).catch(
+                () => {}
+              );
+            }
+            await srv.stop();
+          }
+        },
+        results
+      );
+
       const mainDataDir = path.join(tmpRoot, 'main-data');
-      serverHandle = await spawnIsolatedNodeServer(mainDataDir);
+      serverHandle = await spawnIsolatedServer(mainDataDir, cli.rustExe);
       baseUrl = serverHandle.baseUrl;
       token = serverHandle.token;
     }
@@ -1914,6 +2012,192 @@ console.log('\`\`\`json\\n' + JSON.stringify({
         } finally {
           await apiJson(baseUrl, token, 'POST', `/api/groups/${grpId}/stop`, {}).catch(() => {});
           await apiJson(baseUrl, token, 'DELETE', `/api/groups/${grpId}`).catch(() => {});
+        }
+      },
+      results
+    );
+
+    // 14. Group dependsOn DAG orchestration (upstream readiness ordering + upstream failure blocks downstream) & incremental afterId log sync
+    await runTest(
+      'ServiceGroup dependsOn DAG enforces upstream readiness, blocks downstream on failure, and supports afterId log backfill',
+      async () => {
+        const upOkPort = await getFreePort();
+        const downOkPort = await getFreePort();
+        const indepPort = await getFreePort();
+
+        const delayedUpScript = path.join(fixturesDir, 'dag-up-ok.cjs');
+        fs.writeFileSync(
+          delayedUpScript,
+          `const http = require('node:http');
+const port = Number(process.env.PORT);
+setTimeout(() => {
+  const srv = http.createServer((_req, res) => { res.writeHead(200); res.end('UP'); });
+  srv.listen(port, '127.0.0.1', () => {
+    console.log('DAG_UP_READY on http://127.0.0.1:' + port);
+  });
+  process.on('SIGTERM', () => srv.close(() => process.exit(0)));
+}, 350);
+`,
+          'utf-8'
+        );
+
+        const downProbeScript = path.join(fixturesDir, 'dag-down-ok.cjs');
+        fs.writeFileSync(
+          downProbeScript,
+          `const http = require('node:http');
+const upPort = Number(process.env.UP_PORT);
+const myPort = Number(process.env.PORT);
+http.get('http://127.0.0.1:' + upPort, (res) => {
+  if (res.statusCode !== 200) process.exit(2);
+  const srv = http.createServer((_req, r) => { r.writeHead(200); r.end('DOWN_OK'); });
+  srv.listen(myPort, '127.0.0.1', () => {
+    console.log('DAG_DOWN_READY_AFTER_UPSTREAM on http://127.0.0.1:' + myPort);
+    setTimeout(() => console.log('DAG_POST_READY_LINE_1'), 120);
+    setTimeout(() => console.log('DAG_POST_READY_LINE_2'), 220);
+  });
+  process.on('SIGTERM', () => srv.close(() => process.exit(0)));
+}).on('error', () => {
+  console.error('UPSTREAM_WAS_NOT_READY');
+  process.exit(3);
+});
+`,
+          'utf-8'
+        );
+
+        const sUpOk = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'dag-db-ok',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${delayedUpScript}"`,
+          port: upOkPort,
+          readyPattern: 'DAG_UP_READY',
+          vars: [{ key: 'PORT', value: String(upOkPort), enabled: true }],
+        });
+        const sDownOk = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'dag-api-after-db',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${downProbeScript}"`,
+          port: downOkPort,
+          readyPattern: 'DAG_DOWN_READY_AFTER_UPSTREAM',
+          vars: [
+            { key: 'PORT', value: String(downOkPort), enabled: true },
+            { key: 'UP_PORT', value: String(upOkPort), enabled: true },
+          ],
+        });
+        const sUpFail = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'dag-broken-upstream',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${failingScript}"`,
+        });
+        const sDownBlocked = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'dag-blocked-downstream',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${healthyScript}"`,
+          vars: [{ key: 'PORT', value: String(indepPort), enabled: true }],
+        });
+
+        const upOkId = sUpOk.json.id;
+        const downOkId = sDownOk.json.id;
+        const upFailId = sUpFail.json.id;
+        const downBlockedId = sDownBlocked.json.id;
+        createdServiceIds.push(upOkId, downOkId, upFailId, downBlockedId);
+
+        // Declare downstream BEFORE upstream in parallel mode to verify strict DAG ordering
+        const dagGrpRes = await apiJson(baseUrl, token, 'POST', '/api/groups', {
+          name: 'DAG 并行依赖验证组',
+          launchMode: 'parallel',
+          items: [
+            { serviceId: downOkId, dependsOn: [upOkId], waitForReady: true },
+            { serviceId: downBlockedId, dependsOn: [upFailId], waitForReady: true },
+            { serviceId: upOkId, waitForReady: true },
+            { serviceId: upFailId, waitForReady: true },
+          ],
+        });
+        assert.equal(dagGrpRes.status, 200);
+        const dagGrpId = dagGrpRes.json.id;
+
+        try {
+          const startRes = await apiJson(baseUrl, token, 'POST', `/api/groups/${dagGrpId}/start`, {});
+          assert.equal(startRes.status, 200);
+
+          let boot = null;
+          for (let i = 0; i < 60; i++) {
+            await new Promise((r) => setTimeout(r, 200));
+            boot = await apiJson(baseUrl, token, 'GET', '/api/bootstrap');
+            const rts = boot.json.runtimes || {};
+            if (
+              rts[downOkId]?.status === 'running' &&
+              rts[upFailId]?.status === 'error'
+            ) {
+              break;
+            }
+          }
+          assert.ok(boot);
+          const rts = boot.json.runtimes;
+          assert.equal(rts[upOkId]?.status, 'running', 'Healthy upstream must reach running');
+          assert.equal(
+            rts[downOkId]?.status,
+            'running',
+            'Downstream of healthy upstream must start ONLY after upstream TCP port is open'
+          );
+          assert.equal(rts[upFailId]?.status, 'error', 'Failing upstream must report error');
+          assert.equal(
+            rts[downBlockedId]?.status,
+            'stopped',
+            'Downstream of failing upstream must remain stopped (blocked)'
+          );
+          assert.match(
+            rts[downBlockedId]?.lastError || '',
+            /上游依赖/,
+            'Blocked downstream runtime should expose upstream block reason'
+          );
+
+          const blockedLogs = await apiJson(
+            baseUrl,
+            token,
+            'GET',
+            `/api/services/${downBlockedId}/logs`
+          );
+          assert.equal(blockedLogs.status, 200);
+          assert.ok(
+            (blockedLogs.json.entries || []).some((e) => e.plain.includes('编排阻塞')),
+            `Expected 编排阻塞 log entry in ${JSON.stringify(blockedLogs.json.entries)}`
+          );
+
+          // Wait for the 2 post-ready log lines on downOkId and verify afterId incremental query + clear reset
+          await new Promise((r) => setTimeout(r, 350));
+          const allDownLogs = await apiJson(baseUrl, token, 'GET', `/api/services/${downOkId}/logs`);
+          assert.equal(allDownLogs.status, 200);
+          const entries = allDownLogs.json.entries || [];
+          assert.ok(entries.length >= 3, `Expected >=3 log entries, got ${entries.length}`);
+          const anchorId = entries[0].id;
+
+          const deltaRes = await apiJson(
+            baseUrl,
+            token,
+            'GET',
+            `/api/services/${downOkId}/logs?afterId=${anchorId}`
+          );
+          assert.equal(deltaRes.status, 200);
+          assert.equal(deltaRes.json.reset, false);
+          assert.equal(deltaRes.json.entries.length, entries.length - 1);
+          assert.ok(deltaRes.json.entries.every((e) => e.id > anchorId));
+
+          await apiJson(baseUrl, token, 'POST', `/api/services/${downOkId}/logs/clear`, {});
+          const resetRes = await apiJson(
+            baseUrl,
+            token,
+            'GET',
+            `/api/services/${downOkId}/logs?afterId=${anchorId}`
+          );
+          assert.equal(resetRes.status, 200);
+          assert.equal(resetRes.json.reset, true);
+        } finally {
+          await apiJson(baseUrl, token, 'POST', `/api/groups/${dagGrpId}/stop`, {}).catch(() => {});
+          await apiJson(baseUrl, token, 'DELETE', `/api/groups/${dagGrpId}`).catch(() => {});
         }
       },
       results

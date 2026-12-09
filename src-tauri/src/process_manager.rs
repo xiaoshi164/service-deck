@@ -380,12 +380,52 @@ impl ProcessManager {
         let Some(deque) = logs.get(service_id) else {
             return Vec::new();
         };
-        if let Some(lim) = limit {
+        if let Some(lim) = limit.filter(|n| *n > 0) {
             if deque.len() > lim {
                 return deque.iter().skip(deque.len() - lim).cloned().collect();
             }
         }
         deque.iter().cloned().collect()
+    }
+
+    pub async fn get_logs_since(
+        &self,
+        service_id: &str,
+        limit: Option<usize>,
+        after_id: Option<u64>,
+    ) -> (Vec<LogEntry>, bool) {
+        let logs = self.logs.read().await;
+        let Some(deque) = logs.get(service_id) else {
+            return (Vec::new(), after_id.filter(|n| *n > 0).is_some());
+        };
+        let lim = limit.filter(|n| *n > 0);
+        let Some(aid) = after_id.filter(|n| *n > 0) else {
+            let entries = match lim {
+                Some(l) if deque.len() > l => deque.iter().skip(deque.len() - l).cloned().collect(),
+                _ => deque.iter().cloned().collect(),
+            };
+            return (entries, false);
+        };
+        if deque.is_empty() {
+            return (Vec::new(), true);
+        }
+        let last_server_id = deque.back().map(|e| e.id).unwrap_or(0);
+        let anchor_present = deque.iter().any(|e| e.id == aid);
+        if last_server_id < aid || (deque.len() < MAX_LOG_LINES && !anchor_present) {
+            let entries = match lim {
+                Some(l) if deque.len() > l => deque.iter().skip(deque.len() - l).cloned().collect(),
+                _ => deque.iter().cloned().collect(),
+            };
+            return (entries, true);
+        }
+        let mut filtered: Vec<LogEntry> = deque.iter().filter(|e| e.id > aid).cloned().collect();
+        if let Some(l) = lim {
+            if filtered.len() > l {
+                let start = filtered.len() - l;
+                filtered = filtered.split_off(start);
+            }
+        }
+        (filtered, false)
     }
 
     pub async fn clear_logs(&self, service_id: &str) {
@@ -1032,10 +1072,9 @@ impl ProcessManager {
                     _ => (false, false, Vec::new()),
                 }
             };
-            notify_wait.notify_waiters();
-
             // If replaced by a newer run or currently managed by stop_service(), do not overwrite state!
             if !is_current || is_stopping {
+                notify_wait.notify_waiters();
                 return;
             }
 
@@ -1051,14 +1090,17 @@ impl ProcessManager {
                         if p.run_token == run_token && !p.stopping {
                             p.tracked_pids = surviving.iter().copied().collect();
                             drop(procs);
-                            let mut rts = pm_wait.runtimes.write().await;
-                            if let Some(cur) = rts.get_mut(&sid_wait) {
-                                cur.pid = surviving.first().copied();
-                                cur.status = ServiceRuntimeStatus::Running;
-                                pm_wait.broadcast(&WsServerMessage::Status {
-                                    runtime: cur.clone(),
-                                });
+                            {
+                                let mut rts = pm_wait.runtimes.write().await;
+                                if let Some(cur) = rts.get_mut(&sid_wait) {
+                                    cur.pid = surviving.first().copied();
+                                    cur.status = ServiceRuntimeStatus::Running;
+                                    pm_wait.broadcast(&WsServerMessage::Status {
+                                        runtime: cur.clone(),
+                                    });
+                                }
                             }
+                            notify_wait.notify_waiters();
                             let pids_str = surviving
                                 .iter()
                                 .map(|x| x.to_string())
@@ -1091,6 +1133,7 @@ impl ProcessManager {
                 {
                     procs.remove(&sid_wait);
                 } else {
+                    notify_wait.notify_waiters();
                     return;
                 }
             }
@@ -1111,6 +1154,7 @@ impl ProcessManager {
                     });
                 }
             }
+            notify_wait.notify_waiters();
 
             let exit_msg = match exit_code {
                 Some(0) => "\x1b[32m■ 进程已正常退出 (exit code: 0)\x1b[0m".to_string(),
@@ -1323,28 +1367,34 @@ impl ProcessManager {
     }
 
     pub async fn wait_for_ready(&self, service_id: &str, timeout_ms: u64) {
-        let notify = {
-            let rts = self.runtimes.read().await;
-            if let Some(rt) = rts.get(service_id) {
-                if rt.status != ServiceRuntimeStatus::Starting {
-                    return;
-                }
-            } else {
-                return;
-            }
-            self.procs
-                .read()
-                .await
-                .get(service_id)
-                .map(|p| Arc::clone(&p.ready_notify))
+        let notify = self
+            .procs
+            .read()
+            .await
+            .get(service_id)
+            .map(|p| Arc::clone(&p.ready_notify));
+        let Some(n) = notify else {
+            return;
         };
-        if let Some(n) = notify {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(timeout_ms),
-                n.notified(),
-            )
-            .await;
+        let notified = n.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let still_starting = self
+            .runtimes
+            .read()
+            .await
+            .get(service_id)
+            .map(|rt| rt.status == ServiceRuntimeStatus::Starting)
+            .unwrap_or(false);
+        if !still_starting {
+            return;
         }
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(timeout_ms),
+            notified,
+        )
+        .await;
     }
 
     pub async fn start_group(
@@ -1360,12 +1410,27 @@ impl ProcessManager {
             .map(|s| (s.id.clone(), s.clone()))
             .collect();
 
-        let deps_map = sanitize_group_dependencies(&group.items);
+        // Deduplicate items by service_id while preserving declaration order
+        let mut seen_ids = HashSet::new();
+        let unique_items: Vec<crate::models::ServiceGroupItem> = group
+            .items
+            .into_iter()
+            .filter(|it| seen_ids.insert(it.service_id.clone()))
+            .collect();
+
+        let deps_map = sanitize_group_dependencies(&unique_items);
         let has_explicit_deps = deps_map.values().any(|v| !v.is_empty());
 
         if has_explicit_deps {
             // Dependency-graph (DAG) orchestration: independent nodes launch in parallel,
-            // downstream nodes wait until every declared upstream service is ready (TCP port / readyPattern).
+            // downstream nodes strictly require every declared upstream service to reach Running;
+            // failed or timed-out upstreams block dependent downstreams with a clear diagnostic.
+            #[derive(Clone)]
+            struct UpstreamOutcome {
+                ok: bool,
+                reason: Option<String>,
+            }
+
             let mut depended_by_someone: HashSet<String> = HashSet::new();
             for deps in deps_map.values() {
                 for d in deps {
@@ -1373,19 +1438,23 @@ impl ProcessManager {
                 }
             }
 
-            let mut tx_map: HashMap<String, watch::Sender<bool>> = HashMap::new();
-            let mut rx_map: HashMap<String, watch::Receiver<bool>> = HashMap::new();
-            for item in &group.items {
-                let (tx, rx) = watch::channel(false);
+            let mut tx_map: HashMap<String, watch::Sender<Option<UpstreamOutcome>>> = HashMap::new();
+            let mut rx_map: HashMap<String, watch::Receiver<Option<UpstreamOutcome>>> =
+                HashMap::new();
+            for item in &unique_items {
+                let (tx, rx) = watch::channel(None);
                 tx_map.insert(item.service_id.clone(), tx);
                 rx_map.insert(item.service_id.clone(), rx);
             }
 
             let mut handles = Vec::new();
-            for item in group.items {
+            for item in unique_items {
                 let Some(svc) = service_map.get(&item.service_id).cloned() else {
                     if let Some(tx) = tx_map.remove(&item.service_id) {
-                        let _ = tx.send(true);
+                        let _ = tx.send(Some(UpstreamOutcome {
+                            ok: false,
+                            reason: Some("服务配置不存在".into()),
+                        }));
                     }
                     continue;
                 };
@@ -1397,29 +1466,36 @@ impl ProcessManager {
                     target_preset.clone()
                 };
                 let my_deps = deps_map.get(&item.service_id).cloned().unwrap_or_default();
-                let dep_receivers: Vec<(String, String, watch::Receiver<bool>)> = my_deps
-                    .iter()
-                    .filter_map(|dep_id| {
-                        rx_map.get(dep_id).map(|rx| {
-                            let dep_name = service_map
-                                .get(dep_id)
-                                .map(|s| {
-                                    if let Some(p) = s.port {
-                                        format!("{} (:{} )", s.name, p).replace(" )", ")")
-                                    } else {
-                                        s.name.clone()
-                                    }
-                                })
-                                .unwrap_or_else(|| dep_id.clone());
-                            (dep_id.clone(), dep_name, rx.clone())
+                let dep_receivers: Vec<(String, String, watch::Receiver<Option<UpstreamOutcome>>)> =
+                    my_deps
+                        .iter()
+                        .filter_map(|dep_id| {
+                            rx_map.get(dep_id).map(|rx| {
+                                let dep_name = service_map
+                                    .get(dep_id)
+                                    .map(|s| {
+                                        if let Some(p) = s.port {
+                                            format!("{} (:{})", s.name, p)
+                                        } else {
+                                            s.name.clone()
+                                        }
+                                    })
+                                    .unwrap_or_else(|| dep_id.clone());
+                                (dep_id.clone(), dep_name, rx.clone())
+                            })
                         })
-                    })
-                    .collect();
+                        .collect();
                 let my_tx = tx_map.remove(&item.service_id);
                 let must_wait_ready = depended_by_someone.contains(&item.service_id)
                     || item.wait_for_ready == Some(true);
 
                 handles.push(tokio::spawn(async move {
+                    let finish = |ok: bool, reason: Option<String>| {
+                        if let Some(ref tx) = my_tx {
+                            let _ = tx.send(Some(UpstreamOutcome { ok, reason }));
+                        }
+                    };
+
                     if !dep_receivers.is_empty() {
                         let dep_names: Vec<String> =
                             dep_receivers.iter().map(|(_, n, _)| n.clone()).collect();
@@ -1434,33 +1510,59 @@ impl ProcessManager {
                             None,
                         )
                         .await;
-                        for (dep_id, dep_name, mut rx) in dep_receivers {
-                            while !*rx.borrow() {
+
+                        let mut failed_deps = Vec::new();
+                        for (_dep_id, dep_name, mut rx) in dep_receivers {
+                            let outcome = loop {
+                                let current = rx.borrow_and_update().clone();
+                                if let Some(res) = current {
+                                    break res;
+                                }
                                 if rx.changed().await.is_err() {
-                                    break;
+                                    let fallback = rx.borrow().clone();
+                                    break fallback.unwrap_or(UpstreamOutcome {
+                                        ok: false,
+                                        reason: Some("上游任务中断".into()),
+                                    });
+                                }
+                            };
+                            if !outcome.ok {
+                                match outcome.reason {
+                                    Some(r) => failed_deps.push(format!("{}（{}）", dep_name, r)),
+                                    None => failed_deps.push(dep_name),
                                 }
                             }
-                            let dep_ok = pm
-                                .runtimes
-                                .read()
-                                .await
-                                .get(&dep_id)
-                                .map(|rt| rt.status == ServiceRuntimeStatus::Running)
-                                .unwrap_or(false);
-                            if !dep_ok {
-                                pm.push_log(
-                                    &svc.id,
-                                    format!(
-                                        "\x1b[33m⚠ 上游依赖 [{}] 未处于运行就绪状态，继续尝试启动\x1b[0m",
-                                        dep_name
-                                    ),
-                                    "system",
-                                    None,
-                                    None,
-                                )
-                                .await;
-                            }
                         }
+
+                        if !failed_deps.is_empty() {
+                            let reason_text = format!("上游依赖 [{}] 未就绪", failed_deps.join("、"));
+                            pm.push_log(
+                                &svc.id,
+                                format!(
+                                    "\x1b[31m⛔ 编排阻塞：{}，已跳过启动当前服务\x1b[0m",
+                                    reason_text
+                                ),
+                                "system",
+                                None,
+                                None,
+                            )
+                            .await;
+                            {
+                                let mut rts = pm.runtimes.write().await;
+                                let entry = rts
+                                    .entry(svc.id.clone())
+                                    .or_insert_with(|| ServiceRuntime::stopped(svc.id.clone()));
+                                if entry.status == ServiceRuntimeStatus::Stopped {
+                                    entry.last_error = Some(reason_text);
+                                    pm.broadcast(&WsServerMessage::Status {
+                                        runtime: entry.clone(),
+                                    });
+                                }
+                            }
+                            finish(false, Some("上游依赖未就绪".into()));
+                            return;
+                        }
+
                         pm.push_log(
                             &svc.id,
                             "\x1b[32m✓ 上游依赖已满足，开始启动当前服务\x1b[0m".into(),
@@ -1475,21 +1577,38 @@ impl ProcessManager {
                     if cur_status != ServiceRuntimeStatus::Running
                         && cur_status != ServiceRuntimeStatus::Starting
                     {
-                        let _ = pm
+                        if let Err(e) = pm
                             .start_service(svc.clone(), cfg, item.preset_id, pname, false)
-                            .await;
+                            .await
+                        {
+                            finish(false, Some(format!("启动失败: {}", e)));
+                            return;
+                        }
                     }
+
                     if must_wait_ready {
                         pm.wait_for_ready(&svc.id, 60_000).await;
+                        let after_status = pm.get_runtime(&svc.id).await.status;
+                        if after_status != ServiceRuntimeStatus::Running {
+                            let reason = if after_status == ServiceRuntimeStatus::Starting {
+                                "等待就绪超时"
+                            } else {
+                                "启动异常退出"
+                            };
+                            finish(false, Some(reason.into()));
+                            return;
+                        }
+                    } else if pm.get_runtime(&svc.id).await.status == ServiceRuntimeStatus::Error {
+                        finish(false, Some("启动异常退出".into()));
+                        return;
                     }
+
                     if let Some(ms) = item.delay_ms {
                         if ms > 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                         }
                     }
-                    if let Some(tx) = my_tx {
-                        let _ = tx.send(true);
-                    }
+                    finish(true, None);
                 }));
             }
             for h in handles {
@@ -1500,7 +1619,7 @@ impl ProcessManager {
 
         if group.launch_mode == "parallel" {
             let mut handles = Vec::new();
-            for item in group.items {
+            for item in unique_items {
                 if let Some(svc) = service_map.get(&item.service_id).cloned() {
                     let pm = Arc::clone(self);
                     let cfg = config.clone();
@@ -1528,7 +1647,7 @@ impl ProcessManager {
             return;
         }
 
-        for item in group.items {
+        for item in unique_items {
             let Some(svc) = service_map.get(&item.service_id).cloned() else {
                 continue;
             };
@@ -1610,5 +1729,62 @@ impl ProcessManager {
             }
         });
         futures_util::future::join_all(futures).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ServiceGroupItem;
+
+    fn mk_item(id: &str, deps: &[&str]) -> ServiceGroupItem {
+        ServiceGroupItem {
+            service_id: id.to_string(),
+            preset_id: None,
+            delay_ms: None,
+            wait_for_ready: Some(true),
+            depends_on: deps.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn sanitize_group_dependencies_strips_unknown_self_and_cycles() {
+        let items = vec![
+            mk_item("a", &["a", "missing", "b"]),
+            mk_item("b", &["c"]),
+            mk_item("c", &["a"]), // cycle a -> b -> c -> a
+        ];
+        let map = sanitize_group_dependencies(&items);
+        assert_eq!(map.get("a").unwrap(), &vec!["b".to_string()]);
+        assert_eq!(map.get("b").unwrap(), &vec!["c".to_string()]);
+        assert!(map.get("c").unwrap().is_empty(), "cycle edge c -> a must be dropped");
+    }
+
+    #[tokio::test]
+    async fn get_logs_since_returns_incremental_delta_and_detects_clear_reset() {
+        let (tx, _rx) = broadcast::channel(64);
+        let pm = ProcessManager::new(tx);
+        pm.append_external_log("svc-log-1", "line 1", "stdout").await;
+        pm.append_external_log("svc-log-1", "line 2", "stdout").await;
+        pm.append_external_log("svc-log-1", "line 3", "stdout").await;
+
+        let (all, reset0) = pm.get_logs_since("svc-log-1", None, None).await;
+        assert!(!reset0);
+        assert_eq!(all.len(), 3);
+        let first_id = all[0].id;
+
+        let (delta, reset1) = pm.get_logs_since("svc-log-1", None, Some(first_id)).await;
+        assert!(!reset1);
+        assert_eq!(delta.len(), 2);
+        assert_eq!(delta[0].plain, "line 2");
+        assert_eq!(delta[1].plain, "line 3");
+
+        // Clear logs and emit a fresh entry -> client passing old anchor receives reset=true
+        pm.clear_logs("svc-log-1").await;
+        pm.append_external_log("svc-log-1", "after clear", "stdout").await;
+        let (after_clear, reset2) = pm.get_logs_since("svc-log-1", None, Some(first_id)).await;
+        assert!(reset2);
+        assert_eq!(after_clear.len(), 1);
+        assert_eq!(after_clear[0].plain, "after clear");
     }
 }

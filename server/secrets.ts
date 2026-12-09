@@ -188,19 +188,70 @@ export function deleteSecret(secretRef: string, vaultDir = DATA_DIR): void {
   }
 }
 
-export function sealEnvVars(vars: EnvVarItem[], vaultDir = DATA_DIR): void {
+export interface SecretVaultTransaction {
+  obsoleteRefs: string[];
+  createdRefs: string[];
+  commitVaultCleanup: () => void;
+  rollbackVaultWrites: () => void;
+}
+
+export function collectOwnedSecretRefs(cfg?: AppConfig | null): Set<string> {
+  const refs = new Set<string>();
+  if (!cfg) return refs;
+  const collect = (vars?: EnvVarItem[]) => {
+    for (const v of vars || []) {
+      if (v.secret === true && v.secretRef?.trim()) {
+        refs.add(v.secretRef.trim());
+      }
+    }
+  };
+  for (const s of cfg.services || []) {
+    collect(s.vars);
+    for (const p of s.presets || []) collect(p.vars);
+  }
+  for (const g of cfg.groups || []) collect(g.vars);
+  for (const eg of cfg.envGroups || []) collect(eg.vars);
+  return refs;
+}
+
+function prepareEnvVars(
+  vars: EnvVarItem[],
+  vaultDir: string,
+  obsoleteRefs: string[],
+  createdRefs: string[]
+): void {
   for (const item of vars) {
     if (item.secret === true) {
       let refId = item.secretRef?.trim();
-      if (!refId) {
-        refId = generateSecretRef();
-        item.secretRef = refId;
-      }
       if (item.value && item.value !== SECRET_MASK) {
-        setSecret(refId, item.value, vaultDir);
+        if (!refId) {
+          refId = generateSecretRef();
+          item.secretRef = refId;
+          setSecret(refId, item.value, vaultDir);
+          createdRefs.push(refId);
+        } else {
+          const existingVal = getSecret(refId, vaultDir);
+          if (existingVal === undefined) {
+            setSecret(refId, item.value, vaultDir);
+            createdRefs.push(refId);
+          } else if (existingVal !== item.value) {
+            // Rotate to a new ref so a failed disk save leaves the previous ref untouched
+            const nextRef = generateSecretRef();
+            item.secretRef = nextRef;
+            setSecret(nextRef, item.value, vaultDir);
+            createdRefs.push(nextRef);
+            obsoleteRefs.push(refId);
+          }
+        }
         item.hasSecret = true;
-      } else if (!item.hasSecret && getSecret(refId, vaultDir) !== undefined) {
-        item.hasSecret = true;
+      } else {
+        if (!refId) {
+          refId = generateSecretRef();
+          item.secretRef = refId;
+        }
+        if (!item.hasSecret && getSecret(refId, vaultDir) !== undefined) {
+          item.hasSecret = true;
+        }
       }
       // Never persist plaintext secrets into config.json
       item.value = '';
@@ -211,7 +262,8 @@ export function sealEnvVars(vars: EnvVarItem[], vaultDir = DATA_DIR): void {
         if (!item.value || item.value === SECRET_MASK) {
           item.value = getSecret(oldRef, vaultDir) || '';
         }
-        deleteSecret(oldRef, vaultDir);
+        // Defer deletion until config.json is durably persisted to disk
+        obsoleteRefs.push(oldRef);
       }
       delete item.hasSecret;
       delete item.secret;
@@ -219,19 +271,91 @@ export function sealEnvVars(vars: EnvVarItem[], vaultDir = DATA_DIR): void {
   }
 }
 
-export function sealConfigSecrets(config: AppConfig, vaultDir = DATA_DIR): void {
+export function prepareConfigSecrets(
+  config: AppConfig,
+  vaultDir = DATA_DIR,
+  previousConfig?: AppConfig | null
+): SecretVaultTransaction {
+  const prevRefs = collectOwnedSecretRefs(previousConfig);
+  const obsoleteRefs: string[] = [];
+  const createdRefs: string[] = [];
+
   for (const svc of config.services || []) {
-    sealEnvVars(svc.vars || [], vaultDir);
+    prepareEnvVars(svc.vars || [], vaultDir, obsoleteRefs, createdRefs);
     for (const preset of svc.presets || []) {
-      if (preset.vars) sealEnvVars(preset.vars, vaultDir);
+      if (preset.vars) prepareEnvVars(preset.vars, vaultDir, obsoleteRefs, createdRefs);
     }
   }
   for (const grp of config.groups || []) {
-    if (grp.vars) sealEnvVars(grp.vars, vaultDir);
+    if (grp.vars) prepareEnvVars(grp.vars, vaultDir, obsoleteRefs, createdRefs);
   }
   for (const eg of config.envGroups || []) {
-    sealEnvVars(eg.vars || [], vaultDir);
+    prepareEnvVars(eg.vars || [], vaultDir, obsoleteRefs, createdRefs);
   }
+
+  const nextRefs = collectOwnedSecretRefs(config);
+  for (const oldRef of prevRefs) {
+    if (!nextRefs.has(oldRef)) {
+      obsoleteRefs.push(oldRef);
+    }
+  }
+
+  return {
+    obsoleteRefs,
+    createdRefs,
+    commitVaultCleanup: () => {
+      const stillOwned = collectOwnedSecretRefs(config);
+      for (const ref of new Set(obsoleteRefs)) {
+        if (!stillOwned.has(ref)) {
+          deleteSecret(ref, vaultDir);
+        }
+      }
+    },
+    rollbackVaultWrites: () => {
+      for (const ref of new Set(createdRefs)) {
+        if (!prevRefs.has(ref)) {
+          deleteSecret(ref, vaultDir);
+        }
+      }
+    },
+  };
+}
+
+export async function commitConfigSecretsWithSave(
+  candidate: AppConfig,
+  saveFn: (cfg: AppConfig) => void | Promise<void>,
+  vaultDir = DATA_DIR,
+  previousConfig?: AppConfig | null
+): Promise<void> {
+  const tx = prepareConfigSecrets(candidate, vaultDir, previousConfig);
+  try {
+    await saveFn(candidate);
+  } catch (err) {
+    tx.rollbackVaultWrites();
+    throw err;
+  }
+  tx.commitVaultCleanup();
+}
+
+export function sealEnvVars(vars: EnvVarItem[], vaultDir = DATA_DIR): void {
+  const obsoleteRefs: string[] = [];
+  const createdRefs: string[] = [];
+  prepareEnvVars(vars, vaultDir, obsoleteRefs, createdRefs);
+  const stillOwned = new Set(
+    vars
+      .filter((v) => v.secret === true && v.secretRef?.trim())
+      .map((v) => v.secretRef!.trim())
+  );
+  for (const ref of new Set(obsoleteRefs)) {
+    if (!stillOwned.has(ref)) {
+      deleteSecret(ref, vaultDir);
+    }
+  }
+}
+
+export function sealConfigSecrets(config: AppConfig, vaultDir = DATA_DIR): void {
+  const tx = prepareConfigSecrets(config, vaultDir);
+  tx.commitVaultCleanup();
 }
 
 export function resolveVarValue(

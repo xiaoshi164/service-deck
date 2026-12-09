@@ -660,6 +660,7 @@ export interface UpdateAssetInfo {
   name: string;
   size: number;
   downloadUrl: string;
+  sha256?: string;
 }
 
 export interface UpdateCheckResult {
@@ -670,23 +671,23 @@ export interface UpdateCheckResult {
   releaseNotes: string;
   publishedAt?: string;
   releaseUrl: string;
-  installKind: 'portable' | 'installed' | 'dev';
+  installKind: 'installed' | 'dev';
   canSelfUpdate: boolean;
   currentExePath?: string;
-  portableAsset?: UpdateAssetInfo;
   setupAsset?: UpdateAssetInfo;
   checkedAt: number;
 }
 
 export interface UpdateDownloadTask {
   status: 'idle' | 'downloading' | 'ready' | 'applying' | 'error';
-  variant?: 'portable' | 'setup';
+  variant?: 'setup';
   version?: string;
   assetName?: string;
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
   savedPath?: string;
+  sha256?: string;
   message: string;
 }
 

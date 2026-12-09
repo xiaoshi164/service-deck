@@ -1116,6 +1116,8 @@ pub struct UpdateAssetInfo {
     pub name: String,
     pub size: u64,
     pub download_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1133,8 +1135,6 @@ pub struct UpdateCheckResult {
     pub can_self_update: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_exe_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub portable_asset: Option<UpdateAssetInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_asset: Option<UpdateAssetInfo>,
     pub checked_at: u64,
@@ -1155,6 +1155,8 @@ pub struct UpdateDownloadTask {
     pub percent: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     pub message: String,
 }
 
@@ -1169,6 +1171,7 @@ impl Default for UpdateDownloadTask {
             total_bytes: 0,
             percent: 0,
             saved_path: None,
+            sha256: None,
             message: String::new(),
         }
     }

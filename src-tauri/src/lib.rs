@@ -38,7 +38,6 @@ pub fn run() {
     let preferred_port = std::env::var("SERVICEDECK_PORT")
         .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
-        .filter(|p| *p > 0)
         .unwrap_or(19527);
 
     let app = tauri::Builder::default()
@@ -161,5 +160,35 @@ pub fn run() {
             }
             storage::clear_instance_info_if_owned(std::process::id());
         }
+    });
+}
+
+pub fn run_headless_server() {
+    let preferred_port = std::env::var("SERVICEDECK_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(19527);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build Tokio runtime for ServiceDeck headless server");
+
+    rt.block_on(async move {
+        let state = AppState::new();
+        let port = start_axum_server(Arc::clone(&state), preferred_port)
+            .await
+            .expect("Failed to start ServiceDeck headless Rust backend server");
+        eprintln!(
+            "[ServiceDeck] Headless Rust backend listening on http://127.0.0.1:{}",
+            port
+        );
+
+        let _ = tokio::signal::ctrl_c().await;
+        if !state.pm.is_exit_cleanup_done() {
+            state.pm.stop_all().await;
+        }
+        state.mcp_gateway.shutdown_all().await;
+        storage::clear_instance_info_if_owned(std::process::id());
     });
 }
