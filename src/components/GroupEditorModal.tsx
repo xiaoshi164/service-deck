@@ -91,8 +91,8 @@ export const GroupEditorModal: React.FC<GroupEditorModalProps> = ({
   );
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl max-h-[90vh] bg-[#2b2d30] border border-[#43454a] rounded-xl shadow-2xl overflow-hidden flex flex-col">
+    <div className="sd-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div className="sd-modal-sheet w-full max-w-2xl max-h-[90vh] bg-[#2b2d30] border border-[#43454a] rounded-[22px] overflow-hidden flex flex-col">
         <div className="flex items-center justify-between px-4 py-3 border-b border-[#393b40] shrink-0">
           <div className="flex items-center gap-2">
             <Folder className="w-4 h-4" style={{ color }} />

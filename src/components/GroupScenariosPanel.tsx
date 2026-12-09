@@ -1830,11 +1830,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       {lightboxShot && (
         <div
           onClick={() => setLightboxShot(null)}
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6"
+          className="sd-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-6"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="max-w-5xl w-full rounded-2xl overflow-hidden bg-[#181b22] border border-white/15 shadow-2xl flex flex-col max-h-[90vh]"
+            className="sd-modal-sheet max-w-5xl w-full rounded-[22px] overflow-hidden bg-[#181b22] border border-white/15 flex flex-col max-h-[90vh]"
           >
             <div className="px-4 py-2.5 bg-[#20242e] border-b border-white/10 flex items-center justify-between gap-3">
               <div className="min-w-0">

@@ -42,6 +42,7 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { M3Switch } from './FluidControls';
 import { McpGatewayClientsSection } from './McpGatewayClientsSection';
 import { McpTemplatesGallery, type McpTemplateItem } from './McpTemplatesGallery';
 
@@ -1239,36 +1240,24 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                 return (
                   <div
                     key={srv.id}
-                    className={`rounded-xl bg-[#21242c] border border-white/[0.07] transition-all overflow-hidden ${
-                      srv.enabled ? 'hover:border-white/[0.14]' : 'opacity-65'
+                    className={`sd-card-fluid rounded-[18px] bg-[var(--surface-2)] border border-[var(--border-subtle)] overflow-hidden ${
+                      srv.enabled ? 'hover:border-[var(--border-strong)]' : 'opacity-65'
                     }`}
                   >
                     <div className="p-3.5 flex flex-wrap items-start justify-between gap-3">
                       <div className="flex items-start gap-3 min-w-0 flex-1">
-                        {/* Enable Toggle Switch */}
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={srv.enabled}
+                        {/* Material 3 Elastic Enable Toggle Switch */}
+                        <M3Switch
+                          checked={srv.enabled}
                           disabled={saving}
-                          onClick={() => void handleToggleEnabled(srv)}
+                          onChange={() => void handleToggleEnabled(srv)}
                           title={
                             srv.enabled
                               ? tr('点击停用（网关将实时下线该 MCP 的工具）', 'Disable')
                               : tr('点击启用（网关将实时暴露该 MCP 的工具）', 'Enable')
                           }
-                          className={`mt-0.5 w-9 h-5 rounded-full transition-colors relative shrink-0 cursor-pointer ${
-                            srv.enabled
-                              ? 'bg-[#3574f0]'
-                              : 'bg-[#282c35] border border-white/[0.14]'
-                          }`}
-                        >
-                          <span
-                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
-                              srv.enabled ? 'translate-x-4' : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
+                          className="mt-0.5"
+                        />
 
                         <div className="min-w-0 flex-1 space-y-1.5">
                           <div className="flex items-center gap-2 flex-wrap">
@@ -1558,12 +1547,12 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
       {/* Manual Gateway Config Snippet Modal */}
       {showGatewayGuide && (
         <div
-          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+          className="sd-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
           onClick={() => setShowGatewayGuide(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-2xl max-h-[85vh] rounded-xl modal-surface bg-[#21242c] border border-white/[0.1] shadow-2xl overflow-hidden flex flex-col"
+            className="sd-modal-sheet w-full max-w-2xl max-h-[85vh] rounded-[22px] modal-surface bg-[#21242c] border border-white/[0.1] overflow-hidden flex flex-col"
           >
             <div className="flex items-center justify-between px-4 py-3 bg-[#1f222a] border-b border-white/[0.07]">
               <span className="text-[13.5px] font-semibold text-white inline-flex items-center gap-2">
@@ -1634,10 +1623,10 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
 
       {/* Add / Edit Upstream MCP Modal */}
       {editorOpen && (
-        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4">
+        <div className="sd-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
           <form
             onSubmit={(e) => void handleSaveEditor(e)}
-            className="w-full max-w-xl max-h-[88vh] rounded-xl modal-surface bg-[#21242c] border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden"
+            className="sd-modal-sheet w-full max-w-xl max-h-[88vh] rounded-[22px] modal-surface bg-[#21242c] border border-white/[0.1] flex flex-col overflow-hidden"
           >
             <div className="flex items-center justify-between px-4 py-3 bg-[#1f222a] border-b border-white/[0.07]">
               <div className="flex items-center gap-2 text-sm font-semibold text-white">
@@ -1906,8 +1895,8 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
 
       {/* Paste JSON Import Modal */}
       {pasteOpen && (
-        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-xl modal-surface bg-[#21242c] border border-white/[0.1] shadow-2xl overflow-hidden flex flex-col">
+        <div className="sd-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="sd-modal-sheet w-full max-w-lg rounded-[22px] modal-surface bg-[#21242c] border border-white/[0.1] overflow-hidden flex flex-col">
             <div className="flex items-center justify-between px-4 py-3 bg-[#1f222a] border-b border-white/[0.07]">
               <span className="text-sm font-semibold text-white inline-flex items-center gap-2">
                 <ClipboardPaste className="w-4 h-4 text-[#c77dbb]" />

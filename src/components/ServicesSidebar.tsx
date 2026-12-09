@@ -187,12 +187,12 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
         <div
           onClick={() => onSelectTarget({ kind: 'service', id: svc.id })}
           onDoubleClick={() => onEditService(svc)}
-          className={`group mx-1.5 my-[1px] rounded-lg flex items-center gap-1.5 pr-2 py-1.5 cursor-pointer select-none transition-colors ${
-            indented ? 'pl-6' : 'pl-2.5'
+          className={`sd-card-fluid group mx-2 my-1 rounded-[14px] flex items-center gap-2 pr-2 py-2 cursor-pointer select-none ${
+            indented ? 'pl-5' : 'pl-2.5'
           } ${
             isSelected
-              ? 'bg-[#3574f0]/24 text-white ring-1 ring-[#3574f0]/40'
-              : 'text-[#d5d8e0] hover:bg-white/[0.045]'
+              ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-medium'
+              : 'text-[var(--text-primary)] bg-[var(--surface-2)]/55 hover:bg-[var(--surface-2)]'
           }`}
         >
           {batchMode && !indented && (
@@ -201,11 +201,19 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
               checked={checkedIds.has(svc.id)}
               onClick={(e) => e.stopPropagation()}
               onChange={() => toggleChecked(svc.id)}
-              className="accent-[#3574f0] cursor-pointer"
+              className="accent-[var(--accent)] cursor-pointer shrink-0"
             />
           )}
-          <StatusDot status={rt?.status} />
-          <ServiceTypeIcon type={svc.type} />
+          <div
+            className={`relative w-7 h-7 rounded-xl flex items-center justify-center shrink-0 ${
+              isSelected ? 'bg-[var(--surface-2)]/80' : 'bg-[var(--surface-3)]'
+            }`}
+          >
+            <ServiceTypeIcon type={svc.type} />
+            <span className="absolute -bottom-0.5 -right-0.5 p-[2px] rounded-full bg-[var(--surface-1)]">
+              <StatusDot status={rt?.status} />
+            </span>
+          </div>
           <span className="truncate flex-1 text-[12.5px]" title={`${svc.name}（双击可编辑服务）`}>
             {svc.name}
           </span>
@@ -213,7 +221,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
           {rt?.preparing && (
             <span
               title="正在执行依赖安装 / 环境准备..."
-              className="inline-flex items-center gap-1 px-1.5 py-[0.5px] rounded-full bg-[#3574f0]/20 text-[#70b8ff] text-[9.5px] shrink-0"
+              className="inline-flex items-center gap-1 px-2 py-[1px] rounded-full bg-[var(--primary-container)] text-[var(--on-primary-container)] text-[9.5px] font-medium shrink-0"
             >
               <Loader2 className="w-2.5 h-2.5 animate-spin" />
               安装中
@@ -223,14 +231,14 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
           {isRunning && (rt?.detectedPort || effectivePorts?.[svc.id]) && (
             <span
               title={`监听端口 :${rt?.detectedPort || effectivePorts?.[svc.id]}`}
-              className="group-hover:hidden px-1.5 py-[0.5px] rounded-md bg-[#3574f0]/15 border border-[#3574f0]/30 font-mono text-[10px] text-[#70b8ff] shrink-0"
+              className="group-hover:hidden px-2 py-[1px] rounded-full bg-[var(--primary-container)] font-mono text-[10px] text-[var(--on-primary-container)] font-medium shrink-0 tabular-nums"
             >
               :{rt?.detectedPort || effectivePorts?.[svc.id]}
             </span>
           )}
 
           {presetLabel && (
-            <span className="group-hover:hidden px-1.5 py-[0.5px] rounded-md bg-white/[0.05] border border-white/[0.08] text-[10px] text-[#9aa0ae] shrink-0">
+            <span className="group-hover:hidden px-2 py-[1px] rounded-full bg-[var(--surface-3)] text-[10px] text-[var(--text-secondary)] shrink-0">
               {presetLabel}
             </span>
           )}
@@ -243,7 +251,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 onEditService(svc);
               }}
               title="编辑服务（启动方式、运行环境、依赖管理）"
-              className="group-hover:hidden p-1 rounded-md hover:bg-white/[0.12] text-[#b4bfd6] hover:text-white cursor-pointer shrink-0"
+              className="sd-press group-hover:hidden p-1 rounded-full hover:bg-[var(--surface-hover)] text-[var(--on-primary-container)] cursor-pointer shrink-0"
             >
               <Pencil className="w-3 h-3" />
             </button>
@@ -258,7 +266,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 onClick={() => onStartService(svc.id)}
                 title="启动"
-                className="p-1 rounded-md hover:bg-[#2f7d4b] text-[#4ade80] hover:text-white cursor-pointer"
+                className="sd-press p-1.5 rounded-full hover:bg-[#2f7d4b] text-[var(--ok-text)] hover:text-white cursor-pointer"
               >
                 <Play className="w-3 h-3 fill-current" />
               </button>
@@ -268,7 +276,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                   type="button"
                   onClick={() => onRestartService(svc.id)}
                   title="重启"
-                  className="p-1 rounded-md hover:bg-white/[0.1] text-[#56a8f5] cursor-pointer"
+                  className="sd-press p-1.5 rounded-full hover:bg-[var(--surface-hover)] text-[var(--accent-text)] cursor-pointer"
                 >
                   <RotateCw className="w-3 h-3" />
                 </button>
@@ -276,7 +284,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                   type="button"
                   onClick={() => onStopService(svc.id)}
                   title="停止"
-                  className="p-1 rounded-md hover:bg-[#5e2a34] text-[#ff8b96] cursor-pointer"
+                  className="sd-press p-1.5 rounded-full hover:bg-[var(--err-container)] text-[var(--err-text)] cursor-pointer"
                 >
                   <Square className="w-3 h-3 fill-current" />
                 </button>
@@ -286,7 +294,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
               type="button"
               onClick={() => onEditService(svc)}
               title="编辑服务（启动方式、运行环境、依赖管理）"
-              className="p-1 rounded-md hover:bg-white/[0.1] text-[#9aa0ae] hover:text-white cursor-pointer"
+              className="sd-press p-1.5 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               <Pencil className="w-3 h-3" />
             </button>
@@ -295,7 +303,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 onClick={() => onRemoveServiceFromGroup(parentGroup, svc.id)}
                 title={`从「${parentGroup.name}」移出（不删除服务本身）`}
-                className="p-1 rounded-md hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer"
+                className="sd-press p-1.5 rounded-full hover:bg-[var(--err-container)] text-[var(--text-secondary)] hover:text-[var(--err-text)] cursor-pointer"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -308,7 +316,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                       setAssigningServiceId((cur) => (cur === svc.id ? null : svc.id))
                     }
                     title="加入自定义分组"
-                    className="p-1 rounded-md hover:bg-white/[0.1] text-[#9aa0ae] hover:text-[#56a8f5] cursor-pointer"
+                    className="sd-press p-1.5 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--accent-text)] cursor-pointer"
                   >
                     <FolderPlus className="w-3 h-3" />
                   </button>
@@ -317,7 +325,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                   type="button"
                   onClick={() => onDeleteService(svc)}
                   title="删除服务"
-                  className="p-1 rounded-md hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer"
+                  className="sd-press p-1.5 rounded-full hover:bg-[var(--err-container)] text-[var(--text-secondary)] hover:text-[var(--err-text)] cursor-pointer"
                 >
                   <Trash2 className="w-3 h-3" />
                 </button>
@@ -328,13 +336,13 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
 
         {/* Inline quick group-assign picker for ungrouped service */}
         {!parentGroup && assigningServiceId === svc.id && config.groups.length > 0 && (
-          <div className="mx-3 mb-1.5 p-2 rounded-lg bg-[#141518] border border-[#3574f0]/40 space-y-1">
-            <div className="flex items-center justify-between text-[10.5px] text-[#8d94a3]">
+          <div className="sd-panel-enter mx-2.5 mb-1.5 p-2.5 rounded-2xl bg-[var(--surface-2)] border border-[var(--accent)]/35 space-y-1.5">
+            <div className="flex items-center justify-between text-[10.5px] text-[var(--text-secondary)]">
               <span>将「{svc.name}」加入分组：</span>
               <button
                 type="button"
                 onClick={() => setAssigningServiceId(null)}
-                className="text-[#7c8393] hover:text-white cursor-pointer"
+                className="p-0.5 rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -348,7 +356,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                     onAddServiceToGroup(grp, svc.id);
                     setAssigningServiceId(null);
                   }}
-                  className="px-2 py-0.5 rounded bg-[#23262f] hover:bg-[#3574f0] border border-white/[0.08] text-[11px] text-[#dfe1e5] hover:text-white flex items-center gap-1 cursor-pointer"
+                  className="sd-press px-2.5 py-0.5 rounded-full bg-[var(--surface-3)] hover:bg-[var(--accent)] text-[11px] text-[var(--text-primary)] hover:text-white flex items-center gap-1 cursor-pointer"
                 >
                   <span
                     className="w-2 h-2 rounded-full"
@@ -397,12 +405,12 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
   return (
     <aside
       style={{ width: `${width}px` }}
-      className="shrink-0 h-full bg-[#1c1e24] border-r border-white/[0.07] flex flex-col min-h-0"
+      className="shrink-0 h-full rounded-[20px] bg-[var(--surface-1)] shadow-[var(--shadow-card)] flex flex-col min-h-0 overflow-hidden"
     >
-      {/* Sidebar Header & Filter */}
-      <div className="shrink-0 p-2.5 border-b border-white/[0.06] space-y-2">
+      {/* Sidebar Header & Pill Filter */}
+      <div className="shrink-0 px-3 pt-3 pb-2.5 space-y-2.5">
         <div className="flex items-center justify-between gap-1 px-0.5">
-          <span className="text-[11px] font-semibold tracking-wider text-[#8d94a3] uppercase truncate">
+          <span className="text-[11px] font-semibold tracking-wider text-[var(--text-secondary)] uppercase truncate">
             {tr('Services 服务面板', 'Services')}
           </span>
           <div className="flex items-center gap-1 shrink-0">
@@ -410,7 +418,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
               type="button"
               onClick={onCreateGroup}
               title={tr('新建自定义分组（支持分组内共享环境变量与一键启停）', 'Create custom group (shared env vars & dependency launch)')}
-              className="px-2 py-0.5 rounded-md text-[11px] bg-[#3574f0]/18 hover:bg-[#3574f0]/32 border border-[#3574f0]/35 text-[#70b8ff] hover:text-white flex items-center gap-1 cursor-pointer transition-colors"
+              className="sd-press px-2.5 py-1 rounded-full text-[11px] font-medium bg-[var(--primary-container)] hover:brightness-110 text-[var(--on-primary-container)] flex items-center gap-1 cursor-pointer"
             >
               <FolderPlus className="w-3 h-3" />
               <span>{tr('分组', 'Group')}</span>
@@ -421,10 +429,10 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 setBatchMode((v) => !v);
                 setCheckedIds(new Set());
               }}
-              className={`px-1.5 py-0.5 rounded-md text-[11px] flex items-center gap-1 cursor-pointer transition-colors ${
+              className={`sd-press px-2 py-1 rounded-full text-[11px] flex items-center gap-1 cursor-pointer ${
                 batchMode
-                  ? 'bg-[#3574f0]/25 text-white border border-[#3574f0]/40'
-                  : 'text-[#8d94a3] hover:bg-white/[0.06] hover:text-white'
+                  ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
               }`}
             >
               <CheckSquare className="w-3 h-3" />
@@ -433,19 +441,28 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 px-2.5 h-7 rounded-lg bg-[#141518] border border-white/[0.07] focus-within:border-[#3574f0]/70 transition-colors">
-          <Search className="w-3.5 h-3.5 text-[#666c7a]" />
+        <div className="flex items-center gap-1.5 px-3 h-8 rounded-full bg-[var(--surface-2)] border border-[var(--border-subtle)] focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent-soft)] transition-all">
+          <Search className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
           <input
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
             placeholder={tr('过滤服务或分组...', 'Filter services or groups...')}
-            className="bg-transparent text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none flex-1 min-w-0"
+            className="bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none flex-1 min-w-0"
           />
+          {filterText && (
+            <button
+              type="button"
+              onClick={() => setFilterText('')}
+              className="p-0.5 rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
         </div>
 
         {/* Batch Action Strip */}
         {batchMode && (
-          <div className="flex items-center justify-between gap-1 pt-0.5">
+          <div className="sd-panel-enter flex items-center justify-between gap-1 pt-0.5">
             <button
               type="button"
               onClick={() =>
@@ -455,7 +472,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                     : new Set(config.services.map((s) => s.id))
                 )
               }
-              className="text-[11px] text-[#56a8f5] hover:underline cursor-pointer"
+              className="text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
             >
               {checkedIds.size === config.services.length ? '取消全选' : '全选'} ({checkedIds.size})
             </button>
@@ -464,7 +481,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 disabled={checkedIds.size === 0}
                 onClick={() => onBatchAction('start', Array.from(checkedIds))}
-                className="px-2 py-0.5 rounded-md bg-[#2a6e43] disabled:opacity-35 text-white text-[11px] cursor-pointer"
+                className="sd-press sd-solid-cta px-2.5 py-0.5 rounded-full bg-[#2a6e43] disabled:opacity-35 text-white text-[11px] cursor-pointer"
               >
                 启动
               </button>
@@ -472,7 +489,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 disabled={checkedIds.size === 0}
                 onClick={() => onBatchAction('restart', Array.from(checkedIds))}
-                className="px-2 py-0.5 rounded-md bg-[#282c35] disabled:opacity-35 text-[#e6e8ee] text-[11px] border border-white/[0.08] cursor-pointer"
+                className="sd-press px-2.5 py-0.5 rounded-full bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] disabled:opacity-35 text-[var(--text-primary)] text-[11px] cursor-pointer"
               >
                 重启
               </button>
@@ -480,7 +497,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 type="button"
                 disabled={checkedIds.size === 0}
                 onClick={() => onBatchAction('stop', Array.from(checkedIds))}
-                className="px-2 py-0.5 rounded-md bg-[#4d2229] disabled:opacity-35 text-[#ff8b96] text-[11px] cursor-pointer"
+                className="sd-press px-2.5 py-0.5 rounded-full bg-[var(--err-container)] disabled:opacity-35 text-[var(--err-text)] text-[11px] cursor-pointer"
               >
                 停止
               </button>
@@ -490,14 +507,14 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
       </div>
 
       {/* Tree Content */}
-      <div className="flex-1 overflow-y-auto py-2 min-h-0">
+      <div className="flex-1 overflow-y-auto pb-3 min-h-0">
         {/* Custom Groups (always visible so user can organize freely) */}
         <div className="mb-2.5">
-          <div className="flex items-center justify-between px-2.5 py-1">
+          <div className="flex items-center justify-between px-3 py-1">
             <button
               type="button"
               onClick={() => toggleSection('groups')}
-              className="flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#7c8393] hover:text-[#dfe1e5] cursor-pointer select-none"
+              className="flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer select-none"
             >
               {collapsed['groups'] ? (
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -505,7 +522,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 <ChevronDown className="w-3.5 h-3.5" />
               )}
               <span>自定义分组</span>
-              <span className="text-[10px] font-normal px-1.5 rounded bg-white/[0.04] text-[#7c8393]">
+              <span className="text-[10px] font-normal px-1.5 rounded-full bg-[var(--surface-3)] text-[var(--text-secondary)]">
                 {config.groups.length}
               </span>
             </button>
@@ -517,9 +534,9 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                 <button
                   type="button"
                   onClick={onCreateGroup}
-                  className="mx-2 my-1 w-[calc(100%-16px)] py-2 px-2.5 rounded-lg border border-dashed border-white/[0.12] hover:border-[#3574f0]/60 text-[11px] text-[#7c8393] hover:text-[#dfe1e5] flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                  className="sd-press mx-2.5 my-1 w-[calc(100%-20px)] py-2.5 px-3 rounded-[14px] border border-dashed border-[var(--border-strong)] hover:border-[var(--accent)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  <FolderPlus className="w-3.5 h-3.5 text-[#56a8f5]" />
+                  <FolderPlus className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                   <span>新建自定义分组（归类服务 & 分组变量）</span>
                 </button>
               ) : (
@@ -554,10 +571,10 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                     <div key={grp.id}>
                       <div
                         onClick={() => onSelectTarget({ kind: 'group', id: grp.id })}
-                        className={`group mx-1.5 my-[1px] rounded-lg flex items-center gap-1.5 pl-1.5 pr-2 py-1.5 cursor-pointer select-none transition-colors ${
+                        className={`sd-card-fluid group mx-2 my-1 rounded-[14px] flex items-center gap-1.5 pl-2 pr-2 py-2 cursor-pointer select-none ${
                           isSelected
-                            ? 'bg-[#3574f0]/24 text-white ring-1 ring-[#3574f0]/40'
-                            : 'text-[#d5d8e0] hover:bg-white/[0.045]'
+                            ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
+                            : 'text-[var(--text-primary)] hover:bg-[var(--surface-2)]'
                         }`}
                       >
                         <button
@@ -569,7 +586,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                               [grp.id]: !isExpanded,
                             }));
                           }}
-                          className="p-0.5 text-[#7c8393] hover:text-white cursor-pointer"
+                          className="p-0.5 rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                         >
                           {isExpanded ? (
                             <ChevronDown className="w-3 h-3" />
@@ -594,7 +611,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                         {envCount > 0 && (
                           <span
                             title={`分组共享环境变量 ${envCount} 项`}
-                            className="group-hover:hidden px-1 py-[0.5px] rounded bg-[#f0c674]/15 text-[#f0c674] text-[9.5px] font-mono"
+                            className="group-hover:hidden px-1.5 py-[0.5px] rounded-full bg-[var(--warn-container)] text-[var(--warn-text)] text-[9.5px] font-mono"
                           >
                             ENV:{envCount}
                           </span>
@@ -602,12 +619,12 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                         {(grp.scenarios?.length || 0) > 0 && (
                           <span
                             title={`已配置 ${grp.scenarios!.length} 个跨服务测试场景`}
-                            className="group-hover:hidden px-1 py-[0.5px] rounded bg-[#c77dbb]/18 text-[#e5a8db] text-[9.5px] font-mono"
+                            className="group-hover:hidden px-1.5 py-[0.5px] rounded-full bg-[#c77dbb]/18 text-[#e5a8db] text-[9.5px] font-mono"
                           >
                             🧪{grp.scenarios!.length}
                           </span>
                         )}
-                        <span className="group-hover:hidden text-[10px] tabular-nums px-1.5 py-[0.5px] rounded-md bg-white/[0.05] text-[#9aa0ae]">
+                        <span className="group-hover:hidden text-[10px] tabular-nums px-2 py-[0.5px] rounded-full bg-[var(--surface-3)] text-[var(--text-secondary)]">
                           {runningInGrp}/{grpServices.length}
                         </span>
                         <div
@@ -618,7 +635,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                             type="button"
                             onClick={() => onOpenGroupScenarios(grp)}
                             title="在此分组上创建 / 运行跨服务场景测试"
-                            className="p-1 rounded-md hover:bg-[#3574f0]/30 text-[#e5a8db] hover:text-white cursor-pointer"
+                            className="sd-press p-1 rounded-full hover:bg-[var(--primary-container)] text-[#e5a8db] hover:text-[var(--on-primary-container)] cursor-pointer"
                           >
                             <FlaskConical className="w-3 h-3" />
                           </button>
@@ -629,7 +646,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                               setAddingToGroupId((cur) => (cur === grp.id ? null : grp.id));
                             }}
                             title="添加服务到此分组"
-                            className="p-1 rounded-md hover:bg-[#3574f0]/30 text-[#70b8ff] hover:text-white cursor-pointer"
+                            className="sd-press p-1 rounded-full hover:bg-[var(--primary-container)] text-[var(--accent-text)] cursor-pointer"
                           >
                             <Plus className="w-3 h-3" />
                           </button>
@@ -638,7 +655,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                               type="button"
                               onClick={() => onStartGroup(grp)}
                               title="一键启动组内服务"
-                              className="p-1 rounded-md hover:bg-[#2f7d4b] text-[#4ade80] hover:text-white cursor-pointer"
+                              className="sd-press p-1 rounded-full hover:bg-[#2f7d4b] text-[var(--ok-text)] hover:text-white cursor-pointer"
                             >
                               <Play className="w-3 h-3 fill-current" />
                             </button>
@@ -648,7 +665,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                               type="button"
                               onClick={() => onStopGroup(grp)}
                               title="停止组内全部服务"
-                              className="p-1 rounded-md hover:bg-[#5e2a34] text-[#ff8b96] cursor-pointer"
+                              className="sd-press p-1 rounded-full hover:bg-[var(--err-container)] text-[var(--err-text)] cursor-pointer"
                             >
                               <Square className="w-3 h-3 fill-current" />
                             </button>
@@ -657,7 +674,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                             type="button"
                             onClick={() => onEditGroup(grp)}
                             title="编辑分组名称、成员与分组环境变量"
-                            className="p-1 rounded-md hover:bg-white/[0.1] text-[#9aa0ae] hover:text-white cursor-pointer"
+                            className="sd-press p-1 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                           >
                             <Pencil className="w-3 h-3" />
                           </button>
@@ -665,7 +682,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                             type="button"
                             onClick={() => onDeleteGroup(grp)}
                             title="删除分组（不会删除里面的服务）"
-                            className="p-1 rounded-md hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer"
+                            className="sd-press p-1 rounded-full hover:bg-[var(--err-container)] text-[var(--text-secondary)] hover:text-[var(--err-text)] cursor-pointer"
                           >
                             <Trash2 className="w-3 h-3" />
                           </button>
@@ -674,13 +691,13 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
 
                       {/* Inline Quick Add Service Strip */}
                       {isAdding && (
-                        <div className="mx-3 my-1 p-2 rounded-lg bg-[#141518] border border-[#3574f0]/40 space-y-1.5">
-                          <div className="flex items-center justify-between text-[10.5px] text-[#8d94a3]">
+                        <div className="sd-panel-enter mx-2.5 my-1 p-2.5 rounded-2xl bg-[var(--surface-2)] border border-[var(--accent)]/35 space-y-1.5">
+                          <div className="flex items-center justify-between text-[10.5px] text-[var(--text-secondary)]">
                             <span>添加服务到「{grp.name}」：</span>
                             <button
                               type="button"
                               onClick={() => setAddingToGroupId(null)}
-                              className="text-[#7c8393] hover:text-white cursor-pointer"
+                              className="p-0.5 rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                             >
                               <X className="w-3 h-3" />
                             </button>
@@ -692,7 +709,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                                   key={s.id}
                                   type="button"
                                   onClick={() => onAddServiceToGroup(grp, s.id)}
-                                  className="px-2 py-0.5 rounded bg-[#23262f] hover:bg-[#3574f0] border border-white/[0.08] text-[11px] text-[#dfe1e5] hover:text-white flex items-center gap-1 cursor-pointer"
+                                  className="sd-press px-2.5 py-0.5 rounded-full bg-[var(--surface-3)] hover:bg-[var(--accent)] text-[11px] text-[var(--text-primary)] hover:text-white flex items-center gap-1 cursor-pointer"
                                 >
                                   <Plus className="w-2.5 h-2.5" />
                                   {s.name}
@@ -700,7 +717,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                               ))}
                             </div>
                           ) : (
-                            <div className="text-[10.5px] text-[#666c7a]">
+                            <div className="text-[10.5px] text-[var(--text-muted)]">
                               现有服务均已在该分组中
                             </div>
                           )}
@@ -710,7 +727,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                               setAddingToGroupId(null);
                               onCreateServiceInGroup(grp.id);
                             }}
-                            className="w-full py-1 rounded bg-[#282c35] hover:bg-[#3574f0] text-[11px] text-[#70b8ff] hover:text-white flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                            className="sd-press w-full py-1.5 rounded-full bg-[var(--primary-container)] hover:brightness-110 text-[11px] font-medium text-[var(--on-primary-container)] flex items-center justify-center gap-1 cursor-pointer"
                           >
                             <Plus className="w-3 h-3" />
                             新建服务并加入此分组
@@ -726,7 +743,7 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
                             <button
                               type="button"
                               onClick={() => setAddingToGroupId(grp.id)}
-                              className="ml-6 mr-2 my-0.5 w-[calc(100%-32px)] py-1 px-2 rounded text-[11px] text-[#666c7a] hover:text-[#dfe1e5] hover:bg-white/[0.04] flex items-center gap-1 cursor-pointer"
+                              className="sd-press ml-6 mr-2 my-0.5 w-[calc(100%-32px)] py-1.5 px-2.5 rounded-xl text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] flex items-center gap-1 cursor-pointer"
                             >
                               <Plus className="w-3 h-3" />
                               <span>添加服务到此分组</span>
@@ -754,10 +771,10 @@ export const ServicesSidebar: React.FC<ServicesSidebarProps> = ({
         )}
 
         {config.services.length === 0 && (
-          <div className="px-4 py-10 text-center text-xs text-[#666c7a] space-y-2">
+          <div className="px-4 py-10 text-center text-xs text-[var(--text-muted)] space-y-2">
             <div>还没有配置任何服务</div>
             <div className="text-[11px] leading-relaxed">
-              点击顶部「扫描目录」「+ 服务」或「演示示例」快速开始
+              点击顶部「+ 服务」或「演示示例」快速开始
             </div>
           </div>
         )}

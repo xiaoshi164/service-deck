@@ -20,5 +20,17 @@
       }
       document.documentElement.dataset.crispText = typo && typo.crispText ? 'true' : 'false';
     }
+    var motion = localStorage.getItem('servicedeck-motion');
+    if (motion === 'reduced' || motion === 'fluid') {
+      document.documentElement.dataset.motion = motion;
+    } else if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      document.documentElement.dataset.motion = 'reduced';
+    } else {
+      document.documentElement.dataset.motion = 'fluid';
+    }
+    var seed = localStorage.getItem('servicedeck-accent-seed');
+    if (seed && { indigo: 1, violet: 1, teal: 1, amber: 1, rose: 1 }[seed]) {
+      document.documentElement.dataset.accentSeed = seed;
+    }
   } catch (e) {}
 })();

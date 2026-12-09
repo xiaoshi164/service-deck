@@ -256,8 +256,8 @@ export const PortManagerDrawer: React.FC<PortManagerDrawerProps> = ({
 
   if (embedded) return inner;
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 flex justify-end">
-      {inner}
+    <div className="sd-modal-backdrop fixed inset-0 z-50 flex justify-end">
+      <div className="sd-drawer-sheet h-full flex">{inner}</div>
     </div>
   );
 };

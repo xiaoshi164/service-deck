@@ -223,13 +223,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-start justify-center pt-[13vh] px-4"
+      className="sd-modal-backdrop fixed inset-0 z-50 flex items-start justify-center pt-[13vh] px-4"
       onClick={onClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
-        className="w-full max-w-xl popover-surface rounded-xl overflow-hidden"
+        className="sd-modal-sheet w-full max-w-xl rounded-[22px] bg-[var(--surface-2)] border border-[var(--border-subtle)] overflow-hidden"
       >
         <div className="flex items-center gap-2.5 px-4 h-12 border-b border-white/[0.08]">
           <Search className="w-4 h-4 text-[#56a8f5] shrink-0" />

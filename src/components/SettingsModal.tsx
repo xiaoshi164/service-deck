@@ -11,6 +11,7 @@ import {
   Plug,
   RotateCcw,
   Settings,
+  Sparkles,
   Type,
   X,
 } from 'lucide-react';
@@ -28,14 +29,18 @@ import type {
   UpdateDownloadTask,
 } from '../../shared/types';
 import {
+  ACCENT_SEED_OPTIONS,
   DEFAULT_TYPOGRAPHY,
   THEME_OPTIONS,
   UI_SCALE_PRESETS,
+  type AccentSeed,
   type AppTheme,
   type DisplayTypography,
+  type MotionPreference,
 } from '../lib/theme';
 import { useI18n } from '../lib/i18n';
 import { api } from '../lib/api';
+import { M3Switch, SlidingSegmentedControl } from './FluidControls';
 import { RuntimeManagerModal } from './RuntimeManagerModal';
 import { PortManagerDrawer } from './PortManagerDrawer';
 import { McpModal } from './McpModal';
@@ -50,6 +55,10 @@ interface SettingsModalProps {
   onChangeTheme: (next: AppTheme) => void;
   typography: DisplayTypography;
   onChangeTypography: (next: DisplayTypography) => void;
+  motionPreference?: MotionPreference;
+  onChangeMotionPreference?: (next: MotionPreference) => void;
+  accentSeed?: AccentSeed;
+  onChangeAccentSeed?: (next: AccentSeed) => void;
   // Runtimes
   installedRuntimes: RuntimeInstall[];
   runtimeCatalog: RuntimeCatalogItem[];
@@ -91,6 +100,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChangeTheme,
   typography,
   onChangeTypography,
+  motionPreference = 'fluid',
+  onChangeMotionPreference,
+  accentSeed = 'theme',
+  onChangeAccentSeed,
   installedRuntimes,
   runtimeCatalog,
   runtimeStorageDir,
@@ -215,23 +228,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="sd-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-5xl h-[85vh] popover-surface rounded-xl overflow-hidden flex flex-col"
+        className="sd-modal-sheet w-full max-w-5xl h-[85vh] rounded-[22px] bg-[var(--surface-1)] border border-[var(--border-subtle)] overflow-hidden flex flex-col"
       >
         {/* Top Header */}
-        <div className="shrink-0 flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#21242c]">
-          <div className="flex items-center gap-2">
-            <Settings className="w-4 h-4 text-[#56a8f5]" />
-            <h2 className="text-sm font-semibold text-white">{tr('设置中心', 'Settings')}</h2>
+        <div className="shrink-0 flex items-center justify-between px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--surface-2)]">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-xl bg-[var(--primary-container)] text-[var(--on-primary-container)] flex items-center justify-center">
+              <Settings className="w-4 h-4" />
+            </div>
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">{tr('设置中心', 'Settings')}</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded-md hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
+            className="sd-press w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -239,7 +254,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Left Nav + Right Content */}
         <div className="flex-1 flex min-h-0 overflow-hidden">
-          <nav className="w-52 shrink-0 bg-[#1c1e24] border-r border-white/[0.07] p-2.5 space-y-1 overflow-y-auto">
+          <nav className="w-54 shrink-0 bg-[var(--surface-1)] border-r border-[var(--border-subtle)] p-2.5 space-y-1 overflow-y-auto">
             {navItems.map((item) => {
               const active = activeTab === item.id;
               return (
@@ -247,16 +262,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`w-full px-2.5 py-2 rounded-lg text-left flex items-center gap-2.5 cursor-pointer transition-colors ${
+                  className={`sd-press w-full px-3 py-2.5 rounded-2xl text-left flex items-center gap-2.5 cursor-pointer ${
                     active
-                      ? 'bg-[#3574f0]/24 text-white ring-1 ring-[#3574f0]/40'
-                      : 'text-[#c8cdd8] hover:bg-white/[0.05]'
+                      ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
+                      : 'text-[var(--text-primary)] hover:bg-[var(--surface-2)]'
                   }`}
                 >
                   <div className="shrink-0">{item.icon}</div>
                   <div className="flex-1 min-w-0">
                     <div className="text-xs font-medium truncate">{item.label}</div>
-                    <div className="text-[10px] text-[#7c8393] truncate">{item.desc}</div>
+                    <div className="text-[10px] text-[var(--text-muted)] truncate">{item.desc}</div>
                   </div>
                   {item.badge}
                 </button>
@@ -264,18 +279,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             })}
           </nav>
 
-          <div className="flex-1 min-w-0 min-h-0 overflow-hidden bg-[#181a1f]">
+          <div className="flex-1 min-w-0 min-h-0 overflow-hidden bg-[var(--surface-0)]">
             {activeTab === 'appearance' && (
               <div className="h-full overflow-y-auto p-5 space-y-5">
                 {/* Language Switcher Card */}
-                <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+                <div className="p-4 rounded-[18px] bg-[var(--surface-2)] border border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
-                    <Globe className="w-4 h-4 text-[#56a8f5] shrink-0" />
+                    <Globe className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
                     <div>
-                      <div className="text-xs font-semibold text-white">
+                      <div className="text-xs font-semibold text-[var(--text-primary)]">
                         {tr('界面语言 / Language', 'Language / 界面语言')}
                       </div>
-                      <div className="text-[11px] text-[#8d94a3]">
+                      <div className="text-[11px] text-[var(--text-secondary)]">
                         {tr(
                           '即时切换界面显示语言并自动保存，无需重启应用',
                           'Switch display language instantly with automatic persistence'
@@ -283,29 +298,93 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 bg-[#16181d] p-1 rounded-lg border border-white/[0.08]">
-                    {(
-                      [
-                        { id: 'zh', label: '简体中文' },
-                        { id: 'en', label: 'English' },
-                      ] as const
-                    ).map((opt) => {
-                      const active = locale === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => setLocale(opt.id)}
-                          className={`px-3 h-7 rounded-md text-xs font-medium cursor-pointer transition-colors ${
-                            active
-                              ? 'bg-[#3574f0] text-white'
-                              : 'text-[#9aa0ae] hover:text-white hover:bg-white/[0.06]'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
+                  <SlidingSegmentedControl
+                    value={locale}
+                    onChange={setLocale}
+                    ariaLabel="界面语言"
+                    buttonClassName="px-3.5 h-7 text-xs font-medium"
+                    options={[
+                      { value: 'zh', label: '简体中文' },
+                      { value: 'en', label: 'English' },
+                    ]}
+                  />
+                </div>
+
+                {/* Motion Mode & Material 3 Accent Seed Row */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {/* Motion Mode Card */}
+                  <div className="p-4 rounded-[18px] bg-[var(--surface-2)] border border-[var(--border-subtle)] flex flex-col justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <Sparkles className="w-4 h-4 text-[var(--accent-text)] shrink-0 mt-0.5" />
+                      <div>
+                        <div className="text-xs font-semibold text-[var(--text-primary)]">
+                          {tr('灵动动效与性能模式', 'Fluid Motion & Performance')}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-secondary)] mt-0.5 leading-relaxed">
+                          {tr(
+                            '默认采用轻量化 GPU 弹簧过渡；低配机或远程桌面可切至精简模式实现零耗时瞬切',
+                            'GPU-friendly spring transitions by default; switch to Reduced for zero-latency low-spec rendering'
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    <SlidingSegmentedControl
+                      value={motionPreference}
+                      onChange={(v) => onChangeMotionPreference?.(v)}
+                      ariaLabel="动效模式"
+                      className="self-start"
+                      buttonClassName="px-3 h-7 text-xs"
+                      options={[
+                        { value: 'fluid', label: tr('灵动动效（默认）', 'Fluid (Default)') },
+                        { value: 'reduced', label: tr('精简模式（低配推荐）', 'Reduced (Low-Spec)') },
+                      ]}
+                    />
+                  </div>
+
+                  {/* Material 3 Accent Seed Palette Card */}
+                  <div className="p-4 rounded-[18px] bg-[var(--surface-2)] border border-[var(--border-subtle)] flex flex-col justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <Palette className="w-4 h-4 text-[var(--accent-text)] shrink-0 mt-0.5" />
+                      <div>
+                        <div className="text-xs font-semibold text-[var(--text-primary)]">
+                          {tr('主色调色板（Accent Seed）', 'Accent Seed Palette')}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-secondary)] mt-0.5 leading-relaxed">
+                          {tr(
+                            '一键微调 6 套主题的高亮主色与导航胶囊色调，实时生效并自动保存',
+                            'Tint primary highlights & active pills across all 6 themes instantly'
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {ACCENT_SEED_OPTIONS.map((opt) => {
+                        const active = accentSeed === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => onChangeAccentSeed?.(opt.id)}
+                            title={isEn ? opt.labelEn : opt.label}
+                            className={`sd-press px-2.5 h-7 rounded-full text-[11px] inline-flex items-center gap-1.5 cursor-pointer border ${
+                              active
+                                ? 'bg-[var(--primary-container)] border-[var(--accent)] text-[var(--on-primary-container)] font-semibold'
+                                : 'bg-[var(--surface-3)] border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {opt.swatch ? (
+                              <span
+                                className="w-3 h-3 rounded-full shrink-0 ring-1 ring-black/15"
+                                style={{ backgroundColor: opt.swatch }}
+                              />
+                            ) : (
+                              <span className="w-3 h-3 rounded-full shrink-0 bg-gradient-to-tr from-[#5b7cfa] via-[#9b72f2] to-[#14b8a6]" />
+                            )}
+                            <span>{isEn ? opt.labelEn : opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
 
@@ -338,10 +417,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               key={opt.id}
                               type="button"
                               onClick={() => onChangeTheme(opt.id)}
-                              className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-2.5 ${
+                              className={`sd-card-fluid p-3 rounded-[18px] border text-left cursor-pointer space-y-2.5 ${
                                 active
-                                  ? 'bg-[#3574f0]/15 border-[#3574f0] ring-1 ring-[#3574f0]/50'
-                                  : 'bg-[#21242c] border-white/[0.08] hover:border-white/[0.22]'
+                                  ? 'bg-[var(--primary-container)] border-[var(--accent)] ring-1 ring-[var(--accent-ring)]'
+                                  : 'bg-[var(--surface-2)] border-[var(--border-subtle)] hover:border-[var(--border-strong)]'
                               }`}
                             >
                               {/* Realistic Mini Desktop Preview */}
@@ -627,28 +706,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             )}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={typography.crispText}
-                          onClick={() =>
+                        <M3Switch
+                          checked={typography.crispText}
+                          onChange={(checked) =>
                             onChangeTypography({
                               ...typography,
-                              crispText: !typography.crispText,
+                              crispText: checked,
                             })
                           }
-                          className={`relative w-10 h-5.5 rounded-full transition-colors cursor-pointer shrink-0 border ${
-                            typography.crispText
-                              ? 'bg-[#3574f0] border-[#3574f0]'
-                              : 'bg-[#16181d] border-white/[0.14]'
-                          }`}
-                        >
-                          <span
-                            className={`block w-4 h-4 rounded-full bg-white shadow transition-transform ${
-                              typography.crispText ? 'translate-x-5' : 'translate-x-0.5'
-                            }`}
-                          />
-                        </button>
+                          ariaLabel={tr('低分屏清晰增强（ClearType）', 'Low-DPI Clarity Boost (ClearType)')}
+                        />
                       </div>
 
                       {/* Quick One-Click Low-DPI Combo */}

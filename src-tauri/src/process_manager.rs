@@ -1764,9 +1764,9 @@ mod tests {
     async fn get_logs_since_returns_incremental_delta_and_detects_clear_reset() {
         let (tx, _rx) = broadcast::channel(64);
         let pm = ProcessManager::new(tx);
-        pm.append_external_log("svc-log-1", "line 1", "stdout").await;
-        pm.append_external_log("svc-log-1", "line 2", "stdout").await;
-        pm.append_external_log("svc-log-1", "line 3", "stdout").await;
+        pm.append_external_log("svc-log-1", "line 1".to_string(), "stdout").await;
+        pm.append_external_log("svc-log-1", "line 2".to_string(), "stdout").await;
+        pm.append_external_log("svc-log-1", "line 3".to_string(), "stdout").await;
 
         let (all, reset0) = pm.get_logs_since("svc-log-1", None, None).await;
         assert!(!reset0);
@@ -1781,7 +1781,7 @@ mod tests {
 
         // Clear logs and emit a fresh entry -> client passing old anchor receives reset=true
         pm.clear_logs("svc-log-1").await;
-        pm.append_external_log("svc-log-1", "after clear", "stdout").await;
+        pm.append_external_log("svc-log-1", "after clear".to_string(), "stdout").await;
         let (after_clear, reset2) = pm.get_logs_since("svc-log-1", None, Some(first_id)).await;
         assert!(reset2);
         assert_eq!(after_clear.len(), 1);

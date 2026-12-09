@@ -235,13 +235,13 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="sd-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <form
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleContinue}
-        className="w-full max-w-[580px] bg-[#1c1e24] border border-white/[0.12] rounded-xl shadow-2xl overflow-hidden flex flex-col"
+        className="sd-modal-sheet w-full max-w-[580px] bg-[#1c1e24] border border-white/[0.12] rounded-[22px] overflow-hidden flex flex-col"
       >
         {/* Header */}
         <div className="px-4 py-3 bg-[#21242c] border-b border-white/[0.08] flex items-center justify-between gap-3">

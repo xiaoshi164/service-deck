@@ -39,14 +39,21 @@ import { api } from './lib/api';
 import { diagnoseLatestFailure, formatStartupDuration } from './lib/errorDiagnosis';
 import { useI18n } from './lib/i18n';
 import {
+  applyAccentSeed,
+  applyMotionPreference,
   applyTheme,
   applyTypography,
+  getSavedAccentSeed,
+  getSavedMotionPreference,
   getSavedTheme,
   getSavedTypography,
+  type AccentSeed,
   type AppTheme,
   type DisplayTypography,
+  type MotionPreference,
 } from './lib/theme';
 import { ActivityRail } from './components/ActivityRail';
+import { SlidingSegmentedControl } from './components/FluidControls';
 import { GroupWorkspaceView } from './components/GroupWorkspaceView';
 import { WelcomeDashboard } from './components/WelcomeDashboard';
 import { StatusBarFooter } from './components/StatusBarFooter';
@@ -142,6 +149,10 @@ export function App() {
   const [resettingConfig, setResettingConfig] = useState(false);
   const [theme, setTheme] = useState<AppTheme>(() => getSavedTheme());
   const [typography, setTypography] = useState<DisplayTypography>(() => getSavedTypography());
+  const [motionPreference, setMotionPreference] = useState<MotionPreference>(() =>
+    getSavedMotionPreference()
+  );
+  const [accentSeed, setAccentSeed] = useState<AccentSeed>(() => getSavedAccentSeed());
   const [isDesktop, setIsDesktop] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
 
@@ -273,6 +284,14 @@ export function App() {
   useEffect(() => {
     applyTypography(typography);
   }, [typography]);
+
+  useEffect(() => {
+    applyMotionPreference(motionPreference);
+  }, [motionPreference]);
+
+  useEffect(() => {
+    applyAccentSeed(accentSeed);
+  }, [accentSeed]);
 
   useEffect(() => {
     void loadBootstrap();
@@ -880,8 +899,8 @@ export function App() {
     downloadingRuntimeCount > 0;
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#181a1f] text-[#e6e8ee] overflow-hidden">
-      {/* Top IDEA Run Configuration Toolbar */}
+    <div className="h-screen w-screen flex flex-col bg-[var(--surface-0)] text-[var(--text-primary)] p-2 gap-2 overflow-hidden">
+      {/* Top Fluid Floating Run Configuration Bar */}
       <TopRunBar
         config={config}
         runtimes={runtimes}
@@ -916,14 +935,14 @@ export function App() {
 
       {/* Corrupted / Unreadable Config Recovery Banner */}
       {configWarning && (
-        <div className="shrink-0 px-4 py-2.5 bg-[#3a1f24] border-b border-[#f75464]/45 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="sd-panel-enter shrink-0 px-4 py-2.5 rounded-2xl bg-[var(--err-container)] border border-[#f75464]/35 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex items-start gap-2.5 min-w-0 flex-1">
-            <AlertTriangle className="w-4 h-4 text-[#ff8b96] shrink-0 mt-0.5" />
+            <AlertTriangle className="w-4 h-4 text-[var(--err-text)] shrink-0 mt-0.5" />
             <div className="min-w-0">
-              <div className="font-semibold text-[#ffd6da]">
+              <div className="font-semibold text-[var(--err-text)]">
                 配置文件加载异常（已禁止覆盖原文件）：{configWarning.message}
               </div>
-              <div className="text-[11px] text-[#f5b4bc] mt-0.5 break-all">
+              <div className="text-[11px] text-[var(--text-secondary)] mt-0.5 break-all">
                 路径：<span className="font-mono">{configWarning.path}</span> ·{' '}
                 {configWarning.recoveryHint}
               </div>
@@ -933,7 +952,7 @@ export function App() {
             <button
               type="button"
               onClick={() => void loadBootstrap()}
-              className="px-2.5 h-7 rounded-md bg-white/10 hover:bg-white/15 border border-white/15 text-white text-[11px] cursor-pointer"
+              className="sd-press px-3 h-7 rounded-full bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] text-[11px] font-medium cursor-pointer"
             >
               重新检查
             </button>
@@ -941,7 +960,7 @@ export function App() {
               type="button"
               disabled={resettingConfig}
               onClick={() => void handleResetCorruptedConfig()}
-              className="px-3 h-7 rounded-md bg-[#d93f4c] hover:bg-[#eb4f5c] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer"
+              className="sd-press sd-solid-cta px-3.5 h-7 rounded-full bg-[#d93f4c] hover:bg-[#eb4f5c] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer"
             >
               {resettingConfig ? '备份并重置中...' : '备份损坏文件并重置'}
             </button>
@@ -949,8 +968,8 @@ export function App() {
         </div>
       )}
 
-      {/* Main Split Workspace with Primary Left Activity Rail */}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
+      {/* Main Split Floating Workspace with Primary Left Activity Rail */}
+      <div className="flex-1 flex min-h-0 gap-2 overflow-hidden">
         <ActivityRail
           effectiveRailTab={effectiveRailTab}
           scenarioCount={activeScenarioGroup?.scenarios?.length || 0}
@@ -1104,16 +1123,19 @@ export function App() {
               }}
             />
 
-            {/* Subtle Drag Resizer */}
+            {/* Subtle Floating Pill Drag Resizer */}
             <div
               onMouseDown={startResizingSidebar}
-              className="w-[3px] shrink-0 cursor-col-resize bg-transparent hover:bg-[#3574f0]/80 transition-colors"
-            />
+              title="拖动调整侧栏宽度"
+              className="group w-2 -mx-1 shrink-0 cursor-col-resize flex items-center justify-center z-10"
+            >
+              <div className="w-[3px] h-10 rounded-full bg-transparent group-hover:bg-[var(--accent)]/80 transition-colors" />
+            </div>
           </>
         )}
 
-        {/* Right Detail & Log Console Area */}
-        <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#141518]">
+        {/* Right Floating Detail & Log Console Surface */}
+        <main className="flex-1 flex flex-col min-w-0 min-h-0 rounded-[20px] bg-[var(--surface-1)] shadow-[var(--shadow-card)] overflow-hidden">
           {activeTab === 'mcp_hub' ? (
             <Suspense
               fallback={
@@ -1189,32 +1211,55 @@ export function App() {
             </Suspense>
           ) : activeService ? (
             <>
-              {/* Service Status & Tab Header */}
-              <div className="shrink-0 bg-[#1f222a] border-b border-white/[0.07] px-4 py-2 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  {activeService.type === 'spring' ? (
-                    <Coffee className="w-4 h-4 text-[#6aab73] shrink-0" />
-                  ) : activeService.type === 'node' ? (
-                    <Hexagon className="w-4 h-4 text-[#f0c674] shrink-0" />
-                  ) : (
-                    <Cpu className="w-4 h-4 text-[#56a8f5] shrink-0" />
-                  )}
-                  <h1 className="text-[13.5px] font-semibold text-white truncate">
+              {/* Service Hero Status Card & Sliding View Switcher */}
+              <div
+                className={`shrink-0 mx-2.5 mt-2.5 px-3.5 py-2.5 rounded-[16px] border border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2.5 ${
+                  activeRuntime?.status === 'running'
+                    ? 'sd-hero-running'
+                    : activeRuntime?.status === 'error'
+                      ? 'sd-hero-error'
+                      : activeRuntime?.status === 'starting'
+                        ? 'sd-hero-starting'
+                        : 'sd-hero-neutral'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+                  <div className="w-8 h-8 rounded-xl bg-[var(--surface-3)] flex items-center justify-center shrink-0">
+                    {activeService.type === 'spring' ? (
+                      <Coffee className="w-4 h-4 text-[#6aab73]" />
+                    ) : activeService.type === 'node' ? (
+                      <Hexagon className="w-4 h-4 text-[#f0c674]" />
+                    ) : (
+                      <Cpu className="w-4 h-4 text-[#56a8f5]" />
+                    )}
+                  </div>
+                  <h1 className="text-[14px] font-semibold text-[var(--text-primary)] truncate">
                     {activeService.name}
                   </h1>
 
                   {/* Status Pill */}
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1.5 ${
                       activeRuntime?.status === 'running'
-                        ? 'bg-[#4ade80]/12 border-[#4ade80]/30 text-[#4ade80]'
+                        ? 'bg-[var(--ok-container)] text-[var(--ok-text)]'
                         : activeRuntime?.status === 'starting'
-                          ? 'bg-[#3574f0]/15 border-[#3574f0]/35 text-[#70b8ff]'
+                          ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)]'
                           : activeRuntime?.status === 'error'
-                            ? 'bg-[#f75464]/15 border-[#f75464]/35 text-[#ff8b96]'
-                            : 'bg-white/[0.05] border-white/[0.08] text-[#8d94a3]'
+                            ? 'bg-[var(--err-container)] text-[var(--err-text)]'
+                            : 'bg-[var(--surface-3)] text-[var(--text-secondary)]'
                     }`}
                   >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        activeRuntime?.status === 'running'
+                          ? 'bg-[var(--ok-text)] animate-pulse-dot'
+                          : activeRuntime?.status === 'starting'
+                            ? 'bg-[var(--accent)] animate-pulse-dot'
+                            : activeRuntime?.status === 'error'
+                              ? 'bg-[var(--err-text)]'
+                              : 'bg-[var(--text-muted)]'
+                      }`}
+                    />
                     {activeRuntime?.status === 'running'
                       ? tr('运行中', 'Running')
                       : activeRuntime?.status === 'starting'
@@ -1228,14 +1273,14 @@ export function App() {
 
                   {/* Runtime Telemetry */}
                   {activeServiceRunning && activeRuntime && (
-                    <div className="hidden md:flex items-center gap-2 text-[11px] text-[#8d94a3] font-mono">
+                    <div className="hidden md:flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] font-mono">
                       {activeRuntime.pid && (
-                        <span className="px-1.5 py-0.5 rounded bg-white/[0.04]">
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--surface-3)] tabular-nums">
                           PID {activeRuntime.pid}
                         </span>
                       )}
                       {activeRuntime.startedAt && (
-                        <span className="px-1.5 py-0.5 rounded bg-white/[0.04]">
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--surface-3)] tabular-nums">
                           {formatUptime(activeRuntime.startedAt, nowTick)}
                         </span>
                       )}
@@ -1257,14 +1302,14 @@ export function App() {
                                   ? `本次启动耗时 ${label}（上次 ${formatStartupDuration(prev)}）`
                                   : `本次启动到就绪耗时 ${label}`
                               }
-                              className="px-1.5 py-0.5 rounded bg-[#4ade80]/12 border border-[#4ade80]/28 text-[#4ade80] inline-flex items-center gap-1"
+                              className="px-2 py-0.5 rounded-full bg-[var(--ok-container)] text-[var(--ok-text)] inline-flex items-center gap-1 tabular-nums"
                             >
                               <Zap className="w-3 h-3" />
                               <span>{label}</span>
                               {diffSec && (
                                 <span
                                   className={
-                                    diffMs! < 0 ? 'text-[#4ade80]' : 'text-[#f0c674]'
+                                    diffMs! < 0 ? 'text-[var(--ok-text)]' : 'text-[var(--warn-text)]'
                                   }
                                 >
                                   ({diffSec})
@@ -1274,7 +1319,7 @@ export function App() {
                           );
                         })()}
                       {activeRuntime.memoryMb !== undefined && (
-                        <span className="px-1.5 py-0.5 rounded bg-white/[0.04]">
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--surface-3)] tabular-nums">
                           {activeRuntime.memoryMb} MB
                         </span>
                       )}
@@ -1285,7 +1330,7 @@ export function App() {
                   {activeServiceRunning && activeRuntime?.detectedPort && (
                     <span
                       title={`当前监听端口 :${activeRuntime.detectedPort}`}
-                      className="px-1.5 py-0.5 rounded bg-[#3574f0]/15 border border-[#3574f0]/30 text-[#70b8ff] text-[11px] font-mono shrink-0"
+                      className="px-2 py-0.5 rounded-full bg-[var(--primary-container)] text-[var(--on-primary-container)] text-[11px] font-mono font-medium shrink-0 tabular-nums"
                     >
                       :{activeRuntime.detectedPort}
                     </span>
@@ -1299,7 +1344,7 @@ export function App() {
                         href={url}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="px-2 py-0.5 rounded-md bg-[#3574f0]/15 hover:bg-[#3574f0]/28 border border-[#3574f0]/35 text-[#70b8ff] text-[11px] font-mono inline-flex items-center gap-1 transition-colors"
+                        className="sd-press px-2.5 py-0.5 rounded-full bg-[var(--primary-container)] hover:brightness-110 text-[var(--on-primary-container)] text-[11px] font-mono inline-flex items-center gap-1"
                       >
                         {url}
                         <ExternalLink className="w-3 h-3" />
@@ -1322,13 +1367,13 @@ export function App() {
                           });
                         }}
                         title={`当前运行环境：${activeServiceRuntimeState.matched.homeDir}（点击切换或下载其他版本）`}
-                        className="px-2 py-0.5 rounded-md bg-white/[0.045] hover:bg-white/[0.09] border border-white/[0.08] text-[#c8cdd8] text-[11px] font-mono inline-flex items-center gap-1 cursor-pointer transition-colors"
+                        className="sd-press px-2.5 py-0.5 rounded-full bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] text-[11px] font-mono inline-flex items-center gap-1 cursor-pointer"
                       >
-                        <HardDrive className="w-3 h-3 text-[#4ade80]" />
+                        <HardDrive className="w-3 h-3 text-[var(--ok-text)]" />
                         <span>{activeServiceRuntimeState.matched.name}</span>
                       </button>
                     ) : (
-                      <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#f0c674]/14 border border-[#f0c674]/40 text-[#f0c674] text-[11px]">
+                      <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--warn-container)] text-[var(--warn-text)] text-[11px]">
                         <AlertTriangle className="w-3 h-3 shrink-0" />
                         <span>
                           缺少 {activeServiceRuntimeState.kind.toUpperCase()}{' '}
@@ -1342,7 +1387,7 @@ export function App() {
                               activeServiceRuntimeState.kind
                             )
                           }
-                          className="ml-1 px-1.5 py-[1px] rounded bg-white/10 hover:bg-white/20 text-white inline-flex items-center gap-0.5 cursor-pointer"
+                          className="sd-press ml-0.5 px-2 py-[1px] rounded-full bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] inline-flex items-center gap-0.5 cursor-pointer"
                         >
                           <FolderOpen className="w-3 h-3" />
                           选目录
@@ -1359,7 +1404,7 @@ export function App() {
                               runtimeServiceId: activeService.id,
                             });
                           }}
-                          className="px-1.5 py-[1px] rounded bg-[#3574f0] hover:bg-[#4682f5] text-white inline-flex items-center gap-0.5 cursor-pointer"
+                          className="sd-press sd-solid-cta px-2 py-[1px] rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white inline-flex items-center gap-0.5 cursor-pointer"
                         >
                           <Download className="w-3 h-3" />
                           一键下载
@@ -1378,7 +1423,7 @@ export function App() {
                           filterPort: activeServiceConflict.port,
                         })
                       }
-                      className="px-2 py-0.5 rounded-md bg-[#f0c674]/15 hover:bg-[#f0c674]/25 border border-[#f0c674]/40 text-[#f0c674] text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                      className="sd-press px-2.5 py-0.5 rounded-full bg-[var(--warn-container)] hover:brightness-110 text-[var(--warn-text)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
                     >
                       <AlertTriangle className="w-3 h-3" />
                       端口 {activeServiceConflict.port} 被 {activeServiceConflict.processName} 占用
@@ -1387,13 +1432,13 @@ export function App() {
 
                   {/* Active Setup Progress Indicator (only while actively preparing) */}
                   {activeRuntime?.preparing && (
-                    <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#3574f0]/20 border border-[#3574f0]/45 text-[#70b8ff] text-[11px]">
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--primary-container)] text-[var(--on-primary-container)] text-[11px]">
                       <Loader2 className="w-3 h-3 animate-spin shrink-0" />
                       <span>{tr('正在安装依赖 / 准备环境...', 'Preparing dependencies...')}</span>
                       <button
                         type="button"
                         onClick={() => void handleStopService(activeService.id)}
-                        className="ml-0.5 px-1.5 py-[1px] rounded bg-[#5e2a34] hover:bg-[#7a3340] text-[#ffd6da] text-[10.5px] cursor-pointer"
+                        className="sd-press ml-0.5 px-2 py-[1px] rounded-full bg-[var(--err-container)] text-[var(--err-text)] text-[10.5px] font-medium cursor-pointer"
                       >
                         {tr('终止', 'Stop')}
                       </button>
@@ -1404,7 +1449,7 @@ export function App() {
                   {activeRuntime?.lastError && (
                     <span
                       title={activeRuntime.lastError}
-                      className="px-2 py-0.5 rounded-md bg-[#f75464]/15 border border-[#f75464]/40 text-[#ff8b96] text-[11px] inline-flex items-center gap-1 max-w-[320px] truncate"
+                      className="px-2.5 py-0.5 rounded-full bg-[var(--err-container)] text-[var(--err-text)] text-[11px] inline-flex items-center gap-1 max-w-[320px] truncate"
                     >
                       <AlertTriangle className="w-3 h-3 shrink-0" />
                       <span className="truncate">{activeRuntime.lastError}</span>
@@ -1412,33 +1457,34 @@ export function App() {
                   )}
                 </div>
 
-                {/* Single Service View Switcher: Console | File Editor */}
-                <div className="flex items-center bg-[#141518] p-0.5 rounded-lg border border-white/[0.07] shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setServiceTab('console')}
-                    className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
-                      serviceTab === 'console'
-                        ? 'bg-[#3574f0]/28 text-white font-medium'
-                        : 'text-[#8d94a3] hover:text-white'
-                    }`}
-                  >
-                    <Terminal className="w-3.5 h-3.5" />
-                    {tr('控制台', 'Console')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setServiceTab('files')}
-                    className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
-                      serviceTab === 'files'
-                        ? 'bg-[#3574f0]/28 text-white font-medium'
-                        : 'text-[#8d94a3] hover:text-white'
-                    }`}
-                  >
-                    <FileCode2 className="w-3.5 h-3.5" />
-                    {tr('文件编辑', 'Files')}
-                  </button>
-                </div>
+                {/* Single Service View Switcher: Fluid Sliding Segmented Control */}
+                <SlidingSegmentedControl
+                  value={serviceTab}
+                  onChange={setServiceTab}
+                  ariaLabel="单服务视图切换"
+                  className="shrink-0"
+                  buttonClassName="px-3 py-1 text-xs"
+                  options={[
+                    {
+                      value: 'console',
+                      label: (
+                        <>
+                          <Terminal className="w-3.5 h-3.5" />
+                          <span>{tr('控制台', 'Console')}</span>
+                        </>
+                      ),
+                    },
+                    {
+                      value: 'files',
+                      label: (
+                        <>
+                          <FileCode2 className="w-3.5 h-3.5" />
+                          <span>{tr('文件编辑', 'Files')}</span>
+                        </>
+                      ),
+                    },
+                  ]}
+                />
               </div>
 
               {/* Body: Console OR Built-in Workspace File Editor */}
@@ -1771,6 +1817,10 @@ export function App() {
           onChangeTheme={setTheme}
           typography={typography}
           onChangeTypography={setTypography}
+          motionPreference={motionPreference}
+          onChangeMotionPreference={setMotionPreference}
+          accentSeed={accentSeed}
+          onChangeAccentSeed={setAccentSeed}
           installedRuntimes={installedRuntimes}
           runtimeCatalog={runtimeCatalog}
           runtimeStorageDir={runtimeStorageDir}
@@ -1849,13 +1899,13 @@ export function App() {
       )}
       </Suspense>
 
-      {/* Subtle Toast Notification */}
+      {/* Floating Pill Toast Notification */}
       {toast && (
         <div
-          className={`fixed bottom-9 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg popover-surface text-xs max-w-[90vw] ${
+          className={`sd-panel-enter fixed bottom-10 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full shadow-[var(--shadow-pop)] border text-xs font-medium max-w-[90vw] ${
             toast.isError
-              ? 'border-[#f75464]/70 text-[#ffd6da] bg-[#2f1a1f]'
-              : 'border-[#3574f0]/60 text-white'
+              ? 'border-[#f75464]/50 text-[var(--err-text)] bg-[var(--surface-2)]'
+              : 'border-[var(--accent)]/40 text-[var(--text-primary)] bg-[var(--surface-2)]'
           }`}
         >
           {toast.msg}

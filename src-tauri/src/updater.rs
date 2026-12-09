@@ -837,7 +837,6 @@ pub async fn apply_downloaded_update(state: Arc<AppState>) -> Result<String, Str
     let saved_path = PathBuf::from(&saved_path_str);
     let verified_sha = verify_update_exe(&saved_path, task.total_bytes, task.sha256.as_deref())?;
 
-    let variant = "setup".to_string();
     let current_pid = std::process::id();
     let script_path = updates_dir().join(format!("apply-update-{}.ps1", now_ms()));
     let ps_script =

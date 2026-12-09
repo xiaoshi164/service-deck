@@ -266,11 +266,11 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
         if (!isDesktop || isInteractiveElement(e.target)) return;
         onToggleMaximizeWindow?.();
       }}
-      className="shrink-0 h-[50px] pl-3.5 pr-2 bg-gradient-to-b from-[#262932] to-[#21232a] border-b border-white/[0.07] flex items-center justify-between gap-2.5 select-none relative z-30"
+      className="shrink-0 h-[50px] pl-3.5 pr-2.5 rounded-[16px] bg-[var(--surface-1)] shadow-[var(--shadow-card)] flex items-center justify-between gap-2.5 select-none relative z-30"
     >
       {/* Left: Brand & Live Running Pill */}
       <div className="flex items-center gap-2.5 shrink-0">
-        <div className="w-8 h-8 shrink-0 flex items-center justify-center">
+        <div className="w-8 h-8 shrink-0 flex items-center justify-center rounded-xl bg-[var(--surface-2)] p-1">
           <img
             src="/logo.png"
             alt="ServiceDeck"
@@ -278,20 +278,20 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           />
         </div>
         <div className="flex items-center gap-2">
-          <span className="text-[14px] font-semibold text-[#f1f3f8] tracking-tight">
+          <span className="text-[14px] font-semibold text-[var(--text-primary)] tracking-tight">
             ServiceDeck
           </span>
           {runningCount > 0 && (
-            <span className="px-2 py-[2px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/35 text-[#4ade80] text-[10.5px] font-medium inline-flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#4ade80] animate-pulse-dot" />
+            <span className="px-2.5 py-[2px] rounded-full bg-[var(--ok-container)] text-[var(--ok-text)] text-[10.5px] font-semibold inline-flex items-center gap-1.5 tabular-nums">
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--ok-text)] animate-pulse-dot" />
               {runningCount} {tr('运行中', 'Running')}
             </span>
           )}
         </div>
       </div>
 
-      {/* Center: Sleek IDEA Run Bar with Custom Popover Dropdowns */}
-      <div className="flex items-center gap-1.5 bg-[#16181d] px-2 py-1.5 rounded-xl border border-white/[0.08] shadow-inner min-w-0">
+      {/* Center: Fluid Pill Run Bar with Custom Popover Dropdowns */}
+      <div className="flex items-center gap-1.5 bg-[var(--surface-2)] px-1.5 py-1 rounded-full min-w-0">
         {/* Custom Target Selector */}
         <div ref={targetRef} className="relative">
           <button
@@ -301,7 +301,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
               setEnvMenuOpen(false);
               setTargetSearch('');
             }}
-            className="h-7 px-2.5 rounded-lg bg-[#23262f] hover:bg-[#2c303b] border border-white/[0.08] text-xs text-[#e6e8ee] flex items-center gap-2 min-w-[165px] max-w-[240px] cursor-pointer transition-colors"
+            className="sd-press h-7 px-3 rounded-full bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] text-xs text-[var(--text-primary)] flex items-center gap-2 min-w-[165px] max-w-[240px] cursor-pointer"
           >
             {activeGroup ? (
               <Layers className="w-3.5 h-3.5 text-[#c77dbb] shrink-0" />
@@ -320,27 +320,27 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
             <span className="truncate flex-1 text-left font-medium">
               {activeGroup?.name || activeService?.name || '选择启动项...'}
             </span>
-            <ChevronDown className="w-3.5 h-3.5 text-[#7c8393] shrink-0" />
+            <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
           </button>
 
           {targetMenuOpen && (
-            <div className="absolute left-0 top-9 w-72 popover-surface rounded-xl overflow-hidden py-1.5 z-50">
-              <div className="px-2 pb-1.5 border-b border-white/[0.06]">
-                <div className="flex items-center gap-1.5 px-2 h-7 rounded-md bg-[#16181d] border border-white/[0.08]">
-                  <Search className="w-3.5 h-3.5 text-[#666c7a]" />
+            <div className="sd-popover-enter absolute left-0 top-9 w-72 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-subtle)] overflow-hidden py-2 z-50">
+              <div className="px-2.5 pb-2 border-b border-[var(--border-subtle)]">
+                <div className="flex items-center gap-1.5 px-2.5 h-8 rounded-full bg-[var(--surface-3)]">
+                  <Search className="w-3.5 h-3.5 text-[var(--text-muted)]" />
                   <input
                     autoFocus
                     value={targetSearch}
                     onChange={(e) => setTargetSearch(e.target.value)}
                     placeholder="过滤服务或编排组..."
-                    className="bg-transparent text-xs text-white placeholder-[#666c7a] outline-none flex-1"
+                    className="bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none flex-1"
                   />
                 </div>
               </div>
-              <div className="max-h-72 overflow-y-auto py-1">
+              <div className="max-h-72 overflow-y-auto py-1 px-1.5 space-y-0.5">
                 {filteredGroups.length > 0 && (
                   <>
-                    <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#666c7a]">
+                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                       服务编排组
                     </div>
                     {filteredGroups.map((g) => {
@@ -353,14 +353,16 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                             onSelectTarget({ kind: 'group', id: g.id });
                             setTargetMenuOpen(false);
                           }}
-                          className={`w-full px-3 py-1.5 text-xs flex items-center gap-2 text-left cursor-pointer ${
-                            sel ? 'bg-[#3574f0]/25 text-white' : 'text-[#d5d8e0] hover:bg-white/[0.05]'
+                          className={`sd-press w-full px-2.5 py-1.5 rounded-xl text-xs flex items-center gap-2 text-left cursor-pointer ${
+                            sel
+                              ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
+                              : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                           }`}
                         >
                           <Layers className="w-3.5 h-3.5 text-[#c77dbb] shrink-0" />
                           <span className="truncate flex-1">{g.name}</span>
-                          <span className="text-[10px] text-[#7c8393]">{g.items.length}项</span>
-                          {sel && <Check className="w-3.5 h-3.5 text-[#56a8f5]" />}
+                          <span className="text-[10px] text-[var(--text-muted)]">{g.items.length}项</span>
+                          {sel && <Check className="w-3.5 h-3.5 text-[var(--accent)]" />}
                         </button>
                       );
                     })}
@@ -368,7 +370,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                 )}
                 {filteredServices.length > 0 && (
                   <>
-                    <div className="px-3 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#666c7a]">
+                    <div className="px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                       单个服务
                     </div>
                     {filteredServices.map((s) => {
@@ -387,8 +389,10 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                             onSelectTarget({ kind: 'service', id: s.id });
                             setTargetMenuOpen(false);
                           }}
-                          className={`w-full px-3 py-1.5 text-xs flex items-center gap-2 text-left cursor-pointer ${
-                            sel ? 'bg-[#3574f0]/25 text-white' : 'text-[#d5d8e0] hover:bg-white/[0.05]'
+                          className={`sd-press w-full px-2.5 py-1.5 rounded-xl text-xs flex items-center gap-2 text-left cursor-pointer ${
+                            sel
+                              ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
+                              : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                           }`}
                         >
                           <SmallStatusDot status={rt?.status} />
@@ -396,20 +400,20 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                           {shownPort && (
                             <span
                               className={`text-[10px] font-mono ${
-                                livePort ? 'text-[#70b8ff]' : 'text-[#7c8393]'
+                                livePort ? 'text-[var(--accent-text)]' : 'text-[var(--text-muted)]'
                               }`}
                             >
                               :{shownPort}
                             </span>
                           )}
-                          {sel && <Check className="w-3.5 h-3.5 text-[#56a8f5]" />}
+                          {sel && <Check className="w-3.5 h-3.5 text-[var(--accent)]" />}
                         </button>
                       );
                     })}
                   </>
                 )}
                 {filteredGroups.length === 0 && filteredServices.length === 0 && (
-                  <div className="py-6 text-center text-xs text-[#666c7a]">暂无可选启动项</div>
+                  <div className="py-6 text-center text-xs text-[var(--text-muted)]">暂无可选启动项</div>
                 )}
               </div>
             </div>
@@ -426,7 +430,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                 setTargetMenuOpen(false);
               }}
               title="选择配置环境"
-              className="h-7 px-2.5 rounded-lg bg-[#23262f] hover:bg-[#2c303b] border border-white/[0.08] text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
+              className="sd-press h-7 px-3 rounded-full bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] text-xs flex items-center gap-1.5 cursor-pointer"
             >
               <span
                 className="w-2 h-2 rounded-full shrink-0"
@@ -436,8 +440,8 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                     : '#38bdf8',
                 }}
               />
-              <span className="text-[#8d94a3] text-[11px]">环境</span>
-              <span className="font-semibold text-[#e6e8ee]">
+              <span className="text-[var(--text-muted)] text-[11px]">环境</span>
+              <span className="font-semibold text-[var(--text-primary)]">
                 {activeService
                   ? activePreset?.name || '默认'
                   : selectedGroupPresetName || '各自默认'}
@@ -453,27 +457,27 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                   return shownPresetPort ? (
                     <span
                       className={`text-[10.5px] font-mono ${
-                        livePort ? 'text-[#70b8ff]' : 'text-[#7c8393]'
+                        livePort ? 'text-[var(--accent-text)]' : 'text-[var(--text-muted)]'
                       }`}
                     >
                       :{shownPresetPort}
                     </span>
                   ) : null;
                 })()}
-              <ChevronDown className="w-3.5 h-3.5 text-[#7c8393]" />
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
             </button>
 
             {envMenuOpen && (
-              <div className="absolute left-0 top-9 w-64 popover-surface rounded-xl overflow-hidden py-1.5 z-50">
-                <div className="px-3 py-1 flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-semibold uppercase tracking-wider text-[#666c7a]">
+              <div className="sd-popover-enter absolute left-0 top-9 w-64 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-subtle)] overflow-hidden py-2 px-1.5 space-y-0.5 z-50">
+                <div className="px-2.5 py-1 flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                     {activeService ? '选择启动环境预设' : '统一覆盖编排组环境'}
                   </span>
                 </div>
                 {activeService ? (
                   activeService.presets.length === 0 ? (
-                    <div className="px-3 py-2.5">
-                      <div className="text-xs text-[#7c8393]">
+                    <div className="px-2.5 py-2.5">
+                      <div className="text-xs text-[var(--text-muted)]">
                         暂无预设，可在「编辑服务」中刷新或新增环境
                       </div>
                     </div>
@@ -491,8 +495,10 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                             onSelectServicePreset(activeService.id, p.id);
                             setEnvMenuOpen(false);
                           }}
-                          className={`w-full px-3 py-1.5 text-xs flex items-center gap-2 text-left cursor-pointer ${
-                            sel ? 'bg-[#3574f0]/25 text-white' : 'text-[#d5d8e0] hover:bg-white/[0.05]'
+                          className={`sd-press w-full px-2.5 py-1.5 rounded-xl text-xs flex items-center gap-2 text-left cursor-pointer ${
+                            sel
+                              ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
+                              : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                           }`}
                         >
                           <span
@@ -503,13 +509,13 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                             <div className="font-medium truncate flex items-center gap-1.5">
                               <span>{p.name}</span>
                               {isPresetLive && (
-                                <span className="px-1.5 py-[0.5px] rounded-full bg-[#4ade80]/18 text-[#4ade80] text-[9.5px] font-semibold">
+                                <span className="px-1.5 py-[0.5px] rounded-full bg-[var(--ok-container)] text-[var(--ok-text)] text-[9.5px] font-semibold">
                                   运行中
                                 </span>
                               )}
                             </div>
                             {(p.springProfile || (p.envFiles && p.envFiles.length > 0)) && (
-                              <div className="text-[10px] text-[#7c8393] font-mono truncate">
+                              <div className="text-[10px] text-[var(--text-muted)] font-mono truncate">
                                 {p.springProfile
                                   ? `profile: ${p.springProfile}`
                                   : p.envFiles?.join(', ')}
@@ -527,14 +533,14 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                             return shownPPort ? (
                               <span
                                 className={`text-[10px] font-mono ${
-                                  livePort ? 'text-[#70b8ff]' : 'text-[#7c8393]'
+                                  livePort ? 'text-[var(--accent-text)]' : 'text-[var(--text-muted)]'
                                 }`}
                               >
                                 :{shownPPort}
                               </span>
                             ) : null;
                           })()}
-                          {sel && <Check className="w-3.5 h-3.5 text-[#4ade80]" />}
+                          {sel && <Check className="w-3.5 h-3.5 text-[var(--ok-text)]" />}
                         </button>
                       );
                     })
@@ -547,14 +553,14 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                         onSelectGroupPresetName('');
                         setEnvMenuOpen(false);
                       }}
-                      className={`w-full px-3 py-1.5 text-xs flex items-center justify-between cursor-pointer ${
+                      className={`sd-press w-full px-2.5 py-1.5 rounded-xl text-xs flex items-center justify-between cursor-pointer ${
                         !selectedGroupPresetName
-                          ? 'bg-[#3574f0]/25 text-white'
-                          : 'text-[#d5d8e0] hover:bg-white/[0.05]'
+                          ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
+                          : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                       }`}
                     >
                       <span>按各服务当前默认环境</span>
-                      {!selectedGroupPresetName && <Check className="w-3.5 h-3.5 text-[#4ade80]" />}
+                      {!selectedGroupPresetName && <Check className="w-3.5 h-3.5 text-[var(--ok-text)]" />}
                     </button>
                     {availableGroupPresetNames.map((name) => {
                       const sel = selectedGroupPresetName === name;
@@ -566,12 +572,14 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                             onSelectGroupPresetName(name);
                             setEnvMenuOpen(false);
                           }}
-                          className={`w-full px-3 py-1.5 text-xs flex items-center justify-between cursor-pointer ${
-                            sel ? 'bg-[#3574f0]/25 text-white' : 'text-[#d5d8e0] hover:bg-white/[0.05]'
+                          className={`sd-press w-full px-2.5 py-1.5 rounded-xl text-xs flex items-center justify-between cursor-pointer ${
+                            sel
+                              ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
+                              : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                           }`}
                         >
                           <span>统一使用 {name}</span>
-                          {sel && <Check className="w-3.5 h-3.5 text-[#4ade80]" />}
+                          {sel && <Check className="w-3.5 h-3.5 text-[var(--ok-text)]" />}
                         </button>
                       );
                     })}
@@ -582,9 +590,9 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           </div>
         )}
 
-        <div className="h-4 w-px bg-white/[0.09] mx-0.5" />
+        <div className="h-4 w-px bg-[var(--border-subtle)] mx-0.5" />
 
-        {/* Tactile Run / Restart / Stop */}
+        {/* Tactile Run / Restart / Stop Pill Buttons */}
         <button
           type="button"
           disabled={!target || !targetState.canStart}
@@ -596,16 +604,16 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                 ? '服务正在启动中...'
                 : '启动选中项'
           }
-          className={`h-7 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-all ${
+          className={`sd-press h-7 px-3.5 rounded-full text-xs font-medium flex items-center gap-1.5 ${
             !target || !targetState.canStart
-              ? 'bg-[#252832] text-[#7c8393] border border-white/[0.06] cursor-not-allowed'
-              : 'bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] text-white cursor-pointer shadow-sm shadow-black/30 active:scale-[0.98]'
+              ? 'bg-[var(--surface-3)] text-[var(--text-muted)] cursor-not-allowed'
+              : 'sd-solid-cta bg-gradient-to-b from-[#2f7d4b] to-[#26673d] hover:from-[#379258] hover:to-[#2d7a49] text-white cursor-pointer shadow-sm shadow-black/20'
           }`}
         >
           {targetState.isStarting ? (
-            <Loader2 className="w-3 h-3 animate-spin text-[#56a8f5]" />
+            <Loader2 className="w-3 h-3 animate-spin text-[var(--accent-text)]" />
           ) : targetState.isRunning ? (
-            <Check className="w-3.5 h-3.5 text-[#4ade80]" />
+            <Check className="w-3.5 h-3.5 text-[var(--ok-text)]" />
           ) : (
             <Play className="w-3 h-3 fill-current" />
           )}
@@ -616,15 +624,15 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           disabled={!target || !targetState.canRestart}
           onClick={onRestartTarget}
           title="重启并应用当前选择的环境"
-          className={`h-7 px-2.5 rounded-lg text-xs flex items-center gap-1 border transition-colors ${
+          className={`sd-press h-7 px-3 rounded-full text-xs flex items-center gap-1 ${
             targetState.envChangedWhileRunning
-              ? 'bg-[#3574f0] hover:bg-[#4682f5] border-[#56a8f5]/50 text-white font-medium cursor-pointer'
-              : 'bg-[#252832] hover:bg-[#303442] disabled:opacity-35 text-[#e6e8ee] border-white/[0.08] cursor-pointer'
+              ? 'sd-solid-cta bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white font-medium cursor-pointer'
+              : 'bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] disabled:opacity-35 text-[var(--text-primary)] cursor-pointer'
           }`}
         >
           <RotateCw
             className={`w-3.5 h-3.5 ${
-              targetState.envChangedWhileRunning ? 'text-white' : 'text-[#56a8f5]'
+              targetState.envChangedWhileRunning ? 'text-white' : 'text-[var(--accent-text)]'
             }`}
           />
           <span className="hidden lg:inline">{targetState.restartLabel}</span>
@@ -634,7 +642,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           disabled={!target || !targetState.canStop}
           onClick={onStopTarget}
           title="停止选中项"
-          className="h-7 px-2.5 rounded-lg bg-[#472128] hover:bg-[#5e2a34] disabled:opacity-30 disabled:cursor-not-allowed text-[#ff8b96] text-xs flex items-center gap-1 border border-[#f75464]/20 cursor-pointer transition-colors"
+          className="sd-press h-7 px-3 rounded-full bg-[var(--err-container)] hover:brightness-110 disabled:opacity-30 disabled:cursor-not-allowed text-[var(--err-text)] text-xs font-medium flex items-center gap-1 cursor-pointer"
         >
           <Square className="w-2.5 h-2.5 fill-current" />
           <span className="hidden lg:inline">{tr('停止', 'Stop')}</span>
@@ -647,7 +655,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           type="button"
           onClick={onOpenPalette}
           title={tr('快速切换服务与命令 (Ctrl+K)', 'Quick Switch Services & Commands (Ctrl+K)')}
-          className="hidden 2xl:flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#16181d] hover:bg-[#1e2128] border border-white/[0.08] text-xs text-[#8d94a3] hover:text-white cursor-pointer transition-colors"
+          className="sd-press hidden 2xl:flex items-center gap-1.5 h-7 px-3 rounded-full bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
         >
           <Search className="w-3.5 h-3.5" />
           <span>{tr('快速切换', 'Quick Switch')}</span>
@@ -658,7 +666,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           <button
             type="button"
             onClick={onInstallDemo}
-            className="h-7 px-2.5 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer shadow-sm"
+            className="sd-press sd-solid-cta h-7 px-3 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer shadow-sm"
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>{tr('演示示例', 'Load Demo')}</span>
@@ -669,7 +677,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
           type="button"
           onClick={onOpenNewService}
           title={tr('选择项目目录与分组后添加服务', 'Add new service')}
-          className="h-7 px-2.5 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] text-white text-xs font-medium flex items-center gap-1 cursor-pointer shadow-sm shadow-[#3574f0]/25"
+          className="sd-press sd-solid-cta h-7 px-3.5 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium flex items-center gap-1 cursor-pointer shadow-sm"
         >
           <Plus className="w-3.5 h-3.5" />
           <span>{tr('服务', 'Service')}</span>
@@ -678,13 +686,13 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
         {/* Integrated Frameless Desktop Window Controls */}
         {isDesktop && (
           <>
-            <div className="h-4 w-px bg-white/[0.09] mx-1" />
-            <div className="flex items-center gap-0.5" data-no-drag="true">
+            <div className="h-4 w-px bg-[var(--border-subtle)] mx-1" />
+            <div className="flex items-center gap-1" data-no-drag="true">
               <button
                 type="button"
                 onClick={onMinimizeWindow}
                 title="最小化"
-                className="w-7 h-7 rounded-md hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+                className="sd-press w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
               >
                 <Minus className="w-3.5 h-3.5" />
               </button>
@@ -692,7 +700,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                 type="button"
                 onClick={onToggleMaximizeWindow}
                 title={isMaximized ? '向下还原' : '最大化'}
-                className="w-7 h-7 rounded-md hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+                className="sd-press w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
               >
                 {isMaximized ? (
                   <Copy className="w-3 h-3" />
@@ -704,7 +712,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                 type="button"
                 onClick={onCloseWindow}
                 title="关闭应用"
-                className="w-7 h-7 rounded-md hover:bg-[#d93f4c] text-[#9aa0ae] hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+                className="sd-press w-7 h-7 rounded-full hover:bg-[#d93f4c] text-[var(--text-secondary)] hover:text-white flex items-center justify-center cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>

@@ -29,6 +29,7 @@ import type { LogEntry, LogLevel, ServiceConfig } from '../../shared/types';
 import { AnsiLine } from '../lib/ansi';
 import type { ErrorDiagnosis } from '../lib/errorDiagnosis';
 import { useI18n } from '../lib/i18n';
+import { SlidingSegmentedControl } from './FluidControls';
 
 const SERVICE_TAG_COLORS = [
   '#56a8f5',
@@ -692,16 +693,18 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   const showDiagnosis = Boolean(diagnosis && dismissedDiagnosisKey !== diagnosisKey);
 
   return (
-    <div className="flex flex-col h-full min-h-0 bg-[#141518]">
-      {/* Primary Log Toolbar */}
-      <div className="shrink-0 flex flex-wrap items-center gap-1.5 px-3 py-1.5 bg-[#1e2027] border-b border-white/[0.07]">
-        {/* Search Box */}
+    <div className="flex flex-col h-full min-h-0 bg-transparent">
+      {/* Primary Fluid Log Toolbar */}
+      <div className="shrink-0 flex flex-wrap items-center gap-1.5 px-3 py-2">
+        {/* Search Pill Box */}
         <div
-          className={`flex items-center gap-1 px-2.5 h-7 rounded-lg bg-[#141518] border transition-colors ${
-            regexError ? 'border-[#f75464]' : 'border-white/[0.08] focus-within:border-[#3574f0]'
-          } min-w-[210px] max-w-[320px] flex-1`}
+          className={`flex items-center gap-1.5 px-3 h-7 rounded-full bg-[var(--surface-2)] border transition-all ${
+            regexError
+              ? 'border-[#f75464]'
+              : 'border-[var(--border-subtle)] focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent-soft)]'
+          } min-w-[200px] max-w-[300px] flex-1`}
         >
-          <Search className="w-3.5 h-3.5 text-[#7a7e85] shrink-0" />
+          <Search className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
           <input
             ref={searchInputRef}
             value={searchQuery}
@@ -715,11 +718,11 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
               }
             }}
             placeholder={tr('搜索日志 (Ctrl+F)...', 'Search logs (Ctrl+F)...')}
-            className="bg-transparent text-xs text-[#dfe1e5] placeholder-[#6f737a] outline-none flex-1 min-w-0"
+            className="bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none flex-1 min-w-0"
           />
           {searchQuery && (
             <>
-              <span className="text-[11px] text-[#8a8e98] tabular-nums shrink-0">
+              <span className="text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
                 {matchedRowIndices.length > 0
                   ? `${activeMatchCursor + 1}/${matchedRowIndices.length}`
                   : '0/0'}
@@ -728,7 +731,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 type="button"
                 onClick={() => jumpToMatch(activeMatchCursor - 1)}
                 title="上一个匹配 (Shift+Enter)"
-                className="p-0.5 rounded hover:bg-[#393b40] text-[#9da0a8] hover:text-white cursor-pointer"
+                className="sd-press p-0.5 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <ChevronUp className="w-3.5 h-3.5" />
               </button>
@@ -736,14 +739,14 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 type="button"
                 onClick={() => jumpToMatch(activeMatchCursor + 1)}
                 title="下一个匹配 (Enter)"
-                className="p-0.5 rounded hover:bg-[#393b40] text-[#9da0a8] hover:text-white cursor-pointer"
+                className="sd-press p-0.5 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <ChevronDown className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
                 onClick={() => setSearchQuery('')}
-                className="p-0.5 rounded hover:bg-[#393b40] text-[#9da0a8] hover:text-white cursor-pointer"
+                className="sd-press p-0.5 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -757,10 +760,10 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
             type="button"
             onClick={() => setCaseSensitive((v) => !v)}
             title="区分大小写"
-            className={`px-1.5 h-7 rounded text-[11px] font-mono cursor-pointer border ${
+            className={`sd-press px-2 h-7 rounded-full text-[11px] font-mono cursor-pointer ${
               caseSensitive
-                ? 'bg-[#2e436e] border-[#3574f0] text-white'
-                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+                ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             Aa
@@ -769,10 +772,10 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
             type="button"
             onClick={() => setUseRegex((v) => !v)}
             title="正则表达式"
-            className={`px-1.5 h-7 rounded cursor-pointer border flex items-center ${
+            className={`sd-press px-2 h-7 rounded-full cursor-pointer flex items-center ${
               useRegex
-                ? 'bg-[#2e436e] border-[#3574f0] text-white'
-                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+                ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             <Regex className="w-3.5 h-3.5" />
@@ -781,10 +784,10 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
             type="button"
             onClick={() => setFilterOnlyMatches((v) => !v)}
             title="仅显示匹配搜索关键字的行"
-            className={`px-1.5 h-7 rounded text-xs cursor-pointer border flex items-center gap-1 ${
+            className={`sd-press px-2.5 h-7 rounded-full text-xs cursor-pointer flex items-center gap-1 ${
               filterOnlyMatches
-                ? 'bg-[#2e436e] border-[#3574f0] text-white'
-                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+                ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-medium'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             <Filter className="w-3.5 h-3.5" />
@@ -792,12 +795,15 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
           </button>
         </div>
 
-        <div className="h-4 w-px bg-[#43454a] mx-0.5" />
+        <div className="h-4 w-px bg-[var(--border-subtle)] mx-0.5" />
 
-        {/* Level Filter Pills */}
-        <div className="flex items-center gap-1">
-          {(['ALL', 'ERROR', 'WARN', 'INFO', 'DEBUG'] as const).map((lv) => {
-            const active = levelFilter === lv;
+        {/* Fluid Sliding Level Filter Segmented Control */}
+        <SlidingSegmentedControl
+          value={levelFilter}
+          onChange={setLevelFilter}
+          ariaLabel="日志级别筛选"
+          buttonClassName="px-2.5 h-6 text-[11px] font-medium"
+          options={(['ALL', 'ERROR', 'WARN', 'INFO', 'DEBUG'] as const).map((lv) => {
             const count =
               lv === 'ERROR'
                 ? levelCounts.error
@@ -808,47 +814,44 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                     : lv === 'DEBUG'
                       ? levelCounts.debug
                       : entries.length;
-            const colorCls =
-              lv === 'ERROR'
-                ? active
-                  ? 'bg-[#f75464]/25 border-[#f75464] text-[#ff8b96]'
-                  : 'text-[#f75464] hover:bg-[#f75464]/15 border-transparent'
-                : lv === 'WARN'
-                  ? active
-                    ? 'bg-[#e5c07b]/25 border-[#e5c07b] text-[#f2d08a]'
-                    : 'text-[#e5c07b] hover:bg-[#e5c07b]/15 border-transparent'
-                  : active
-                    ? 'bg-[#2e436e] border-[#3574f0] text-white'
-                    : 'text-[#9da0a8] hover:bg-[#393b40] hover:text-white border-transparent';
-
-            return (
-              <button
-                key={lv}
-                type="button"
-                onClick={() => setLevelFilter(lv)}
-                className={`px-2 h-6 rounded text-[11px] font-medium border flex items-center gap-1 cursor-pointer transition-colors ${colorCls}`}
-              >
-                <span>{lv === 'ALL' ? '全部' : lv}</span>
-                {count > 0 && (
-                  <span className="text-[10px] opacity-80 tabular-nums">{count}</span>
-                )}
-              </button>
-            );
+            return {
+              value: lv,
+              activeClassName:
+                lv === 'ERROR'
+                  ? 'text-[var(--err-text)] font-semibold'
+                  : lv === 'WARN'
+                    ? 'text-[var(--warn-text)] font-semibold'
+                    : 'text-[var(--text-primary)] font-semibold',
+              inactiveClassName:
+                lv === 'ERROR'
+                  ? 'text-[var(--err-text)]/80 hover:text-[var(--err-text)]'
+                  : lv === 'WARN'
+                    ? 'text-[var(--warn-text)]/80 hover:text-[var(--warn-text)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              label: (
+                <>
+                  <span>{lv === 'ALL' ? '全部' : lv}</span>
+                  {count > 0 && (
+                    <span className="text-[10px] opacity-80 tabular-nums">{count}</span>
+                  )}
+                </>
+              ),
+            };
           })}
-        </div>
+        />
 
         <div className="flex-1" />
 
-        {/* Display & Action Buttons */}
+        {/* Display & Action Pill Buttons */}
         <div className="flex items-center gap-0.5">
           <button
             type="button"
             onClick={() => (autoScroll ? setAutoScrollState(false) : scrollToBottom())}
             title="自动滚动到最新日志"
-            className={`px-1.5 h-7 rounded text-xs cursor-pointer flex items-center gap-1 border ${
+            className={`sd-press px-2.5 h-7 rounded-full text-xs cursor-pointer flex items-center gap-1 ${
               autoScroll
-                ? 'bg-[#2a3f2d] border-[#57965c] text-[#7ec787]'
-                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+                ? 'bg-[var(--ok-container)] text-[var(--ok-text)] font-medium'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             <ArrowDown className="w-3.5 h-3.5" />
@@ -858,10 +861,10 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
             type="button"
             onClick={() => setSoftWrap((v) => !v)}
             title="自动换行 (Soft-Wrap)"
-            className={`p-1.5 h-7 rounded cursor-pointer border ${
+            className={`sd-press w-7 h-7 rounded-full cursor-pointer flex items-center justify-center ${
               softWrap
-                ? 'bg-[#2e436e] border-[#3574f0] text-white'
-                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+                ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             <WrapText className="w-3.5 h-3.5" />
@@ -870,10 +873,10 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
             type="button"
             onClick={() => setShowTimestamp((v) => !v)}
             title="显示时间戳"
-            className={`p-1.5 h-7 rounded cursor-pointer border ${
+            className={`sd-press w-7 h-7 rounded-full cursor-pointer flex items-center justify-center ${
               showTimestamp
-                ? 'bg-[#2e436e] border-[#3574f0] text-white'
-                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+                ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             <Clock className="w-3.5 h-3.5" />
@@ -882,21 +885,21 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
             type="button"
             onClick={() => setShowLineNumbers((v) => !v)}
             title="显示行号"
-            className={`p-1.5 h-7 rounded cursor-pointer border ${
+            className={`sd-press w-7 h-7 rounded-full cursor-pointer flex items-center justify-center ${
               showLineNumbers
-                ? 'bg-[#2e436e] border-[#3574f0] text-white'
-                : 'border-transparent text-[#9da0a8] hover:bg-[#393b40] hover:text-white'
+                ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             <Hash className="w-3.5 h-3.5" />
           </button>
 
-          <div className="flex items-center border border-[#393b40] rounded mx-0.5">
+          <div className="flex items-center bg-[var(--surface-2)] rounded-full p-0.5 mx-0.5">
             <button
               type="button"
               onClick={() => updateFontSize((s) => s - 1)}
               title={`缩小日志字体（当前 ${fontSize}px）`}
-              className="p-1 text-[#9da0a8] hover:text-white hover:bg-[#393b40] cursor-pointer"
+              className="sd-press w-6 h-6 rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] flex items-center justify-center cursor-pointer"
             >
               <Minus className="w-3 h-3" />
             </button>
@@ -904,7 +907,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
               type="button"
               onClick={() => updateFontSize((s) => s + 1)}
               title={`放大日志字体（当前 ${fontSize}px）`}
-              className="p-1 text-[#9da0a8] hover:text-white hover:bg-[#393b40] cursor-pointer"
+              className="sd-press w-6 h-6 rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] flex items-center justify-center cursor-pointer"
             >
               <Plus className="w-3 h-3" />
             </button>
@@ -914,15 +917,15 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
             type="button"
             onClick={handleCopyAll}
             title="复制当前日志"
-            className="p-1.5 h-7 rounded text-[#9da0a8] hover:bg-[#393b40] hover:text-white cursor-pointer"
+            className="sd-press w-7 h-7 rounded-full text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
           >
-            {copiedAll ? <Check className="w-3.5 h-3.5 text-[#6aab73]" /> : <Copy className="w-3.5 h-3.5" />}
+            {copiedAll ? <Check className="w-3.5 h-3.5 text-[var(--ok-text)]" /> : <Copy className="w-3.5 h-3.5" />}
           </button>
           <button
             type="button"
             onClick={handleExport}
             title="导出为 .log 文件"
-            className="p-1.5 h-7 rounded text-[#9da0a8] hover:bg-[#393b40] hover:text-white cursor-pointer"
+            className="sd-press w-7 h-7 rounded-full text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
           </button>
@@ -931,7 +934,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
               type="button"
               onClick={onClear}
               title="清空控制台日志"
-              className="p-1.5 h-7 rounded text-[#9da0a8] hover:bg-[#f75464]/20 hover:text-[#f75464] cursor-pointer"
+              className="sd-press w-7 h-7 rounded-full text-[var(--text-secondary)] hover:bg-[var(--err-container)] hover:text-[var(--err-text)] flex items-center justify-center cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -941,8 +944,8 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
 
       {/* Group Mode Service Filter Strip */}
       {mode === 'group' && activeServiceIds.length > 0 && (
-        <div className="shrink-0 flex flex-wrap items-center gap-1.5 px-3 py-1.5 bg-[#232428] border-b border-[#34363b]">
-          <span className="text-[11px] text-[#8a8e98] mr-1">聚合日志筛选:</span>
+        <div className="shrink-0 flex flex-wrap items-center gap-1.5 px-3 pb-1.5">
+          <span className="text-[11px] text-[var(--text-muted)] mr-1">聚合日志筛选:</span>
           {activeServiceIds.map((id) => {
             const svc = serviceNameMap.get(id);
             const color = serviceColorMap.get(id) || '#56a8f5';
@@ -952,45 +955,49 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 key={id}
                 type="button"
                 onClick={() => toggleServiceChip(id)}
-                className={`flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] border cursor-pointer transition-opacity ${
-                  hidden ? 'opacity-40 bg-transparent border-[#43454a]' : 'bg-[#2b2d30] border-[#4e5157]'
+                className={`sd-press flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] cursor-pointer ${
+                  hidden
+                    ? 'opacity-40 bg-[var(--surface-2)] text-[var(--text-muted)]'
+                    : 'bg-[var(--surface-3)] text-[var(--text-primary)] font-medium'
                 }`}
               >
                 <span className="w-2 h-2 rounded-full" style={{ backgroundColor: color }} />
-                <span className="text-[#dfe1e5]">{svc?.name || id}</span>
+                <span>{svc?.name || id}</span>
               </button>
             );
           })}
         </div>
       )}
 
-      {/* Pinned Root-Cause Error Diagnosis Card */}
+      {/* Pinned Root-Cause Error Diagnosis Tonal Card */}
       {showDiagnosis && diagnosis && (
-        <div className="shrink-0 px-3.5 py-2.5 bg-[#f75464]/10 border-b border-[#f75464]/35 flex flex-col gap-1.5">
+        <div className="sd-panel-enter shrink-0 mx-2.5 mb-2 px-3.5 py-2.5 rounded-[16px] bg-[var(--err-container)] border border-[#f75464]/30 flex flex-col gap-1.5">
           <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="flex items-start gap-2 min-w-0 flex-1">
-              <AlertTriangle className="w-4 h-4 text-[#ff8b96] shrink-0 mt-0.5" />
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <div className="w-7 h-7 rounded-xl bg-[#f75464]/20 flex items-center justify-center shrink-0 mt-0.5">
+                <AlertTriangle className="w-4 h-4 text-[var(--err-text)]" />
+              </div>
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="px-1.5 py-[1px] rounded bg-[#f75464]/25 border border-[#f75464]/45 text-[#ff8b96] text-[10px] font-semibold shrink-0">
+                  <span className="px-2 py-[1px] rounded-full bg-[#f75464]/25 text-[var(--err-text)] text-[10px] font-semibold shrink-0">
                     {diagnosis.badge}
                   </span>
-                  <span className="text-xs font-semibold text-white break-all">
+                  <span className="text-xs font-semibold text-[var(--text-primary)] break-all">
                     {diagnosis.headline}
                   </span>
                 </div>
                 {diagnosis.detail && diagnosis.detail !== diagnosis.headline && (
-                  <div className="text-[11px] font-mono text-[#ffbec4] break-all line-clamp-2">
+                  <div className="text-[11px] font-mono text-[var(--err-text)] break-all line-clamp-2">
                     {diagnosis.detail}
                   </div>
                 )}
                 {diagnosis.stackFrame && (
-                  <div className="text-[11px] font-mono text-[#c8cdd8] truncate">
+                  <div className="text-[11px] font-mono text-[var(--text-secondary)] truncate">
                     {diagnosis.stackFrame}
                   </div>
                 )}
                 {diagnosis.suggestion && (
-                  <div className="text-[11px] text-[#f0c674]">{diagnosis.suggestion}</div>
+                  <div className="text-[11px] text-[var(--warn-text)]">{diagnosis.suggestion}</div>
                 )}
               </div>
             </div>
@@ -1000,7 +1007,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 <button
                   type="button"
                   onClick={() => onOpenPortConflict(diagnosis.conflictPort!)}
-                  className="px-2.5 h-6 rounded-md bg-[#f0c674]/20 hover:bg-[#f0c674]/30 border border-[#f0c674]/45 text-[#f0c674] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                  className="sd-press px-3 h-7 rounded-full bg-[var(--warn-container)] hover:brightness-110 text-[var(--warn-text)] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
                 >
                   <Network className="w-3 h-3" />
                   释放 :{diagnosis.conflictPort} 端口
@@ -1010,9 +1017,9 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 <button
                   type="button"
                   onClick={() => jumpToEntryId(diagnosis.entryId)}
-                  className="px-2 h-6 rounded-md bg-[#282c35] hover:bg-[#323744] border border-white/[0.1] text-[#e6e8ee] text-[11px] flex items-center gap-1 cursor-pointer"
+                  className="sd-press px-2.5 h-7 rounded-full bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] text-[11px] flex items-center gap-1 cursor-pointer"
                 >
-                  <Crosshair className="w-3 h-3 text-[#56a8f5]" />
+                  <Crosshair className="w-3 h-3 text-[var(--accent-text)]" />
                   定位日志行
                 </button>
               )}
@@ -1039,7 +1046,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                     }
                   }}
                   title={`调用已配置的 ${aiCliLabel} 一键分析根因与修复建议`}
-                  className="px-2.5 h-6 rounded-md bg-gradient-to-r from-[#0ea5e9] to-[#6d4aff] hover:brightness-110 disabled:opacity-60 text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                  className="sd-press sd-solid-cta px-3 h-7 rounded-full bg-gradient-to-r from-[#0ea5e9] to-[#6d4aff] hover:brightness-110 disabled:opacity-60 text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer shadow-sm"
                 >
                   {aiDiagLoading ? (
                     <Loader2 className="w-3 h-3 animate-spin" />
@@ -1054,7 +1061,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                   type="button"
                   onClick={onOpenAiCliSettings}
                   title="配置或一键安装 AI CLI 后可直接在报错处自动分析根因"
-                  className="px-2 h-6 rounded-md bg-[#282c35] hover:bg-[#323744] border border-[#a78bfa]/35 text-[#c4b5fd] hover:text-white text-[11px] flex items-center gap-1 cursor-pointer"
+                  className="sd-press px-2.5 h-7 rounded-full bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-[#c4b5fd] text-[11px] flex items-center gap-1 cursor-pointer"
                 >
                   <Bot className="w-3 h-3" />
                   配置 AI CLI 分析
@@ -1067,10 +1074,10 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                   setCopiedDiagnosis(true);
                   setTimeout(() => setCopiedDiagnosis(false), 1600);
                 }}
-                className="px-2 h-6 rounded-md bg-[#282c35] hover:bg-[#323744] border border-white/[0.1] text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                className="sd-press px-2.5 h-7 rounded-full bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-[var(--text-primary)] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
               >
                 {copiedDiagnosis ? (
-                  <Check className="w-3 h-3 text-[#4ade80]" />
+                  <Check className="w-3 h-3 text-[var(--ok-text)]" />
                 ) : (
                   <Copy className="w-3 h-3" />
                 )}
@@ -1080,7 +1087,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 type="button"
                 onClick={() => setDismissedDiagnosisKey(diagnosisKey)}
                 title="收起本次诊断"
-                className="p-1 rounded hover:bg-white/[0.08] text-[#9aa0ae] hover:text-white cursor-pointer"
+                className="sd-press w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -1088,13 +1095,13 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
           </div>
 
           {aiDiagResult && aiDiagResult.key === diagnosisKey && (
-            <div className="mt-1 p-2.5 rounded-lg bg-[#11131a]/95 border border-[#a78bfa]/35 space-y-1.5">
+            <div className="sd-panel-enter mt-1 p-3 rounded-2xl bg-[var(--surface-2)] border border-[#a78bfa]/35 space-y-1.5">
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-[#c4b5fd]">
                   <Bot className="w-3.5 h-3.5" />
                   {aiDiagResult.cliUsed} 诊断分析
                   {aiDiagResult.durationMs > 0 && (
-                    <span className="font-mono font-normal text-[#8d94a3]">
+                    <span className="font-mono font-normal text-[var(--text-muted)]">
                       ({(aiDiagResult.durationMs / 1000).toFixed(1)}s)
                     </span>
                   )}
@@ -1108,7 +1115,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                         setCopiedAiResult(true);
                         setTimeout(() => setCopiedAiResult(false), 1500);
                       }}
-                      className="px-1.5 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10.5px] text-[#c8cdd8] cursor-pointer"
+                      className="sd-press px-2 py-0.5 rounded-full bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] text-[10.5px] text-[var(--text-primary)] cursor-pointer"
                     >
                       {copiedAiResult ? '已复制' : '复制结果'}
                     </button>
@@ -1116,17 +1123,17 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                   <button
                     type="button"
                     onClick={() => setAiDiagResult(null)}
-                    className="p-0.5 rounded hover:bg-white/[0.08] text-[#8d94a3] hover:text-white cursor-pointer"
+                    className="sd-press p-1 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
                     <X className="w-3 h-3" />
                   </button>
                 </div>
               </div>
               {aiDiagResult.error && (
-                <div className="text-[11px] text-[#ff8b96]">{aiDiagResult.error}</div>
+                <div className="text-[11px] text-[var(--err-text)]">{aiDiagResult.error}</div>
               )}
               {aiDiagResult.output && (
-                <pre className="text-[11.5px] text-[#e2e8f0] whitespace-pre-wrap break-words max-h-48 overflow-y-auto leading-relaxed font-sans">
+                <pre className="text-[11.5px] text-[var(--text-primary)] whitespace-pre-wrap break-words max-h-48 overflow-y-auto leading-relaxed font-sans">
                   {aiDiagResult.output}
                 </pre>
               )}
@@ -1135,8 +1142,8 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
         </div>
       )}
 
-      {/* Main Log Output Viewport */}
-      <div className="relative flex-1 min-h-0">
+      {/* Main Inset Rounded Log Output Viewport (Zero per-row animation for 60fps virtual scroll) */}
+      <div className="relative flex-1 min-h-0 mx-2.5 mb-2.5 rounded-[14px] bg-[var(--log-bg)] border border-[var(--border-subtle)] overflow-hidden">
         <div
           ref={containerRef}
           onScroll={handleScroll}
@@ -1147,9 +1154,9 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
           className="h-full w-full overflow-auto py-1.5"
         >
           {filteredEntries.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-[#6f737a] gap-2 select-none px-4">
+            <div className="h-full flex flex-col items-center justify-center text-[var(--text-muted)] gap-2 select-none px-4">
               <Terminal className="w-9 h-9 opacity-30" />
-              <div className="text-sm text-[#8a8e98]">
+              <div className="text-sm text-[var(--text-secondary)]">
                 {entries.length === 0
                   ? '暂无控制台日志 — 点击上方 ▶ 启动服务后将实时显示彩色日志'
                   : '当前筛选条件下没有匹配的日志行'}
@@ -1163,7 +1170,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                     setFilterOnlyMatches(false);
                     setHiddenServiceIds(new Set());
                   }}
-                  className="mt-1 px-3 py-1 rounded bg-[#2b2d30] hover:bg-[#393b40] text-xs text-[#dfe1e5] border border-[#43454a] cursor-pointer"
+                  className="sd-press mt-1 px-3.5 py-1.5 rounded-full bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs text-[var(--text-primary)] border border-[var(--border-subtle)] cursor-pointer"
                 >
                   重置筛选条件
                 </button>
@@ -1191,7 +1198,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                   <button
                     type="button"
                     onClick={() => setWrapVisibleLimit((v) => v + 2000)}
-                    className="px-3 py-1 rounded bg-[#2b2d30] hover:bg-[#393b40] border border-[#43454a] text-xs text-[#9da0a8] hover:text-white cursor-pointer"
+                    className="sd-press px-3.5 py-1 rounded-full bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
                     加载更早日志（还有 {wrapHiddenCount} 行）
                   </button>
@@ -1204,12 +1211,12 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
           )}
         </div>
 
-        {/* Floating Jump-to-Bottom Button */}
+        {/* Floating Jump-to-Bottom Pill Button */}
         {!autoScroll && filteredEntries.length > 0 && (
           <button
             type="button"
             onClick={scrollToBottom}
-            className="absolute bottom-4 right-5 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#3574f0] hover:bg-[#4682f5] text-white text-xs font-medium shadow-lg shadow-black/50 cursor-pointer transition-transform active:scale-95"
+            className="sd-press sd-solid-cta sd-panel-enter absolute bottom-4 right-5 flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium shadow-[var(--shadow-pop)] cursor-pointer"
           >
             <ArrowDown className="w-3.5 h-3.5" />
             <span>回到底部</span>
@@ -1228,7 +1235,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
             role="menu"
             style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
             onContextMenu={(e) => e.preventDefault()}
-            className="fixed z-50 min-w-[184px] py-1 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-strong)] shadow-xl shadow-black/40 text-xs text-[var(--text-primary)] select-none"
+            className="sd-popover-enter fixed z-50 min-w-[188px] p-1.5 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] select-none"
           >
             {contextMenu.selectedText.length > 0 && (
               <button
@@ -1238,7 +1245,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                   void navigator.clipboard.writeText(contextMenu.selectedText);
                   setContextMenu(null);
                 }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                className="sd-press w-full px-3 py-1.5 rounded-xl flex items-center gap-2 text-left hover:bg-[var(--surface-hover)] cursor-pointer"
               >
                 <Copy className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
                 <span>{tr('复制选中文本', 'Copy Selection')}</span>
@@ -1252,7 +1259,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 void handleCopyAll();
                 setContextMenu(null);
               }}
-              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+              className="sd-press w-full px-3 py-1.5 rounded-xl flex items-center gap-2 text-left hover:bg-[var(--surface-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             >
               <Copy className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
               <span>{tr('复制当前日志', 'Copy Logs')}</span>
@@ -1265,7 +1272,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 handleExport();
                 setContextMenu(null);
               }}
-              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+              className="sd-press w-full px-3 py-1.5 rounded-xl flex items-center gap-2 text-left hover:bg-[var(--surface-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             >
               <Download className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
               <span>{tr('导出为 .log 文件', 'Export .log File')}</span>
@@ -1278,7 +1285,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                   scrollToBottom();
                   setContextMenu(null);
                 }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                className="sd-press w-full px-3 py-1.5 rounded-xl flex items-center gap-2 text-left hover:bg-[var(--surface-hover)] cursor-pointer"
               >
                 <ArrowDown className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
                 <span>{tr('滚动到底部', 'Scroll to Bottom')}</span>
@@ -1295,7 +1302,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                     onClear();
                     setContextMenu(null);
                   }}
-                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-[#f75464] hover:bg-[#f75464]/15 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                  className="sd-press w-full px-3 py-1.5 rounded-xl flex items-center gap-2 text-left text-[var(--err-text)] hover:bg-[var(--err-container)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5 shrink-0" />
                   <span>{tr('清空日志', 'Clear Logs')}</span>
@@ -1306,23 +1313,23 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
         )}
       </div>
 
-      {/* Optional Interactive Stdin Input Bar */}
+      {/* Optional Interactive Stdin Pill Input Bar */}
       {canSendStdin && onSendStdin && (
         <form
           onSubmit={handleSendStdinSubmit}
-          className="shrink-0 flex items-center gap-2 px-3 py-1.5 bg-[#232428] border-t border-[#34363b]"
+          className="shrink-0 mx-2.5 mb-2.5 flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--surface-2)] border border-[var(--border-subtle)] focus-within:border-[var(--accent)]"
         >
-          <span className="text-[#56a8f5] font-mono text-xs select-none">&gt;_</span>
+          <span className="text-[var(--accent-text)] font-mono text-xs select-none pl-1">&gt;_</span>
           <input
             value={stdinValue}
             onChange={(e) => setStdinValue(e.target.value)}
             placeholder="向运行中的进程发送标准输入 (stdin)，按 Enter 发送..."
-            className="flex-1 bg-transparent text-xs font-mono-log text-[#dfe1e5] placeholder-[#6f737a] outline-none"
+            className="flex-1 bg-transparent text-xs font-mono-log text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none"
           />
           <button
             type="submit"
             disabled={!stdinValue.trim()}
-            className="px-2.5 py-1 rounded bg-[#3574f0] disabled:opacity-40 hover:bg-[#4682f5] text-white text-xs flex items-center gap-1 cursor-pointer"
+            className="sd-press sd-solid-cta px-3 py-1 rounded-full bg-[var(--accent)] disabled:opacity-40 hover:bg-[var(--accent-hover)] text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
           >
             <Send className="w-3 h-3" />
             发送

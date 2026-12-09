@@ -588,13 +588,13 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="sd-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <form
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleSubmit}
-        className="w-full max-w-3xl h-[86vh] max-h-[780px] bg-[#181a1f] border border-white/[0.12] rounded-xl shadow-2xl overflow-hidden flex flex-col"
+        className="sd-modal-sheet w-full max-w-3xl h-[86vh] max-h-[780px] bg-[#181a1f] border border-white/[0.12] rounded-[22px] overflow-hidden flex flex-col"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 bg-[#21242c] border-b border-white/[0.08] shrink-0">

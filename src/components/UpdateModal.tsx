@@ -676,7 +676,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     confirmOpen && typeof document !== 'undefined'
       ? createPortal(
           <div
-            className="fixed inset-0 z-[80] bg-black/55 backdrop-blur-[3px] flex items-center justify-center p-4"
+            className="sd-modal-backdrop fixed inset-0 z-[80] flex items-center justify-center p-4"
             onClick={() => setConfirmOpen(false)}
           >
             <div
@@ -684,7 +684,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               aria-modal="true"
               aria-labelledby="sd-update-confirm-title"
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-[440px] popover-surface rounded-2xl overflow-hidden flex flex-col"
+              className="sd-modal-sheet w-full max-w-[440px] rounded-[22px] bg-[var(--surface-2)] border border-[var(--border-subtle)] overflow-hidden flex flex-col"
             >
               {/* Dialog Header */}
               <div className="px-5 pt-5 pb-3.5 flex items-start gap-3.5">
@@ -763,7 +763,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setConfirmOpen(false)}
-                  className="px-4 h-[36px] rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[12.5px] font-medium text-[#e6e8ee] cursor-pointer transition-colors"
+                  className="sd-press px-4 h-[36px] rounded-full bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] text-[12.5px] font-medium text-[var(--text-primary)] cursor-pointer"
                 >
                   取消
                 </button>
@@ -771,7 +771,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   type="button"
                   autoFocus
                   onClick={() => void executeApply()}
-                  className="px-4 h-[36px] rounded-lg bg-[#3574f0] hover:bg-[#4682f5] text-[12.5px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                  className="sd-press sd-solid-cta px-4 h-[36px] rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[12.5px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Rocket className="w-3.5 h-3.5" />
                   <span>{confirmCta}</span>
@@ -793,7 +793,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   }
   return (
     <>
-      <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4">
+      <div className="sd-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
         {inner}
       </div>
       {confirmDialog}

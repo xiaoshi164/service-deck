@@ -240,3 +240,108 @@ export function applyTypography(typography: DisplayTypography): void {
     // ignore
   }
 }
+
+/* ============================================================================
+   Motion Preference (Fluid Expressive vs Reduced / Low-Spec Mode)
+   ============================================================================ */
+
+export type MotionPreference = 'fluid' | 'reduced';
+
+const MOTION_STORAGE_KEY = 'servicedeck-motion';
+
+export function normalizeMotionPreference(raw: string | null | undefined): MotionPreference {
+  if (raw === 'reduced') return 'reduced';
+  if (raw === 'fluid') return 'fluid';
+  try {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return 'reduced';
+    }
+  } catch {
+    // ignore
+  }
+  return 'fluid';
+}
+
+export function getSavedMotionPreference(): MotionPreference {
+  try {
+    return normalizeMotionPreference(window.localStorage.getItem(MOTION_STORAGE_KEY));
+  } catch {
+    return 'fluid';
+  }
+}
+
+export function applyMotionPreference(mode: MotionPreference): void {
+  const normalized: MotionPreference = mode === 'reduced' ? 'reduced' : 'fluid';
+  document.documentElement.dataset.motion = normalized;
+  try {
+    window.localStorage.setItem(MOTION_STORAGE_KEY, normalized);
+  } catch {
+    // ignore
+  }
+}
+
+/* ============================================================================
+   Material 3 Accent Seed (Dynamic Primary Tonal Tint across All 6 Themes)
+   ============================================================================ */
+
+export type AccentSeed = 'theme' | 'indigo' | 'violet' | 'teal' | 'amber' | 'rose';
+
+export interface AccentSeedOption {
+  id: AccentSeed;
+  label: string;
+  labelEn: string;
+  swatch: string;
+}
+
+export const ACCENT_SEED_OPTIONS: AccentSeedOption[] = [
+  { id: 'theme', label: '跟随主题', labelEn: 'Theme Default', swatch: '' },
+  { id: 'indigo', label: '靛蓝', labelEn: 'Indigo', swatch: '#5b7cfa' },
+  { id: 'violet', label: '丁香紫', labelEn: 'Violet', swatch: '#9b72f2' },
+  { id: 'teal', label: '松石青', labelEn: 'Teal', swatch: '#14b8a6' },
+  { id: 'amber', label: '琥珀橙', labelEn: 'Amber', swatch: '#f59e0b' },
+  { id: 'rose', label: '玫瑰红', labelEn: 'Rose', swatch: '#f43f5e' },
+];
+
+const ACCENT_SEED_STORAGE_KEY = 'servicedeck-accent-seed';
+const VALID_ACCENT_SEEDS = new Set<AccentSeed>([
+  'theme',
+  'indigo',
+  'violet',
+  'teal',
+  'amber',
+  'rose',
+]);
+
+export function normalizeAccentSeed(raw: string | null | undefined): AccentSeed {
+  if (raw && VALID_ACCENT_SEEDS.has(raw as AccentSeed)) {
+    return raw as AccentSeed;
+  }
+  return 'theme';
+}
+
+export function getSavedAccentSeed(): AccentSeed {
+  try {
+    return normalizeAccentSeed(window.localStorage.getItem(ACCENT_SEED_STORAGE_KEY));
+  } catch {
+    return 'theme';
+  }
+}
+
+export function applyAccentSeed(seed: AccentSeed): void {
+  const normalized = normalizeAccentSeed(seed);
+  const html = document.documentElement;
+  if (normalized === 'theme') {
+    delete html.dataset.accentSeed;
+  } else {
+    html.dataset.accentSeed = normalized;
+  }
+  try {
+    window.localStorage.setItem(ACCENT_SEED_STORAGE_KEY, normalized);
+  } catch {
+    // ignore
+  }
+}
