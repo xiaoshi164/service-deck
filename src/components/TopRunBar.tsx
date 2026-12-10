@@ -112,7 +112,8 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   }, []);
 
   const isInteractiveElement = (el: EventTarget | null) => {
-    if (!(el instanceof HTMLElement)) return false;
+    // Lucide icons dispatch events from SVG/path elements inside the button.
+    if (!(el instanceof Element)) return false;
     return Boolean(el.closest('button, input, select, a, [data-no-drag="true"]'));
   };
 
@@ -692,7 +693,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                 type="button"
                 onClick={onMinimizeWindow}
                 title="最小化"
-                className="sd-press w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
+                className="w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
               >
                 <Minus className="w-3.5 h-3.5" />
               </button>
@@ -700,7 +701,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                 type="button"
                 onClick={onToggleMaximizeWindow}
                 title={isMaximized ? '向下还原' : '最大化'}
-                className="sd-press w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
+                className="w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
               >
                 {isMaximized ? (
                   <Copy className="w-3 h-3" />
@@ -712,7 +713,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                 type="button"
                 onClick={onCloseWindow}
                 title="关闭应用"
-                className="sd-press w-7 h-7 rounded-full hover:bg-[#d93f4c] text-[var(--text-secondary)] hover:text-white flex items-center justify-center cursor-pointer"
+                className="w-7 h-7 rounded-full hover:bg-[#d93f4c] text-[var(--text-secondary)] hover:text-white flex items-center justify-center cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
