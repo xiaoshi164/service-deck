@@ -186,7 +186,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
     enabled: true,
     endpoint: 'http://127.0.0.1:19527/mcp',
     authToken: '',
-    builtinToolCount: 16,
+    builtinToolCount: mcpMode === 'full' ? 16 : 8,
     upstreamToolCount: 0,
     connectedServerCount: 0,
     enabledServerCount: 0,
@@ -262,7 +262,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
       try {
         const res = await api.updateMcpConfig({
           enabled: nextEnabled,
-          mode: mcpMode || 'full',
+          mode: mcpMode || 'readonly',
           modeConfirmedByUser: true,
         });
         onMcpConfigChanged?.(res.config);
@@ -425,7 +425,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
   }, [mcpEnabled, mcpMode, loadHub]);
 
   // Invalidate cached probe result whenever gateway enabled state, endpoint, or auth token changes
-  const gatewayFingerprint = `${gateway.enabled ? '1' : '0'}|${gateway.endpoint}|${gateway.authToken}`;
+  const gatewayFingerprint = `${gateway.enabled ? '1' : '0'}|${gateway.endpoint}|${gateway.authToken}|${mcpMode}|${gateway.upstreamToolCount}`;
   useEffect(() => {
     setProbeResult(null);
   }, [gatewayFingerprint]);
@@ -436,6 +436,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
       try {
         const res = await api.updateMcpHub(nextHub);
         setHub(res.hub || { servers: [] });
+        setProbeResult(null);
         setGateway(res.gateway);
         setStatuses(res.statuses || {});
         return true;
@@ -715,6 +716,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
       description: draftDesc.trim() || undefined,
       transport: draftTransport,
       enabled: existing ? existing.enabled : true,
+      enabledTools: existing?.enabledTools,
       command: draftTransport === 'stdio' ? draftCommand.trim() : undefined,
       args: draftTransport === 'stdio' && args.length > 0 ? args : undefined,
       env: draftTransport === 'stdio' ? kvToRecord(draftEnvRows) : undefined,
@@ -1290,6 +1292,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                 const st = statuses[srv.id];
                 const state = !srv.enabled ? 'disabled' : st?.state || 'idle';
                 const tools = st?.tools || [];
+                const exposedCount = tools.filter(t => !srv.enabledTools || srv.enabledTools.includes(t.name)).length;
                 const isExpanded = expandedServerIds.has(srv.id);
                 const isTesting = testingId === srv.id;
                 const prefix = st?.prefix || sanitizePrefix(srv.name);
@@ -1348,7 +1351,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                             {state === 'connected' && (
                               <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/12 border border-[#4ade80]/30 text-[10.5px] text-[#4ade80] inline-flex items-center gap-1">
                                 <CheckCircle2 className="w-3 h-3" />
-                                {tr(`已连接 · ${tools.length} 个工具`, `Connected · ${tools.length} tools`)}
+                                {tr(`已连接 · 已公开 ${exposedCount}/${tools.length} 个工具`, `Connected · ${exposedCount}/${tools.length} tools exposed`)}
                                 {st?.latencyMs !== undefined && ` (${st.latencyMs}ms)`}
                               </span>
                             )}
@@ -1577,7 +1580,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                     {isExpanded && tools.length > 0 && (
                       <div className="px-4 py-3 bg-[#181a1f] border-t border-white/[0.07] space-y-1.5">
                         <div className="text-[10.5px] font-medium text-[#7c8393] uppercase tracking-wider">
-                          {tr('通过 ServiceDeck 网关对外暴露的工具名', 'Tools exposed via ServiceDeck Gateway')}
+                          {tr('勾选要公开的工具，更改后请刷新客户端工具列表或重连', 'Select tools to expose, then refresh tools or reconnect the client')}
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
                           {tools.map((tool) => (
@@ -1585,9 +1588,20 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                               key={tool.exposedName}
                               className="px-2.5 py-1.5 rounded-lg bg-[#21242c] border border-white/[0.07] space-y-0.5"
                             >
-                              <div className="font-mono text-[11px] font-medium text-[#70b8ff] truncate" title={tool.exposedName}>
-                                {tool.exposedName}
-                              </div>
+                              <label className="flex items-center gap-2 cursor-pointer" title={tool.exposedName}>
+                                <input type="checkbox" disabled={saving}
+                                  checked={!srv.enabledTools || srv.enabledTools.includes(tool.name)}
+                                  onChange={e => {
+                                    const selected = new Set(srv.enabledTools ?? tools.map(t => t.name));
+                                    if (e.target.checked) selected.add(tool.name);
+                                    else selected.delete(tool.name);
+                                    const enabledTools = [...selected];
+                                    void persistHub({ ...hub, servers: hub.servers.map(s =>
+                                      s.id === srv.id ? { ...s, enabledTools } : s) });
+                                  }}
+                                />
+                                <span className="font-mono text-[11px] font-medium text-[#70b8ff] truncate">{tool.exposedName}</span>
+                              </label>
                               {tool.description && (
                                 <div className="text-[11px] text-[#9aa0ae] line-clamp-2">
                                   {tool.description}
@@ -1675,8 +1689,8 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
               </pre>
               <div className="text-[12px] text-[#9aa0ae]">
                 {tr(
-                  '说明：每个 CLI 只需配置这一次 servicedeck 网关，以后在「上游 MCP」中增删或启停服务，所有客户端都会自动同步最新工具列表。',
-                  'Each CLI only needs this single servicedeck entry once. Any upstream MCP added or toggled takes effect automatically.'
+                  '每个 CLI 只需配置一次网关。更改上游工具后，在客户端刷新工具列表或重连即可生效。',
+                  'Configure the gateway once per CLI. After changing upstream tools, refresh the tool list or reconnect the client.'
                 )}
               </div>
             </div>

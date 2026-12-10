@@ -388,6 +388,20 @@ impl ProcessManager {
         deque.iter().cloned().collect()
     }
 
+    pub async fn get_group_logs(&self, group: &ServiceGroup) -> Vec<LogEntry> {
+        let mut entries = Vec::new();
+        {
+            let logs = self.logs.read().await;
+            for item in &group.items {
+                if let Some(buffer) = logs.get(&item.service_id) {
+                    entries.extend(buffer.iter().cloned());
+                }
+            }
+        }
+        entries.sort_by_key(|e| e.id);
+        entries
+    }
+
     pub async fn get_logs_since(
         &self,
         service_id: &str,
@@ -507,24 +521,25 @@ impl ProcessManager {
 
         let plain = strip_ansi(&raw);
         let level = detect_log_level(&plain, stream);
-        let entry = LogEntry {
-            id: self.next_log_id.fetch_add(1, Ordering::Relaxed),
-            service_id: service_id.to_string(),
-            ts: now_ms(),
-            stream: stream.to_string(),
-            level: level.to_string(),
-            raw,
-            plain: plain.clone(),
-        };
-
-        {
+        let entry = {
+            // Publish IDs in insertion order so incremental readers cannot skip a pending entry.
             let mut logs = self.logs.write().await;
+            let entry = LogEntry {
+                id: self.next_log_id.fetch_add(1, Ordering::Relaxed),
+                service_id: service_id.to_string(),
+                ts: now_ms(),
+                stream: stream.to_string(),
+                level: level.to_string(),
+                raw,
+                plain: plain.clone(),
+            };
             let buf = logs.entry(service_id.to_string()).or_default();
             buf.push_back(entry.clone());
             while buf.len() > MAX_LOG_LINES {
                 buf.pop_front();
             }
-        }
+            entry
+        };
 
         let mut became_ready = false;
         let mut counter_dirty = false;

@@ -59,7 +59,7 @@ import {
   scanWorkspaceDirectory,
 } from './scanner.js';
 import { killProcessTree, listListeningPorts } from './portManager.js';
-import { createMcpController, MCP_TOOL_DEFINITIONS } from './mcp.js';
+import { createMcpController, builtinTools } from './mcp.js';
 import { McpGatewayManager } from './mcpGateway.js';
 import {
   injectGatewayToClient,
@@ -454,9 +454,11 @@ function buildMcpGatewaySummary() {
   const servers = config.mcpHub?.servers || [];
   const statuses = mcpGateway.getStatuses(servers);
   const connectedServerCount = Object.values(statuses).filter((s) => s.state === 'connected').length;
-  const upstreamToolCount = Object.values(statuses)
-    .filter((s) => s.state === 'connected')
-    .reduce((acc, s) => acc + s.tools.length, 0);
+  const upstreamToolCount = servers.reduce((count, server) => {
+    const status = statuses[server.id];
+    if (!server.enabled || status?.state !== 'connected') return count;
+    return count + status.tools.filter(tool => !server.enabledTools || server.enabledTools.includes(tool.name)).length;
+  }, 0);
   const enabledServerCount = servers.filter((s) => s.enabled).length;
   const callStats = mcpController.getCallStats();
   return {
@@ -465,7 +467,7 @@ function buildMcpGatewaySummary() {
       enabled: config.mcp?.enabled !== false,
       endpoint: `http://127.0.0.1:${activeListenPort}/mcp`,
       authToken,
-      builtinToolCount: MCP_TOOL_DEFINITIONS.length,
+      builtinToolCount: builtinTools(config.mcp?.mode).length,
       upstreamToolCount,
       connectedServerCount,
       enabledServerCount,

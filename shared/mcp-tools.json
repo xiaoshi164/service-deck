@@ -1,0 +1,344 @@
+[
+  {
+    "name": "list_services",
+    "description": "List services, status, startup commands, presets, ports and error counts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "list_groups",
+    "description": "List groups and member service states.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "get_service_status",
+    "description": "Get service state. Set detail to full for the environment preview and recent logs.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string",
+          "description": "Service name or ID."
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "default": "summary"
+        }
+      },
+      "required": [
+        "service"
+      ]
+    }
+  },
+  {
+    "name": "get_logs",
+    "description": "Read filtered logs for a service or group. Defaults to the newest 40 lines. Pass the returned afterId to read new entries in order. An oversized line is clipped.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string"
+        },
+        "group": {
+          "type": "string"
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "ALL",
+            "ERROR",
+            "WARN",
+            "INFO",
+            "DEBUG"
+          ]
+        },
+        "keyword": {
+          "type": "string"
+        },
+        "tail": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 65536,
+          "default": 8192,
+          "description": "UTF-8 log body budget."
+        },
+        "afterId": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  {
+    "name": "list_ports",
+    "description": "List Windows listening TCP ports, owners and service conflicts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "port": {
+          "type": "integer"
+        }
+      }
+    }
+  },
+  {
+    "name": "list_runtimes",
+    "description": "List installed Java, Node.js and Maven runtimes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "start_service",
+    "description": "Start a service with optional environment preset and wait-for-ready.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string"
+        },
+        "preset": {
+          "type": "string"
+        },
+        "clearPreviousLogs": {
+          "type": "boolean"
+        },
+        "waitForReady": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "service"
+      ]
+    }
+  },
+  {
+    "name": "restart_service",
+    "description": "Restart a service, optionally switching environment preset.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string"
+        },
+        "preset": {
+          "type": "string"
+        },
+        "waitForReady": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "service"
+      ]
+    }
+  },
+  {
+    "name": "stop_service",
+    "description": "Stop a running service and terminate its entire child process tree.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "service"
+      ]
+    }
+  },
+  {
+    "name": "start_group",
+    "description": "Start an orchestration group with optional unified environment preset.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "group": {
+          "type": "string"
+        },
+        "preset": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "group"
+      ]
+    }
+  },
+  {
+    "name": "stop_group",
+    "description": "Stop all services in an orchestration group.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "group": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "group"
+      ]
+    }
+  },
+  {
+    "name": "clear_logs",
+    "description": "Clear buffered console logs for a service.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "service"
+      ]
+    }
+  },
+  {
+    "name": "kill_port",
+    "description": "Terminate the process tree occupying a listening TCP port or PID.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "port": {
+          "type": "integer"
+        },
+        "pid": {
+          "type": "integer"
+        }
+      }
+    }
+  },
+  {
+    "name": "diagnose_service",
+    "description": "Diagnose the latest service failure, including the root cause and relevant stack frame.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string",
+          "description": "Service name or ID."
+        },
+        "includeLogExcerpt": {
+          "type": "boolean",
+          "description": "Include markdown log excerpt in diagnosis.copyText (default: true)."
+        }
+      },
+      "required": [
+        "service"
+      ]
+    }
+  },
+  {
+    "name": "probe_service_http",
+    "description": "Probe a loopback URL or managed service. Check HTTP status and optional body text.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string",
+          "description": "Service name or ID."
+        },
+        "path": {
+          "type": "string",
+          "description": "Path on the service (default /)."
+        },
+        "url": {
+          "type": "string",
+          "description": "Explicit loopback URL."
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "GET",
+            "HEAD",
+            "POST"
+          ],
+          "description": "Default GET."
+        },
+        "expectedStatus": {
+          "type": "integer",
+          "description": "Default: any 2xx/3xx."
+        },
+        "expectBodyContains": {
+          "type": "string",
+          "description": "Required response substring."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "description": "500–15000 ms, default 5000."
+        }
+      }
+    }
+  },
+  {
+    "name": "verify_service",
+    "description": "Start or restart a service, wait for readiness and optionally probe HTTP. Returns pass/fail with failure diagnosis.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string",
+          "description": "Service name or ID."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "restart",
+            "ensure_running",
+            "start",
+            "check_only"
+          ],
+          "description": "Default restart."
+        },
+        "preset": {
+          "type": "string",
+          "description": "Optional environment preset name or ID."
+        },
+        "clearPreviousLogs": {
+          "type": "boolean",
+          "description": "Default true for start/restart."
+        },
+        "waitTimeoutMs": {
+          "type": "integer",
+          "description": "2000–120000 ms, default 25000."
+        },
+        "healthPath": {
+          "type": "string",
+          "description": "Optional HTTP probe path."
+        },
+        "expectedStatus": {
+          "type": "integer",
+          "description": "Required probe status."
+        },
+        "expectBodyContains": {
+          "type": "string",
+          "description": "Required probe body substring."
+        }
+      },
+      "required": [
+        "service"
+      ]
+    }
+  }
+]

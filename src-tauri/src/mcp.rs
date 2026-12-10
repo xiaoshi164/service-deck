@@ -29,204 +29,19 @@ const WRITE_TOOLS: &[&str] = &[
     "verify_service",
 ];
 
-pub fn tool_definitions() -> Value {
-    json!([
-        {
-            "name": "list_services",
-            "description": "List all configured services in ServiceDeck with their live status (running/starting/stopped/error), PID, active environment preset, available presets, detected ports/URLs, error/warn counts, and bound runtimes.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "list_groups",
-            "description": "List all service orchestration groups, their member services, launch mode (sequential/parallel), and running counts.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "get_service_status",
-            "description": "Get detailed runtime status, resolved startup command, effective environment variables preview, and recent log summary for a specific service.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "service": { "type": "string", "description": "Service name or serviceId (case-insensitive substring match supported)." }
-                },
-                "required": ["service"]
-            }
-        },
-        {
-            "name": "get_logs",
-            "description": "Read recent real-time console logs from a service or an entire orchestration group. Supports filtering by log level (ERROR/WARN/INFO/DEBUG) and keyword/regex.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "service": { "type": "string", "description": "Service name or ID. Provide either `service` or `group`." },
-                    "group": { "type": "string", "description": "Orchestration group name or ID to fetch combined logs across all services in the group." },
-                    "level": {
-                        "type": "string",
-                        "enum": ["ALL", "ERROR", "WARN", "INFO", "DEBUG"],
-                        "description": "Filter logs by severity level (default: ALL)."
-                    },
-                    "keyword": { "type": "string", "description": "Optional substring or regex to filter matching log lines." },
-                    "tail": { "type": "integer", "description": "Maximum number of most recent matching lines to return (default: 120, max: 1000)." }
-                }
-            }
-        },
-        {
-            "name": "list_ports",
-            "description": "List active listening TCP ports on this Windows machine along with PID, process name, and any ServiceDeck service port conflicts.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "port": { "type": "integer", "description": "Optional specific port number to check." }
-                }
-            }
-        },
-        {
-            "name": "list_runtimes",
-            "description": "List all detected, manually added, and downloaded JDK / Node.js / Maven runtimes available in ServiceDeck.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "start_service",
-            "description": "Start a configured service using its default or a specified environment preset (e.g. dev/test/prod). Optionally wait until the service logs ready or opens its port.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "service": { "type": "string", "description": "Service name or ID." },
-                    "preset": { "type": "string", "description": "Optional environment preset name (e.g. 'dev', 'test', 'prod') or presetId." },
-                    "clearPreviousLogs": { "type": "boolean", "description": "Clear previous console logs before starting (default: false)." },
-                    "waitForReady": { "type": "boolean", "description": "Wait up to 25 seconds for the service to reach running/ready state (default: true)." }
-                },
-                "required": ["service"]
-            }
-        },
-        {
-            "name": "restart_service",
-            "description": "Stop and restart a service, optionally switching to a different environment preset (e.g. dev -> test). Useful after modifying backend/frontend code.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "service": { "type": "string", "description": "Service name or ID." },
-                    "preset": { "type": "string", "description": "Optional environment preset name or presetId." },
-                    "waitForReady": { "type": "boolean", "description": "Wait up to 25 seconds for ready state (default: true)." }
-                },
-                "required": ["service"]
-            }
-        },
-        {
-            "name": "stop_service",
-            "description": "Stop a running service and cleanly terminate its entire Windows child process tree.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "service": { "type": "string", "description": "Service name or ID." }
-                },
-                "required": ["service"]
-            }
-        },
-        {
-            "name": "start_group",
-            "description": "Start an entire service orchestration group (sequential or parallel), optionally applying a unified environment preset name across all services in the group.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "group": { "type": "string", "description": "Group name or ID." },
-                    "preset": { "type": "string", "description": "Optional unified environment preset name (e.g. 'dev', 'test')." }
-                },
-                "required": ["group"]
-            }
-        },
-        {
-            "name": "stop_group",
-            "description": "Stop all services belonging to a service orchestration group.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "group": { "type": "string", "description": "Group name or ID." }
-                },
-                "required": ["group"]
-            }
-        },
-        {
-            "name": "clear_logs",
-            "description": "Clear the buffered console logs for a service.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "service": { "type": "string", "description": "Service name or ID." }
-                },
-                "required": ["service"]
-            }
-        },
-        {
-            "name": "kill_port",
-            "description": "Terminate the Windows process tree occupying a specific TCP listening port or PID.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "port": { "type": "integer", "description": "Listening TCP port to free." },
-                    "pid": { "type": "integer", "description": "Optional explicit PID to terminate." }
-                }
-            }
-        },
-        {
-            "name": "diagnose_service",
-            "description": "Analyze the latest launch logs and runtime state of a service to extract structured root-cause diagnosis (port conflict, JDK mismatch, Spring failure, DB connection, missing dependency, deepest Java Caused-by stack frame) without dumping raw logs.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "service": { "type": "string", "description": "Service name or ID." },
-                    "includeLogExcerpt": { "type": "boolean", "description": "Include markdown log excerpt in diagnosis.copyText (default: true)." }
-                },
-                "required": ["service"]
-            }
-        },
-        {
-            "name": "probe_service_http",
-            "description": "Send a safe loopback-only HTTP smoke probe (127.0.0.1 / localhost / [::1]) to a managed service or local URL and verify status code, latency, and optional response body substring.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "service": { "type": "string", "description": "Service name or ID (auto-resolves http://127.0.0.1:<port><path>)." },
-                    "path": { "type": "string", "description": "HTTP path appended to service port (default: \"/\")." },
-                    "url": { "type": "string", "description": "Explicit loopback URL override (must target 127.0.0.1, localhost, or [::1])." },
-                    "method": { "type": "string", "enum": ["GET", "HEAD", "POST"], "description": "HTTP method (default: GET)." },
-                    "expectedStatus": { "type": "integer", "description": "Expected exact HTTP status code (default: any 2xx/3xx)." },
-                    "expectBodyContains": { "type": "string", "description": "Optional substring that must appear in the response body." },
-                    "timeoutMs": { "type": "integer", "description": "Request timeout in milliseconds (500-15000, default: 5000)." }
-                }
-            }
-        },
-        {
-            "name": "verify_service",
-            "description": "End-to-end Runtime Harness verification loop: restart/start/ensure a service is running, wait for real readiness, optionally run a loopback HTTP smoke probe, and return a deterministic pass/fail verdict with structured root-cause diagnosis on failure.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "service": { "type": "string", "description": "Service name or ID." },
-                    "action": { "type": "string", "enum": ["restart", "ensure_running", "start", "check_only"], "description": "Verification lifecycle action (default: restart)." },
-                    "preset": { "type": "string", "description": "Optional environment preset name or ID." },
-                    "clearPreviousLogs": { "type": "boolean", "description": "Clear previous logs before launching (default: true for start/restart)." },
-                    "waitTimeoutMs": { "type": "integer", "description": "Readiness wait timeout in milliseconds (2000-120000, default: 25000)." },
-                    "healthPath": { "type": "string", "description": "Optional loopback HTTP path to probe after readiness (e.g. \"/actuator/health\")." },
-                    "expectedStatus": { "type": "integer", "description": "Expected exact HTTP status code for healthPath probe." },
-                    "expectBodyContains": { "type": "string", "description": "Optional substring expected in healthPath response body." }
-                },
-                "required": ["service"]
-            }
-        }
-    ])
+pub fn builtin_tools(mode: &str) -> Vec<Value> {
+    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    let tools = TOOLS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../shared/mcp-tools.json"))
+            .expect("valid built-in MCP tool catalog")
+    });
+    tools.iter()
+        .filter(|tool| {
+            let name = tool["name"].as_str().unwrap_or_default();
+            mode == "full" || !WRITE_TOOLS.contains(&name)
+        })
+        .cloned()
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -597,7 +412,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                     })
                 })
                 .collect();
-            Ok(serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()))
+            Ok(serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
         }
 
         "list_groups" => {
@@ -628,14 +443,20 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                     })
                 })
                 .collect();
-            Ok(serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()))
+            Ok(serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
         }
 
         "get_service_status" => {
             let query = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
             let svc = find_service(&cfg.services, query)?;
-            let rts = state.pm.get_all_runtimes(&cfg.services).await;
-            let rt = rts.get(&svc.id);
+            let rt = state.pm.get_runtime(&svc.id).await;
+            if args.get("detail").and_then(Value::as_str) != Some("full") {
+                return Ok(json!({
+                    "service": { "id": svc.id, "name": svc.name },
+                    "runtime": { "status": rt.status, "pid": rt.pid, "port": rt.detected_port.or(svc.port),
+                        "lastError": rt.last_error, "errorCount": rt.error_count, "warnCount": rt.warn_count }
+                }).to_string());
+            }
             let all_runtimes = discover_all_runtimes(&cfg).await;
             let preview = resolve_service_execution(svc, &cfg, None, None, &all_runtimes).preview;
             let recent_logs = state.pm.get_logs(&svc.id, Some(15)).await;
@@ -644,7 +465,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 .map(|l| format!("[{}][{}] {}", format_ts_short(l.ts), l.level, l.plain))
                 .collect();
 
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(serde_json::to_string(&json!({
                 "service": {
                     "id": svc.id,
                     "name": svc.name,
@@ -684,7 +505,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             let tail = args
                 .get("tail")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(120)
+                .unwrap_or(40)
                 .clamp(1, 1000) as usize;
 
             let mut entries = if !svc_query.is_empty() {
@@ -692,12 +513,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 state.pm.get_logs(&svc.id, None).await
             } else if !grp_query.is_empty() {
                 let grp = find_group(&cfg.groups, grp_query)?;
-                let mut merged = Vec::new();
-                for it in &grp.items {
-                    merged.extend(state.pm.get_logs(&it.service_id, None).await);
-                }
-                merged.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.id.cmp(&b.id)));
-                merged
+                state.pm.get_group_logs(grp).await
             } else {
                 return Err("请至少指定 `service` 或 `group` 参数".into());
             };
@@ -722,50 +538,47 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 });
             }
 
-            let total_matched = entries.len();
-            if entries.len() > tail {
-                let start = entries.len() - tail;
-                entries = entries.split_off(start);
+            let after_id = args.get("afterId").and_then(Value::as_u64);
+            if let Some(id) = after_id {
+                entries.retain(|e| e.id > id);
             }
-
-            if entries.is_empty() {
-                return Ok(format!(
-                    "未找到匹配的日志（level={}, keyword={:?}）。",
-                    level, keyword
-                ));
+            let total = entries.len();
+            if total == 0 {
+                return Ok(format!("没有匹配的新日志（afterId={}）", after_id.unwrap_or(0)));
             }
-
-            let is_group = svc_query.is_empty();
-            let mut lines = Vec::with_capacity(entries.len() + 1);
-            lines.push(format!(
-                "--- 显示最近 {} 条（共匹配 {} 条，level={}）---",
-                entries.len(),
-                total_matched,
-                level
-            ));
-            for e in entries {
-                if is_group {
-                    let sname = svc_name_map
-                        .get(e.service_id.as_str())
-                        .copied()
-                        .unwrap_or(&e.service_id);
-                    lines.push(format!(
-                        "[{}][{}][{}] {}",
-                        format_ts_short(e.ts),
-                        sname,
-                        e.level,
-                        e.plain
-                    ));
+            if after_id.is_none() {
+                entries.reverse();
+            }
+            let max_bytes = args.get("maxBytes").and_then(Value::as_u64)
+                .unwrap_or(8192).clamp(256, 65536) as usize;
+            let mut used = 0;
+            let mut cursor = 0;
+            let mut lines = Vec::new();
+            for e in entries.into_iter().take(tail) {
+                let source = if svc_query.is_empty() {
+                    format!("[{}]", svc_name_map.get(e.service_id.as_str()).copied().unwrap_or(&e.service_id))
                 } else {
-                    lines.push(format!(
-                        "[{}][{}] {}",
-                        format_ts_short(e.ts),
-                        e.level,
-                        e.plain
-                    ));
+                    String::new()
+                };
+                let mut line = format!("[{}]{}[{}] {}", format_ts_short(e.ts), source, e.level, e.plain);
+                let separator = usize::from(!lines.is_empty());
+                if used + separator + line.len() > max_bytes {
+                    if !lines.is_empty() {
+                        break;
+                    }
+                    let mut end = max_bytes - '…'.len_utf8();
+                    while !line.is_char_boundary(end) { end -= 1; }
+                    line.truncate(end);
+                    line.push('…');
                 }
+                used += separator + line.len();
+                lines.push(line);
+                cursor = cursor.max(e.id);
             }
-            Ok(lines.join("\n"))
+            if after_id.is_none() {
+                lines.reverse();
+            }
+            Ok(format!("--- {}/{} 条 · afterId={} ---\n{}", lines.len(), total, cursor, lines.join("\n")))
         }
 
         "list_ports" => {
@@ -773,12 +586,12 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             if let Some(p) = args.get("port").and_then(|v| v.as_u64()) {
                 ports.retain(|x| x.port == p as u16);
             }
-            Ok(serde_json::to_string_pretty(&ports).unwrap_or_else(|_| "[]".into()))
+            Ok(serde_json::to_string(&ports).unwrap_or_else(|_| "[]".into()))
         }
 
         "list_runtimes" => {
             let installed = discover_all_runtimes(&cfg).await;
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(serde_json::to_string(&json!({
                 "storageDir": cfg.runtime_storage_dir,
                 "installed": installed,
             }))
@@ -852,7 +665,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 .iter()
                 .map(|l| format!("[{}] {}", l.level, l.plain))
                 .collect();
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(serde_json::to_string(&json!({
                 "service": svc.name,
                 "runtime": rt,
                 "startupLogs": tail,
@@ -864,7 +677,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             let query = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
             let svc = find_service(&cfg.services, query)?.clone();
             let rt = state.pm.stop_service(&svc.id).await?;
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(serde_json::to_string(&json!({
                 "service": svc.name,
                 "runtime": rt,
             }))
@@ -966,7 +779,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             let next_steps =
                 build_suggested_next_steps(&rt_owned.status, raw_diag.as_ref(), port.is_some());
 
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(serde_json::to_string(&json!({
                 "service": {
                     "id": svc.id,
                     "name": svc.name,
@@ -1028,7 +841,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 &state.auth_token,
             )
             .await?;
-            Ok(serde_json::to_string_pretty(&probe).unwrap_or_default())
+            Ok(serde_json::to_string(&probe).unwrap_or_default())
         }
 
         "verify_service" => {
@@ -1212,7 +1025,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 )
             };
 
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(serde_json::to_string(&json!({
                 "verdict": verdict,
                 "summary": summary,
                 "service": {
@@ -1302,16 +1115,13 @@ pub async fn mcp_post_handler(
                         "name": "servicedeck",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "ServiceDeck manages local microservices, Spring Boot/Node apps, environment presets, ports, runtimes, and real-time logs. Use `list_services` to discover services, `diagnose_service` for structured root-cause analysis, `probe_service_http` for safe loopback HTTP smoke checks, `get_logs` for live logs, and `verify_service` / `start_service` / `restart_service` when full-control mode is enabled."
+                    "instructions": "Discover local services with list_services. For failures, start with diagnose_service. Use get_logs for more evidence."
                 }
             })
         }
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
         "tools/list" => {
-            let mut tools = tool_definitions()
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            let mut tools = builtin_tools(&mcp_cfg.mode);
             let servers = {
                 let cfg = state.config.read().await;
                 cfg.mcp_hub
@@ -1507,7 +1317,7 @@ pub async fn get_mcp_status(State(state): State<Arc<AppState>>) -> impl IntoResp
         "port": port,
         "endpoint": format!("http://127.0.0.1:{}/mcp", port),
         "authToken": state.auth_token,
-        "toolCount": tool_definitions().as_array().map(|a| a.len()).unwrap_or(16),
+        "toolCount": builtin_tools(&cfg.mode).len(),
         "recentCalls": recent_calls,
     }))
 }
@@ -1930,8 +1740,7 @@ mod tests {
 
     #[test]
     fn tool_definitions_include_runtime_harness_tools() {
-        let defs = tool_definitions();
-        let arr = defs.as_array().expect("tool_definitions must be an array");
+        let arr = builtin_tools("full");
         let names: Vec<&str> = arr
             .iter()
             .filter_map(|v| v.get("name").and_then(|n| n.as_str()))

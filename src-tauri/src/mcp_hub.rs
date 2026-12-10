@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crate::mcp::tool_definitions;
+use crate::mcp::builtin_tools;
 use crate::mcp_gateway::McpUpstreamServerStatus;
 use crate::models::{now_ms, ManagedMcpServer, McpHubConfig};
 use crate::server::{err_json, AppState};
@@ -388,6 +388,7 @@ pub fn parse_codex_toml_servers(content: &str) -> Vec<ManagedMcpServer> {
                             env: None,
                             url: None,
                             headers: None,
+                            enabled_tools: None,
                             target_client_ids: None,
                             updated_at: Some(now_ms()),
                         },
@@ -595,6 +596,7 @@ pub fn parse_json_mcp_servers(content: &str, format: ClientFormat) -> Vec<Manage
                     env: None,
                     url,
                     headers: json_obj_to_string_map(rec.get("headers")),
+                    enabled_tools: None,
                     target_client_ids: None,
                     updated_at: Some(now_ms()),
                 });
@@ -627,6 +629,7 @@ pub fn parse_json_mcp_servers(content: &str, format: ClientFormat) -> Vec<Manage
                     env: json_obj_to_string_map(rec.get("environment").or_else(|| rec.get("env"))),
                     url: None,
                     headers: None,
+                    enabled_tools: None,
                     target_client_ids: None,
                     updated_at: Some(now_ms()),
                 });
@@ -672,6 +675,7 @@ pub fn parse_json_mcp_servers(content: &str, format: ClientFormat) -> Vec<Manage
                 env: json_obj_to_string_map(rec.get("env")),
                 url: None,
                 headers: None,
+                enabled_tools: None,
                 target_client_ids: None,
                 updated_at: Some(now_ms()),
             });
@@ -687,6 +691,7 @@ pub fn parse_json_mcp_servers(content: &str, format: ClientFormat) -> Vec<Manage
                 env: None,
                 url: Some(u),
                 headers: json_obj_to_string_map(rec.get("headers")),
+                enabled_tools: None,
                 target_client_ids: None,
                 updated_at: Some(now_ms()),
             });
@@ -1167,6 +1172,7 @@ pub fn inject_gateway_to_client_in(
         env: None,
         url: Some(endpoint.to_string()),
         headers: Some(headers),
+        enabled_tools: None,
         target_client_ids: None,
         updated_at: Some(now_ms()),
     };
@@ -1229,19 +1235,16 @@ async fn build_gateway_summary(
         let calls = state.mcp_calls.read().await;
         (calls.len(), calls.front().map(|c| c.ts))
     };
-    let builtin_count = tool_definitions()
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(16);
+    let mode = state.config.read().await.mcp.clone().unwrap_or_default().mode;
+    let builtin_count = builtin_tools(&mode).len();
     let enabled_server_count = servers.iter().filter(|s| s.enabled).count();
     let connected_server_count = statuses
         .values()
         .filter(|s| s.state == "connected")
         .count();
-    let upstream_tool_count: usize = statuses
-        .values()
-        .filter(|s| s.state == "connected")
-        .map(|s| s.tools.len())
+    let upstream_tool_count: usize = servers.iter().filter(|srv| srv.enabled)
+        .filter_map(|srv| statuses.get(&srv.id).filter(|s| s.state == "connected")
+            .map(|s| s.tools.iter().filter(|tool| srv.exposes_tool(&tool.name)).count()))
         .sum();
     json!({
         "enabled": mcp_enabled,
@@ -1787,6 +1790,7 @@ mod tests {
                 env: Some(env_map),
                 url: None,
                 headers: None,
+                enabled_tools: None,
                 target_client_ids: None,
                 updated_at: None,
             },
@@ -1801,6 +1805,7 @@ mod tests {
                 env: None,
                 url: Some("http://127.0.0.1:19527/mcp".into()),
                 headers: Some(hdr_map),
+                enabled_tools: None,
                 target_client_ids: None,
                 updated_at: None,
             },

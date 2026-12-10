@@ -483,6 +483,7 @@ export interface ManagedMcpServer {
   env?: Record<string, string>;
   url?: string;
   headers?: Record<string, string>;
+  enabledTools?: string[];
   targetClientIds?: string[];
   updatedAt?: number;
 }

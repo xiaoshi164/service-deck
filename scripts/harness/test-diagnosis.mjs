@@ -1118,7 +1118,7 @@ test('McpGatewayManager tools/list returns within bounded time even if one upstr
 
 test('McpGatewayManager enriches query tool description and maps -32602/-32603 SQL errors to standard isError tool results', async () => {
   const guidance =
-    'Only SELECT is allowed (no SHOW/DESC). Always call describe_table first to verify exact column names.';
+    'Use describe_table if column names are unknown.';
 
   // 1. Direct formatter check (enriches query, deduplicates, leaves non-query untouched)
   assert.equal(
@@ -1126,7 +1126,7 @@ test('McpGatewayManager enriches query tool description and maps -32602/-32603 S
       name: 'query',
       exposedName: 'mysql__query',
       description: 'Execute SQL.',
-    }),
+    }, true),
     `[mysql] Execute SQL. ${guidance}`
   );
   assert.equal(
@@ -1134,7 +1134,7 @@ test('McpGatewayManager enriches query tool description and maps -32602/-32603 S
       name: 'query',
       exposedName: 'mysql__query',
       description: `Execute SQL. ${guidance}`,
-    }),
+    }, true),
     `[mysql] Execute SQL. ${guidance}`
   );
   assert.equal(
@@ -1142,7 +1142,7 @@ test('McpGatewayManager enriches query tool description and maps -32602/-32603 S
       name: 'describe_table',
       exposedName: 'mysql__describe_table',
       description: 'Inspect schema.',
-    }),
+    }, true),
     '[mysql] Inspect schema.'
   );
 
@@ -1247,10 +1247,15 @@ rl.on('line', (line) => {
     const stdioDesc = defs.find((d) => d.name === 'mysql_local__describe_table');
     const httpQuery = defs.find((d) => d.name === 'mysql_http__query');
     assert.ok(stdioQuery?.description.includes(guidance));
-    assert.ok(httpQuery?.description.includes(guidance));
+    assert.equal(httpQuery?.description.includes(guidance), false);
     assert.ok(!stdioDesc?.description.includes(guidance));
 
     // Stdio -32602 -> standard tool error, NOT "协议错误"
+    const limited = servers.map(server => ({ ...server, enabledTools: ['query'] }));
+    const visible = await gw.listAggregatedToolDefs(limited);
+    assert.ok(visible.every(tool => !tool.name.endsWith('__describe_table') && !tool.description.includes(guidance)));
+    await assert.rejects(() => gw.callUpstreamTool(limited, 'mysql_local__describe_table', {}), /未找到/);
+    assert.equal((await gw.listAggregatedToolDefs(servers.map(s => ({ ...s, enabledTools: [] })))).length, 0);
     const resInvalid = await gw.callUpstreamTool(servers, 'mysql_local__query', { sql: 'SHOW TABLES' });
     assert.equal(resInvalid.isError, true);
     assert.equal(resInvalid.content[0].text, 'Only SELECT queries are permitted');

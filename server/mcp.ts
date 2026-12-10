@@ -1,3 +1,4 @@
+import toolDefinitions from '../shared/mcp-tools.json' with { type: 'json' };
 import type { Request, Response } from 'express';
 import type {
   AppConfig,
@@ -64,221 +65,9 @@ function summarizeArgs(args: Record<string, unknown>, authToken: string): string
     .join(', ');
 }
 
-export const MCP_TOOL_DEFINITIONS = [
-  {
-    name: 'list_services',
-    description:
-      'List all configured services in ServiceDeck with live status, PID, active environment preset, available presets, detected ports/URLs, and error/warn counts.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'list_groups',
-    description: 'List all service orchestration groups and their member service statuses.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'get_service_status',
-    description:
-      'Get detailed runtime status, resolved startup command, effective environment preview, and recent log summary for a specific service.',
-    inputSchema: {
-      type: 'object',
-      properties: { service: { type: 'string', description: 'Service name or ID.' } },
-      required: ['service'],
-    },
-  },
-  {
-    name: 'get_logs',
-    description:
-      'Read recent real-time console logs from a service or orchestration group, with level and keyword/regex filtering.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        service: { type: 'string' },
-        group: { type: 'string' },
-        level: { type: 'string', enum: ['ALL', 'ERROR', 'WARN', 'INFO', 'DEBUG'] },
-        keyword: { type: 'string' },
-        tail: { type: 'integer' },
-      },
-    },
-  },
-  {
-    name: 'list_ports',
-    description: 'List listening TCP ports on this Windows machine along with PID and service conflicts.',
-    inputSchema: {
-      type: 'object',
-      properties: { port: { type: 'integer' } },
-    },
-  },
-  {
-    name: 'list_runtimes',
-    description: 'List detected, manually added, and downloaded JDK / Node.js / Maven runtimes.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'start_service',
-    description: 'Start a service with optional environment preset and wait-for-ready.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        service: { type: 'string' },
-        preset: { type: 'string' },
-        clearPreviousLogs: { type: 'boolean' },
-        waitForReady: { type: 'boolean' },
-      },
-      required: ['service'],
-    },
-  },
-  {
-    name: 'restart_service',
-    description: 'Restart a service, optionally switching environment preset.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        service: { type: 'string' },
-        preset: { type: 'string' },
-        waitForReady: { type: 'boolean' },
-      },
-      required: ['service'],
-    },
-  },
-  {
-    name: 'stop_service',
-    description: 'Stop a running service and terminate its entire child process tree.',
-    inputSchema: {
-      type: 'object',
-      properties: { service: { type: 'string' } },
-      required: ['service'],
-    },
-  },
-  {
-    name: 'start_group',
-    description: 'Start an orchestration group with optional unified environment preset.',
-    inputSchema: {
-      type: 'object',
-      properties: { group: { type: 'string' }, preset: { type: 'string' } },
-      required: ['group'],
-    },
-  },
-  {
-    name: 'stop_group',
-    description: 'Stop all services in an orchestration group.',
-    inputSchema: {
-      type: 'object',
-      properties: { group: { type: 'string' } },
-      required: ['group'],
-    },
-  },
-  {
-    name: 'clear_logs',
-    description: 'Clear buffered console logs for a service.',
-    inputSchema: {
-      type: 'object',
-      properties: { service: { type: 'string' } },
-      required: ['service'],
-    },
-  },
-  {
-    name: 'kill_port',
-    description: 'Terminate the process tree occupying a listening TCP port or PID.',
-    inputSchema: {
-      type: 'object',
-      properties: { port: { type: 'integer' }, pid: { type: 'integer' } },
-    },
-  },
-  {
-    name: 'diagnose_service',
-    description:
-      'Analyze the latest launch logs and runtime state of a service to extract structured root-cause diagnosis (port conflict, JDK mismatch, Spring failure, DB connection, missing dependency, deepest Java Caused-by stack frame) without dumping raw logs.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        service: { type: 'string', description: 'Service name or ID.' },
-        includeLogExcerpt: {
-          type: 'boolean',
-          description: 'Include markdown log excerpt in diagnosis.copyText (default: true).',
-        },
-      },
-      required: ['service'],
-    },
-  },
-  {
-    name: 'probe_service_http',
-    description:
-      'Send a safe loopback-only HTTP smoke probe (127.0.0.1 / localhost / [::1]) to a managed service or local URL and verify status code, latency, and optional response body substring.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        service: {
-          type: 'string',
-          description: 'Service name or ID (auto-resolves http://127.0.0.1:<port><path>).',
-        },
-        path: {
-          type: 'string',
-          description: 'HTTP path appended to service port (default: "/").',
-        },
-        url: {
-          type: 'string',
-          description: 'Explicit loopback URL override (must target 127.0.0.1, localhost, or [::1]).',
-        },
-        method: {
-          type: 'string',
-          enum: ['GET', 'HEAD', 'POST'],
-          description: 'HTTP method (default: GET).',
-        },
-        expectedStatus: {
-          type: 'integer',
-          description: 'Expected exact HTTP status code (default: any 2xx/3xx).',
-        },
-        expectBodyContains: {
-          type: 'string',
-          description: 'Optional substring that must appear in the response body.',
-        },
-        timeoutMs: {
-          type: 'integer',
-          description: 'Request timeout in milliseconds (500-15000, default: 5000).',
-        },
-      },
-    },
-  },
-  {
-    name: 'verify_service',
-    description:
-      'End-to-end Runtime Harness verification loop: restart/start/ensure a service is running, wait for real readiness, optionally run a loopback HTTP smoke probe, and return a deterministic pass/fail verdict with structured root-cause diagnosis on failure.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        service: { type: 'string', description: 'Service name or ID.' },
-        action: {
-          type: 'string',
-          enum: ['restart', 'ensure_running', 'start', 'check_only'],
-          description: 'Verification lifecycle action (default: restart).',
-        },
-        preset: { type: 'string', description: 'Optional environment preset name or ID.' },
-        clearPreviousLogs: {
-          type: 'boolean',
-          description: 'Clear previous logs before launching (default: true for start/restart).',
-        },
-        waitTimeoutMs: {
-          type: 'integer',
-          description: 'Readiness wait timeout in milliseconds (2000-120000, default: 25000).',
-        },
-        healthPath: {
-          type: 'string',
-          description: 'Optional loopback HTTP path to probe after readiness (e.g. "/actuator/health").',
-        },
-        expectedStatus: {
-          type: 'integer',
-          description: 'Expected exact HTTP status code for healthPath probe.',
-        },
-        expectBodyContains: {
-          type: 'string',
-          description: 'Optional substring expected in healthPath response body.',
-        },
-      },
-      required: ['service'],
-    },
-  },
-];
+export function builtinTools(mode?: string) {
+  return mode === 'full' ? toolDefinitions : toolDefinitions.filter(tool => !WRITE_TOOLS.has(tool.name));
+}
 
 interface LoopbackProbeResult {
   ok: boolean;
@@ -517,9 +306,7 @@ export function createMcpController(deps: {
               logCount: rt?.logCount ?? 0,
               memoryMb: rt?.memoryMb,
             };
-          }),
-          null,
-          2
+          })
         );
       }
 
@@ -536,15 +323,26 @@ export function createMcpController(deps: {
               name: cfg.services.find((s) => s.id === it.serviceId)?.name || it.serviceId,
               status: rts[it.serviceId]?.status ?? 'stopped',
             })),
-          })),
-          null,
-          2
+          }))
         );
       }
 
       case 'get_service_status': {
         const svc = findService(cfg.services, String(args.service || ''));
         const rt = deps.pm.getRuntime(svc.id);
+        if (args.detail !== 'full') {
+          return JSON.stringify({
+            service: { id: svc.id, name: svc.name },
+            runtime: {
+              status: rt.status,
+              pid: rt.pid ?? null,
+              port: rt.detectedPort ?? svc.port ?? null,
+              lastError: rt.lastError ?? null,
+              errorCount: rt.errorCount,
+              warnCount: rt.warnCount,
+            },
+          });
+        }
         const allRts = await discoverAllRuntimes(cfg);
         const preview = resolveServiceExecution(svc, cfg, undefined, undefined, allRts).preview;
         const recent = deps.pm
@@ -563,9 +361,7 @@ export function createMcpController(deps: {
             runtime: rt,
             effectivePreview: preview,
             recentLogs: recent,
-          },
-          null,
-          2
+          }
         );
       }
 
@@ -574,14 +370,14 @@ export function createMcpController(deps: {
         const grpQ = String(args.group || '').trim();
         const level = String(args.level || 'ALL').toUpperCase();
         const keyword = String(args.keyword || '').trim();
-        const tail = Math.min(1000, Math.max(1, Number(args.tail || 120)));
+        const tail = Math.min(1000, Math.max(1, Number(args.tail || 40)));
 
         let entries = svcQ
           ? deps.pm.getLogs(findService(cfg.services, svcQ).id)
           : grpQ
             ? findGroup(cfg.groups, grpQ)
                 .items.flatMap((it) => deps.pm.getLogs(it.serviceId))
-                .sort((a, b) => a.ts - b.ts || a.id - b.id)
+                .sort((a, b) => a.id - b.id)
             : (() => {
                 throw new Error('请至少指定 `service` 或 `group` 参数');
               })();
@@ -602,30 +398,46 @@ export function createMcpController(deps: {
           );
         }
 
-        const totalMatched = entries.length;
-        const sliced = entries.slice(-tail);
-        if (sliced.length === 0) {
-          return `未找到匹配的日志（level=${level}, keyword=${keyword || '无'}）。`;
+        const afterId = typeof args.afterId === 'number' ? args.afterId : undefined;
+        if (afterId !== undefined) entries = entries.filter(e => e.id > afterId);
+        const total = entries.length;
+        if (!total) return `没有匹配的新日志（afterId=${afterId ?? 0}）`;
+
+        const page = afterId === undefined ? entries.slice(-tail).reverse() : entries.slice(0, tail);
+        const maxBytes = Math.min(65536, Math.max(256, Number(args.maxBytes) || 8192));
+        const nameMap = new Map(cfg.services.map(s => [s.id, s.name]));
+        const lines: string[] = [];
+        let used = 0;
+        let cursor = 0;
+        for (const e of page) {
+          const source = svcQ ? '' : `[${nameMap.get(e.serviceId) || e.serviceId}]`;
+          let line = `[${formatTs(e.ts)}]${source}[${e.level}] ${e.plain}`;
+          const bytes = Buffer.byteLength(line);
+          if (used + bytes + (lines.length ? 1 : 0) > maxBytes) {
+            if (lines.length) break;
+            // A single oversized entry must still advance the cursor.
+            const buf = Buffer.from(line);
+            let end = maxBytes - 3;
+            while ((buf[end] & 0xc0) === 0x80) end--;
+            line = buf.toString('utf8', 0, end) + '…';
+          }
+          used += Buffer.byteLength(line) + (lines.length ? 1 : 0);
+          lines.push(line);
+          cursor = Math.max(cursor, e.id);
         }
-        const nameMap = new Map(cfg.services.map((s) => [s.id, s.name]));
-        const header = `--- 显示最近 ${sliced.length} 条（共匹配 ${totalMatched} 条，level=${level}）---`;
-        const lines = sliced.map((e) =>
-          !svcQ
-            ? `[${formatTs(e.ts)}][${nameMap.get(e.serviceId) || e.serviceId}][${e.level}] ${e.plain}`
-            : `[${formatTs(e.ts)}][${e.level}] ${e.plain}`
-        );
-        return [header, ...lines].join('\n');
+        if (afterId === undefined) lines.reverse();
+        return [`--- ${lines.length}/${total} 条 · afterId=${cursor} ---`, ...lines].join('\n');
       }
 
       case 'list_ports': {
         let ports = await listListeningPorts(cfg.services);
         if (args.port) ports = ports.filter((p) => p.port === Number(args.port));
-        return JSON.stringify(ports, null, 2);
+        return JSON.stringify(ports);
       }
 
       case 'list_runtimes': {
         const installed = await discoverAllRuntimes(cfg);
-        return JSON.stringify({ storageDir: cfg.runtimeStorageDir, installed }, null, 2);
+        return JSON.stringify({ storageDir: cfg.runtimeStorageDir, installed });
       }
 
       case 'start_service':
@@ -661,16 +473,14 @@ export function createMcpController(deps: {
             service: latestSvc.name,
             runtime: deps.pm.getRuntime(latestSvc.id),
             startupLogs: deps.pm.getLogs(latestSvc.id, 25).map((l) => `[${l.level}] ${l.plain}`),
-          },
-          null,
-          2
+          }
         );
       }
 
       case 'stop_service': {
         const svc = findService(cfg.services, String(args.service || ''));
         const rt = await deps.pm.stopService(svc.id);
-        return JSON.stringify({ service: svc.name, runtime: rt }, null, 2);
+        return JSON.stringify({ service: svc.name, runtime: rt });
       }
 
       case 'start_group': {
@@ -743,9 +553,7 @@ export function createMcpController(deps: {
             diagnosis,
             recentErrorLogs,
             suggestedNextSteps: buildSuggestedNextSteps(rt.status, rawDiag, Boolean(port)),
-          },
-          null,
-          2
+          }
         );
       }
 
@@ -772,7 +580,7 @@ export function createMcpController(deps: {
           timeoutMs: args.timeoutMs !== undefined ? Number(args.timeoutMs) : undefined,
           authToken: deps.getAuthToken(),
         });
-        return JSON.stringify(probe, null, 2);
+        return JSON.stringify(probe);
       }
 
       case 'verify_service': {
@@ -886,9 +694,7 @@ export function createMcpController(deps: {
             httpProbe,
             diagnosis,
             recentErrorLogs,
-          },
-          null,
-          2
+          }
         );
       }
 
@@ -935,7 +741,7 @@ export function createMcpController(deps: {
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: 'servicedeck', version: getAppVersion() },
             instructions:
-              'ServiceDeck manages local microservices, Spring Boot/Node apps, environment presets, ports, runtimes, and real-time logs. Use `list_services` to discover services, `diagnose_service` for structured root-cause analysis, `probe_service_http` for safe loopback HTTP smoke checks, `get_logs` for live logs, and `verify_service` / `start_service` / `restart_service` when full-control mode is enabled.',
+              'Discover local services with list_services. For failures, start with diagnose_service. Use get_logs for more evidence.',
           },
         });
         return;
@@ -956,7 +762,7 @@ export function createMcpController(deps: {
         res.json({
           jsonrpc: '2.0',
           id,
-          result: { tools: [...MCP_TOOL_DEFINITIONS, ...upstreamTools] },
+          result: { tools: [...builtinTools(mcpCfg.mode), ...upstreamTools] },
         });
         return;
       }
@@ -1062,7 +868,7 @@ export function createMcpController(deps: {
         port,
         endpoint: `http://127.0.0.1:${port}/mcp`,
         authToken: deps.getAuthToken(),
-        toolCount: MCP_TOOL_DEFINITIONS.length,
+        toolCount: builtinTools(mcpCfg.mode).length,
         recentCalls,
       });
     },

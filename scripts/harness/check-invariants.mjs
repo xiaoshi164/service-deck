@@ -88,13 +88,16 @@ function checkMcpParity() {
   const rustMcp = readText('src-tauri/src/mcp.rs');
   const uiModal = readText('src/components/McpModal.tsx');
 
-  // Node tool definitions
-  const nodeDefsBlock = extractBlock(nodeMcp, /export const MCP_TOOL_DEFINITIONS\s*=\s*\[/, '];');
-  const nodeTools = new Set([...nodeDefsBlock.matchAll(/^\s*name:\s*'([a-z0-9_]+)'/gm)].map((m) => m[1]));
-
-  // Rust tool definitions
-  const rustDefsBlock = extractBlock(rustMcp, /pub fn tool_definitions\(\)\s*->\s*Value\s*\{/, '\n}');
-  const rustTools = new Set([...rustDefsBlock.matchAll(/"name":\s*"([a-z0-9_]+)"/g)].map((m) => m[1]));
+  const catalog = JSON.parse(readText('shared/mcp-tools.json'));
+  const nodeTools = new Set(catalog.map(tool => tool.name));
+  const nodeHandlers = new Set([...nodeMcp.matchAll(/case '([a-z_]+)':/g)].map(m => m[1]));
+  const rustDispatch = extractBlock(rustMcp, /async fn execute_tool/, 'pub async fn mcp_post');
+  const rustArms = [...rustDispatch.matchAll(/^        ((?:"[a-z_]+"(?: \| )?)+) =>/gm)];
+  const rustHandlers = new Set(rustArms.flatMap(arm => [...arm[1].matchAll(/"([a-z_]+)"/g)].map(m => m[1])));
+  for (const tool of nodeTools) {
+    if (!nodeHandlers.has(tool) || !rustHandlers.has(tool)) fail(`Missing MCP handler for ${tool}`);
+  }
+  if (!nodeTools.size || nodeTools.size !== catalog.length) fail('Empty or duplicate MCP catalog entries');
 
   // UI TOOL_GROUPS
   const uiBlock = extractBlock(uiModal, /const TOOL_GROUPS\s*=\s*\[/, '];');
@@ -103,16 +106,6 @@ function checkMcpParity() {
       .flatMap((m) => m[1].split('/').map((s) => s.trim()))
       .filter(Boolean)
   );
-
-  const nodeOnly = setDiff(nodeTools, rustTools);
-  const rustOnly = setDiff(rustTools, nodeTools);
-  if (nodeTools.size === 0 || nodeOnly.length > 0 || rustOnly.length > 0) {
-    fail(
-      `MCP tool definitions drift between Node (${nodeTools.size}) and Rust (${rustTools.size}): nodeOnly=[${nodeOnly}], rustOnly=[${rustOnly}]`
-    );
-  } else {
-    ok(`MCP tool definitions parity OK (${nodeTools.size} tools identical in Node and Rust)`);
-  }
 
   const missingInUi = setDiff(nodeTools, uiTools);
   const extraInUi = setDiff(uiTools, nodeTools);

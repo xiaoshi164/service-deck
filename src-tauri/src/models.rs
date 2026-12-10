@@ -837,9 +837,17 @@ pub struct ManagedMcpServer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_client_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<u64>,
+}
+
+impl ManagedMcpServer {
+    pub fn exposes_tool(&self, name: &str) -> bool {
+        self.enabled_tools.as_ref().map_or(true, |tools| tools.iter().any(|t| t == name))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

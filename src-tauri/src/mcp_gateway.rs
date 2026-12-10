@@ -41,13 +41,13 @@ pub struct McpUpstreamServerStatus {
 }
 
 const QUERY_TOOL_GUIDANCE: &str =
-    "Only SELECT is allowed (no SHOW/DESC). Always call describe_table first to verify exact column names.";
+    "Use describe_table if column names are unknown.";
 
 fn is_tool_execution_rpc_error(code: Option<i64>) -> bool {
     matches!(code, Some(-32602 | -32603))
 }
 
-fn format_exposed_tool_description(server_name: &str, tool: &McpUpstreamToolInfo) -> String {
+fn format_exposed_tool_description(server_name: &str, tool: &McpUpstreamToolInfo, has_describe_table: bool) -> String {
     let base = tool
         .description
         .as_deref()
@@ -56,7 +56,9 @@ fn format_exposed_tool_description(server_name: &str, tool: &McpUpstreamToolInfo
         .unwrap_or(tool.name.trim());
     let with_prefix = format!("[{}] {}", server_name, base);
     if tool.name.trim().eq_ignore_ascii_case("query")
-        && !base.contains("Only SELECT is allowed (no SHOW/DESC)")
+        && has_describe_table
+        && base.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case("sql"))
+        && !base.contains("describe_table")
     {
         format!("{} {}", with_prefix, QUERY_TOOL_GUIDANCE)
     } else {
@@ -1328,10 +1330,12 @@ impl McpGateway {
                 if g.status.state != "connected" {
                     continue;
                 }
-                for tool in &g.status.tools {
+                let has_describe_table = srv.exposes_tool("describe_table")
+                    && g.status.tools.iter().any(|t| t.name == "describe_table");
+                for tool in g.status.tools.iter().filter(|t| srv.exposes_tool(&t.name)) {
                     out.push(json!({
                         "name": tool.exposed_name,
-                        "description": format_exposed_tool_description(&srv.name, tool),
+                        "description": format_exposed_tool_description(&srv.name, tool, has_describe_table),
                         "inputSchema": tool.input_schema.clone().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
                     }));
                 }
@@ -1352,7 +1356,7 @@ impl McpGateway {
             if !srv.enabled {
                 continue;
             }
-            if sanitize_mcp_prefix(&srv.name) == prefix {
+            if sanitize_mcp_prefix(&srv.name) == prefix && srv.exposes_tool(orig_name) {
                 return Some((srv, orig_name.to_string()));
             }
         }
@@ -1476,7 +1480,7 @@ mod tests {
             description: Some("Execute a read-only SQL query.".into()),
             input_schema: None,
         };
-        let desc = format_exposed_tool_description("mysql", &query_tool);
+        let desc = format_exposed_tool_description("mysql", &query_tool, true);
         assert!(desc.contains("[mysql] Execute a read-only SQL query."));
         assert!(desc.contains(QUERY_TOOL_GUIDANCE));
 
@@ -1487,8 +1491,8 @@ mod tests {
             description: Some(format!("Run SQL. {}", QUERY_TOOL_GUIDANCE)),
             input_schema: None,
         };
-        let deduped = format_exposed_tool_description("mysql", &pre_guided);
-        assert_eq!(deduped.matches("Only SELECT is allowed (no SHOW/DESC)").count(), 1);
+        let deduped = format_exposed_tool_description("mysql", &pre_guided, true);
+        assert_eq!(deduped.matches(QUERY_TOOL_GUIDANCE).count(), 1);
 
         // Non-query tool remains untouched
         let other = McpUpstreamToolInfo {
@@ -1497,7 +1501,7 @@ mod tests {
             description: Some("Describe columns of a table.".into()),
             input_schema: None,
         };
-        let other_desc = format_exposed_tool_description("mysql", &other);
+        let other_desc = format_exposed_tool_description("mysql", &other, true);
         assert_eq!(other_desc, "[mysql] Describe columns of a table.");
     }
 

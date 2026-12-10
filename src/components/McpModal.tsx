@@ -32,7 +32,7 @@ const TOOL_GROUPS = [
     tools: [
       { name: 'list_services', desc: '获取全部服务状态、环境、PID、端口、错误数' },
       { name: 'list_groups', desc: '获取全部编排组及成员运行状态' },
-      { name: 'get_service_status', desc: '获取单个服务详情、生效命令预览与最近日志' },
+      { name: 'get_service_status', desc: '默认返回状态摘要，传 detail=full 可查看生效命令、环境和最近日志' },
       { name: 'get_logs', desc: '按服务/编排组、日志级别 (ERROR/WARN)、关键字检索实时日志' },
       { name: 'list_ports', desc: '查看本机监听端口及服务冲突情况' },
       { name: 'list_runtimes', desc: '查看已发现和下载的 JDK / Node / Maven 运行环境' },
@@ -372,6 +372,8 @@ export const McpModal: React.FC<McpModalProps> = ({
               </div>
             </button>
           </div>
+
+          <p className="text-[11.5px] text-[#8d94a3]">切换权限后，请在 MCP 客户端刷新工具列表或重新连接。</p>
 
           {/* Endpoint + Auth Token + Test */}
           <div className="p-3 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">

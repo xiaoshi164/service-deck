@@ -243,6 +243,8 @@ const server = http.createServer((req, res) => {
   res.end(JSON.stringify({ status: 'UP', service: 'harness-healthy', path: req.url }));
 });
 server.listen(port, '127.0.0.1', () => {
+  console.log('cursor-fixture-1 ' + '你好🙂'.repeat(200));
+  console.log('cursor-fixture-2');
   console.log('Started HarnessHealthyApplication in 0.2 seconds — http://127.0.0.1:' + port);
 });
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
@@ -327,6 +329,7 @@ process.exit(1);
                   enabled: true,
                   command: 'node',
                   args: ['-v'],
+                  enabledTools: [],
                 },
               ],
               enabledClientIds: ['codex'],
@@ -361,6 +364,7 @@ process.exit(1);
             assert.equal(boot.json.config.aiCli?.provider, 'codex');
             assert.equal(boot.json.config.aiCli?.timeoutSec, 165);
             assert.equal(boot.json.config.mcpHub?.servers?.length, 1);
+            assert.deepEqual(boot.json.config.mcpHub.servers[0].enabledTools, []);
             assert.equal(boot.json.config.mcpHub?.servers?.[0]?.name, 'demo_hub_srv');
             assert.equal(boot.json.config.npmRegistry, 'https://registry.npmmirror.com');
           } finally {
@@ -414,7 +418,7 @@ process.exit(1);
 
     // 2. MCP Handshake & 16-Tool Inventory
     await runTest(
-      'MCP initialize version parity and 16-tool Runtime Harness inventory',
+      'MCP initialize version parity',
       async () => {
         const init = await mcpCall(baseUrl, token, 'initialize', {
           protocolVersion: '2025-03-26',
@@ -424,12 +428,6 @@ process.exit(1);
         assert.equal(init.json.result?.serverInfo?.name, 'servicedeck');
         assert.equal(init.json.result?.serverInfo?.version, PKG.version);
 
-        const list = await mcpCall(baseUrl, token, 'tools/list');
-        const names = (list.json.result?.tools || []).map((t) => t.name);
-        assert.equal(names.length, 16, `Expected 16 MCP tools, got ${names.length}`);
-        for (const requiredTool of ['diagnose_service', 'probe_service_http', 'verify_service']) {
-          assert.ok(names.includes(requiredTool), `Missing Runtime Harness tool: ${requiredTool}`);
-        }
       },
       results
     );
@@ -444,6 +442,10 @@ process.exit(1);
           modeConfirmedByUser: true,
         });
         assert.equal(setRo.status, 200);
+        const inventory = await mcpCall(baseUrl, token, 'tools/list');
+        const names = inventory.json.result.tools.map(t => t.name);
+        assert.equal(names.length, 8);
+        assert.ok(names.includes('diagnose_service') && !names.includes('verify_service'));
 
         const listRes = await mcpTool(baseUrl, token, 'list_services');
         assert.equal(listRes.isError, false);
@@ -486,6 +488,12 @@ process.exit(1);
           modeConfirmedByUser: true,
         });
         assert.equal(setFull.status, 200);
+        const list = await mcpCall(baseUrl, token, 'tools/list');
+        const names = (list.json.result?.tools || []).map((t) => t.name);
+        assert.equal(names.length, 16, `Expected 16 MCP tools, got ${names.length}`);
+        for (const requiredTool of ['diagnose_service', 'probe_service_http', 'verify_service']) {
+          assert.ok(names.includes(requiredTool), `Missing Runtime Harness tool: ${requiredTool}`);
+        }
 
         const healthyPort = await getFreePort();
         const createRes = await apiJson(baseUrl, token, 'POST', '/api/services', {
@@ -518,6 +526,21 @@ process.exit(1);
         assert.equal(verifyRes.parsed?.httpProbe?.ok, true);
         assert.equal(verifyRes.parsed?.httpProbe?.status, 200);
         assert.equal(verifyRes.parsed?.diagnosis, null);
+
+        const summary = await mcpTool(baseUrl, token, 'get_service_status', { service: svcId });
+        assert.equal(summary.parsed?.runtime.status, 'running');
+        assert.ok(!('effectivePreview' in summary.parsed));
+        const full = await mcpTool(baseUrl, token, 'get_service_status', { service: svcId, detail: 'full' });
+        assert.ok(full.parsed?.effectivePreview && Array.isArray(full.parsed?.recentLogs));
+        const logArgs = { service: svcId, keyword: 'cursor-fixture', afterId: 0, maxBytes: 256 };
+        const first = await mcpTool(baseUrl, token, 'get_logs', logArgs);
+        assert.match(first.text, /cursor-fixture-1.*…$/u);
+        assert.ok(!first.text.includes('�'));
+        assert.ok(Buffer.byteLength(first.text.split('\n').slice(1).join('\n')) <= 256);
+        const cursor = Number(first.text.match(/afterId=(\d+)/)[1]);
+        const second = await mcpTool(baseUrl, token, 'get_logs', { ...logArgs, afterId: cursor });
+        assert.match(second.text, /cursor-fixture-2/);
+        assert.ok(!second.text.includes('cursor-fixture-1'));
 
         // Direct probe_service_http
         const probeRes = await mcpTool(baseUrl, token, 'probe_service_http', {

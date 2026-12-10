@@ -7,18 +7,18 @@ import type {
 import { decodeTextBytes } from './textDecoder.js';
 
 const QUERY_TOOL_GUIDANCE =
-  'Only SELECT is allowed (no SHOW/DESC). Always call describe_table first to verify exact column names.';
+  'Use describe_table if column names are unknown.';
 
 function isToolExecutionRpcError(code?: number): boolean {
   return code === -32602 || code === -32603;
 }
 
-export function formatExposedToolDescription(serverName: string, tool: McpUpstreamToolInfo): string {
+export function formatExposedToolDescription(serverName: string, tool: McpUpstreamToolInfo, hasDescribeTable: boolean): string {
   const base = (tool.description?.trim() || tool.name).trim();
   const withPrefix = `[${serverName}] ${base}`;
   if (
     tool.name.trim().toLowerCase() === 'query' &&
-    !base.includes('Only SELECT is allowed (no SHOW/DESC)')
+    hasDescribeTable && /\bsql\b/i.test(base) && !base.includes('describe_table')
   ) {
     return `${withPrefix} ${QUERY_TOOL_GUIDANCE}`;
   }
@@ -880,10 +880,12 @@ export class McpGatewayManager {
     for (const s of enabled) {
       const entry = this.pool.get(s.id);
       if (!entry || entry.status.state !== 'connected') continue;
-      for (const tool of entry.status.tools) {
+      const tools = entry.status.tools.filter(t => !s.enabledTools || s.enabledTools.includes(t.name));
+      const hasDescribeTable = tools.some(t => t.name === 'describe_table');
+      for (const tool of tools) {
         out.push({
           name: tool.exposedName,
-          description: formatExposedToolDescription(s.name, tool),
+          description: formatExposedToolDescription(s.name, tool, hasDescribeTable),
           inputSchema: tool.inputSchema || { type: 'object', properties: {} },
         });
       }
@@ -903,7 +905,7 @@ export class McpGatewayManager {
 
     for (const srv of servers) {
       if (!srv.enabled) continue;
-      if (sanitizeMcpPrefix(srv.name) === prefix) {
+      if (sanitizeMcpPrefix(srv.name) === prefix && (!srv.enabledTools || srv.enabledTools.includes(originalToolName))) {
         return { server: srv, originalToolName };
       }
     }
