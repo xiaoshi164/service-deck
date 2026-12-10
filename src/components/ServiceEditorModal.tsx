@@ -143,6 +143,11 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const [name, setName] = useState(initial?.name || prefill?.name || '');
   const [type, setType] = useState<ServiceType>(initialType);
   const [cwd, setCwd] = useState(initial?.cwd || prefill?.cwd || '');
+  const [useWsl, setUseWsl] = useState(Boolean(initial?.wslDistro || prefill?.useWsl));
+  const [wslDistro, setWslDistro] = useState(initial?.wslDistro || '');
+  const [distros, setDistros] = useState<string[]>([]);
+  const [distroListUnavailable, setDistroListUnavailable] = useState(false);
+  const [envFilePath, setEnvFilePath] = useState('');
   const [command, setCommand] = useState(initialCommand);
   const [args, setArgs] = useState(initial?.args || '');
   const [port, setPort] = useState(
@@ -191,6 +196,19 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
+    if (!useWsl) return;
+    let active = true;
+    void api.listWslDistros().then(({ distros: names }) => {
+      if (!active) return;
+      setDistros(names);
+      setDistroListUnavailable(names.length === 0);
+    }).catch(() => {
+      if (active) setDistroListUnavailable(true);
+    });
+    return () => { active = false; };
+  }, [useWsl]);
+
+  useEffect(() => {
     setLocalDepStatus(externalDepStatus);
   }, [externalDepStatus]);
 
@@ -226,7 +244,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 
   const loadLaunchOptions = async (dirPath: string, cmdText?: string) => {
     const trimmed = dirPath.trim();
-    if (!trimmed) {
+    if (useWsl || !trimmed) {
       setLaunchOptions([]);
       setDetectedProfiles([]);
       setDetectedEnvFiles([]);
@@ -287,7 +305,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     }, 220);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cwd, command]);
+  }, [cwd, command, useWsl]);
 
   const javaRuntimes = installedRuntimes.filter((r) => r.kind === 'java');
   const mavenRuntimes = installedRuntimes.filter((r) => r.kind === 'maven');
@@ -502,6 +520,11 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
       setError('请填写服务名称、工作目录和启动命令');
       return;
     }
+    if (useWsl && (!wslDistro.trim() || !cwd.trim().startsWith('/'))) {
+      setSectionTab('launch');
+      setError('请选择或填写 WSL 发行版，并输入 Linux 绝对路径');
+      return;
+    }
     setSaving(true);
     setError('');
     try {
@@ -509,6 +532,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
         name: name.trim(),
         type,
         cwd: cwd.trim(),
+        wslDistro: (useWsl ? wslDistro.trim() : null) as string | undefined,
         command: command.trim(),
         args: (args.trim() || null) as unknown as string | undefined,
         port: port ? Number(port) : undefined,
@@ -546,7 +570,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
       };
 
       await onSave(payload, initial?.id, selectedGroupId || null, {
-        runSetupAfterCreate: !initial && runSetupAfterCreate,
+        runSetupAfterCreate: !useWsl && !initial && runSetupAfterCreate,
       });
       onClose();
     } catch (err: unknown) {
@@ -734,28 +758,62 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   </div>
 
                   <div>
+                    <label htmlFor="service-execution-target" className="block text-[11px] text-[#9aa0ae] mb-1">执行环境</label>
+                    <select
+                      id="service-execution-target"
+                      value={useWsl ? 'wsl' : 'windows'}
+                      onChange={(e) => {
+                        setUseWsl(e.target.value === 'wsl');
+                        setSectionTab('launch');
+                      }}
+                      className="w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
+                    >
+                      <option value="windows">Windows</option>
+                      <option value="wsl">WSL</option>
+                    </select>
+                  </div>
+
+                  {useWsl && (
+                    <div>
+                      <label htmlFor="service-wsl-distro" className="block text-[11px] text-[#9aa0ae] mb-1">WSL 发行版 *</label>
+                      <input
+                        id="service-wsl-distro"
+                        list="service-wsl-distros"
+                        value={wslDistro}
+                        onChange={(e) => setWslDistro(e.target.value)}
+                        placeholder="Ubuntu"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
+                      />
+                      <datalist id="service-wsl-distros">
+                        {distros.map((distro) => <option key={distro} value={distro} />)}
+                      </datalist>
+                      {distroListUnavailable && <p className="mt-1 text-[10.5px] text-[#8d94a3]">未读取到已安装的发行版，可手动填写名称。</p>}
+                    </div>
+                  )}
+
+                  <div>
                     <label className="block text-[11px] text-[#9aa0ae] mb-1">项目工作目录 *</label>
                     <div className="flex gap-1.5">
                       <input
                         value={cwd}
                         onChange={(e) => setCwd(e.target.value)}
-                        placeholder="D:\Projects\my-service"
+                        placeholder={useWsl ? '/home/user/my-service' : 'D:\\Projects\\my-service'}
                         className="flex-1 h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
                       />
-                      <button
+                      {!useWsl && <button
                         type="button"
                         onClick={() => void handlePickFolder()}
                         className="px-2.5 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.09] text-xs text-[#dfe1e5] flex items-center gap-1 cursor-pointer shrink-0"
                       >
                         <FolderOpen className="w-3.5 h-3.5 text-[#f0c674]" />
                         浏览
-                      </button>
+                      </button>}
                     </div>
                   </div>
 
                   <div>
                     <label className="block text-[11px] text-[#9aa0ae] mb-1">
-                      默认端口（用于端口冲突检测）
+                      {useWsl ? '默认端口（用于 WSL 就绪检测）' : '默认端口（用于端口冲突检测）'}
                     </label>
                     <input
                       type="number"
@@ -774,10 +832,10 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   <div>
                     <div className="text-xs font-semibold text-white">启动方式与启动命令</div>
                     <div className="text-[11px] text-[#8d94a3]">
-                      自动扫描项目的脚本 / Maven・Gradle 任务・启动类・JAR，点击即选
+                      {useWsl ? '在发行版的 Bash 登录环境中执行 Linux 命令' : '自动扫描项目的脚本 / Maven・Gradle 任务・启动类・JAR，点击即选'}
                     </div>
                   </div>
-                  {cwd.trim() && (
+                  {!useWsl && cwd.trim() && (
                     <button
                       type="button"
                       disabled={scanningLaunchOpts}
@@ -848,7 +906,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   </div>
                 </div>
 
-                {cwd.trim() && visibleLaunchOptions.length > 0 && (
+                {!useWsl && cwd.trim() && visibleLaunchOptions.length > 0 && (
                   <div className="space-y-1.5 pt-1">
                     <div className="text-[10.5px] text-[#8d94a3] flex items-center gap-1">
                       <Sparkles className="w-3 h-3 text-[#56a8f5]" />
@@ -902,7 +960,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
               </div>
 
               {/* Runtime Version Binding */}
-              <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
+              {!useWsl && <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <HardDrive className="w-3.5 h-3.5 text-[#4ade80]" />
@@ -1028,7 +1086,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                     />
                   </div>
                 </div>
-              </div>
+              </div>}
             </>
           )}
 
@@ -1041,11 +1099,11 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                       环境预设与配置文件（.env / Spring Profile）
                     </div>
                     <div className="text-[11px] text-[#8d94a3]">
-                      管理 dev / test / prod 等预设，或重新扫描目录合并新环境（保留当前未保存修改）
+                      {useWsl ? '管理环境变量和 Linux .env 文件' : '管理 dev / test / prod 等预设，或重新扫描目录合并新环境（保留当前未保存修改）'}
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <button
+                    {!useWsl && <button
                       type="button"
                       disabled={refreshingEnvs}
                       onClick={() => void handleRefreshEnvsInsideModal()}
@@ -1055,7 +1113,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                         className={`w-3.5 h-3.5 text-[#38bdf8] ${refreshingEnvs ? 'animate-spin' : ''}`}
                       />
                       刷新环境
-                    </button>
+                    </button>}
                     <button
                       type="button"
                       onClick={() => setAddingPreset((v) => !v)}
@@ -1195,6 +1253,28 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                             })}
                           </div>
                         )}
+                        {useWsl && (
+                          <div className="flex items-center gap-2">
+                            <input
+                              aria-label="WSL .env 文件路径"
+                              value={envFilePath}
+                              onChange={(e) => setEnvFilePath(e.target.value)}
+                              placeholder=".env.local"
+                              className="min-w-0 flex-1 h-7 px-2 rounded-md bg-[#141518] border border-white/[0.09] text-xs text-white"
+                            />
+                            <button
+                              type="button"
+                              disabled={!envFilePath.trim()}
+                              onClick={() => {
+                                const files = currentPreset.envFiles || [];
+                                const file = envFilePath.trim();
+                                if (!files.includes(file)) patchPreset({ envFiles: [...files, file] });
+                                setEnvFilePath('');
+                              }}
+                              className="text-xs text-[#70b8ff] disabled:opacity-50 cursor-pointer"
+                            >添加 .env 文件</button>
+                          </div>
+                        )}
 
                         <div className="space-y-1.5">
                           <div className="flex items-center justify-between">
@@ -1313,7 +1393,10 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
             </>
           )}
 
-          {sectionTab === 'deps' && (
+          {sectionTab === 'deps' && useWsl && (
+            <p className="text-xs text-[#c8cdd8]">请在 {wslDistro || '选定的 WSL 发行版'} 中安装服务的运行时和依赖。</p>
+          )}
+          {sectionTab === 'deps' && !useWsl && (
             <div className="p-3.5 rounded-xl bg-[#21242c] border border-[#4ade80]/30 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>

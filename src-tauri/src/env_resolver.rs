@@ -119,12 +119,30 @@ pub fn parse_dot_env(content: &str) -> Vec<(String, String)> {
     out
 }
 
-fn read_env_file_safe(cwd: &str, file_path: &str) -> (LoadedEnvFileInfo, Vec<(String, String)>) {
+fn read_env_file_safe(service: &ServiceConfig, file_path: &str) -> (LoadedEnvFileInfo, Vec<(String, String)>) {
     let p = Path::new(file_path);
-    let resolved = if p.is_absolute() {
+    let resolved = if let Some(distro) = &service.wsl_distro {
+        if crate::wsl::validate_target(distro, &service.cwd).is_err()
+            || service.cwd.contains('\\') || file_path.contains('\\')
+        {
+            return (LoadedEnvFileInfo {
+                path: file_path.to_owned(), resolved_path: file_path.to_owned(), exists: false, count: 0,
+            }, Vec::new());
+        }
+        let absolute = if file_path.starts_with('/') { file_path.to_owned() } else { format!("{}/{}", service.cwd, file_path) };
+        let mut components = Vec::new();
+        for component in absolute.split('/') {
+            match component {
+                "" | "." => (),
+                ".." => { components.pop(); }
+                part => components.push(part),
+            }
+        }
+        crate::wsl::host_path(distro, &format!("/{}", components.join("/"))).into()
+    } else if p.is_absolute() {
         p.to_path_buf()
     } else {
-        Path::new(cwd).join(file_path)
+        Path::new(&service.cwd).join(file_path)
     };
     if resolved.exists() && resolved.is_file() {
         if let Ok(content) = fs::read_to_string(&resolved) {
@@ -329,7 +347,7 @@ pub fn resolve_service_execution(
                 if ef_t.is_empty() {
                     continue;
                 }
-                let (info, vars) = read_env_file_safe(&service.cwd, ef_t);
+                let (info, vars) = read_env_file_safe(service, ef_t);
                 loaded_files.push(info);
                 for (k, val) in vars {
                     insert_plain!(&k, val, format!("文件: {}", ef_t));
@@ -405,10 +423,10 @@ pub fn resolve_service_execution(
         resolve_effective_spring_tool(&service.command, service.spring_build_tool.as_deref());
     let cmd_lower = service.command.to_lowercase();
 
-    if service.r#type == ServiceType::Spring
+    if service.wsl_distro.is_none() && (service.r#type == ServiceType::Spring
         || service.java_runtime_id.is_some()
         || service.maven_runtime_id.is_some()
-        || service.gradle_runtime_id.is_some()
+        || service.gradle_runtime_id.is_some())
     {
         if service.r#type == ServiceType::Spring || service.java_runtime_id.is_some() {
             let req_major = service
@@ -486,7 +504,7 @@ pub fn resolve_service_execution(
         }
     }
 
-    if service.r#type == ServiceType::Node || service.node_runtime_id.is_some() {
+    if service.wsl_distro.is_none() && (service.r#type == ServiceType::Node || service.node_runtime_id.is_some()) {
         let req_major = service
             .required_runtime
             .as_ref()
@@ -638,7 +656,7 @@ pub fn resolve_service_execution(
                         parts.push("-Porg.gradle.java.installations.auto-detect=false".into());
                     }
                 }
-                if !joined.contains("servicedeck-win-classpath.gradle") {
+                if service.wsl_distro.is_none() && !joined.contains("servicedeck-win-classpath.gradle") {
                     if let Some(init_script) = ensure_gradle_classpath_init_script() {
                         parts.push(format!("--init-script \"{}\"", init_script));
                     }
@@ -690,13 +708,17 @@ pub fn resolve_service_execution(
         map.insert(key.to_string(), value);
     }
 
-    let mut spawn_env: HashMap<String, String> = std::env::vars().collect();
+    let mut spawn_env: HashMap<String, String> = if service.wsl_distro.is_some() { HashMap::new() } else { std::env::vars().collect() };
     for entry in &env_entries {
         let actual_val = real_values
             .get(&entry.key)
             .cloned()
             .unwrap_or_else(|| entry.value.clone());
-        set_env_ci(&mut spawn_env, &entry.key, actual_val);
+        if service.wsl_distro.is_some() {
+            spawn_env.insert(entry.key.clone(), actual_val);
+        } else {
+            set_env_ci(&mut spawn_env, &entry.key, actual_val);
+        }
     }
 
     if !path_prefixes.is_empty() {
@@ -791,7 +813,7 @@ pub fn resolve_service_effective_port(
                 if ef_t.is_empty() {
                     continue;
                 }
-                let (_, env_vars) = read_env_file_safe(&service.cwd, ef_t);
+                let (_, env_vars) = read_env_file_safe(service, ef_t);
                 for (k, val) in env_vars {
                     set_val(&k, &val);
                 }

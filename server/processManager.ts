@@ -19,6 +19,7 @@ import {
 } from './portManager.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
 import { StreamTextDecoder } from './textDecoder.js';
+import { WslService } from './wsl.js';
 
 const MAX_LOG_LINES = 10000;
 const ANSI_REGEX = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g;
@@ -97,6 +98,7 @@ interface ManagedProcess {
   child: ChildProcess;
   rootExited: boolean;
   trackedPids: Set<number>;
+  wsl?: WslService;
   stdoutRemainder: string;
   stderrRemainder: string;
   readyResolvers: Array<() => void>;
@@ -112,6 +114,7 @@ export interface ProcessManagerOptions {
 
 export class ProcessManager {
   private processes = new Map<string, ManagedProcess>();
+  private lifecycle = new Map<string, Promise<unknown>>();
   private runtimes = new Map<string, ServiceRuntime>();
   private logs = new Map<string, LogEntry[]>();
   private pendingBroadcast = new Map<string, LogEntry[]>();
@@ -140,6 +143,7 @@ export class ProcessManager {
   private async pollMemoryStats(): Promise<void> {
     const runningEntries: Array<[string, number]> = [];
     for (const [serviceId, rt] of this.runtimes.entries()) {
+      if (this.processes.get(serviceId)?.wsl) continue;
       if ((rt.status === 'running' || rt.status === 'starting') && rt.pid) {
         runningEntries.push([serviceId, rt.pid]);
       }
@@ -150,7 +154,7 @@ export class ProcessManager {
     for (const [serviceId, pid] of runningEntries) {
       const mb = memMap.get(pid);
       const rt = this.runtimes.get(serviceId);
-      if (rt && mb !== undefined && rt.memoryMb !== mb) {
+      if (rt && !rt.wslDistro && rt.pid === pid && mb !== undefined && rt.memoryMb !== mb) {
         rt.memoryMb = mb;
         this.onStatusChange({ ...rt });
       }
@@ -326,7 +330,8 @@ export class ProcessManager {
 
       if (stream !== 'system') {
         const { urls, port } = extractUrlsAndPort(plain);
-        if (port && rt.detectedPort !== port) {
+        const wslPort = this.processes.get(serviceId)?.wsl?.port;
+        if (!wslPort && port && rt.detectedPort !== port) {
           rt.detectedPort = port;
           immediateDirty = true;
         }
@@ -337,7 +342,7 @@ export class ProcessManager {
           }
         }
 
-        if (rt.status === 'starting') {
+        if (rt.status === 'starting' && !wslPort) {
           const readyRe = service?.readyPattern
             ? safeRegExp(service.readyPattern)
             : /(Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|started on https?:\/\/|running (?:on|at) https?:\/\/|SERVICE_READY|Local:\s*https?:\/\/)/i;
@@ -392,25 +397,44 @@ export class ProcessManager {
     }
   }
 
-  public async startService(
+  private async withLifecycle<T>(serviceId: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.lifecycle.get(serviceId) ?? Promise.resolve();
+    const current = previous.then(operation, operation);
+    this.lifecycle.set(serviceId, current);
+    try {
+      return await current;
+    } finally {
+      if (this.lifecycle.get(serviceId) === current) this.lifecycle.delete(serviceId);
+    }
+  }
+
+  public startService(
+    service: ServiceConfig,
+    config: AppConfig,
+    options?: { presetId?: string; presetName?: string; clearPreviousLogs?: boolean }
+  ): Promise<ServiceRuntime> {
+    return this.withLifecycle(service.id, () => this.launchService(service, config, options));
+  }
+
+  private async launchService(
     service: ServiceConfig,
     config: AppConfig,
     options?: { presetId?: string; presetName?: string; clearPreviousLogs?: boolean }
   ): Promise<ServiceRuntime> {
     if (this.processes.has(service.id)) {
       // Must confirm old instance stopped before launching a new one
-      await this.stopService(service.id);
+      await this.stopCurrentService(service.id);
     }
 
     if (options?.clearPreviousLogs) {
       this.clearLogs(service.id);
     }
 
-    if (!fs.existsSync(service.cwd)) {
+    if (!service.wslDistro && !fs.existsSync(service.cwd)) {
       throw new Error(`工作目录不存在: ${service.cwd}`);
     }
 
-    const allRuntimes = await discoverAllRuntimes(config);
+    const allRuntimes = service.wslDistro ? [] : await discoverAllRuntimes(config);
     const { preview, spawnEnv, preset } = resolveServiceExecution(
       service,
       config,
@@ -420,6 +444,7 @@ export class ProcessManager {
     );
 
     const rt: ServiceRuntime = {
+      wslDistro: service.wslDistro,
       serviceId: service.id,
       status: 'starting',
       startedAt: Date.now(),
@@ -448,7 +473,7 @@ export class ProcessManager {
       'system',
       service
     );
-    this.pushLog(service.id, `\x1b[2m  工作目录: ${service.cwd}\x1b[0m`, 'system', service);
+    this.pushLog(service.id, `\x1b[2m  工作目录: ${service.wslDistro ? `WSL (${service.wslDistro}) · ` : ''}${service.cwd}\x1b[0m`, 'system', service);
     this.pushLog(service.id, `\x1b[2m  执行命令: ${preview.command}\x1b[0m`, 'system', service);
     if (preview.loadedFiles.length > 0) {
       const loadedDesc = preview.loadedFiles
@@ -476,19 +501,38 @@ export class ProcessManager {
       }
     }
 
-    const child = spawn(preview.command, {
-      cwd: service.cwd,
-      env: spawnEnv,
-      shell: true,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    let wsl: WslService | undefined;
+    let child: ChildProcess;
+    try {
+      if (service.wslDistro) {
+        wsl = new WslService(service.wslDistro, service.cwd, preview.port);
+        const input = wsl.launchInput(preview.command, spawnEnv);
+        await wsl.prepare();
+        child = wsl.launch(input);
+      } else {
+        child = spawn(preview.command, {
+          cwd: service.cwd,
+          env: spawnEnv,
+          shell: true,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+      }
+    } catch (error) {
+      if (wsl) void wsl.discard().catch(() => {});
+      rt.status = 'error';
+      rt.lastError = (error as Error).message;
+      rt.stoppedAt = Date.now();
+      this.onStatusChange({ ...rt });
+      this.pushLog(service.id, `\x1b[31m✖ 进程启动失败: ${rt.lastError}\x1b[0m`, 'system');
+      throw error;
+    }
 
     const runToken = this.nextRunToken++;
     const trackedPids = new Set<number>();
-    if (child.pid) trackedPids.add(child.pid);
+    if (!wsl && child.pid) trackedPids.add(child.pid);
 
-    rt.pid = child.pid;
+    rt.pid = wsl ? undefined : child.pid;
     this.onStatusChange({ ...rt });
 
     const managed: ManagedProcess = {
@@ -496,6 +540,7 @@ export class ProcessManager {
       child,
       rootExited: false,
       trackedPids,
+      wsl,
       stdoutRemainder: '',
       stderrRemainder: '',
       readyResolvers: [],
@@ -503,7 +548,7 @@ export class ProcessManager {
     this.processes.set(service.id, managed);
 
     // Proactively snapshot descendant PIDs shortly after launch so even if cmd.exe exits early, children stay tracked
-    if (child.pid) {
+    if (!wsl && child.pid) {
       const rootPid = child.pid;
       setTimeout(() => {
         if (this.processes.get(service.id)?.runToken !== runToken) return;
@@ -515,7 +560,7 @@ export class ProcessManager {
       }, 600);
     }
 
-    const readyFallbackTimer = setTimeout(() => {
+    const readyFallbackTimer = wsl ? undefined : setTimeout(() => {
       const currentRt = this.runtimes.get(service.id);
       if (this.processes.get(service.id)?.runToken === runToken && currentRt?.status === 'starting') {
         currentRt.status = 'running';
@@ -524,6 +569,7 @@ export class ProcessManager {
         resolvers.forEach((fn) => fn());
       }
     }, 2500);
+    if (wsl) void this.monitorWsl(service.id, managed, wsl);
 
     const stdoutDecoder = new StreamTextDecoder();
     const stderrDecoder = new StreamTextDecoder();
@@ -547,6 +593,7 @@ export class ProcessManager {
       clearTimeout(readyFallbackTimer);
       if (this.processes.get(service.id)?.runToken !== runToken) return;
       managed.rootExited = true;
+      if (wsl) void wsl.discard().catch(() => {});
       this.pushLog(service.id, `\x1b[31m✖ 进程启动失败: ${err.message}\x1b[0m`, 'system', service, runToken);
       const currentRt = this.runtimes.get(service.id);
       if (currentRt) {
@@ -588,7 +635,7 @@ export class ProcessManager {
       // Natural exit: only continue tracking surviving detached children when the outer launcher exited cleanly (code === 0).
       // On non-zero failure exits, do NOT mistake lingering build daemons (e.g. Gradle Daemon) for a running service.
       void (async () => {
-        if (code === 0) {
+        if (!wsl && code === 0) {
           const surviving = await getAlivePids(Array.from(managed.trackedPids));
           if (this.processes.get(service.id)?.runToken !== runToken) return;
           if (managed.inFlightStop) return;
@@ -613,6 +660,17 @@ export class ProcessManager {
           }
         }
 
+        if (wsl && code !== 0) {
+          try {
+            await wsl.discard();
+            await wsl.stop();
+          } catch (error) {
+            if (this.processes.get(service.id) !== managed || managed.inFlightStop) return;
+            this.markWslStopFailure(service.id, managed, (error as Error).message);
+            return;
+          }
+        }
+        if (this.processes.get(service.id) !== managed || managed.inFlightStop) return;
         this.processes.delete(service.id);
 
         const currentRt = this.runtimes.get(service.id);
@@ -620,7 +678,8 @@ export class ProcessManager {
           currentRt.exitCode = code;
           currentRt.stoppedAt = Date.now();
           currentRt.memoryMb = undefined;
-          currentRt.status = code === 0 || code === null ? 'stopped' : 'error';
+          if (wsl) currentRt.pid = undefined;
+          currentRt.status = code === 0 || (!wsl && code === null) ? 'stopped' : 'error';
           this.onStatusChange({ ...currentRt });
         }
         managed.readyResolvers.splice(0).forEach((fn) => fn());
@@ -636,7 +695,42 @@ export class ProcessManager {
     return { ...rt };
   }
 
-  public async stopService(serviceId: string): Promise<ServiceRuntime> {
+  private async monitorWsl(serviceId: string, managed: ManagedProcess, wsl: WslService): Promise<void> {
+    const current = () => this.processes.get(serviceId) === managed && !managed.rootExited;
+    while (current()) {
+      const rt = this.runtimes.get(serviceId);
+      if (!rt) break;
+      const status = managed.inFlightStop ? undefined : await wsl.status().catch(() => undefined);
+      if (!current()) break;
+      if (status && !managed.inFlightStop) {
+        const elapsed = Date.now() - (rt.startedAt ?? Date.now());
+        const ready = rt.status === 'starting' && (wsl.port ? status.listening : elapsed >= 2500);
+        const changed = rt.pid !== status.pid || rt.memoryMb !== status.memoryMb;
+        rt.pid = status.pid;
+        rt.memoryMb = status.memoryMb;
+        if (ready) {
+          rt.status = 'running';
+          rt.readyAt = Date.now();
+          rt.startupDurationMs = elapsed;
+          if (wsl.port) {
+            const url = `http://127.0.0.1:${wsl.port}`;
+            if (!rt.detectedUrls.includes(url)) rt.detectedUrls.push(url);
+            this.pushLog(serviceId, `\x1b[32m✓ WSL 服务正在监听端口 :${wsl.port}\x1b[0m`, 'system');
+          }
+          managed.readyResolvers.splice(0).forEach((fn) => fn());
+        }
+        if (ready || changed) this.onStatusChange({ ...rt });
+      }
+      const delay = rt.status === 'starting' ? 750 : 3500;
+      await new Promise<void>((resolve) => setTimeout(resolve, delay).unref());
+    }
+  }
+
+  public stopService(serviceId: string): Promise<ServiceRuntime> {
+    return this.withLifecycle(serviceId, () => this.stopCurrentService(serviceId));
+  }
+
+  private async stopCurrentService(serviceId: string): Promise<ServiceRuntime> {
     const managed = this.processes.get(serviceId);
     if (!managed) {
       const rt = this.getRuntime(serviceId);
@@ -676,10 +770,19 @@ export class ProcessManager {
     if (managed.child.pid && !seedPids.includes(managed.child.pid)) {
       seedPids.push(managed.child.pid);
     }
-    const expanded = await listDescendantPids(seedPids);
-    for (const p of expanded) managed.trackedPids.add(p);
-
-    const termRes = await this.terminator(Array.from(managed.trackedPids));
+    let termRes: TerminateTreeResult;
+    if (managed.wsl) {
+      try {
+        await managed.wsl.stop();
+        termRes = { ok: true, trackedPids: [], survivingPids: [] };
+      } catch (error) {
+        termRes = { ok: false, trackedPids: [], survivingPids: [], error: (error as Error).message };
+      }
+    } else {
+      const expanded = await listDescendantPids(seedPids);
+      for (const p of expanded) managed.trackedPids.add(p);
+      termRes = await this.terminator(Array.from(managed.trackedPids));
+    }
 
     // Also wait briefly for Node ChildProcess 'close' event if root hadn't closed yet
     if (termRes.ok && !managed.rootExited) {
@@ -701,6 +804,11 @@ export class ProcessManager {
     }
 
     if (!termRes.ok || termRes.survivingPids.length > 0) {
+      if (managed.wsl) {
+        const message = termRes.error || 'WSL 服务停止失败';
+        this.markWslStopFailure(serviceId, managed, message);
+        throw new Error(message);
+      }
       // Keep tracking surviving PIDs so user can retry stop! Do NOT falsely report stopped!
       const surviving = termRes.survivingPids.length > 0
         ? termRes.survivingPids
@@ -723,10 +831,21 @@ export class ProcessManager {
     liveRt.status = 'stopped';
     liveRt.stoppedAt = Date.now();
     liveRt.memoryMb = undefined;
+    if (managed.wsl) liveRt.pid = undefined;
     liveRt.lastError = undefined;
     this.onStatusChange({ ...liveRt });
     this.pushLog(serviceId, '\x1b[32m■ 服务及全部子进程已确认退出\x1b[0m', 'system');
     return { ...liveRt };
+  }
+
+  private markWslStopFailure(serviceId: string, managed: ManagedProcess, message: string): void {
+    const rt = this.runtimes.get(serviceId);
+    if (!rt) return;
+    rt.status = managed.rootExited ? 'error' : 'running';
+    rt.lastError = message;
+    managed.readyResolvers.splice(0).forEach((fn) => fn());
+    this.onStatusChange({ ...rt });
+    this.pushLog(serviceId, `\x1b[31m✖ 停止服务失败: ${message}\x1b[0m`, 'system');
   }
 
   public async restartService(
@@ -987,7 +1106,7 @@ export class ProcessManager {
   }
 
   public async stopAll(): Promise<void> {
-    const ids = Array.from(this.processes.keys());
+    const ids = Array.from(new Set([...this.processes.keys(), ...this.lifecycle.keys()]));
     const results = await Promise.allSettled(ids.map((id) => this.stopService(id)));
     const errors = results
       .filter((r): r is PromiseRejectedResult => r.status === 'rejected')

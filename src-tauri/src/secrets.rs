@@ -292,6 +292,7 @@ mod tests {
             r#type: ServiceType::Node,
             category: None,
             cwd: ".".into(),
+            wsl_distro: None,
             command: "node index.js".into(),
             args: None,
             port: None,

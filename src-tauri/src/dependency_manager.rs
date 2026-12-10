@@ -146,15 +146,15 @@ pub fn inspect_service_dependencies(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    if service.cwd.trim().is_empty() || !cwd_path.exists() {
+    if service.wsl_distro.is_some() || service.cwd.trim().is_empty() || !cwd_path.exists() {
         return ServiceDependencyStatus {
             service_id: service.id.clone(),
             status: "unknown".into(),
             kind: "none".into(),
             package_manager: None,
             suggested_command: None,
-            effective_command: custom_setup,
-            reason: Some("工作目录不存在".into()),
+            effective_command: if service.wsl_distro.is_some() { None } else { custom_setup },
+            reason: Some(if service.wsl_distro.is_some() { "请在 WSL 发行版中安装依赖" } else { "工作目录不存在" }.into()),
             workspace_root: None,
             is_running_setup: Some(is_running_setup),
         };
@@ -349,6 +349,9 @@ pub async fn start_service_setup(
     config: AppConfig,
     options: RunSetupOptions,
 ) -> Result<(String, String, bool), String> {
+    if service.wsl_distro.is_some() {
+        return Err("请在 WSL 发行版中安装依赖".into());
+    }
     {
         let map = active_setups().lock().await;
         if map.contains_key(&service.id) {

@@ -114,9 +114,15 @@
 
 ---
 
+## 托管 WSL 服务
+
+在 Windows 版中选择 **添加服务 → 添加 WSL 服务**，选择已安装的发行版，填写 `/home/user/my-app` 或 `/mnt/d/Projects/my-app` 等 Linux 工作目录。启动命令填写 `npm run dev` 或 `./mvnw spring-boot:run` 等前台运行命令。运行时和依赖在发行版内安装。环境预设可注入变量，也可加载相对路径或 Linux 绝对路径指定的 `.env` 文件。
+
+服务沿用原有的启停、重启、日志和分组编排入口。填写端口后，ServiceDeck 会在发行版内确认监听套接字属于该服务进程组。发行版需提供 Bash、`setsid`、`ps` 和 `awk`，端口检查需要 `iproute2` 提供的 `ss`。HTTP 探测和浏览器访问依赖 Windows 能访问该 WSL 服务。会另建进程组或转为后台守护进程的服务，请配置为前台运行。
+
 ## 平台定位与正式发布形态
 
-> **平台范围说明**：当前官方发布包与 CI 流水线（[`.github/workflows/build-exe.yml`](./.github/workflows/build-exe.yml)）**仅面向 Windows 10 / 11（x64）**，暂不提供 macOS / Linux 官方构建。
+> 官方安装包面向 **Windows 10 / 11（x64）**。CI 同时在 Linux 上验证 WSL 进程组脚本。
 
 | 形态 | 技术栈 | 说明 |
 | :--- | :--- | :--- |

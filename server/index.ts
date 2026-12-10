@@ -51,6 +51,7 @@ import {
   parseProjectAnalysisOutput,
 } from './aiCli.js';
 import { resolveServiceEffectivePort, resolveServiceExecution } from './envResolver.js';
+import { listWslDistros, validateWslTarget } from './wsl.js';
 import { commitConfigSecretsWithSave, configOwnsSecretRef, getSecret } from './secrets.js';
 import {
   inspectProjectEnvironments,
@@ -837,6 +838,14 @@ app.post('/api/demo/install', async (_req, res) => {
 });
 
 // --- Services CRUD ---
+app.get('/api/wsl/distributions', async (_req, res) => {
+  try {
+    res.json({ distros: await listWslDistros() });
+  } catch (err) {
+    res.status(503).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 app.post('/api/services', async (req, res) => {
   const body = req.body as Partial<ServiceConfig>;
   if (!body.name || !body.cwd || !body.command) {
@@ -844,12 +853,21 @@ app.post('/api/services', async (req, res) => {
     return;
   }
   const now = Date.now();
+  if (body.wslDistro != null) {
+    try {
+      validateWslTarget(body.wslDistro, body.cwd.trim());
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
+  }
   const svc: ServiceConfig = {
     id: body.id || `svc-${now}-${Math.random().toString(36).slice(2, 7)}`,
     name: body.name.trim(),
     type: body.type || 'custom',
     category: body.category?.trim() || undefined,
     cwd: body.cwd.trim(),
+    wslDistro: body.wslDistro ?? undefined,
     command: body.command.trim(),
     args: body.args?.trim() || undefined,
     port: body.port ? Number(body.port) : undefined,
@@ -864,7 +882,7 @@ app.post('/api/services', async (req, res) => {
     readyPattern: body.readyPattern?.trim() || undefined,
     requiredRuntime:
       body.requiredRuntime ||
-      detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom'),
+      (body.wslDistro ? undefined : detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom')),
     javaRuntimeId: body.javaRuntimeId,
     nodeRuntimeId: body.nodeRuntimeId,
     mavenRuntimeId: body.mavenRuntimeId,
@@ -893,12 +911,20 @@ app.post('/api/services/batch-import', async (req, res) => {
       const list: ServiceConfig[] = [];
       for (const body of items) {
         if (!body.name || !body.cwd || !body.command) continue;
+        if (body.wslDistro != null) {
+          try {
+            validateWslTarget(body.wslDistro, body.cwd.trim());
+          } catch {
+            continue;
+          }
+        }
         const svc: ServiceConfig = {
           id: `svc-${now}-${Math.random().toString(36).slice(2, 8)}`,
           name: body.name.trim(),
           type: body.type || 'custom',
           category: body.category?.trim() || undefined,
           cwd: body.cwd.trim(),
+          wslDistro: body.wslDistro ?? undefined,
           command: body.command.trim(),
           args: body.args?.trim() || undefined,
           port: body.port ? Number(body.port) : undefined,
@@ -913,7 +939,7 @@ app.post('/api/services/batch-import', async (req, res) => {
           readyPattern: body.readyPattern?.trim() || undefined,
           requiredRuntime:
             body.requiredRuntime ||
-            detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom'),
+            (body.wslDistro ? undefined : detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom')),
           javaRuntimeId: body.javaRuntimeId,
           nodeRuntimeId: body.nodeRuntimeId,
           mavenRuntimeId: body.mavenRuntimeId,
@@ -961,10 +987,18 @@ app.put('/api/services/:id', async (req, res) => {
         'readyPattern',
         'category',
         'setupCommand',
+        'wslDistro',
       ];
       for (const k of nullableKeys) {
         if ((next as unknown as Record<string, unknown>)[k] === null) {
           delete (next as unknown as Record<string, unknown>)[k];
+        }
+      }
+      if (next.wslDistro !== undefined) {
+        try {
+          validateWslTarget(next.wslDistro, next.cwd);
+        } catch (err) {
+          throw new HttpCommitError(400, (err as Error).message);
         }
       }
       draft.services[idx] = next;
@@ -1007,7 +1041,7 @@ app.post('/api/services/:id/preview-env', async (req, res) => {
     return;
   }
   const { presetId, presetName } = req.body || {};
-  const allRuntimes = await discoverAllRuntimes(config);
+  const allRuntimes = svc.wslDistro ? [] : await discoverAllRuntimes(config);
   const { preview } = resolveServiceExecution(svc, config, presetId, presetName, allRuntimes);
   res.json(preview);
 });
@@ -1019,7 +1053,7 @@ app.post('/api/services/:id/detect-runtime', async (req, res) => {
       const idx = draft.services.findIndex((s) => s.id === id);
       if (idx === -1) throw new HttpCommitError(404, '未找到服务');
       const svc = draft.services[idx];
-      const reqInfo = detectProjectRuntimeRequirement(svc.cwd, svc.type);
+      const reqInfo = svc.wslDistro ? undefined : detectProjectRuntimeRequirement(svc.cwd, svc.type);
       draft.services[idx] = { ...svc, requiredRuntime: reqInfo, updatedAt: Date.now() };
       return { service: draft.services[idx], requiredRuntime: reqInfo };
     });
@@ -1034,6 +1068,10 @@ app.post('/api/services/:id/refresh-envs', async (req, res) => {
   const currentSvc = config.services.find((s) => s.id === id);
   if (!currentSvc) {
     res.status(404).json({ error: '未找到服务' });
+    return;
+  }
+  if (currentSvc.wslDistro) {
+    res.status(400).json({ error: '请在环境预设中手动添加 WSL .env 文件' });
     return;
   }
   const { springProfiles, envFiles, port } = inspectProjectEnvironments(

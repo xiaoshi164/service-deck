@@ -115,9 +115,15 @@
 
 ---
 
+## Services running in WSL
+
+On Windows, choose **Add service → 添加 WSL 服务**, select an installed distribution, and enter a Linux working directory such as `/home/user/my-app` or `/mnt/d/Projects/my-app`. Use a foreground Linux command such as `npm run dev` or `./mvnw spring-boot:run`. Install runtimes and dependencies inside the distribution. Preset variables and relative or absolute Linux `.env` paths are supported.
+
+Start, stop, restart, logs, and group startup use the usual ServiceDeck controls. Configure a port to check whether the service's Linux process group owns the listening socket. The distribution needs Bash, `setsid`, `ps`, `awk`, and `ss` (from `iproute2`) for port checks. HTTP probes and browser URLs use the Windows host's access to the WSL service. Services that create a separate process group or daemonize should be configured to run in the foreground.
+
 ## Platform Support & Release Architecture
 
-> **Platform Scope**: Official releases and CI ([`.github/workflows/build-exe.yml`](./.github/workflows/build-exe.yml)) currently target **Windows 10 / 11 (x64)** only.
+> **Platform Scope**: Official installers target **Windows 10 / 11 (x64)**. CI also exercises the WSL process-group script on Linux.
 
 | Distribution | Tech Stack | Purpose |
 | :--- | :--- | :--- |

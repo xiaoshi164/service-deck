@@ -234,6 +234,7 @@ export interface ServiceConfig {
   type: ServiceType;
   category?: string;
   cwd: string;
+  wslDistro?: string;
   command: string;
   args?: string;
   port?: number;
@@ -546,6 +547,7 @@ export interface ServiceDependencyStatus {
 export type ServiceRuntimeStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
 
 export interface ServiceRuntime {
+  wslDistro?: string;
   serviceId: string;
   status: ServiceRuntimeStatus;
   pid?: number;

@@ -109,6 +109,8 @@ export const api = {
       body: JSON.stringify(body || {}),
     }),
 
+  listWslDistros: () => request<{ distros: string[] }>('/api/wsl/distributions'),
+
   startService: (
     id: string,
     body?: { presetId?: string; presetName?: string; clearPreviousLogs?: boolean }

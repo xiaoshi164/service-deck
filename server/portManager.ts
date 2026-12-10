@@ -137,6 +137,7 @@ export async function listListeningPorts(
 
   for (const s of services) {
     const rt = runtimes?.[s.id];
+    if (s.wslDistro || rt?.wslDistro) continue;
     const isLive = rt && (rt.status === 'running' || rt.status === 'starting');
     if (isLive) {
       if (rt.pid) addPidMapping(rt.pid, s.id);

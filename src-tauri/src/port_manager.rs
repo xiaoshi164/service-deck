@@ -169,6 +169,9 @@ async fn list_listening_ports_inner(
 
     for s in services {
         let rt = runtimes.and_then(|m| m.get(&s.id));
+        if s.wsl_distro.is_some() || rt.is_some_and(|r| r.wsl_distro.is_some()) {
+            continue;
+        }
         let is_live = rt
             .map(|r| matches!(r.status, ServiceRuntimeStatus::Running | ServiceRuntimeStatus::Starting))
             .unwrap_or(false);

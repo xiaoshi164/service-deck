@@ -203,18 +203,22 @@ fn build_suggested_next_steps(
     status: &ServiceRuntimeStatus,
     diagnosis: Option<&ErrorDiagnosis>,
     has_port: bool,
+    use_wsl: bool,
 ) -> Vec<String> {
     let mut steps = Vec::new();
     if let Some(diag) = diagnosis {
         if diag.category == "port_conflict" {
             if let Some(port) = diag.conflict_port {
-                steps.push(format!(
-                    "调用 kill_port(port={}) 释放冲突端口，或修改服务端口后重试。",
-                    port
-                ));
+                steps.push(if use_wsl {
+                    format!("在服务的 WSL 发行版内检查端口 {port} 的占用，或切换端口。")
+                } else {
+                    format!("调用 kill_port(port={port}) 释放冲突端口，或修改服务端口后重试。")
+                });
             }
         } else if diag.category == "jdk_mismatch" {
-            steps.push("调用 list_runtimes 查看可用 JDK，并为该服务切换匹配版本的 JDK。".into());
+            steps.push(if use_wsl { "在服务的 WSL 发行版内切换到匹配的 JDK。" } else {
+                "调用 list_runtimes 查看可用 JDK，并为该服务切换匹配版本的 JDK。"
+            }.into());
         } else if let Some(ref s) = diag.suggestion {
             steps.push(s.clone());
         }
@@ -397,7 +401,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                         "cwd": s.cwd,
                         "command": s.command,
                         "status": rt.map(|r| &r.status),
-                        "pid": rt.and_then(|r| r.pid),
+                        "pid": rt.filter(|r| r.wsl_distro.is_none()).and_then(|r| r.pid),
                         "lastError": rt.and_then(|r| r.last_error.clone()),
                         "activePreset": rt.and_then(|r| r.active_preset_name.clone()).or_else(|| {
                             s.active_preset_id.as_deref().and_then(|pid| s.presets.iter().find(|p| p.id == pid).map(|p| p.name.clone()))
@@ -453,7 +457,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             if args.get("detail").and_then(Value::as_str) != Some("full") {
                 return Ok(json!({
                     "service": { "id": svc.id, "name": svc.name },
-                    "runtime": { "status": rt.status, "pid": rt.pid, "port": rt.detected_port.or(svc.port),
+                    "runtime": { "status": rt.status, "pid": rt.pid.filter(|_| rt.wsl_distro.is_none()), "port": rt.detected_port.or(svc.port),
                         "lastError": rt.last_error, "errorCount": rt.error_count, "warnCount": rt.warn_count }
                 }).to_string());
             }
@@ -777,7 +781,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 && raw_diag.is_none()
                 && rt_owned.error_count == 0;
             let next_steps =
-                build_suggested_next_steps(&rt_owned.status, raw_diag.as_ref(), port.is_some());
+                build_suggested_next_steps(&rt_owned.status, raw_diag.as_ref(), port.is_some(), rt_owned.wsl_distro.is_some() || svc.wsl_distro.is_some());
 
             Ok(serde_json::to_string(&json!({
                 "service": {
@@ -1035,7 +1039,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 },
                 "action": action,
                 "status": rt_owned.status,
-                "pid": rt_owned.pid,
+                "pid": rt_owned.pid.filter(|_| rt_owned.wsl_distro.is_none()),
                 "port": rt_owned.detected_port.or(latest_svc.port),
                 "urls": rt_owned.detected_urls,
                 "startupDurationMs": rt_owned.startup_duration_ms,

@@ -28,6 +28,7 @@ export interface AddServicePrefill {
   port?: number;
   springBuildTool?: 'maven' | 'gradle' | 'jar' | 'custom';
   groupId: string | null;
+  useWsl?: boolean;
 }
 
 const GROUP_COLORS = ['#3574F0', '#38BDF8', '#4ADE80', '#C77DBB', '#F0C674', '#FB7185'];
@@ -160,7 +161,7 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
   const duplicateService = useMemo(() => {
     const key = normalizePathKey(cwd);
     if (!key) return null;
-    return services.find((s) => normalizePathKey(s.cwd) === key) || null;
+    return services.find((s) => !s.wslDistro && normalizePathKey(s.cwd) === key) || null;
   }, [cwd, services]);
 
   const handlePickFolder = async () => {
@@ -269,6 +270,14 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
         <div className="p-4 space-y-3.5 max-h-[75vh] overflow-y-auto">
           {/* Project Directory */}
           <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
+            <button
+              type="button"
+              onClick={() => onProceed({
+                cwd: '', name: '', type: 'custom', command: '',
+                groupId: selectedGroupId || null, useWsl: true,
+              })}
+              className="px-2.5 h-7 rounded-md bg-[#14161c] border border-white/[0.09] hover:bg-[#2c303b] text-xs text-[#70b8ff] cursor-pointer"
+            >添加 WSL 服务</button>
             <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-semibold text-white">项目目录 *</label>
               {inspecting ? (

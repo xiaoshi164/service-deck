@@ -579,6 +579,7 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/runtimes/{id}", delete(delete_runtime))
         // Ports
         .route("/api/ports", get(list_ports))
+        .route("/api/wsl/distributions", get(list_wsl_distributions))
         .route("/api/ports/kill", post(kill_port))
         // Online Updater
         .route("/api/update/status", get(get_update_status))
@@ -830,11 +831,16 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
         .map(str::to_string)
         .or_else(|| presets.first().map(|p| p.id.clone()));
 
+    let wsl_distro: Option<String> = serde_json::from_value(v.get("wslDistro").cloned().unwrap_or(Value::Null))
+        .map_err(|_| "请输入有效的 WSL 发行版名称".to_string())?;
+    if let Some(distro) = &wsl_distro {
+        crate::wsl::validate_target(distro, &cwd)?;
+    }
     let required_runtime = v
         .get("requiredRuntime")
         .cloned()
         .and_then(|x| serde_json::from_value(x).ok())
-        .or_else(|| detect_project_runtime_requirement(&cwd, Some(&svc_type)));
+        .or_else(|| if wsl_distro.is_some() { None } else { detect_project_runtime_requirement(&cwd, Some(&svc_type)) });
 
     Ok(ServiceConfig {
         id: v
@@ -849,6 +855,7 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
             .and_then(|x| x.as_str())
             .map(str::to_string),
         cwd,
+        wsl_distro,
         command,
         args: v.get("args").and_then(|x| x.as_str()).map(str::to_string),
         port: v.get("port").and_then(|x| x.as_u64()).map(|n| n as u16),
@@ -1005,6 +1012,9 @@ async fn update_service(
             }
             let merged = serde_json::from_value::<ServiceConfig>(base_val)
                 .map_err(|_| CommitError::BadRequest("服务配置格式无效".into()))?;
+            if let Some(distro) = &merged.wsl_distro {
+                crate::wsl::validate_target(distro, &merged.cwd).map_err(CommitError::BadRequest)?;
+            }
             let updated_id = merged.id.clone();
             *svc = merged;
             Ok(updated_id)
@@ -1065,7 +1075,7 @@ async fn preview_env(
         return err_json(StatusCode::NOT_FOUND, "未找到服务");
     };
     let req = body.map(|b| b.0).unwrap_or_default();
-    let all_runtimes = discover_all_runtimes(&cfg).await;
+    let all_runtimes = if svc.wsl_distro.is_some() { Vec::new() } else { discover_all_runtimes(&cfg).await };
     let res = resolve_service_execution(
         svc,
         &cfg,
@@ -1085,7 +1095,7 @@ async fn detect_service_runtime(
             let Some(svc) = cfg.services.iter_mut().find(|s| s.id == id) else {
                 return Err(CommitError::NotFound("未找到服务".into()));
             };
-            let req = detect_project_runtime_requirement(&svc.cwd, Some(&svc.r#type));
+            let req = if svc.wsl_distro.is_some() { None } else { detect_project_runtime_requirement(&svc.cwd, Some(&svc.r#type)) };
             svc.required_runtime = req.clone();
             svc.updated_at = now_ms();
             Ok((svc.clone(), req))
@@ -1099,6 +1109,13 @@ async fn detect_service_runtime(
     }
 }
 
+async fn list_wsl_distributions() -> Response {
+    match crate::wsl::list_distros().await {
+        Ok(distros) => Json(json!({ "distros": distros })).into_response(),
+        Err(err) => err_json(StatusCode::SERVICE_UNAVAILABLE, err),
+    }
+}
+
 async fn refresh_service_envs(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -1108,11 +1125,14 @@ async fn refresh_service_envs(
         cfg.services
             .iter()
             .find(|s| s.id == id)
-            .map(|s| (s.cwd.clone(), s.command.clone()))
+            .map(|s| (s.cwd.clone(), s.command.clone(), s.wsl_distro.is_some()))
     };
-    let Some((cwd, command)) = target else {
+    let Some((cwd, command, use_wsl)) = target else {
         return err_json(StatusCode::NOT_FOUND, "未找到服务");
     };
+    if use_wsl {
+        return err_json(StatusCode::BAD_REQUEST, "请在环境预设中手动添加 WSL .env 文件");
+    }
 
     let (spring_profiles, env_files, detected_port) = tokio::task::spawn_blocking(move || {
         inspect_project_environments(&cwd, Some(&command))

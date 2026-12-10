@@ -13,6 +13,18 @@ permissions:
   contents: write
 
 jobs:
+  test-wsl-process-group:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsc -p tsconfig.server.json
+      - run: node --test scripts/harness/test-wsl.mjs
+
   build-tauri-windows:
     name: Build ServiceDeck (Rust + Tauri .exe)
     runs-on: windows-latest

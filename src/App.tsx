@@ -1273,7 +1273,7 @@ export function App() {
                     <div className="hidden md:flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] font-mono">
                       {activeRuntime.pid && (
                         <span className="px-2 py-0.5 rounded-full bg-[var(--surface-3)] tabular-nums">
-                          PID {activeRuntime.pid}
+                          {activeRuntime.wslDistro ? 'WSL PID' : 'PID'} {activeRuntime.pid}
                         </span>
                       )}
                       {activeRuntime.startedAt && (

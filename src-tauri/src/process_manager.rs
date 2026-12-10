@@ -5,15 +5,17 @@ use crate::models::{
 };
 use crate::port_manager::{
     get_alive_pids, get_process_memory_map, hide_window, list_descendant_pids,
-    terminate_process_tree_verified,
+    terminate_process_tree_verified, TerminateTreeResult,
 };
 use crate::runtime_manager::discover_all_runtimes;
+use crate::wsl::WslService;
 use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
@@ -224,11 +226,12 @@ struct ManagedProc {
     stopping: bool,
     stdin_tx: mpsc::UnboundedSender<String>,
     ready_notify: Arc<Notify>,
-    stop_lock: Arc<Mutex<()>>,
+    wsl: Option<WslService>,
 }
 
 pub struct ProcessManager {
     procs: RwLock<HashMap<String, ManagedProc>>,
+    lifecycle: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     runtimes: RwLock<HashMap<String, ServiceRuntime>>,
     logs: RwLock<HashMap<String, VecDeque<LogEntry>>>,
     pending_logs: Mutex<HashMap<String, Vec<LogEntry>>>,
@@ -243,6 +246,7 @@ impl ProcessManager {
     pub fn new(ws_tx: broadcast::Sender<String>) -> Arc<Self> {
         let pm = Arc::new(Self {
             procs: RwLock::new(HashMap::new()),
+            lifecycle: Mutex::new(HashMap::new()),
             runtimes: RwLock::new(HashMap::new()),
             logs: RwLock::new(HashMap::new()),
             pending_logs: Mutex::new(HashMap::new()),
@@ -300,10 +304,11 @@ impl ProcessManager {
             loop {
                 interval.tick().await;
                 let running: Vec<(String, u32)> = {
+                    let procs = pm_mem.procs.read().await;
                     let rts = pm_mem.runtimes.read().await;
                     rts.iter()
                         .filter_map(|(sid, rt)| {
-                            if matches!(
+                            if procs.get(sid).is_some_and(|p| p.wsl.is_none()) && matches!(
                                 rt.status,
                                 ServiceRuntimeStatus::Running | ServiceRuntimeStatus::Starting
                             ) {
@@ -319,8 +324,12 @@ impl ProcessManager {
                 }
                 let pids: Vec<u32> = running.iter().map(|(_, p)| *p).collect();
                 let mem_map = get_process_memory_map(&pids).await;
+                let procs = pm_mem.procs.read().await;
                 let mut rts = pm_mem.runtimes.write().await;
                 for (sid, pid) in running {
+                    if !procs.get(&sid).is_some_and(|p| p.wsl.is_none() && p.tracked_pids.contains(&pid)) {
+                        continue;
+                    }
                     if let Some(&mb) = mem_map.get(&pid) {
                         if let Some(rt) = rts.get_mut(&sid) {
                             if rt.memory_mb != Some(mb) {
@@ -519,6 +528,9 @@ impl ProcessManager {
             }
         }
 
+        let wsl_port = if stream == "system" { None } else {
+            self.procs.read().await.get(service_id).and_then(|p| p.wsl.as_ref()).and_then(|wsl| wsl.port)
+        };
         let plain = strip_ansi(&raw);
         let level = detect_log_level(&plain, stream);
         let entry = {
@@ -558,7 +570,7 @@ impl ProcessManager {
 
                 if stream != "system" {
                     let (urls, port) = extract_urls_and_port(&plain);
-                    if let Some(p) = port {
+                    if let Some(p) = port.filter(|_| wsl_port.is_none()) {
                         if rt.detected_port != Some(p) {
                             rt.detected_port = Some(p);
                             immediate_dirty = true;
@@ -570,7 +582,7 @@ impl ProcessManager {
                             immediate_dirty = true;
                         }
                     }
-                    if rt.status == ServiceRuntimeStatus::Starting {
+                    if rt.status == ServiceRuntimeStatus::Starting && wsl_port.is_none() {
                         let matched_ready = if let Some(pat) = ready_pattern {
                             Regex::new(&format!("(?i){}", pat))
                                 .map(|re| re.is_match(&plain))
@@ -623,6 +635,21 @@ impl ProcessManager {
             .push(entry);
     }
 
+    async fn lock_service(&self, service_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut lifecycle = self.lifecycle.lock().await;
+            lifecycle.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(lock) = lifecycle.get(service_id).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                lifecycle.insert(service_id.to_owned(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
+    }
+
     pub async fn start_service(
         self: &Arc<Self>,
         service: ServiceConfig,
@@ -631,18 +658,19 @@ impl ProcessManager {
         preset_name: Option<String>,
         clear_previous_logs: bool,
     ) -> Result<ServiceRuntime, String> {
+        let _guard = self.lock_service(&service.id).await;
         if self.procs.read().await.contains_key(&service.id) {
             // Confirm old instance stopped before launching a new one
-            self.stop_service(&service.id).await?;
+            self.stop_current_service(&service.id).await?;
         }
         if clear_previous_logs {
             self.clear_logs(&service.id).await;
         }
-        if !Path::new(&service.cwd).exists() {
+        if service.wsl_distro.is_none() && !Path::new(&service.cwd).exists() {
             return Err(format!("工作目录不存在: {}", service.cwd));
         }
 
-        let all_runtimes = discover_all_runtimes(&config).await;
+        let all_runtimes = if service.wsl_distro.is_some() { Vec::new() } else { discover_all_runtimes(&config).await };
         let resolved = resolve_service_execution(
             &service,
             &config,
@@ -666,6 +694,7 @@ impl ProcessManager {
         };
 
         let rt = ServiceRuntime {
+            wsl_distro: service.wsl_distro.clone(),
             service_id: service.id.clone(),
             status: ServiceRuntimeStatus::Starting,
             pid: None,
@@ -713,7 +742,7 @@ impl ProcessManager {
         .await;
         self.push_log(
             &service.id,
-            format!("\x1b[2m  工作目录: {}\x1b[0m", service.cwd),
+            format!("\x1b[2m  工作目录: {}{}\x1b[0m", service.wsl_distro.as_ref().map(|distro| format!("WSL ({distro}) · ")).unwrap_or_default(), service.cwd),
             "system",
             None,
             None,
@@ -778,29 +807,39 @@ impl ProcessManager {
             }
         }
 
-        let mut cmd = Command::new("cmd.exe");
-        #[cfg(windows)]
-        {
-            cmd.raw_arg("/D")
-                .raw_arg("/S")
-                .raw_arg("/C")
-                .raw_arg(format!("\"{}\"", resolved.preview.command));
-        }
-        #[cfg(not(windows))]
-        {
-            cmd.args(["/C", &resolved.preview.command]);
-        }
-        cmd.current_dir(&service.cwd)
-            .env_clear()
-            .envs(&resolved.spawn_env)
-            .stdin(Stdio::piped())
+        let mut wsl = None;
+        let mut startup_input = None;
+        let spawn_result = async {
+            let mut cmd = if let Some(distro) = &service.wsl_distro {
+                let target = WslService::new(distro, &service.cwd, resolved.preview.port)?;
+                let input = target.launch_input(&resolved.preview.command, &resolved.spawn_env)?;
+                wsl = Some(target.clone());
+                target.prepare().await?;
+                startup_input = Some(input);
+                target.command()
+            } else {
+                let mut cmd = Command::new("cmd.exe");
+                #[cfg(windows)]
+                cmd.raw_arg("/D").raw_arg("/S").raw_arg("/C")
+                    .raw_arg(format!("\"{}\"", resolved.preview.command));
+                #[cfg(not(windows))]
+                cmd.args(["/C", &resolved.preview.command]);
+                cmd.current_dir(&service.cwd).env_clear().envs(&resolved.spawn_env);
+                cmd
+            };
+            cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        hide_window(&mut cmd);
+            hide_window(&mut cmd);
+            cmd.spawn().map_err(|e| e.to_string())
+        }.await;
 
-        let mut child = match cmd.spawn() {
+        let mut child = match spawn_result {
             Ok(c) => c,
             Err(e) => {
+                if let Some(wsl) = &wsl {
+                    wsl.discard().await;
+                }
                 self.push_log(
                     &service.id,
                     format!("\x1b[31m✖ 进程启动失败: {}\x1b[0m", e),
@@ -822,7 +861,7 @@ impl ProcessManager {
             }
         };
 
-        let pid = child.id();
+        let pid = if wsl.is_some() { None } else { child.id() };
         let run_token = self.next_run_token.fetch_add(1, Ordering::Relaxed);
         let ready_notify = Arc::new(Notify::new());
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
@@ -851,7 +890,7 @@ impl ProcessManager {
                     stopping: false,
                     stdin_tx,
                     ready_notify: Arc::clone(&ready_notify),
-                    stop_lock: Arc::new(Mutex::new(())),
+                    wsl: wsl.clone(),
                 },
             );
         }
@@ -876,6 +915,9 @@ impl ProcessManager {
 
         if let Some(mut stdin) = child.stdin.take() {
             tokio::spawn(async move {
+                if let Some(input) = startup_input {
+                    if stdin.write_all(input.as_bytes()).await.is_err() { return; }
+                }
                 while let Some(line) = stdin_rx.recv().await {
                     let payload = if line.ends_with('\n') {
                         line
@@ -894,7 +936,12 @@ impl ProcessManager {
         let sid_fb = service.id.clone();
         let notify_fb = Arc::clone(&ready_notify);
         let target_port = resolved.preview.port;
+        let wsl_probe = wsl.clone();
         tokio::spawn(async move {
+            if let Some(target) = wsl_probe {
+                pm_fb.monitor_wsl(sid_fb, run_token, notify_fb, target).await;
+                return;
+            }
             if let Some(port) = target_port {
                 // Real TCP port readiness probe: wait until the port actively accepts connections
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -1023,7 +1070,7 @@ impl ProcessManager {
             }
         });
 
-        if let Some(stdout) = child.stdout.take() {
+        let stdout_task = child.stdout.take().map(|stdout| {
             let pm_out = Arc::clone(self);
             let sid = service.id.clone();
             let rpat = service.ready_pattern.clone();
@@ -1042,10 +1089,10 @@ impl ProcessManager {
                         }
                     }
                 }
-            });
-        }
+            })
+        });
 
-        if let Some(stderr) = child.stderr.take() {
+        let stderr_task = child.stderr.take().map(|stderr| {
             let pm_err = Arc::clone(self);
             let sid = service.id.clone();
             let rpat = service.ready_pattern.clone();
@@ -1064,8 +1111,8 @@ impl ProcessManager {
                         }
                     }
                 }
-            });
-        }
+            })
+        });
 
         let pm_wait = Arc::clone(self);
         let sid_wait = service.id.clone();
@@ -1075,6 +1122,13 @@ impl ProcessManager {
                 Ok(status) => status.code(),
                 Err(_) => None,
             };
+            if wsl.is_some() {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                    if let Some(task) = stdout_task { let _ = task.await; }
+                    if let Some(task) = stderr_task { let _ = task.await; }
+                }).await;
+            }
+            let _guard = pm_wait.lock_service(&sid_wait).await;
 
             let (is_current, is_stopping, tracked) = {
                 let procs = pm_wait.procs.read().await;
@@ -1096,7 +1150,7 @@ impl ProcessManager {
             // Only continue tracking surviving detached children when the outer launcher exited cleanly (code == 0).
             // If the root launch command exited with a non-zero error code, treat it as a real failure rather than
             // mistaking a lingering build daemon (e.g. Gradle Daemon) for a healthy running service.
-            let is_clean_exit = exit_code == Some(0);
+            let is_clean_exit = wsl.is_none() && exit_code == Some(0);
             if is_clean_exit {
                 let surviving = get_alive_pids(&tracked).await;
                 if !surviving.is_empty() {
@@ -1139,6 +1193,20 @@ impl ProcessManager {
                 }
             }
 
+            if let Some(target) = wsl.as_ref().filter(|_| exit_code != Some(0)) {
+                target.discard().await;
+                if let Err(error) = target.stop().await {
+                    let mut rts = pm_wait.runtimes.write().await;
+                    if let Some(rt) = rts.get_mut(&sid_wait) {
+                        rt.status = ServiceRuntimeStatus::Error;
+                        rt.last_error = Some(error);
+                        pm_wait.broadcast(&WsServerMessage::Status { runtime: rt.clone() });
+                    }
+                    notify_wait.notify_waiters();
+                    return;
+                }
+            }
+
             {
                 let mut procs = pm_wait.procs.write().await;
                 if procs
@@ -1159,7 +1227,8 @@ impl ProcessManager {
                     cur.exit_code = exit_code;
                     cur.stopped_at = Some(now_ms());
                     cur.memory_mb = None;
-                    cur.status = if exit_code == Some(0) || exit_code.is_none() {
+                    if wsl.is_some() { cur.pid = None; }
+                    cur.status = if exit_code == Some(0) || (wsl.is_none() && exit_code.is_none()) {
                         ServiceRuntimeStatus::Stopped
                     } else {
                         ServiceRuntimeStatus::Error
@@ -1189,11 +1258,65 @@ impl ProcessManager {
         Ok(latest)
     }
 
+    async fn monitor_wsl(self: Arc<Self>, service_id: String, run_token: u64, notify: Arc<Notify>, wsl: WslService) {
+        loop {
+            let stopping = match self.procs.read().await.get(&service_id) {
+                Some(p) if p.run_token == run_token => p.stopping,
+                _ => return,
+            };
+            if stopping {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                continue;
+            }
+            let status = wsl.status().await;
+            let mut delay = 750;
+            let mut ready = false;
+            {
+                let procs = self.procs.read().await;
+                let Some(p) = procs.get(&service_id).filter(|p| p.run_token == run_token) else { return; };
+                let mut rts = self.runtimes.write().await;
+                let Some(rt) = rts.get_mut(&service_id) else { return; };
+                if let Some(status) = status.filter(|_| !p.stopping) {
+                    let elapsed = now_ms().saturating_sub(rt.started_at.unwrap_or_else(now_ms));
+                    ready = rt.status == ServiceRuntimeStatus::Starting
+                        && if wsl.port.is_some() { status.listening } else { elapsed >= 2500 };
+                    let changed = rt.pid != status.pid || rt.memory_mb != Some(status.memory_mb);
+                    rt.pid = status.pid;
+                    rt.memory_mb = Some(status.memory_mb);
+                    if ready {
+                        rt.status = ServiceRuntimeStatus::Running;
+                        rt.ready_at = Some(now_ms());
+                        rt.startup_duration_ms = Some(elapsed);
+                        if let Some(port) = wsl.port {
+                            let url = format!("http://127.0.0.1:{port}");
+                            if !rt.detected_urls.contains(&url) { rt.detected_urls.push(url); }
+                        }
+                        notify.notify_waiters();
+                    }
+                    if changed || ready { self.broadcast(&WsServerMessage::Status { runtime: rt.clone() }); }
+                }
+                if rt.status != ServiceRuntimeStatus::Starting { delay = 3500; }
+            }
+            if let Some(port) = wsl.port.filter(|_| ready) {
+                self.push_log(&service_id, format!("\x1b[32m✓ WSL 服务正在监听端口 :{port}\x1b[0m"), "system", None, Some(run_token)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
+
     pub async fn stop_service(&self, service_id: &str) -> Result<ServiceRuntime, String> {
-        let stop_lock = {
-            let procs = self.procs.read().await;
-            match procs.get(service_id) {
-                Some(p) => Arc::clone(&p.stop_lock),
+        let _guard = self.lock_service(service_id).await;
+        self.stop_current_service(service_id).await
+    }
+
+    async fn stop_current_service(&self, service_id: &str) -> Result<ServiceRuntime, String> {
+        let (run_token, seed_pids, wsl) = {
+            let mut procs = self.procs.write().await;
+            match procs.get_mut(service_id) {
+                Some(p) => {
+                    p.stopping = true;
+                    (p.run_token, p.tracked_pids.iter().copied().collect::<Vec<_>>(), p.wsl.clone())
+                }
                 None => {
                     let mut rts = self.runtimes.write().await;
                     let rt = rts
@@ -1205,29 +1328,6 @@ impl ProcessManager {
                         runtime: rt.clone(),
                     });
                     return Ok(rt.clone());
-                }
-            }
-        };
-
-        // Serialize concurrent stop calls on this service
-        let _guard = stop_lock.lock().await;
-
-        let (run_token, seed_pids) = {
-            let mut procs = self.procs.write().await;
-            match procs.get_mut(service_id) {
-                Some(p) => {
-                    p.stopping = true;
-                    (p.run_token, p.tracked_pids.iter().copied().collect::<Vec<_>>())
-                }
-                None => {
-                    let rt = self
-                        .runtimes
-                        .read()
-                        .await
-                        .get(service_id)
-                        .cloned()
-                        .unwrap_or_else(|| ServiceRuntime::stopped(service_id.to_string()));
-                    return Ok(rt);
                 }
             }
         };
@@ -1251,7 +1351,7 @@ impl ProcessManager {
         )
         .await;
 
-        let expanded = list_descendant_pids(&seed_pids).await;
+        let expanded = if wsl.is_some() { Vec::new() } else { list_descendant_pids(&seed_pids).await };
         {
             let mut procs = self.procs.write().await;
             if let Some(p) = procs.get_mut(service_id) {
@@ -1275,7 +1375,12 @@ impl ProcessManager {
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(5000);
-        let term = terminate_process_tree_verified(&all_seeds, timeout_ms).await;
+        let term = if let Some(wsl) = &wsl {
+            let result = wsl.stop().await;
+            TerminateTreeResult { ok: result.is_ok(), error: result.err(), surviving_pids: Vec::new() }
+        } else {
+            terminate_process_tree_verified(&all_seeds, timeout_ms).await
+        };
 
         if !term.ok || !term.surviving_pids.is_empty() {
             let surviving = if term.surviving_pids.is_empty() {
@@ -1302,7 +1407,7 @@ impl ProcessManager {
                 let mut rts = self.runtimes.write().await;
                 if let Some(rt) = rts.get_mut(service_id) {
                     rt.status = ServiceRuntimeStatus::Running;
-                    rt.pid = surviving.first().copied();
+                    if wsl.is_none() { rt.pid = surviving.first().copied(); }
                     rt.last_error = Some(err_msg.clone());
                     self.broadcast(&WsServerMessage::Status {
                         runtime: rt.clone(),
@@ -1339,6 +1444,7 @@ impl ProcessManager {
             rt.status = ServiceRuntimeStatus::Stopped;
             rt.stopped_at = Some(now_ms());
             rt.memory_mb = None;
+            if wsl.is_some() { rt.pid = None; }
             rt.last_error = None;
             self.broadcast(&WsServerMessage::Status {
                 runtime: rt.clone(),
@@ -1718,18 +1824,22 @@ impl ProcessManager {
     }
 
     pub async fn active_service_ids(&self) -> Vec<String> {
-        self.procs.read().await.keys().cloned().collect()
+        let mut ids: HashSet<_> = self.procs.read().await.keys().cloned().collect();
+        ids.extend(self.lifecycle.lock().await.iter()
+            .filter(|(_, lock)| lock.strong_count() > 0)
+            .map(|(id, _)| id.clone()));
+        ids.into_iter().collect()
     }
 
     pub async fn stop_all(&self) {
-        let ids: Vec<String> = self.procs.read().await.keys().cloned().collect();
+        let ids = self.active_service_ids().await;
         if ids.is_empty() {
             return;
         }
         let this = self;
         let futures = ids.into_iter().map(move |id| async move {
             match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
+                Duration::from_secs(20),
                 this.stop_service(&id),
             )
             .await

@@ -193,14 +193,17 @@ function resolveServiceProbeUrl(
 function buildSuggestedNextSteps(
   status: string,
   diagnosis: ErrorDiagnosis | null,
-  hasPort: boolean
+  hasPort: boolean,
+  useWsl: boolean,
 ): string[] {
   const steps: string[] = [];
   if (diagnosis) {
     if (diagnosis.category === 'port_conflict' && diagnosis.conflictPort) {
-      steps.push(`调用 kill_port(port=${diagnosis.conflictPort}) 释放冲突端口，或修改服务端口后重试。`);
+      steps.push(useWsl
+        ? `在服务的 WSL 发行版内检查端口 ${diagnosis.conflictPort} 的占用，或切换端口。`
+        : `调用 kill_port(port=${diagnosis.conflictPort}) 释放冲突端口，或修改服务端口后重试。`);
     } else if (diagnosis.category === 'jdk_mismatch') {
-      steps.push('调用 list_runtimes 查看可用 JDK，并为该服务切换匹配版本的 JDK。');
+      steps.push(useWsl ? '在服务的 WSL 发行版内切换到匹配的 JDK。' : '调用 list_runtimes 查看可用 JDK，并为该服务切换匹配版本的 JDK。');
     } else if (diagnosis.suggestion) {
       steps.push(diagnosis.suggestion);
     }
@@ -293,7 +296,7 @@ export function createMcpController(deps: {
               cwd: s.cwd,
               command: s.command,
               status: rt?.status ?? 'stopped',
-              pid: rt?.pid,
+              pid: rt?.wslDistro ? undefined : rt?.pid,
               lastError: rt?.lastError,
               activePreset:
                 rt?.activePresetName ||
@@ -335,7 +338,7 @@ export function createMcpController(deps: {
             service: { id: svc.id, name: svc.name },
             runtime: {
               status: rt.status,
-              pid: rt.pid ?? null,
+              pid: rt.wslDistro ? null : rt.pid ?? null,
               port: rt.detectedPort ?? svc.port ?? null,
               lastError: rt.lastError ?? null,
               errorCount: rt.errorCount,
@@ -552,7 +555,7 @@ export function createMcpController(deps: {
             lastError: rt.lastError ?? null,
             diagnosis,
             recentErrorLogs,
-            suggestedNextSteps: buildSuggestedNextSteps(rt.status, rawDiag, Boolean(port)),
+            suggestedNextSteps: buildSuggestedNextSteps(rt.status, rawDiag, Boolean(port), Boolean(rt.wslDistro ?? svc.wslDistro)),
           }
         );
       }
@@ -685,7 +688,7 @@ export function createMcpController(deps: {
             service: { id: latestSvc.id, name: latestSvc.name, type: latestSvc.type },
             action,
             status: rt.status,
-            pid: rt.pid ?? null,
+            pid: rt.wslDistro ? null : rt.pid ?? null,
             port: rt.detectedPort ?? latestSvc.port ?? null,
             urls: rt.detectedUrls,
             startupDurationMs: rt.startupDurationMs ?? null,

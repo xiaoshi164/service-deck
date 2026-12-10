@@ -142,6 +142,10 @@ export function inspectServiceDependencies(service: ServiceConfig): ServiceDepen
   const customSetup = service.setupCommand?.trim() || undefined;
   const isRunningSetup = activeSetups.has(service.id);
 
+  if (service.wslDistro) {
+    return { serviceId: service.id, status: 'unknown', kind: 'none', reason: '请在 WSL 发行版中安装依赖', isRunningSetup: false };
+  }
+
   if (!cwd || !fs.existsSync(cwd)) {
     return {
       serviceId: service.id,
@@ -278,6 +282,7 @@ export async function startServiceSetup(
   config: AppConfig,
   options: RunSetupOptions = {}
 ): Promise<{ ok: boolean; command: string; cwd: string; alreadyRunning?: boolean }> {
+  if (service.wslDistro) throw new Error('请在 WSL 发行版中安装依赖');
   if (activeSetups.has(service.id)) {
     return {
       ok: true,

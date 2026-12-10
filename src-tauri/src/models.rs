@@ -410,6 +410,8 @@ pub struct ServiceConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
     pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wsl_distro: Option<String>,
     pub command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<String>,
@@ -929,6 +931,8 @@ pub enum ServiceRuntimeStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceRuntime {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wsl_distro: Option<String>,
     pub service_id: String,
     pub status: ServiceRuntimeStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -969,6 +973,7 @@ pub struct ServiceRuntime {
 impl ServiceRuntime {
     pub fn stopped(service_id: String) -> Self {
         Self {
+            wsl_distro: None,
             service_id,
             status: ServiceRuntimeStatus::Stopped,
             pid: None,
