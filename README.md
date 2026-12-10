@@ -36,7 +36,7 @@
     <td align="center">
       <img src="docs/screenshots/console-dark.png" alt="ServiceDeck Obsidian Dark" />
       <br />
-      <sub><strong>Obsidian Dark</strong> — Frameless titlebar, custom color groups & real-time ANSI log console</sub>
+      <sub><strong>Obsidian Dark</strong> — Material 3 Activity Rail, color groups, live TCP status & ANSI log console</sub>
     </td>
     <td align="center">
       <img src="docs/screenshots/console-light.png" alt="ServiceDeck Alabaster Light" />
@@ -46,18 +46,34 @@
   </tr>
 </table>
 
-### Settings Center · 6 Designer Themes, Low-DPI Font Scale & Launch Options
+### Unified MCP Gateway Hub & AI + Playwright Scenario Testing
 <table>
   <tr>
     <td align="center">
-      <img src="docs/screenshots/settings-themes.png" alt="Settings Center & 6 Curated Themes" />
+      <img src="docs/screenshots/mcp-hub.png" alt="Unified MCP Gateway Hub" />
       <br />
-      <sub><strong>Settings Center</strong> — 6 curated themes, Bilingual UI, Font Scale (90%–150%) & ClearType boost</sub>
+      <sub><strong>Unified MCP Hub</strong> — One-click gateway injection & live config status across 8 AI CLIs/IDEs</sub>
     </td>
     <td align="center">
-      <img src="docs/screenshots/launch-env.png" alt="Launch Option Cards & Real Environment Detection" />
+      <img src="docs/screenshots/scenarios.png" alt="AI + Playwright Group Scenario Testing" />
       <br />
-      <sub><strong>Smart Launch & Real Env Scanner</strong> — Multi-module Gradle/Maven cards & zero fake profiles</sub>
+      <sub><strong>AI + Playwright Scenarios</strong> — Cross-service dependency plan, connectivity self-checks & frozen replay</sub>
+    </td>
+  </tr>
+</table>
+
+### Built-in Code Editor & Settings Center
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/code-editor.png" alt="Built-in Multi-Tab Code Editor" />
+      <br />
+      <sub><strong>Built-in Code Editor</strong> — Service file explorer, syntax highlighting & one-click Save & Restart</sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/settings-themes.png" alt="Settings Center, Accent Seed & 6 Curated Themes" />
+      <br />
+      <sub><strong>Settings Center</strong> — 6 themes, Accent Seed palette, Fluid/Reduced motion, Bilingual UI & DPI scaling</sub>
     </td>
   </tr>
 </table>
@@ -89,13 +105,13 @@
 - Group-level end-to-end verification driven by local AI CLIs (Codex / Claude Code / Gemini / OpenCode / Qoder) and built-in Playwright / CDP browser automation.
 - Supports AI preflight checks, live DOM exploration, deterministic frozen replay (zero AI calls on re-runs), Playwright Auth Vault for login sessions, correlated backend error extraction, and self-contained offline HTML test reports with embedded screenshots.
 
-### 6. Unified MCP Hub & Built-in ServiceDeck MCP Server
-- **Unified MCP Hub (`MCP Hub` rail tab)**: maintain Stdio & HTTP MCP servers in a single registry, import existing configs from local CLIs or pasted JSON, and sync non-destructively in one click across **Claude Code CLI**, **Codex CLI (TOML)**, **Gemini CLI**, **OpenCode CLI**, **Qoder CLI**, **Cursor**, **Windsurf**, and **Antigravity**.
-- **Built-in ServiceDeck MCP Server**: local loopback HTTP endpoint (`http://127.0.0.1:19527/mcp`) and `ServiceDeck.exe --mcp` Stdio bridge with Bearer Token auth, Read-Only / Full Control mode toggle, and live audit log.
+### 6. Unified MCP Gateway Hub & Token-Optimized Built-in MCP Server
+- **Unified MCP Hub (`MCP Hub` rail tab)**: manage Stdio & HTTP upstream MCP servers in one registry, select per-server allowed tools to keep AI context lean, import existing configs from local CLIs or JSON, and inject/sync the ServiceDeck gateway non-destructively across **Claude Code CLI**, **Codex CLI (TOML)**, **Gemini CLI**, **OpenCode CLI**, **Qoder CLI**, **Cursor**, **Windsurf**, and **Antigravity** with live drift detection.
+- **Token-Optimized Built-in MCP Server**: local loopback Streamable HTTP gateway (`http://127.0.0.1:19527/mcp`) and `ServiceDeck.exe --mcp` Stdio bridge with Bearer Token auth, Read-Only (~600 tokens, 8 tools) / Full Control mode toggle, compact status responses, incremental `afterId` log polling, and live audit log.
 
 ### 7. Secret Protection & Crafted Desktop Experience
 - Lock sensitive env variables (`🔒`) to store them in **Windows Credential Manager** (Rust desktop) or **Windows DPAPI-sealed AES-256-GCM vault** (Node dev backend)—masked in UI and never saved in plaintext to `config.json`.
-- Frameless Tauri v2 window, system tray, parallel clean shutdown with live progress during in-app updates, 6 curated dark/light themes, low-DPI font scaling (`90%–150%`), ClearType sharpness boost, and instant **English / 简体中文** UI switching.
+- Material 3 × HeroUI fluid desktop UI with isolated Activity Rail workspaces, frameless Tauri v2 window, system tray, parallel clean shutdown with live progress during in-app updates, 6 curated dark/light themes, dynamic **Accent Seed** color tinting, Fluid / Reduced motion mode, low-DPI font scaling (`90%–150%`), ClearType sharpness boost, and instant **English / 简体中文** UI switching.
 
 ---
 

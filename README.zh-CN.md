@@ -36,7 +36,7 @@
     <td align="center">
       <img src="docs/screenshots/console-dark.png" alt="ServiceDeck 黑曜极夜主题" />
       <br />
-      <sub><strong>黑曜极夜 (Obsidian Dark)</strong> — 无边框一体化顶栏、彩色自定义分组与实时 ANSI 控制台</sub>
+      <sub><strong>黑曜极夜 (Obsidian Dark)</strong> — Material 3 左侧导轨、彩色自定义分组、实时端口探活与 ANSI 控制台</sub>
     </td>
     <td align="center">
       <img src="docs/screenshots/console-light.png" alt="ServiceDeck 苹果极简白主题" />
@@ -46,18 +46,34 @@
   </tr>
 </table>
 
-### 设置中心 · 6 套精选主题、低分屏字号调节与启动卡片
+### 统一 MCP 网关管理与 AI + Playwright 跨端场景测试
 <table>
   <tr>
     <td align="center">
-      <img src="docs/screenshots/settings-themes.png" alt="设置中心与 6 套精选主题" />
+      <img src="docs/screenshots/mcp-hub.png" alt="统一 MCP 网关管理中心" />
       <br />
-      <sub><strong>统一设置中心</strong> — 6 套深浅主题、中英文语言切换、界面字号缩放与 ClearType 低分屏增强</sub>
+      <sub><strong>统一 MCP 网关管理</strong> — 一键无损注入 8 款 AI CLI / IDE，实时校验配置一致性与连通状态</sub>
     </td>
     <td align="center">
-      <img src="docs/screenshots/launch-env.png" alt="服务启动方式卡片与真实环境扫描" />
+      <img src="docs/screenshots/scenarios.png" alt="AI + Playwright 分组场景测试" />
       <br />
-      <sub><strong>智能启动卡片与真实环境扫描</strong> — 多模块 Gradle/Maven 任务列表、真实 Profile 识别</sub>
+      <sub><strong>AI + Playwright 场景测试</strong> — 智能分析跨服务链路依赖、代理连通自检与 0-AI 固化回放</sub>
+    </td>
+  </tr>
+</table>
+
+### 内置代码编辑器与外观设置中心
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/code-editor.png" alt="内置多标签代码编辑器" />
+      <br />
+      <sub><strong>内置文件与代码编辑器</strong> — 服务内嵌文件树、多标签语法高亮与「保存并重启服务」</sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/settings-themes.png" alt="设置中心、主色调色板与 6 套精选主题" />
+      <br />
+      <sub><strong>统一设置中心</strong> — 6 套精选深浅主题、Accent Seed 主色调色板、灵动/精简动效与低分屏清晰度调节</sub>
     </td>
   </tr>
 </table>
@@ -88,13 +104,13 @@
 - 接入本机 AI CLI（Codex / Claude Code / Gemini / OpenCode / Qoder）与内置 Playwright / CDP 浏览器自动化，面向整个服务分组执行跨端业务场景验证。
 - 支持 AI 前置检查、DOM 自动探索、冻结动作 0-AI 确定性回放、登录态凭证库（Auth Vault）、失败瞬间自动关联后端服务错误日志，并可导出内嵌截图的独立离线 HTML 测试报告。
 
-### 6. 统一 MCP 管理中心 & 内置 ServiceDeck MCP Server
-- **统一 MCP 管理中心（左侧导航「MCP 管理」）**：在一个地方维护全部 Stdio / HTTP MCP 服务，支持从本机已有 CLI 扫描导入或粘贴 JSON 导入，并一键**无损合并同步**到 **Claude Code CLI**、**Codex CLI（TOML）**、**Gemini CLI**、**OpenCode CLI**、**Qoder CLI**、**Cursor**、**Windsurf**、**Antigravity**，保留原有其他配置。
-- **内置 ServiceDeck MCP Server**：提供本机回环 HTTP MCP（`http://127.0.0.1:19527/mcp`）与 `ServiceDeck.exe --mcp` Stdio 桥接，支持 Bearer Token 鉴权、只读/完整控制模式切换与调用审计。
+### 6. 统一 MCP 网关管理 & 低 Token 消耗的内置 MCP Server
+- **统一 MCP 管理中心（左侧导航「MCP 管理」）**：在一个地方维护全部 Stdio / HTTP 上游 MCP 服务，支持按工具精细勾选公开范围以节省模型上下文；支持从本机已有 CLI 扫描导入或粘贴 JSON 导入，并一键**无损注入同步**到 **Claude Code CLI**、**Codex CLI（TOML）**、**Gemini CLI**、**OpenCode CLI**、**Qoder CLI**、**Cursor**、**Windsurf**、**Antigravity**，实时检测配置漂移与网关连通性。
+- **内置 ServiceDeck MCP Server**：提供本机回环 Streamable HTTP 网关（`http://127.0.0.1:19527/mcp`）与 `ServiceDeck.exe --mcp` Stdio 桥接，支持 Bearer Token 鉴权、只读（约 600 tokens，8 工具）/ 完整控制模式切换、精简状态响应、`afterId` 增量日志轮询与调用审计。
 
 ### 7. 系统凭据密钥保护 & 桌面体验
 - 服务变量、环境覆盖变量与分组共享变量支持 **🔒 密钥锁**：Rust 正式版写入 **Windows 凭据管理器**，Node 开发版使用 **Windows DPAPI 加密保险箱（AES-256-GCM）**，`config.json` 绝不落明文。
-- 无边框原生 Tauri v2 窗口、系统托盘、安装更新时并行停服并实时展示进度、6 套深浅主题、低分屏字号缩放（90%–150%）、ClearType 锐化增强以及中英文切换。
+- Material 3 × HeroUI 灵动界面设计，工作区导轨严格隔离，无边框原生 Tauri v2 窗口、系统托盘、安装更新时并行停服并实时展示进度；内置 6 套深浅主题、**Accent Seed 主色调色板**、灵动/精简动效模式、低分屏字号缩放（90%–150%）、ClearType 锐化增强以及中英文切换。
 
 ---
 
