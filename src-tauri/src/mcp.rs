@@ -1,7 +1,7 @@
 use crate::diagnosis::{diagnose_latest_failure, ErrorDiagnosis};
 use crate::env_resolver::resolve_service_execution;
 use crate::models::{
-    now_ms, McpCallRecord, McpConfig, ServiceConfig, ServiceGroup, ServiceRuntime,
+    now_ms, LogEntry, McpCallRecord, McpConfig, ServiceConfig, ServiceGroup, ServiceRuntime,
     ServiceRuntimeStatus,
 };
 use crate::port_manager::{kill_process_tree, list_listening_ports};
@@ -17,6 +17,133 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+const DEFAULT_DIAG_EXCERPT_MAX_BYTES: usize = 4096;
+const MIN_DIAG_EXCERPT_MAX_BYTES: usize = 256;
+const MAX_DIAG_EXCERPT_MAX_BYTES: usize = 16384;
+const MAX_LAST_ERROR_BYTES: usize = 512;
+const MAX_DIAG_HEADLINE_BYTES: usize = 256;
+const MAX_DIAG_DETAIL_BYTES: usize = 512;
+
+fn clip_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let ellipsis_len = '…'.len_utf8();
+    if max_bytes <= ellipsis_len {
+        return "…".to_string();
+    }
+    let mut end = max_bytes - ellipsis_len;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].to_string();
+    out.push('…');
+    out
+}
+
+fn parse_diag_excerpt_options(args: &Value) -> (bool, usize) {
+    let include_excerpt = args
+        .get("includeLogExcerpt")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_bytes = args
+        .get("maxBytes")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_DIAG_EXCERPT_MAX_BYTES as u64)
+        .clamp(
+            MIN_DIAG_EXCERPT_MAX_BYTES as u64,
+            MAX_DIAG_EXCERPT_MAX_BYTES as u64,
+        ) as usize;
+    (include_excerpt, max_bytes)
+}
+
+fn collect_bounded_error_logs(err_entries: &[&LogEntry], max_bytes: usize) -> Vec<String> {
+    if err_entries.is_empty() || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for l in err_entries.iter().rev() {
+        let mut line = format!("[{}][{}] {}", format_ts_short(l.ts), l.level, l.plain);
+        let sep = usize::from(!out.is_empty());
+        if used + sep + line.len() > max_bytes {
+            if !out.is_empty() {
+                break;
+            }
+            line = clip_utf8(&line, max_bytes);
+        }
+        used += sep + line.len();
+        out.push(line);
+    }
+    out.reverse();
+    out
+}
+
+fn build_mcp_diagnosis_bundle(
+    logs: &[LogEntry],
+    raw_diag: Option<&ErrorDiagnosis>,
+    include_excerpt: bool,
+    max_bytes: usize,
+) -> (Value, Vec<u64>, Option<Vec<String>>) {
+    let mut err_entries: Vec<&LogEntry> = logs
+        .iter()
+        .filter(|l| l.level == "ERROR" || l.stream == "stderr")
+        .rev()
+        .take(12)
+        .collect();
+    err_entries.reverse();
+    let recent_error_log_ids: Vec<u64> = err_entries.iter().map(|l| l.id).collect();
+
+    if !include_excerpt {
+        let diag_val = match raw_diag {
+            Some(d) => {
+                let mut val = serde_json::to_value(d).unwrap_or(Value::Null);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "headline".into(),
+                        Value::String(clip_utf8(&d.headline, MAX_DIAG_HEADLINE_BYTES)),
+                    );
+                    obj.insert(
+                        "detail".into(),
+                        Value::String(clip_utf8(&d.detail, MAX_DIAG_DETAIL_BYTES)),
+                    );
+                    obj.remove("copyText");
+                }
+                val
+            }
+            None => Value::Null,
+        };
+        return (diag_val, recent_error_log_ids, None);
+    }
+
+    let mut copy_used = 0usize;
+    let diag_val = match raw_diag {
+        Some(d) => {
+            let copy_budget = max_bytes / 2;
+            let clipped_copy = clip_utf8(&d.copy_text, copy_budget);
+            copy_used = clipped_copy.len();
+            let mut val = serde_json::to_value(d).unwrap_or(Value::Null);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "headline".into(),
+                    Value::String(clip_utf8(&d.headline, MAX_DIAG_HEADLINE_BYTES)),
+                );
+                obj.insert(
+                    "detail".into(),
+                    Value::String(clip_utf8(&d.detail, MAX_DIAG_DETAIL_BYTES)),
+                );
+                obj.insert("copyText".into(), Value::String(clipped_copy));
+            }
+            val
+        }
+        None => Value::Null,
+    };
+    let logs_budget = max_bytes.saturating_sub(copy_used);
+    let recent_error_logs = collect_bounded_error_logs(&err_entries, logs_budget);
+    (diag_val, recent_error_log_ids, Some(recent_error_logs))
+}
 
 const WRITE_TOOLS: &[&str] = &[
     "start_service",
@@ -748,10 +875,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         "diagnose_service" => {
             let query = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
             let svc = find_service(&cfg.services, query)?.clone();
-            let include_excerpt = args
-                .get("includeLogExcerpt")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let (include_excerpt, max_bytes) = parse_diag_excerpt_options(args);
             let rts = state.pm.get_all_runtimes(&cfg.services).await;
             let rt_owned = rts
                 .get(&svc.id)
@@ -759,31 +883,24 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 .unwrap_or_else(|| ServiceRuntime::stopped(svc.id.clone()));
             let logs = state.pm.get_logs(&svc.id, None).await;
             let raw_diag = diagnose_latest_failure(&logs, Some(&svc), Some(&rt_owned), true);
-            let diag_out = raw_diag.as_ref().map(|d| {
-                let mut cloned = d.clone();
-                if !include_excerpt {
-                    cloned.copy_text.clear();
-                }
-                cloned
-            });
-            let recent_error_logs: Vec<String> = logs
-                .iter()
-                .filter(|l| l.level == "ERROR" || l.stream == "stderr")
-                .rev()
-                .take(12)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|l| format!("[{}][{}] {}", format_ts_short(l.ts), l.level, l.plain))
-                .collect();
+            let (diag_out, recent_error_log_ids, recent_error_logs) =
+                build_mcp_diagnosis_bundle(&logs, raw_diag.as_ref(), include_excerpt, max_bytes);
             let port = rt_owned.detected_port.or(svc.port);
             let healthy = rt_owned.status == ServiceRuntimeStatus::Running
                 && raw_diag.is_none()
                 && rt_owned.error_count == 0;
-            let next_steps =
-                build_suggested_next_steps(&rt_owned.status, raw_diag.as_ref(), port.is_some(), rt_owned.wsl_distro.is_some() || svc.wsl_distro.is_some());
+            let next_steps = build_suggested_next_steps(
+                &rt_owned.status,
+                raw_diag.as_ref(),
+                port.is_some(),
+                rt_owned.wsl_distro.is_some() || svc.wsl_distro.is_some(),
+            );
+            let last_error = rt_owned
+                .last_error
+                .as_deref()
+                .map(|s| clip_utf8(s, MAX_LAST_ERROR_BYTES));
 
-            Ok(serde_json::to_string(&json!({
+            let mut payload = json!({
                 "service": {
                     "id": svc.id,
                     "name": svc.name,
@@ -797,12 +914,18 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 "startupDurationMs": rt_owned.startup_duration_ms,
                 "errorCount": rt_owned.error_count,
                 "warnCount": rt_owned.warn_count,
-                "lastError": rt_owned.last_error,
+                "lastError": last_error,
                 "diagnosis": diag_out,
-                "recentErrorLogs": recent_error_logs,
+                "recentErrorLogIds": recent_error_log_ids,
                 "suggestedNextSteps": next_steps,
-            }))
-            .unwrap_or_default())
+            });
+            if let Some(err_logs) = recent_error_logs {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("recentErrorLogs".into(), json!(err_logs));
+                }
+            }
+
+            Ok(serde_json::to_string(&payload).unwrap_or_default())
         }
 
         "probe_service_http" => {
@@ -980,17 +1103,10 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 }
             }
 
-            let diagnosis = diagnose_latest_failure(&logs, Some(&latest_svc), Some(&rt_owned), true);
-            let recent_error_logs: Vec<String> = logs
-                .iter()
-                .filter(|l| l.level == "ERROR" || l.stream == "stderr")
-                .rev()
-                .take(12)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|l| format!("[{}][{}] {}", format_ts_short(l.ts), l.level, l.plain))
-                .collect();
+            let (include_excerpt, max_bytes) = parse_diag_excerpt_options(args);
+            let raw_diag = diagnose_latest_failure(&logs, Some(&latest_svc), Some(&rt_owned), true);
+            let (diagnosis, recent_error_log_ids, recent_error_logs) =
+                build_mcp_diagnosis_bundle(&logs, raw_diag.as_ref(), include_excerpt, max_bytes);
 
             let runtime_passed = rt_owned.status == ServiceRuntimeStatus::Running;
             let probe_passed = health_path.is_none()
@@ -1010,7 +1126,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                     latest_svc.name, probe_info
                 )
             } else if !runtime_passed {
-                let reason = diagnosis
+                let reason = raw_diag
                     .as_ref()
                     .map(|d| format!(", 根因: {}", d.headline))
                     .unwrap_or_default();
@@ -1029,7 +1145,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 )
             };
 
-            Ok(serde_json::to_string(&json!({
+            let mut payload = json!({
                 "verdict": verdict,
                 "summary": summary,
                 "service": {
@@ -1047,9 +1163,15 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 "warnCount": rt_owned.warn_count,
                 "httpProbe": http_probe,
                 "diagnosis": diagnosis,
-                "recentErrorLogs": recent_error_logs,
-            }))
-            .unwrap_or_default())
+                "recentErrorLogIds": recent_error_log_ids,
+            });
+            if let Some(err_logs) = recent_error_logs {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("recentErrorLogs".into(), json!(err_logs));
+                }
+            }
+
+            Ok(serde_json::to_string(&payload).unwrap_or_default())
         }
 
         other => Err(format!("未知的 MCP 工具: {}", other)),
@@ -1756,5 +1878,50 @@ mod tests {
         assert!(WRITE_TOOLS.contains(&"verify_service"));
         assert!(!WRITE_TOOLS.contains(&"diagnose_service"));
         assert!(!WRITE_TOOLS.contains(&"probe_service_http"));
+    }
+
+    #[test]
+    fn diagnosis_bundle_omits_excerpts_by_default_and_caps_bytes_when_enabled() {
+        let logs: Vec<LogEntry> = (1..=12)
+            .map(|id| LogEntry {
+                id,
+                service_id: "svc-1".into(),
+                ts: 1_760_000_000_000 + id,
+                stream: "stderr".into(),
+                level: "ERROR".into(),
+                raw: format!("Error line {} {}", id, "你".repeat(350)),
+                plain: format!("Error line {} {}", id, "你".repeat(350)),
+            })
+            .collect();
+        let diag = ErrorDiagnosis {
+            category: "generic_error".into(),
+            badge: "错误".into(),
+            headline: "boom".into(),
+            detail: "detail".into(),
+            suggestion: None,
+            stack_frame: Some("at App.main(App.java:10)".into()),
+            conflict_port: None,
+            entry_id: 12,
+            copy_text: "x".repeat(5000),
+        };
+
+        let (compact, ids, no_logs) =
+            build_mcp_diagnosis_bundle(&logs, Some(&diag), false, DEFAULT_DIAG_EXCERPT_MAX_BYTES);
+        assert!(compact.get("copyText").is_none());
+        assert_eq!(compact.get("entryId").and_then(Value::as_u64), Some(12));
+        assert_eq!(ids.len(), 12);
+        assert!(no_logs.is_none());
+
+        let (with_excerpt, _, some_logs) =
+            build_mcp_diagnosis_bundle(&logs, Some(&diag), true, 1024);
+        let copy_text = with_excerpt
+            .get("copyText")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let err_logs = some_logs.unwrap_or_default();
+        assert!(!copy_text.is_empty());
+        assert!(!err_logs.is_empty());
+        let joined_logs = err_logs.join("\n");
+        assert!(copy_text.len() + joined_logs.len() <= 1024);
     }
 }

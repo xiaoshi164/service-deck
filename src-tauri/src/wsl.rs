@@ -6,6 +6,7 @@ const SCRIPT: &str = include_str!("../../shared/wsl-service.sh");
 
 pub fn validate_target(distro: &str, cwd: &str) -> Result<(), String> {
     if distro.trim().is_empty()
+        || distro != distro.trim()
         || matches!(distro, "." | "..")
         || distro.starts_with('-')
         || distro
@@ -20,15 +21,39 @@ pub fn validate_target(distro: &str, cwd: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn host_path(distro: &str, linux_path: &str) -> String {
+pub fn host_path_with(distro: &str, linux_path: &str, host: &str) -> String {
     format!(
-        r"\\wsl.localhost\{}{}",
+        r"\\{host}\{}{}",
         distro,
         linux_path.replace('/', "\\")
     )
 }
 
-fn quote(value: &str) -> String {
+pub fn host_path(distro: &str, linux_path: &str) -> String {
+    host_path_with(distro, linux_path, "wsl.localhost")
+}
+
+pub fn project_path_candidates(distro: &str, cwd: &str) -> Result<[String; 2], String> {
+    validate_target(distro, cwd)?;
+    if cwd.contains(['\\', ':']) {
+        return Err("项目路径须能从 Windows 浏览，请使用 Linux 路径".into());
+    }
+    let mut components = Vec::new();
+    for component in cwd.split('/') {
+        match component {
+            "" | "." => (),
+            ".." => { components.pop(); }
+            part => components.push(part),
+        }
+    }
+    let normalized = format!("/{}", components.join("/"));
+    Ok([
+        host_path_with(distro, &normalized, "wsl.localhost"),
+        host_path_with(distro, &normalized, "wsl$"),
+    ])
+}
+
+pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
@@ -208,5 +233,22 @@ impl WslService {
 
     pub async fn discard(&self) {
         let _ = capture(self.command(), Some(self.input("discard", "")), 5).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_path_candidates_and_validation() {
+        let [primary, legacy] =
+            project_path_candidates("Ubuntu", "/home/dev/../项目目录").unwrap();
+        assert_eq!(primary, r"\\wsl.localhost\Ubuntu\home\项目目录");
+        assert_eq!(legacy, r"\\wsl$\Ubuntu\home\项目目录");
+        assert!(project_path_candidates("Test Distro", "/home/dev").is_ok());
+        assert!(project_path_candidates(" Ubuntu ", "/home/dev").is_err());
+        assert!(project_path_candidates(" .. ", "/home/dev").is_err());
+        assert!(project_path_candidates("..", "/home/dev").is_err());
     }
 }

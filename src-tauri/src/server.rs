@@ -1125,20 +1125,39 @@ async fn refresh_service_envs(
         cfg.services
             .iter()
             .find(|s| s.id == id)
-            .map(|s| (s.cwd.clone(), s.command.clone(), s.wsl_distro.is_some()))
+            .map(|s| (s.cwd.clone(), s.command.clone(), s.wsl_distro.clone()))
     };
-    let Some((cwd, command, use_wsl)) = target else {
+    let Some((cwd, command, distro)) = target else {
         return err_json(StatusCode::NOT_FOUND, "未找到服务");
     };
-    if use_wsl {
-        return err_json(StatusCode::BAD_REQUEST, "请在环境预设中手动添加 WSL .env 文件");
-    }
-
-    let (spring_profiles, env_files, detected_port) = tokio::task::spawn_blocking(move || {
-        inspect_project_environments(&cwd, Some(&command))
-    })
-    .await
-    .unwrap_or_else(|_| (Vec::new(), Vec::new(), None));
+    let candidates = if let Some(distro) = &distro {
+        match crate::wsl::project_path_candidates(distro, &cwd) {
+            Ok(paths) => Some(paths),
+            Err(error) => return err_json(StatusCode::BAD_REQUEST, error),
+        }
+    } else {
+        None
+    };
+    let cwd_for_scan = cwd.clone();
+    let scan = tokio::task::spawn_blocking(move || {
+        let dir = if let Some([primary, legacy]) = candidates {
+            if std::path::Path::new(&primary).is_dir() {
+                primary
+            } else if std::path::Path::new(&legacy).is_dir() {
+                legacy
+            } else {
+                return None;
+            }
+        } else {
+            cwd_for_scan
+        };
+        Some(inspect_project_environments(&dir, Some(&command)))
+    }).await;
+    let (spring_profiles, env_files, detected_port) = match scan {
+        Ok(Some(result)) => result,
+        Ok(None) => return err_json(StatusCode::BAD_REQUEST, "无法读取 WSL 项目目录，请确认发行版和路径"),
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "扫描项目目录失败"),
+    };
 
     let preset_colors = [
         "#57965C", "#E5C07B", "#F75464", "#3574F0", "#C77DBB", "#2AACB8",
@@ -1151,6 +1170,9 @@ async fn refresh_service_envs(
             let Some(svc) = cfg.services.iter_mut().find(|s| s.id == id) else {
                 return Err(CommitError::NotFound("未找到服务".into()));
             };
+            if svc.cwd != cwd || svc.wsl_distro != distro {
+                return Err(CommitError::BadRequest("项目目录已更改，请重新扫描".into()));
+            }
             let mut existing_names: std::collections::HashSet<String> = svc
                 .presets
                 .iter()

@@ -1,13 +1,14 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, promises as fsPromises, readFileSync } from 'node:fs';
+import { posix } from 'node:path';
 
 const source = new URL('../shared/wsl-service.sh', import.meta.url);
 const script = readFileSync(existsSync(source) ? source : new URL('../../shared/wsl-service.sh', import.meta.url), 'utf8')
   .replace(/\r\n/g, '\n');
 
 export function validateWslTarget(distro: unknown, cwd: string): asserts distro is string {
-  if (typeof distro !== 'string' || !distro.trim() || distro === '.' || distro === '..' ||
+  if (typeof distro !== 'string' || !distro.trim() || distro !== distro.trim() || distro === '.' || distro === '..' ||
       /[\\/:\x00-\x1f\x7f]/.test(distro) || distro.startsWith('-')) {
     throw new Error('请输入有效的 WSL 发行版名称');
   }
@@ -16,8 +17,35 @@ export function validateWslTarget(distro: unknown, cwd: string): asserts distro 
   }
 }
 
-export function wslHostPath(distro: string, linuxPath: string): string {
-  return `\\\\wsl.localhost\\${distro}${linuxPath.replaceAll('/', '\\')}`;
+export function wslHostPath(
+  distro: string,
+  linuxPath: string,
+  host: 'wsl.localhost' | 'wsl$' = 'wsl.localhost',
+): string {
+  return `\\\\${host}\\${distro}${linuxPath.replaceAll('/', '\\')}`;
+}
+
+export function wslProjectPath(
+  distro: unknown,
+  cwd: string,
+  host: 'wsl.localhost' | 'wsl$' = 'wsl.localhost',
+): string {
+  validateWslTarget(distro, cwd);
+  if (/[\\:]/.test(cwd)) throw new Error('项目路径须能从 Windows 浏览，请使用 Linux 路径');
+  return wslHostPath(distro, posix.normalize(cwd), host);
+}
+
+export function wslProjectPathCandidates(distro: unknown, cwd: string): [string, string] {
+  return [wslProjectPath(distro, cwd, 'wsl.localhost'), wslProjectPath(distro, cwd, 'wsl$')];
+}
+
+export async function resolveExistingWslDir(distro: unknown, cwd: string): Promise<string | undefined> {
+  const [primary, legacy] = wslProjectPathCandidates(distro, cwd);
+  const primaryStat = await fsPromises.stat(primary).catch(() => undefined);
+  if (primaryStat?.isDirectory()) return primary;
+  const legacyStat = await fsPromises.stat(legacy).catch(() => undefined);
+  if (legacyStat?.isDirectory()) return legacy;
+  return undefined;
 }
 
 function shellQuote(value: string): string {

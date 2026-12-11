@@ -597,12 +597,41 @@ process.exit(1);
         assert.equal(verifyRes.parsed?.verdict, 'fail', verifyRes.text);
         assert.equal(verifyRes.parsed?.diagnosis?.category, 'port_conflict');
         assert.equal(verifyRes.parsed?.diagnosis?.conflictPort, 18999);
+        assert.equal('copyText' in (verifyRes.parsed?.diagnosis || {}), false);
+        assert.equal('recentErrorLogs' in (verifyRes.parsed || {}), false);
+        assert.ok(
+          Array.isArray(verifyRes.parsed?.recentErrorLogIds) &&
+            verifyRes.parsed.recentErrorLogIds.length > 0
+        );
 
         const diagRes = await mcpTool(baseUrl, token, 'diagnose_service', { service: svcId });
         assert.equal(diagRes.isError, false, diagRes.text);
         assert.equal(diagRes.parsed?.healthy, false);
         assert.equal(diagRes.parsed?.diagnosis?.category, 'port_conflict');
         assert.equal(diagRes.parsed?.diagnosis?.conflictPort, 18999);
+        assert.equal('copyText' in (diagRes.parsed?.diagnosis || {}), false);
+        assert.equal('recentErrorLogs' in (diagRes.parsed || {}), false);
+        assert.ok(
+          Array.isArray(diagRes.parsed?.recentErrorLogIds) &&
+            diagRes.parsed.recentErrorLogIds.length > 0
+        );
+
+        const diagWithExcerpt = await mcpTool(baseUrl, token, 'diagnose_service', {
+          service: svcId,
+          includeLogExcerpt: true,
+          maxBytes: 512,
+        });
+        assert.equal(diagWithExcerpt.isError, false, diagWithExcerpt.text);
+        assert.ok(typeof diagWithExcerpt.parsed?.diagnosis?.copyText === 'string');
+        assert.ok(diagWithExcerpt.parsed.diagnosis.copyText.length > 0);
+        assert.ok(
+          Array.isArray(diagWithExcerpt.parsed?.recentErrorLogs) &&
+            diagWithExcerpt.parsed.recentErrorLogs.length > 0
+        );
+        const totalExcerptBytes =
+          Buffer.byteLength(diagWithExcerpt.parsed.diagnosis.copyText, 'utf8') +
+          Buffer.byteLength(diagWithExcerpt.parsed.recentErrorLogs.join('\n'), 'utf8');
+        assert.ok(totalExcerptBytes <= 512, `Expected bounded excerpts <= 512, got ${totalExcerptBytes}`);
       },
       results
     );

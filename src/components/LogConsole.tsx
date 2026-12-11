@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertTriangle,
   ArrowDown,
@@ -25,10 +26,11 @@ import {
   Check,
   Terminal,
 } from 'lucide-react';
-import type { LogEntry, LogLevel, ServiceConfig } from '../../shared/types';
+import type { LogEntry, LogLevel, ServiceConfig, ServiceRuntime } from '../../shared/types';
 import { AnsiLine } from '../lib/ansi';
-import type { ErrorDiagnosis } from '../lib/errorDiagnosis';
+import { diagnoseLatestFailure } from '../lib/errorDiagnosis';
 import { useI18n } from '../lib/i18n';
+import { useLiveLogs, type LiveLogStore } from '../lib/liveLogs';
 import { SlidingSegmentedControl } from './FluidControls';
 
 const SERVICE_TAG_COLORS = [
@@ -55,8 +57,9 @@ function escapeRegExp(str: string): string {
 }
 
 interface LogConsoleProps {
-  entries: LogEntry[];
+  logStore: LiveLogStore;
   mode: 'single' | 'group';
+  consoleId?: string;
   serviceNameMap: Map<string, ServiceConfig>;
   activeServiceIds: string[];
   canSendStdin?: boolean;
@@ -66,7 +69,8 @@ interface LogConsoleProps {
   exportFileName: string;
   fontSize?: number;
   onChangeFontSize?: (next: number) => void;
-  diagnosis?: ErrorDiagnosis | null;
+  diagnosisService?: ServiceConfig;
+  diagnosisRuntime?: ServiceRuntime;
   diagnosisKey?: string;
   onOpenPortConflict?: (port: number) => void;
   aiCliLabel?: string | null;
@@ -81,8 +85,9 @@ interface LogConsoleProps {
 }
 
 export const LogConsole: React.FC<LogConsoleProps> = ({
-  entries,
+  logStore,
   mode,
+  consoleId,
   serviceNameMap,
   activeServiceIds,
   canSendStdin = false,
@@ -92,7 +97,8 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   exportFileName,
   fontSize: controlledFontSize,
   onChangeFontSize,
-  diagnosis = null,
+  diagnosisService,
+  diagnosisRuntime,
   diagnosisKey = '',
   onOpenPortConflict,
   aiCliLabel = null,
@@ -100,6 +106,11 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   onAiDiagnose,
 }) => {
   const { tr } = useI18n();
+  const entries = useLiveLogs(logStore, activeServiceIds, mode === 'group');
+  const diagnosis = useMemo(
+    () => diagnoseLatestFailure(entries, diagnosisService, diagnosisRuntime),
+    [entries, diagnosisService, diagnosisRuntime]
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [useRegex, setUseRegex] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -124,7 +135,6 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     },
     [fontSize, onChangeFontSize]
   );
-  const [wrapVisibleLimit, setWrapVisibleLimit] = useState(1500);
 
   const [activeMatchCursor, setActiveMatchCursor] = useState(0);
   const [copiedAll, setCopiedAll] = useState(false);
@@ -147,6 +157,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     setAiDiagLoading(false);
   }, [diagnosisKey]);
   const [highlightedEntryId, setHighlightedEntryId] = useState<number | null>(null);
+  const [pendingJumpId, setPendingJumpId] = useState<number | null>(null);
   const [stdinValue, setStdinValue] = useState('');
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -155,18 +166,16 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
 
-  // Virtual scroll & bulletproof auto-scroll state
+  // Scroll position and follow state
   const containerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(500);
   const [unseenCount, setUnseenCount] = useState(0);
   const prevLastEntryIdRef = useRef(entries.length > 0 ? entries[entries.length - 1].id : 0);
   const autoScrollRef = useRef(true);
   const isProgrammaticScrollRef = useRef(false);
+  const programmaticScrollTokenRef = useRef(0);
   const lastScrollTopRef = useRef(0);
   const userDraggingRef = useRef(false);
-  const scrollRafRef = useRef<number | null>(null);
 
   const setAutoScrollState = useCallback((next: boolean) => {
     autoScrollRef.current = next;
@@ -174,30 +183,6 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     if (next) {
       setUnseenCount(0);
     }
-  }, []);
-
-  const snapToBottom = useCallback(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    isProgrammaticScrollRef.current = true;
-    el.scrollTop = el.scrollHeight;
-    lastScrollTopRef.current = el.scrollTop;
-    setScrollTop(el.scrollTop);
-    if (scrollRafRef.current !== null) {
-      cancelAnimationFrame(scrollRafRef.current);
-    }
-    scrollRafRef.current = requestAnimationFrame(() => {
-      scrollRafRef.current = null;
-      const cur = containerRef.current;
-      if (cur && autoScrollRef.current) {
-        cur.scrollTop = cur.scrollHeight;
-        lastScrollTopRef.current = cur.scrollTop;
-        setScrollTop(cur.scrollTop);
-      }
-      requestAnimationFrame(() => {
-        isProgrammaticScrollRef.current = false;
-      });
-    });
   }, []);
 
   // Release scrollbar dragging state on pointerup anywhere in window
@@ -210,9 +195,6 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     return () => {
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
-      if (scrollRafRef.current !== null) {
-        cancelAnimationFrame(scrollRafRef.current);
-      }
     };
   }, []);
 
@@ -224,16 +206,6 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     });
     return map;
   }, [activeServiceIds]);
-
-  // Reset view state when switching service or group
-  useEffect(() => {
-    setHiddenServiceIds(new Set());
-    setWrapVisibleLimit(1500);
-    setAutoScrollState(true);
-    setContextMenu(null);
-    prevLastEntryIdRef.current = entries.length > 0 ? entries[entries.length - 1].id : 0;
-    snapToBottom();
-  }, [exportFileName, setAutoScrollState, snapToBottom]);
 
   // Dismiss log viewport context menu on outside click, Escape, scroll, or window blur/resize
   useEffect(() => {
@@ -287,21 +259,6 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Measure viewport height & keep pinned to bottom on resize when autoScroll is active
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => {
-      setViewportHeight(el.clientHeight || 500);
-      if (autoScrollRef.current) {
-        snapToBottom();
-      }
-    });
-    ro.observe(el);
-    setViewportHeight(el.clientHeight || 500);
-    return () => ro.disconnect();
-  }, [snapToBottom]);
-
   // Build search RegExp safely
   const { searchRe, regexError } = useMemo(() => {
     const q = searchQuery.trim();
@@ -333,6 +290,9 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
 
   // Filtered entries
   const filteredEntries = useMemo(() => {
+    if (hiddenServiceIds.size === 0 && levelFilter === 'ALL' && !(filterOnlyMatches && searchRe)) {
+      return entries;
+    }
     return entries.filter((e) => {
       if (mode === 'group' && hiddenServiceIds.has(e.serviceId)) return false;
       if (levelFilter !== 'ALL' && e.level !== levelFilter) return false;
@@ -343,6 +303,85 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
       return true;
     });
   }, [entries, mode, hiddenServiceIds, levelFilter, filterOnlyMatches, searchRe]);
+
+  const rowHeight = Math.round(fontSize * 1.64);
+  const getItemKey = useCallback((index: number) => filteredEntries[index].id, [filteredEntries]);
+  const rowVirtualizer = useVirtualizer({
+    count: filteredEntries.length,
+    getScrollElement: () => containerRef.current,
+    estimateSize: () => rowHeight,
+    getItemKey,
+    overscan: 10,
+    paddingStart: 6,
+    paddingEnd: 6,
+    anchorTo: 'end',
+    useFlushSync: false,
+  });
+
+  const snapToBottom = useCallback(() => {
+    const token = ++programmaticScrollTokenRef.current;
+    isProgrammaticScrollRef.current = true;
+    rowVirtualizer.scrollToEnd({
+      onSettled: () => {
+        if (programmaticScrollTokenRef.current === token) {
+          isProgrammaticScrollRef.current = false;
+        }
+      },
+    });
+  }, [rowVirtualizer]);
+
+  const consoleTarget = consoleId ?? diagnosisService?.id ?? exportFileName;
+  useLayoutEffect(() => {
+    setHiddenServiceIds((previous) => previous.size ? new Set() : previous);
+    setAutoScrollState(true);
+    setContextMenu(null);
+    setPendingJumpId(null);
+    prevLastEntryIdRef.current = entries.at(-1)?.id ?? 0;
+    rowVirtualizer.measure();
+    snapToBottom();
+  }, [consoleTarget, rowVirtualizer, setAutoScrollState, snapToBottom]);
+
+  const viewportWidth = rowVirtualizer.scrollRect?.width;
+  const viewportHeight = rowVirtualizer.scrollRect?.height;
+  useLayoutEffect(() => {
+    rowVirtualizer.measure();
+    if (autoScrollRef.current) {
+      snapToBottom();
+    }
+  }, [
+    rowVirtualizer,
+    softWrap,
+    rowHeight,
+    showTimestamp,
+    showLineNumbers,
+    viewportWidth,
+    viewportHeight,
+    snapToBottom,
+  ]);
+
+  useEffect(() => {
+    const cache = rowVirtualizer.itemSizeCache;
+    if (cache.size <= Math.max(filteredEntries.length + 2000, 4000)) return;
+    const activeIds = new Set(filteredEntries.map((e) => e.id));
+    for (const key of cache.keys()) {
+      if (!activeIds.has(Number(key))) {
+        cache.delete(key);
+      }
+    }
+  }, [filteredEntries, rowVirtualizer]);
+
+  const scrollToRow = useCallback((index: number) => {
+    const token = ++programmaticScrollTokenRef.current;
+    isProgrammaticScrollRef.current = true;
+    rowVirtualizer.scrollToIndex(index, {
+      align: 'center',
+      onSettled: () => {
+        if (programmaticScrollTokenRef.current === token) {
+          isProgrammaticScrollRef.current = false;
+        }
+      },
+    });
+  }, [rowVirtualizer]);
 
   // Compute indices of rows matching searchRe
   const matchedRowIndices = useMemo(() => {
@@ -403,20 +442,19 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   useLayoutEffect(() => {
     if (!autoScrollRef.current) return;
     snapToBottom();
-  }, [filteredEntries.length, lastFilteredEntryId, autoScroll, softWrap, fontSize, snapToBottom]);
+  }, [filteredEntries.length, lastFilteredEntryId, autoScroll, snapToBottom]);
 
   const handleWheel = useCallback(
     (e: React.WheelEvent<HTMLDivElement>) => {
+      if (e.deltaY === 0) return;
+      programmaticScrollTokenRef.current++;
+      rowVirtualizer.cancelScroll();
+      isProgrammaticScrollRef.current = false;
       if (e.deltaY < 0 && autoScrollRef.current) {
-        isProgrammaticScrollRef.current = false;
-        if (scrollRafRef.current !== null) {
-          cancelAnimationFrame(scrollRafRef.current);
-          scrollRafRef.current = null;
-        }
         setAutoScrollState(false);
       }
     },
-    [setAutoScrollState]
+    [rowVirtualizer, setAutoScrollState]
   );
 
   const handlePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -426,13 +464,11 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     // User clicked/grabbed the vertical scrollbar on the right edge
     if (e.clientX >= rect.right - 20) {
       userDraggingRef.current = true;
+      programmaticScrollTokenRef.current++;
       isProgrammaticScrollRef.current = false;
-      if (scrollRafRef.current !== null) {
-        cancelAnimationFrame(scrollRafRef.current);
-        scrollRafRef.current = null;
-      }
+      rowVirtualizer.cancelScroll();
     }
-  }, []);
+  }, [rowVirtualizer]);
 
   const handleScroll = useCallback(() => {
     const el = containerRef.current;
@@ -440,7 +476,6 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     const currentTop = el.scrollTop;
     const prevTop = lastScrollTopRef.current;
     lastScrollTopRef.current = currentTop;
-    setScrollTop(currentTop);
 
     if (isProgrammaticScrollRef.current) {
       return;
@@ -461,8 +496,6 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     }
   }, [setAutoScrollState]);
 
-  const rowHeight = Math.round(fontSize * 1.62);
-
   const jumpToMatch = useCallback(
     (nextCursor: number) => {
       if (matchedRowIndices.length === 0) return;
@@ -471,25 +504,9 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
         matchedRowIndices.length;
       setActiveMatchCursor(wrapped);
       setAutoScrollState(false);
-      const targetIdx = matchedRowIndices[wrapped];
-
-      const el = containerRef.current;
-      if (!el) return;
-      if (!softWrap) {
-        el.scrollTop = Math.max(0, targetIdx * rowHeight - viewportHeight / 2);
-      } else {
-        // Ensure target row is inside visible slice
-        const hiddenHead = Math.max(0, filteredEntries.length - wrapVisibleLimit);
-        if (targetIdx < hiddenHead) {
-          setWrapVisibleLimit(filteredEntries.length - targetIdx + 100);
-        }
-        requestAnimationFrame(() => {
-          const rowEl = el.querySelector(`[data-row-idx="${targetIdx}"]`);
-          rowEl?.scrollIntoView({ block: 'center' });
-        });
-      }
+      scrollToRow(matchedRowIndices[wrapped]);
     },
-    [matchedRowIndices, softWrap, rowHeight, viewportHeight, filteredEntries.length, wrapVisibleLimit]
+    [matchedRowIndices, scrollToRow, setAutoScrollState]
   );
 
   const handleCopyAll = async () => {
@@ -581,6 +598,8 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     return (
       <div
         key={entry.id}
+        data-index={rowIdx}
+        ref={softWrap ? rowVirtualizer.measureElement : undefined}
         data-row-idx={rowIdx}
         data-entry-id={entry.id}
         style={{
@@ -633,19 +652,6 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     );
   };
 
-  // Virtual windowing calculation (when softWrap === false)
-  const overscan = 25;
-  const totalHeight = filteredEntries.length * rowHeight;
-  const startIdx = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan);
-  const endIdx = Math.min(
-    filteredEntries.length,
-    Math.ceil((scrollTop + viewportHeight) / rowHeight) + overscan
-  );
-
-  // Soft-wrap sliced window
-  const wrapHiddenCount = Math.max(0, filteredEntries.length - wrapVisibleLimit);
-  const wrapSliceStart = wrapHiddenCount;
-
   const jumpToEntryId = useCallback(
     (entryId: number) => {
       if (!entryId) return;
@@ -655,40 +661,26 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
         setHighlightedEntryId((cur) => (cur === entryId ? null : cur));
       }, 4000);
 
-      let targetIdx = filteredEntries.findIndex((e) => e.id === entryId);
-      if (targetIdx === -1) {
+      const targetIdx = filteredEntries.findIndex((e) => e.id === entryId);
+      if (targetIdx >= 0) {
+        scrollToRow(targetIdx);
+      } else if (entries.some((e) => e.id === entryId)) {
         setLevelFilter('ALL');
         setSearchQuery('');
         setFilterOnlyMatches(false);
         setHiddenServiceIds(new Set());
-        targetIdx = entries.findIndex((e) => e.id === entryId);
+        setPendingJumpId(entryId);
       }
-
-      if (softWrap && targetIdx !== -1 && entries.length - targetIdx > wrapVisibleLimit) {
-        setWrapVisibleLimit(entries.length - targetIdx + 50);
-      }
-
-      requestAnimationFrame(() => {
-        setTimeout(() => {
-          const el = containerRef.current;
-          if (!el) return;
-          if (!softWrap && targetIdx >= 0) {
-            isProgrammaticScrollRef.current = true;
-            el.scrollTop = Math.max(0, targetIdx * rowHeight - el.clientHeight / 3);
-            lastScrollTopRef.current = el.scrollTop;
-            setScrollTop(el.scrollTop);
-            setTimeout(() => {
-              isProgrammaticScrollRef.current = false;
-            }, 60);
-          } else {
-            const rowEl = el.querySelector(`[data-entry-id="${entryId}"]`) as HTMLElement | null;
-            rowEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-          }
-        }, 40);
-      });
     },
-    [entries, filteredEntries, rowHeight, setAutoScrollState, softWrap, wrapVisibleLimit]
+    [entries, filteredEntries, scrollToRow, setAutoScrollState]
   );
+
+  useLayoutEffect(() => {
+    if (pendingJumpId === null) return;
+    const index = filteredEntries.findIndex((e) => e.id === pendingJumpId);
+    if (index >= 0) scrollToRow(index);
+    setPendingJumpId(null);
+  }, [pendingJumpId, filteredEntries, scrollToRow]);
 
   const showDiagnosis = Boolean(diagnosis && dismissedDiagnosisKey !== diagnosisKey);
 
@@ -846,8 +838,18 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
         <div className="flex items-center gap-0.5">
           <button
             type="button"
-            onClick={() => (autoScroll ? setAutoScrollState(false) : scrollToBottom())}
+            onClick={() => {
+              if (autoScroll) {
+                programmaticScrollTokenRef.current++;
+                isProgrammaticScrollRef.current = false;
+                rowVirtualizer.cancelScroll();
+                setAutoScrollState(false);
+              } else {
+                scrollToBottom();
+              }
+            }}
             title="自动滚动到最新日志"
+            aria-pressed={autoScroll}
             className={`sd-press px-2.5 h-7 rounded-full text-xs cursor-pointer flex items-center gap-1 ${
               autoScroll
                 ? 'bg-[var(--ok-container)] text-[var(--ok-text)] font-medium'
@@ -861,6 +863,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
             type="button"
             onClick={() => setSoftWrap((v) => !v)}
             title="自动换行 (Soft-Wrap)"
+            aria-pressed={softWrap}
             className={`sd-press w-7 h-7 rounded-full cursor-pointer flex items-center justify-center ${
               softWrap
                 ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)]'
@@ -1151,7 +1154,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
           onPointerDown={handlePointerDown}
           onContextMenu={handleLogContextMenu}
           style={{ overflowAnchor: 'none' }}
-          className="h-full w-full overflow-auto py-1.5"
+          className="h-full w-full overflow-auto"
         >
           {filteredEntries.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-[var(--text-muted)] gap-2 select-none px-4">
@@ -1176,36 +1179,19 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 </button>
               )}
             </div>
-          ) : !softWrap ? (
-            /* Fixed-height virtualized rendering for 10,000+ lines at 60fps */
-            <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
-              {filteredEntries.slice(startIdx, endIdx).map((entry, offset) => {
-                const idx = startIdx + offset;
-                return renderLogRow(entry, idx, {
+          ) : (
+            <div
+              key={softWrap ? 'wrap' : 'nowrap'}
+              style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}
+            >
+              {rowVirtualizer.getVirtualItems().map(({ index, start }) =>
+                renderLogRow(filteredEntries[index], index, {
                   position: 'absolute',
-                  top: `${idx * rowHeight}px`,
+                  top: start,
                   left: 0,
                   right: 0,
-                  height: `${rowHeight}px`,
-                });
-              })}
-            </div>
-          ) : (
-            /* Soft-wrap rendering with expandable head */
-            <div>
-              {wrapHiddenCount > 0 && (
-                <div className="flex justify-center py-2">
-                  <button
-                    type="button"
-                    onClick={() => setWrapVisibleLimit((v) => v + 2000)}
-                    className="sd-press px-3.5 py-1 rounded-full bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    加载更早日志（还有 {wrapHiddenCount} 行）
-                  </button>
-                </div>
-              )}
-              {filteredEntries.slice(wrapSliceStart).map((entry, i) =>
-                renderLogRow(entry, wrapSliceStart + i)
+                  height: softWrap ? undefined : rowHeight,
+                })
               )}
             </div>
           )}

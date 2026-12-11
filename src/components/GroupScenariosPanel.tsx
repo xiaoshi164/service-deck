@@ -41,12 +41,12 @@ import type {
   GroupScenarioPreflight,
   GroupScenarioRunMode,
   GroupScenarioRunRecord,
-  LogEntry,
   ServiceConfig,
   ServiceGroup,
   ServiceRuntime,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { useLiveLogs, type LiveLogStore } from '../lib/liveLogs';
 import { exportGroupScenarioReportHtml } from '../lib/exportGroupScenarioReport';
 import {
   CreateScenarioModal,
@@ -60,7 +60,7 @@ interface GroupScenariosPanelProps {
   services: ServiceConfig[];
   runtimes: Record<string, ServiceRuntime>;
   effectivePorts?: Record<string, number>;
-  logsByService: Record<string, LogEntry[]>;
+  logStore: LiveLogStore;
   runsByGroup: Record<string, GroupScenarioRunRecord[]>;
   aiCliLabel: string | null;
   globalSidebarCollapsed?: boolean;
@@ -89,7 +89,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   services,
   runtimes,
   effectivePorts,
-  logsByService,
+  logStore,
   runsByGroup,
   aiCliLabel,
   globalSidebarCollapsed = false,
@@ -579,12 +579,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     }
   };
 
-  const liveMergedGroupLogs = useMemo(() => {
-    if (!selectedGroup) return [];
-    const merged = selectedGroup.items.flatMap((it) => logsByService[it.serviceId] || []);
-    merged.sort((a, b) => a.ts - b.ts || a.id - b.id);
-    return merged.slice(-60);
-  }, [selectedGroup, logsByService]);
+  const liveGroupIds = useMemo(
+    () => latestRun?.status === 'running' ? selectedGroup?.items.map((it) => it.serviceId) ?? [] : [],
+    [latestRun?.status, selectedGroup?.items]
+  );
+  const liveMergedGroupLogs = useLiveLogs(logStore, liveGroupIds, true, 10);
 
   // Empty state if user has no groups yet
   if (groups.length === 0 || !selectedGroup) {
@@ -1820,10 +1819,10 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 {latestRun.status === 'running' && liveMergedGroupLogs.length > 0 && (
                   <div className="pt-2 border-t border-white/[0.06]">
                     <div className="text-[10.5px] text-[#8d94a3] mb-1">
-                      组内服务实时日志流（最新 {Math.min(10, liveMergedGroupLogs.length)} 行）：
+                      组内服务实时日志流（最新 {liveMergedGroupLogs.length} 行）：
                     </div>
                     <div className="p-2.5 rounded-lg bg-[#0f1116] font-mono text-[10.5px] text-[#b4bfd6] max-h-[150px] overflow-y-auto space-y-0.5">
-                      {liveMergedGroupLogs.slice(-10).map((entry) => (
+                      {liveMergedGroupLogs.map((entry) => (
                         <div key={entry.id} className="truncate">
                           <span className="text-[#70b8ff]">
                             [{serviceMap.get(entry.serviceId)?.name || entry.serviceId}]

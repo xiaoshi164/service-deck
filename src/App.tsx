@@ -20,7 +20,6 @@ import type {
   GroupScenario,
   GroupScenarioParamItem,
   GroupScenarioRunRecord,
-  LogEntry,
   PortInfo,
   RuntimeCatalogItem,
   RuntimeDownloadTask,
@@ -34,10 +33,10 @@ import type {
   UpdateDownloadTask,
   WsServerMessage,
 } from '../shared/types';
-import { mergeLogEntries } from '../shared/logSync';
 import { api } from './lib/api';
-import { diagnoseLatestFailure, formatStartupDuration } from './lib/errorDiagnosis';
+import { formatStartupDuration } from './lib/errorDiagnosis';
 import { useI18n } from './lib/i18n';
+import { LiveLogStore } from './lib/liveLogs';
 import {
   applyAccentSeed,
   applyMotionPreference,
@@ -99,6 +98,16 @@ function formatUptime(startedAt?: number, nowMs = Date.now()): string {
   return `${s}s`;
 }
 
+function LiveUptime({ startedAt }: { startedAt: number }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    setNowMs(Date.now());
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [startedAt]);
+  return <>{formatUptime(startedAt, nowMs)}</>;
+}
+
 export function App() {
   const { tr } = useI18n();
   const [config, setConfig] = useState<AppConfig>({
@@ -111,7 +120,7 @@ export function App() {
     customRuntimes: [],
   });
   const [runtimes, setRuntimes] = useState<Record<string, ServiceRuntime>>({});
-  const [logsByService, setLogsByService] = useState<Record<string, LogEntry[]>>({});
+  const [logStore] = useState(() => new LiveLogStore());
   const [groupScenarioRunsByGroup, setGroupScenarioRunsByGroup] = useState<
     Record<string, GroupScenarioRunRecord[]>
   >({});
@@ -139,7 +148,6 @@ export function App() {
   const [serviceTab, setServiceTab] = useState<'console' | 'files'>('console');
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState(282);
-  const [nowTick, setNowTick] = useState(Date.now());
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
   const [detectedAiClis, setDetectedAiClis] = useState<DetectedAiCli[]>([]);
   const [configWarning, setConfigWarning] = useState<ConfigLoadWarning | null>(null);
@@ -318,26 +326,12 @@ export function App() {
     return () => clearTimeout(updateTimer);
   }, [loadBootstrap, loadRuntimes]);
 
-  // Live uptime tick every second when any service is running
-  useEffect(() => {
-    const anyRunning = Object.values(runtimes).some(
-      (r) => r.status === 'running' || r.status === 'starting'
-    );
-    if (!anyRunning) return;
-    const t = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [runtimes]);
+  useEffect(() => () => logStore.dispose(), [logStore]);
 
   // Log history tracking & incremental gap-fill after WebSocket reconnect
   const fetchedIdsRef = useRef<Set<string>>(new Set());
-  const inFlightLogsRef = useRef<Set<string>>(new Set());
-  const logsByServiceRef = useRef<Record<string, LogEntry[]>>({});
   const targetRef = useRef<ActiveTarget>(null);
   const groupsRef = useRef<ServiceGroup[]>([]);
-
-  useEffect(() => {
-    logsByServiceRef.current = logsByService;
-  }, [logsByService]);
 
   useEffect(() => {
     targetRef.current = target;
@@ -349,44 +343,72 @@ export function App() {
 
   const fetchServiceLogs = useCallback(
     async (serviceId: string, opts?: { incremental?: boolean }) => {
-      if (!serviceId || inFlightLogsRef.current.has(serviceId)) return;
-      inFlightLogsRef.current.add(serviceId);
-      try {
-        const cur = logsByServiceRef.current[serviceId] || [];
-        const afterId =
-          opts?.incremental && cur.length > 0 ? cur[cur.length - 1].id : undefined;
-        const res = await api.getLogs(serviceId, afterId ? { afterId } : undefined);
+      if (!serviceId) return;
+      const outcome = await logStore.syncHistory(
+        serviceId,
+        (afterId) => api.getLogs(serviceId, afterId ? { afterId } : undefined),
+        opts
+      );
+      if (outcome === 'ok') {
         fetchedIdsRef.current.add(serviceId);
-        setLogsByService((prev) => {
-          const existing = prev[serviceId] || [];
-          const next = mergeLogEntries(
-            existing,
-            res.entries || [],
-            afterId ? Boolean(res.reset) : existing.length === 0
-          );
-          return next === existing ? prev : { ...prev, [serviceId]: next };
-        });
-      } catch {
+      } else if (outcome === 'error' && opts?.incremental) {
         // Leave out of fetchedIdsRef so re-selecting or reconnecting retries automatically
-        if (opts?.incremental) {
-          fetchedIdsRef.current.delete(serviceId);
-        }
-      } finally {
-        inFlightLogsRef.current.delete(serviceId);
+        fetchedIdsRef.current.delete(serviceId);
       }
     },
-    []
+    [logStore]
   );
 
   // WebSocket live log & status subscription
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let statusTimer: ReturnType<typeof setTimeout> | undefined;
+    let portTimer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
     let hadDisconnect = false;
+    const pendingStatuses = new Map<string, ServiceRuntime>();
+    const lastStatuses = new Map<string, ServiceRuntime['status']>();
+
+    const flushStatuses = () => {
+      clearTimeout(statusTimer);
+      statusTimer = undefined;
+      if (pendingStatuses.size === 0) return;
+      const updates = Object.fromEntries(pendingStatuses);
+      pendingStatuses.clear();
+      setRuntimes((prev) => ({ ...prev, ...updates }));
+    };
+
+    const schedulePorts = (delay: number) => {
+      if (portTimer !== undefined) return;
+      portTimer = setTimeout(() => {
+        portTimer = undefined;
+        refreshPorts();
+      }, delay);
+    };
+
+    const syncLogsIncremental = () => {
+      const syncIds = new Set<string>([
+        ...fetchedIdsRef.current,
+        ...logStore.activeSyncIds(),
+      ]);
+      const curTarget = targetRef.current;
+      if (curTarget?.kind === 'service') {
+        syncIds.add(curTarget.id);
+      } else if (curTarget?.kind === 'group') {
+        const grp = groupsRef.current.find((g) => g.id === curTarget.id);
+        if (grp) {
+          for (const it of grp.items) syncIds.add(it.serviceId);
+        }
+      }
+      for (const sid of syncIds) {
+        void fetchServiceLogs(sid, { incremental: true });
+      }
+    };
 
     const connect = () => {
       if (disposed) return;
+      let receivedSnapshot = false;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${proto}//${window.location.host}/ws`);
 
@@ -395,51 +417,48 @@ export function App() {
         if (hadDisconnect) {
           hadDisconnect = false;
           void loadBootstrap();
-
-          const syncIds = new Set<string>(fetchedIdsRef.current);
-          const curTarget = targetRef.current;
-          if (curTarget?.kind === 'service') {
-            syncIds.add(curTarget.id);
-          } else if (curTarget?.kind === 'group') {
-            const grp = groupsRef.current.find((g) => g.id === curTarget.id);
-            if (grp) {
-              for (const it of grp.items) syncIds.add(it.serviceId);
-            }
-          }
-          for (const sid of syncIds) {
-            void fetchServiceLogs(sid, { incremental: true });
-          }
+          syncLogsIncremental();
         }
       };
       ws.onmessage = (ev) => {
+        if (disposed) return;
         try {
           const msg = JSON.parse(ev.data) as WsServerMessage;
           if (msg.type === 'snapshot') {
+            clearTimeout(statusTimer);
+            statusTimer = undefined;
+            pendingStatuses.clear();
+            lastStatuses.clear();
+            for (const runtime of Object.values(msg.runtimes)) {
+              lastStatuses.set(runtime.serviceId, runtime.status);
+            }
             setRuntimes(msg.runtimes);
+            if (receivedSnapshot) {
+              // Server sent a mid-stream resync snapshot (e.g., broadcast lag): backfill any missed log lines.
+              logStore.flush(true);
+              syncLogsIncremental();
+            }
+            receivedSnapshot = true;
           } else if (msg.type === 'status') {
-            setRuntimes((prev) => {
-              const prevStatus = prev[msg.runtime.serviceId]?.status;
-              if (
-                prevStatus !== msg.runtime.status &&
-                (msg.runtime.status === 'running' ||
-                  msg.runtime.status === 'stopped' ||
-                  msg.runtime.status === 'error')
-              ) {
-                setTimeout(() => refreshPorts(), 500);
+            const { serviceId, status } = msg.runtime;
+            const changedStatus = lastStatuses.get(serviceId) !== status;
+            lastStatuses.set(serviceId, status);
+            pendingStatuses.set(serviceId, msg.runtime);
+            if (changedStatus) {
+              flushStatuses();
+              if (status === 'running' || status === 'stopped' || status === 'error') {
+                schedulePorts(500);
               }
-              return { ...prev, [msg.runtime.serviceId]: msg.runtime };
-            });
+            } else {
+              statusTimer ??= setTimeout(flushStatuses, 250);
+            }
           } else if (msg.type === 'logs') {
-            setLogsByService((prev) => {
-              const cur = prev[msg.serviceId] || [];
-              const merged = mergeLogEntries(cur, msg.entries);
-              return merged === cur ? prev : { ...prev, [msg.serviceId]: merged };
-            });
+            logStore.receive(msg.serviceId, msg.entries);
           } else if (msg.type === 'logs_cleared') {
-            setLogsByService((prev) => ({ ...prev, [msg.serviceId]: [] }));
+            logStore.clear(msg.serviceId);
           } else if (msg.type === 'config_updated') {
             setConfig(msg.config);
-            setTimeout(() => refreshPorts(), 250);
+            schedulePorts(250);
           } else if (msg.type === 'runtime_download') {
             setRuntimeDownloads((prev) => ({ ...prev, [msg.task.taskId]: msg.task }));
             if (msg.task.status === 'completed') {
@@ -472,11 +491,12 @@ export function App() {
       };
 
       ws.onclose = () => {
+        if (disposed) return;
+        logStore.flush(true);
+        flushStatuses();
         setWsConnected(false);
         hadDisconnect = true;
-        if (!disposed) {
-          reconnectTimer = setTimeout(connect, 1500);
-        }
+        reconnectTimer = setTimeout(connect, 1500);
       };
     };
 
@@ -484,9 +504,11 @@ export function App() {
     return () => {
       disposed = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearTimeout(statusTimer);
+      clearTimeout(portTimer);
       ws?.close();
     };
-  }, [fetchServiceLogs, loadBootstrap, loadRuntimes, showToast]);
+  }, [fetchServiceLogs, loadBootstrap, loadRuntimes, logStore, refreshPorts, showToast]);
 
   // Fetch initial scrollback when selecting a service or group (retries automatically if a prior attempt failed)
   useEffect(() => {
@@ -622,6 +644,8 @@ export function App() {
               items: g.items.filter((it) => it.serviceId !== svc.id),
             })),
           }));
+          logStore.clear(svc.id);
+          fetchedIdsRef.current.delete(svc.id);
           if (target?.kind === 'service' && target.id === svc.id) setTarget(null);
         })
         .catch((err: unknown) =>
@@ -746,26 +770,14 @@ export function App() {
     }
   };
 
-  const displayedLogs = useMemo(() => {
-    if (target?.kind === 'service') {
-      return logsByService[target.id] || [];
-    }
-    if (target?.kind === 'group' && activeGroup) {
-      const merged = activeGroup.items.flatMap((it) => logsByService[it.serviceId] || []);
-      merged.sort((a, b) => a.ts - b.ts || a.id - b.id);
-      return merged.slice(-10000);
-    }
-    return [];
-  }, [target, activeGroup, logsByService]);
-
   const activeRuntime = activeService ? runtimes[activeService.id] : undefined;
   const activeServiceRunning =
     activeRuntime?.status === 'running' || activeRuntime?.status === 'starting';
   const activeServiceConflict = activeService ? conflictByServiceId.get(activeService.id) : undefined;
   const activeDepStatus = activeService ? depStatusByService[activeService.id] : undefined;
-  const activeDiagnosis = useMemo(
-    () => diagnoseLatestFailure(displayedLogs, activeService, activeRuntime),
-    [displayedLogs, activeService, activeRuntime]
+  const activeServiceIds = useMemo(
+    () => activeService ? [activeService.id] : [],
+    [activeService?.id]
   );
 
   const refreshServiceDeps = useCallback(async (serviceId: string) => {
@@ -1157,7 +1169,7 @@ export function App() {
               services={config.services}
               runtimes={runtimes}
               effectivePorts={effectivePorts}
-              logsByService={logsByService}
+              logStore={logStore}
               runsByGroup={groupScenarioRunsByGroup}
               aiCliLabel={configuredAiCliLabel}
               onSelectGroup={(gid) => setScenarioGroupId(gid)}
@@ -1278,7 +1290,7 @@ export function App() {
                       )}
                       {activeRuntime.startedAt && (
                         <span className="px-2 py-0.5 rounded-full bg-[var(--surface-3)] tabular-nums">
-                          {formatUptime(activeRuntime.startedAt, nowTick)}
+                          <LiveUptime startedAt={activeRuntime.startedAt} />
                         </span>
                       )}
                       {activeRuntime.startupDurationMs !== undefined &&
@@ -1505,10 +1517,11 @@ export function App() {
                   </Suspense>
                 ) : (
                   <LogConsole
-                    entries={displayedLogs}
+                    logStore={logStore}
                     mode="single"
+                    consoleId={activeService.id}
                     serviceNameMap={serviceNameMap}
-                    activeServiceIds={[activeService.id]}
+                    activeServiceIds={activeServiceIds}
                     canSendStdin={activeServiceRunning}
                     onSendStdin={(txt) => void api.sendStdin(activeService.id, txt)}
                     onClear={() => void api.clearLogs(activeService.id)}
@@ -1517,7 +1530,8 @@ export function App() {
                     onChangeFontSize={(next) =>
                       setTypography((prev) => ({ ...prev, logFontSize: next }))
                     }
-                    diagnosis={activeDiagnosis}
+                    diagnosisService={activeService}
+                    diagnosisRuntime={activeRuntime}
                     diagnosisKey={`${activeService.id}:${activeRuntime?.stoppedAt || 0}`}
                     aiCliLabel={configuredAiCliLabel}
                     onOpenAiCliSettings={() =>
@@ -1549,7 +1563,7 @@ export function App() {
               services={config.services}
               runtimes={runtimes}
               effectivePorts={effectivePorts}
-              displayedLogs={displayedLogs}
+              logStore={logStore}
               serviceNameMap={serviceNameMap}
               selectedGroupPresetName={selectedGroupPresetName}
               groupTab={groupTab}
@@ -1675,9 +1689,7 @@ export function App() {
           isPreparing={
             serviceModal.editing ? Boolean(runtimes[serviceModal.editing.id]?.preparing) : false
           }
-          recentLogs={
-            serviceModal.editing ? logsByService[serviceModal.editing.id] || [] : []
-          }
+          logStore={logStore}
           npmRegistry={config.npmRegistry}
           onRefreshRuntimes={loadRuntimes}
           onRunServiceSetup={async (sid, opts) => {

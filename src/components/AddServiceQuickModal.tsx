@@ -19,6 +19,8 @@ import type {
   ServiceType,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { parseWslFolder, useWslDistros } from '../lib/wsl';
+import { WslDistroField } from './WslDistroField';
 
 export interface AddServicePrefill {
   cwd: string;
@@ -28,7 +30,7 @@ export interface AddServicePrefill {
   port?: number;
   springBuildTool?: 'maven' | 'gradle' | 'jar' | 'custom';
   groupId: string | null;
-  useWsl?: boolean;
+  wslDistro?: string;
 }
 
 const GROUP_COLORS = ['#3574F0', '#38BDF8', '#4ADE80', '#C77DBB', '#F0C674', '#FB7185'];
@@ -52,13 +54,14 @@ function inferFromInspection(
   options: LaunchOption[],
   springProfiles: string[],
   envFiles: string[],
-  port?: number
+  port?: number,
+  linux = false,
 ): Omit<AddServicePrefill, 'groupId'> {
   const seg = cwd.split(/[\\/]/).filter(Boolean).pop() || 'my-service';
   const hasSpringOpt =
     springProfiles.length > 0 || options.some((o) => o.category !== 'script');
   const hasNodeOpt =
-    envFiles.length > 0 || options.some((o) => o.category === 'script');
+    (!linux && envFiles.length > 0) || options.some((o) => o.category === 'script');
 
   if (hasSpringOpt && !hasNodeOpt) {
     const first = options.find((o) => o.category !== 'script');
@@ -114,61 +117,69 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
   onProceed,
 }) => {
   const [cwd, setCwd] = useState('');
+  const [useWsl, setUseWsl] = useState(false);
+  const pastedWsl = parseWslFolder(cwd);
+  const isWsl = useWsl || Boolean(pastedWsl);
+  const recentDistro = [...services].reverse().find((service) => service.wslDistro)?.wslDistro;
+  const { distro, setDistro, distros, unavailable } = useWslDistros(isWsl, '', recentDistro);
   const [selectedGroupId, setSelectedGroupId] = useState<string>(defaultGroupId || '');
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
   const [savingGroup, setSavingGroup] = useState(false);
-  const [inspecting, setInspecting] = useState(false);
-  const [inspected, setInspected] = useState<{
-    options: LaunchOption[];
-    springProfiles: string[];
-    envFiles: string[];
-    port?: number;
-  } | null>(null);
+  const [inspection, setInspection] = useState<{
+    key: string;
+    result?: Awaited<ReturnType<typeof api.inspectLaunchOptions>>;
+    error?: string;
+  }>();
   const [error, setError] = useState('');
+  const wslDistro = pastedWsl?.distro || (useWsl ? distro.trim() : undefined);
+  const projectDir = pastedWsl?.cwd ?? cwd.trim();
+  const canScan = Boolean(projectDir && (!isWsl || (wslDistro && projectDir.startsWith('/'))));
+  const scanKey = JSON.stringify([projectDir, wslDistro]);
+  const currentInspection = inspection?.key === scanKey ? inspection : undefined;
+  const inspected = currentInspection?.result;
+  const inspecting = canScan && !currentInspection;
 
   useEffect(() => {
-    const trimmed = cwd.trim();
-    if (!trimmed) {
-      setInspected(null);
-      return;
-    }
+    if (!canScan) return;
     let cancelled = false;
     const timer = setTimeout(async () => {
-      setInspecting(true);
       try {
-        const res = await api.inspectLaunchOptions(trimmed);
-        if (!cancelled) {
-          setInspected({
-            options: res.options || [],
-            springProfiles: res.springProfiles || [],
-            envFiles: res.envFiles || [],
-            port: res.port,
-          });
-        }
-      } catch {
-        if (!cancelled) setInspected(null);
-      } finally {
-        if (!cancelled) setInspecting(false);
+        const result = await api.inspectLaunchOptions(projectDir, undefined, wslDistro);
+        if (!cancelled) setInspection({ key: scanKey, result });
+      } catch (err) {
+        if (!cancelled) setInspection({ key: scanKey, error: (err as Error).message });
       }
     }, 220);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [cwd]);
+  }, [canScan, projectDir, scanKey, wslDistro]);
 
   const duplicateService = useMemo(() => {
-    const key = normalizePathKey(cwd);
-    if (!key) return null;
-    return services.find((s) => !s.wslDistro && normalizePathKey(s.cwd) === key) || null;
-  }, [cwd, services]);
+    if (!canScan) return undefined;
+    return services.find((s) => isWsl
+      ? s.wslDistro?.toLowerCase() === wslDistro?.toLowerCase()
+        && s.cwd.replace(/\/+$/, '') === projectDir.replace(/\/+$/, '')
+      : !s.wslDistro && normalizePathKey(s.cwd) === normalizePathKey(projectDir));
+  }, [canScan, isWsl, wslDistro, projectDir, services]);
 
   const handlePickFolder = async () => {
     try {
-      const res = await api.pickFolder();
+      const res = await api.pickFolder(wslDistro);
       if (res.path) {
-        setCwd(res.path);
+        const pickedWsl = parseWslFolder(res.path);
+        if (pickedWsl) {
+          setUseWsl(true);
+          setDistro(pickedWsl.distro);
+          setCwd(pickedWsl.cwd);
+        } else if (isWsl) {
+          setError('请选择 WSL 发行版内的目录，或输入该目录的 Linux 路径');
+          return;
+        } else {
+          setCwd(res.path);
+        }
         setError('');
       }
     } catch (err: unknown) {
@@ -199,13 +210,14 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
     }
   };
 
-  const inferred = cwd.trim()
+  const inferred = canScan
     ? inferFromInspection(
-        cwd.trim(),
+        projectDir,
         inspected?.options || [],
         inspected?.springProfiles || [],
         inspected?.envFiles || [],
-        inspected?.port
+        inspected?.port,
+        isWsl,
       )
     : null;
 
@@ -216,20 +228,14 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
 
   const handleContinue = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = cwd.trim();
-    if (!trimmed) {
-      setError('请先选择或填写项目目录');
+    if (!inferred) {
+      setError(isWsl ? '请选择 WSL 发行版和 Linux 项目目录' : '请先选择或填写项目目录');
       return;
     }
-    const base = inferFromInspection(
-      trimmed,
-      inspected?.options || [],
-      inspected?.springProfiles || [],
-      inspected?.envFiles || [],
-      inspected?.port
-    );
+    if (isWsl && inspecting) return;
     onProceed({
-      ...base,
+      ...inferred,
+      wslDistro,
       groupId: selectedGroupId || null,
     });
   };
@@ -270,22 +276,44 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
         <div className="p-4 space-y-3.5 max-h-[75vh] overflow-y-auto">
           {/* Project Directory */}
           <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
-            <button
-              type="button"
-              onClick={() => onProceed({
-                cwd: '', name: '', type: 'custom', command: '',
-                groupId: selectedGroupId || null, useWsl: true,
-              })}
-              className="px-2.5 h-7 rounded-md bg-[#14161c] border border-white/[0.09] hover:bg-[#2c303b] text-xs text-[#70b8ff] cursor-pointer"
-            >添加 WSL 服务</button>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="text-[11px] text-[#9aa0ae]">
+                <label htmlFor="quick-execution-target">执行环境</label>
+                <select
+                  id="quick-execution-target"
+                  value={isWsl ? 'wsl' : 'windows'}
+                  onChange={(e) => {
+                    setUseWsl(e.target.value === 'wsl');
+                    setCwd('');
+                    setError('');
+                  }}
+                  className="mt-1 w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-xs text-white"
+                >
+                  <option value="windows">Windows</option>
+                  <option value="wsl">WSL</option>
+                </select>
+              </div>
+              {isWsl && (
+                <WslDistroField
+                  value={pastedWsl?.distro ?? distro}
+                  distros={distros}
+                  unavailable={unavailable}
+                  onChange={(name) => {
+                    setUseWsl(true);
+                    if (pastedWsl) setCwd(pastedWsl.cwd);
+                    setDistro(name);
+                  }}
+                />
+              )}
+            </div>
             <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-semibold text-white">项目目录 *</label>
+              <label htmlFor="quick-project-dir" className="text-xs font-semibold text-white">项目目录 *</label>
               {inspecting ? (
                 <span className="inline-flex items-center gap-1 text-[10.5px] text-[#70b8ff]">
                   <Loader2 className="w-3 h-3 animate-spin" />
                   正在识别项目结构...
                 </span>
-              ) : inferred ? (
+              ) : inspected && (inspected.options.length > 0 || envCount > 0) ? (
                 <span className="px-2 py-[1px] rounded-full bg-[#4ade80]/15 border border-[#4ade80]/30 text-[#4ade80] text-[10px]">
                   已自动识别项目结构
                 </span>
@@ -294,24 +322,29 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
 
             <div className="flex gap-2">
               <input
+                id="quick-project-dir"
                 autoFocus
                 value={cwd}
                 onChange={(e) => {
                   setCwd(e.target.value);
                   setError('');
                 }}
-                placeholder="例如: D:\Projects\my-service"
+                placeholder={isWsl ? '/home/user/my-service' : 'D:\\Projects\\my-service'}
                 className="flex-1 h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
               />
               <button
                 type="button"
+                disabled={isWsl && !wslDistro}
                 onClick={() => void handlePickFolder()}
-                className="px-3 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.1] text-xs text-[#e6e8ee] flex items-center gap-1.5 cursor-pointer shrink-0"
+                className="px-3 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.1] text-xs text-[#e6e8ee] flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
               >
                 <FolderOpen className="w-3.5 h-3.5 text-[#f0c674]" />
                 选择目录...
               </button>
             </div>
+            {isWsl && currentInspection?.error && (
+              <p className="text-[11px] text-[#f0c674]">{currentInspection.error}。也可以继续手动设置启动命令。</p>
+            )}
 
             {duplicateService && (
               <div className="px-2.5 py-2 rounded-lg bg-[#f0c674]/12 border border-[#f0c674]/35 flex items-center justify-between gap-2 text-[11px] text-[#f0c674]">
@@ -485,7 +518,8 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
             </button>
             <button
               type="submit"
-              className="px-4 h-8 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
+              disabled={isWsl && inspecting}
+              className="px-4 h-8 rounded-lg bg-[#3574f0] hover:bg-[#4682f5] text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <span>确定并打开编辑服务</span>
               <ArrowRight className="w-3.5 h-3.5" />

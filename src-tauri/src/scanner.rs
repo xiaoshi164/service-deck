@@ -631,7 +631,7 @@ fn collect_jars_in_dir(dir: &Path, rel_prefix: &str) -> Vec<(String, String)> {
     out
 }
 
-pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
+pub fn inspect_project_launch_options(dir_str: &str, linux: bool) -> Vec<LaunchOption> {
     let dir = Path::new(dir_str);
     if dir_str.trim().is_empty() || !dir.exists() || !dir.is_dir() {
         return Vec::new();
@@ -639,8 +639,17 @@ pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
 
     let mut options: Vec<LaunchOption> = Vec::new();
     let mut seen_cmds: HashSet<String> = HashSet::new();
+    let shell_arg = |value: &str| {
+        if linux && (value.is_empty() || !value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b"_./:@+-".contains(&b)
+        })) {
+            crate::wsl::quote(value)
+        } else {
+            value.to_owned()
+        }
+    };
     let mut push_opt = |opt: LaunchOption| {
-        let key = opt.command.to_lowercase();
+        let key = if linux { opt.command.clone() } else { opt.command.to_lowercase() };
         if seen_cmds.insert(key) {
             options.push(opt);
         }
@@ -657,7 +666,9 @@ pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
         || settings_kts.exists();
 
     if has_gradle {
-        let g_cmd = if dir.join("gradlew.bat").exists() {
+        let g_cmd = if linux && dir.join("gradlew").exists() {
+            "./gradlew"
+        } else if !linux && dir.join("gradlew.bat").exists() {
             ".\\gradlew.bat"
         } else {
             "gradle"
@@ -690,7 +701,7 @@ pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
         for t in extract_gradle_custom_tasks(&root_build) {
             push_opt(LaunchOption {
                 label: format!("Task · {}", t),
-                command: format!("{} {}", g_cmd, t),
+                command: format!("{} {}", g_cmd, shell_arg(&t)),
                 category: "task".into(),
                 build_tool: Some("gradle".into()),
                 description: Some("来自 build.gradle 自定义任务".into()),
@@ -718,7 +729,7 @@ pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
             if mod_has_boot || !collect_spring_main_classes(&mod_dir, 1).is_empty() {
                 push_opt(LaunchOption {
                     label: format!("模块 · {}:bootRun", gradle_path),
-                    command: format!("{} {}:bootRun", g_cmd, gradle_path),
+                    command: format!("{} {}", g_cmd, shell_arg(&format!("{gradle_path}:bootRun"))),
                     category: "module".into(),
                     build_tool: Some("gradle".into()),
                     description: Some(format!("子模块 {} 的 Spring Boot 启动", m)),
@@ -726,7 +737,7 @@ pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
             } else if mod_has_app {
                 push_opt(LaunchOption {
                     label: format!("模块 · {}:run", gradle_path),
-                    command: format!("{} {}:run", g_cmd, gradle_path),
+                    command: format!("{} {}", g_cmd, shell_arg(&format!("{gradle_path}:run"))),
                     category: "module".into(),
                     build_tool: Some("gradle".into()),
                     description: Some(format!("子模块 {} 的 run 任务", m)),
@@ -738,7 +749,7 @@ pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
                 if tl.contains("run") || tl.contains("start") || tl.contains("boot") || tl.contains("serve") {
                     push_opt(LaunchOption {
                         label: format!("模块任务 · {}:{}", gradle_path, t),
-                        command: format!("{} {}:{}", g_cmd, gradle_path, t),
+                        command: format!("{} {}", g_cmd, shell_arg(&format!("{gradle_path}:{t}"))),
                         category: "task".into(),
                         build_tool: Some("gradle".into()),
                         description: Some(format!("来自子模块 {}", m)),
@@ -763,7 +774,7 @@ pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
         for (name, rel) in collect_jars_in_dir(&dir.join("build").join("libs"), "build/libs") {
             push_opt(LaunchOption {
                 label: format!("JAR · {}", name),
-                command: format!("java -jar {}", rel),
+                command: format!("java -jar {}", shell_arg(&rel)),
                 category: "jar".into(),
                 build_tool: Some("jar".into()),
                 description: Some("直接运行已打包的可执行 JAR".into()),
@@ -774,7 +785,9 @@ pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
     // 2. Maven inspection
     let pom_path = dir.join("pom.xml");
     if pom_path.exists() {
-        let m_cmd = if dir.join("mvnw.cmd").exists() {
+        let m_cmd = if linux && dir.join("mvnw").exists() {
+            "./mvnw"
+        } else if !linux && dir.join("mvnw.cmd").exists() {
             ".\\mvnw.cmd"
         } else {
             "mvn"
@@ -796,7 +809,7 @@ pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
                 if !m.is_empty() {
                     push_opt(LaunchOption {
                         label: format!("模块 · {} (spring-boot:run)", m),
-                        command: format!("{} -pl {} spring-boot:run", m_cmd, m),
+                        command: format!("{} -pl {} spring-boot:run", m_cmd, shell_arg(m)),
                         category: "module".into(),
                         build_tool: Some("maven".into()),
                         description: Some("来自 pom.xml <modules>".into()),
@@ -818,7 +831,7 @@ pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
         for (name, rel) in collect_jars_in_dir(&dir.join("target"), "target") {
             push_opt(LaunchOption {
                 label: format!("JAR · {}", name),
-                command: format!("java -jar {}", rel),
+                command: format!("java -jar {}", shell_arg(&rel)),
                 category: "jar".into(),
                 build_tool: Some("jar".into()),
                 description: Some("直接运行 target 目录下的可执行 JAR".into()),
@@ -834,12 +847,13 @@ pub fn inspect_project_launch_options(dir_str: &str) -> Vec<LaunchOption> {
                 if let Some(scripts) = pkg.get("scripts").and_then(|s| s.as_object()) {
                     let pm = detect_node_pm(dir);
                     for (k, v) in scripts {
+                        let script = shell_arg(k);
                         let cmd = if pm == "yarn" {
-                            format!("yarn {}", k)
+                            format!("yarn {}", script)
                         } else if pm == "pnpm" {
-                            format!("pnpm {}", k)
+                            format!("pnpm {}", script)
                         } else {
-                            format!("npm run {}", k)
+                            format!("npm run {}", script)
                         };
                         push_opt(LaunchOption {
                             label: format!("script · {}", k),

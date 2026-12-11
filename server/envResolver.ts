@@ -135,7 +135,10 @@ export function readEnvFileSafe(cwd: string, filePath: string, wslDistro?: strin
     try {
       validateWslTarget(wslDistro, cwd);
       if (cwd.includes('\\') || filePath.includes('\\')) throw new Error();
-      resolvedPath = wslHostPath(wslDistro, path.posix.resolve(cwd, filePath));
+      const normalized = path.posix.resolve(cwd, filePath);
+      const primary = wslHostPath(wslDistro, normalized, 'wsl.localhost');
+      const legacy = wslHostPath(wslDistro, normalized, 'wsl$');
+      resolvedPath = fs.existsSync(primary) ? primary : (fs.existsSync(legacy) ? legacy : primary);
     } catch {
       return { info: { path: filePath, resolvedPath: filePath, exists: false, count: 0 }, vars: {} };
     }

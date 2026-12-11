@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import {
   FlaskConical,
   Layers,
@@ -9,8 +9,9 @@ import {
   Square,
   Terminal,
 } from 'lucide-react';
-import type { LogEntry, ServiceConfig, ServiceGroup, ServiceRuntime } from '../../shared/types';
+import type { ServiceConfig, ServiceGroup, ServiceRuntime } from '../../shared/types';
 import { api } from '../lib/api';
+import type { LiveLogStore } from '../lib/liveLogs';
 import { LogConsole } from './LogConsole';
 import { GroupConfigPanel } from './GroupConfigPanel';
 import { SlidingSegmentedControl } from './FluidControls';
@@ -20,7 +21,7 @@ interface GroupWorkspaceViewProps {
   services: ServiceConfig[];
   runtimes: Record<string, ServiceRuntime>;
   effectivePorts: Record<string, number>;
-  displayedLogs: LogEntry[];
+  logStore: LiveLogStore;
   serviceNameMap: Map<string, ServiceConfig>;
   selectedGroupPresetName: string;
   groupTab: 'console' | 'config';
@@ -39,7 +40,7 @@ export function GroupWorkspaceView({
   services,
   runtimes,
   effectivePorts,
-  displayedLogs,
+  logStore,
   serviceNameMap,
   selectedGroupPresetName,
   groupTab,
@@ -52,6 +53,7 @@ export function GroupWorkspaceView({
   onChangeLogFontSize,
   onShowToast,
 }: GroupWorkspaceViewProps) {
+  const serviceIds = useMemo(() => activeGroup.items.map((it) => it.serviceId), [activeGroup.items]);
   const total = activeGroup.items.length;
   const sts = activeGroup.items.map((it) => runtimes[it.serviceId]?.status || 'stopped');
   const runningCount = sts.filter((s) => s === 'running').length;
@@ -203,10 +205,11 @@ export function GroupWorkspaceView({
       <div className="flex-1 min-h-0">
         {groupTab === 'console' ? (
           <LogConsole
-            entries={displayedLogs}
+            logStore={logStore}
             mode="group"
+            consoleId={activeGroup.id}
             serviceNameMap={serviceNameMap}
-            activeServiceIds={activeGroup.items.map((it) => it.serviceId)}
+            activeServiceIds={serviceIds}
             onClear={() => {
               for (const it of activeGroup.items) {
                 void api.clearLogs(it.serviceId);

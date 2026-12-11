@@ -2,6 +2,7 @@ import toolDefinitions from '../shared/mcp-tools.json' with { type: 'json' };
 import type { Request, Response } from 'express';
 import type {
   AppConfig,
+  LogEntry,
   McpCallRecord,
   McpConfig,
   ServiceConfig,
@@ -257,6 +258,97 @@ function findGroup(groups: ServiceGroup[], query: string): ServiceGroup {
 function formatTs(ms: number): string {
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+}
+
+const DEFAULT_DIAG_EXCERPT_MAX_BYTES = 4096;
+const MIN_DIAG_EXCERPT_MAX_BYTES = 256;
+const MAX_DIAG_EXCERPT_MAX_BYTES = 16384;
+const MAX_LAST_ERROR_BYTES = 512;
+const MAX_DIAG_HEADLINE_BYTES = 256;
+const MAX_DIAG_DETAIL_BYTES = 512;
+
+function clipUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  if (maxBytes <= 3) return '…';
+  const buf = Buffer.from(text, 'utf8');
+  let end = maxBytes - 3;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return buf.toString('utf8', 0, end) + '…';
+}
+
+function parseDiagExcerptOptions(args: Record<string, unknown>): {
+  includeLogExcerpt: boolean;
+  maxBytes: number;
+} {
+  const includeLogExcerpt = args.includeLogExcerpt === true;
+  const rawMax = Number(args.maxBytes);
+  const maxBytes = Number.isFinite(rawMax) && rawMax > 0
+    ? Math.min(MAX_DIAG_EXCERPT_MAX_BYTES, Math.max(MIN_DIAG_EXCERPT_MAX_BYTES, Math.floor(rawMax)))
+    : DEFAULT_DIAG_EXCERPT_MAX_BYTES;
+  return { includeLogExcerpt, maxBytes };
+}
+
+function collectBoundedErrorLogs(errEntries: LogEntry[], maxBytes: number): string[] {
+  if (errEntries.length === 0 || maxBytes <= 0) return [];
+  const out: string[] = [];
+  let used = 0;
+  for (let i = errEntries.length - 1; i >= 0; i--) {
+    const l = errEntries[i];
+    let line = `[${formatTs(l.ts)}][${l.level}] ${l.plain}`;
+    const sep = out.length ? 1 : 0;
+    const bytes = Buffer.byteLength(line, 'utf8');
+    if (used + sep + bytes > maxBytes) {
+      if (out.length > 0) break;
+      line = clipUtf8(line, maxBytes);
+    }
+    used += sep + Buffer.byteLength(line, 'utf8');
+    out.push(line);
+  }
+  return out.reverse();
+}
+
+function buildMcpDiagnosisBundle(
+  logs: LogEntry[],
+  rawDiag: ErrorDiagnosis | null,
+  includeLogExcerpt: boolean,
+  maxBytes: number
+) {
+  const errEntries = logs
+    .filter((l) => l.level === 'ERROR' || l.stream === 'stderr')
+    .slice(-12);
+  const recentErrorLogIds = errEntries.map((l) => l.id);
+
+  if (!includeLogExcerpt) {
+    const diagnosis = rawDiag
+      ? (({ copyText: _copyText, ...rest }) => ({
+          ...rest,
+          headline: clipUtf8(rest.headline, MAX_DIAG_HEADLINE_BYTES),
+          detail: clipUtf8(rest.detail, MAX_DIAG_DETAIL_BYTES),
+        }))(rawDiag)
+      : null;
+    return {
+      diagnosis,
+      recentErrorLogIds,
+      recentErrorLogs: undefined as string[] | undefined,
+    };
+  }
+
+  let copyUsed = 0;
+  let diagnosis: ErrorDiagnosis | null = null;
+  if (rawDiag) {
+    const copyBudget = Math.floor(maxBytes / 2);
+    const clippedCopy = clipUtf8(rawDiag.copyText, copyBudget);
+    copyUsed = Buffer.byteLength(clippedCopy, 'utf8');
+    diagnosis = {
+      ...rawDiag,
+      headline: clipUtf8(rawDiag.headline, MAX_DIAG_HEADLINE_BYTES),
+      detail: clipUtf8(rawDiag.detail, MAX_DIAG_DETAIL_BYTES),
+      copyText: clippedCopy,
+    };
+  }
+  const logsBudget = Math.max(0, maxBytes - copyUsed);
+  const recentErrorLogs = collectBoundedErrorLogs(errEntries, logsBudget);
+  return { diagnosis, recentErrorLogIds, recentErrorLogs };
 }
 
 function defaultMcpConfig(): McpConfig {
@@ -524,19 +616,16 @@ export function createMcpController(deps: {
         const svc = findService(cfg.services, String(args.service || ''));
         const rt = deps.pm.getRuntime(svc.id);
         const logs = deps.pm.getLogs(svc.id);
-        const includeLogExcerpt = args.includeLogExcerpt !== false;
+        const { includeLogExcerpt, maxBytes } = parseDiagExcerptOptions(args);
         const rawDiag = diagnoseLatestFailure(logs, svc, rt, { allowNonErrorStatus: true });
-        const diagnosis = rawDiag
-          ? includeLogExcerpt
-            ? rawDiag
-            : { ...rawDiag, copyText: '' }
-          : null;
-        const recentErrorLogs = logs
-          .filter((l) => l.level === 'ERROR' || l.stream === 'stderr')
-          .slice(-12)
-          .map((l) => `[${formatTs(l.ts)}][${l.level}] ${l.plain}`);
+        const { diagnosis, recentErrorLogIds, recentErrorLogs } = buildMcpDiagnosisBundle(
+          logs,
+          rawDiag,
+          includeLogExcerpt,
+          maxBytes
+        );
         const port = rt.detectedPort ?? svc.port;
-        const healthy = rt.status === 'running' && !diagnosis && rt.errorCount === 0;
+        const healthy = rt.status === 'running' && !rawDiag && rt.errorCount === 0;
         return JSON.stringify(
           {
             service: {
@@ -552,9 +641,10 @@ export function createMcpController(deps: {
             startupDurationMs: rt.startupDurationMs ?? null,
             errorCount: rt.errorCount,
             warnCount: rt.warnCount,
-            lastError: rt.lastError ?? null,
+            lastError: rt.lastError ? clipUtf8(rt.lastError, MAX_LAST_ERROR_BYTES) : null,
             diagnosis,
-            recentErrorLogs,
+            recentErrorLogIds,
+            ...(recentErrorLogs !== undefined ? { recentErrorLogs } : {}),
             suggestedNextSteps: buildSuggestedNextSteps(rt.status, rawDiag, Boolean(port), Boolean(rt.wslDistro ?? svc.wslDistro)),
           }
         );
@@ -663,13 +753,16 @@ export function createMcpController(deps: {
           }
         }
 
-        const diagnosis = diagnoseLatestFailure(logs, latestSvc, rt, {
+        const { includeLogExcerpt, maxBytes } = parseDiagExcerptOptions(args);
+        const rawDiag = diagnoseLatestFailure(logs, latestSvc, rt, {
           allowNonErrorStatus: true,
         });
-        const recentErrorLogs = logs
-          .filter((l) => l.level === 'ERROR' || l.stream === 'stderr')
-          .slice(-12)
-          .map((l) => `[${formatTs(l.ts)}][${l.level}] ${l.plain}`);
+        const { diagnosis, recentErrorLogIds, recentErrorLogs } = buildMcpDiagnosisBundle(
+          logs,
+          rawDiag,
+          includeLogExcerpt,
+          maxBytes
+        );
 
         const runtimePassed = rt.status === 'running';
         const probePassed = !healthPath || Boolean(httpProbe?.ok);
@@ -678,7 +771,7 @@ export function createMcpController(deps: {
           verdict === 'pass'
             ? `服务「${latestSvc.name}」验证通过（status=running${httpProbe ? `, HTTP ${httpProbe.status} ${httpProbe.latencyMs}ms` : ''}）`
             : !runtimePassed
-              ? `服务「${latestSvc.name}」未能就绪（status=${rt.status}${diagnosis ? `, 根因: ${diagnosis.headline}` : ''}）`
+              ? `服务「${latestSvc.name}」未能就绪（status=${rt.status}${rawDiag ? `, 根因: ${rawDiag.headline}` : ''}）`
               : `服务「${latestSvc.name}」进程运行中，但 HTTP 探活失败：${httpProbe?.error || 'unknown'}`;
 
         return JSON.stringify(
@@ -696,7 +789,8 @@ export function createMcpController(deps: {
             warnCount: rt.warnCount,
             httpProbe,
             diagnosis,
-            recentErrorLogs,
+            recentErrorLogIds,
+            ...(recentErrorLogs !== undefined ? { recentErrorLogs } : {}),
           }
         );
       }

@@ -138,7 +138,14 @@ fn read_env_file_safe(service: &ServiceConfig, file_path: &str) -> (LoadedEnvFil
                 part => components.push(part),
             }
         }
-        crate::wsl::host_path(distro, &format!("/{}", components.join("/"))).into()
+        let normalized = format!("/{}", components.join("/"));
+        let primary: PathBuf = crate::wsl::host_path_with(distro, &normalized, "wsl.localhost").into();
+        if primary.exists() {
+            primary
+        } else {
+            let legacy: PathBuf = crate::wsl::host_path_with(distro, &normalized, "wsl$").into();
+            if legacy.exists() { legacy } else { primary }
+        }
     } else if p.is_absolute() {
         p.to_path_buf()
     } else {

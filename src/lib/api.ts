@@ -485,12 +485,13 @@ export const api = {
       body: JSON.stringify({ path }),
     }),
 
-  pickFolder: () =>
+  pickFolder: (wslDistro?: string) =>
     request<{ path: string | null }>('/api/system/pick-folder', {
       method: 'POST',
+      body: JSON.stringify({ wslDistro }),
     }),
 
-  inspectLaunchOptions: (path: string, command?: string) =>
+  inspectLaunchOptions: (path: string, command?: string, wslDistro?: string) =>
     request<{
       options: LaunchOption[];
       springProfiles: string[];
@@ -498,7 +499,7 @@ export const api = {
       port?: number;
     }>('/api/system/inspect-launch-options', {
       method: 'POST',
-      body: JSON.stringify({ path, command }),
+      body: JSON.stringify({ path, command, wslDistro }),
     }),
 
   // Desktop frameless window controls

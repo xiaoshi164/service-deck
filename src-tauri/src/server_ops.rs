@@ -13,6 +13,7 @@ use crate::updater::{
     apply_downloaded_update, check_for_updates, current_version, open_updates_folder,
     start_update_download,
 };
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -62,16 +63,40 @@ pub async fn scan_directory(
     }
 }
 
-pub async fn pick_folder() -> impl IntoResponse {
-    let picked = rfd::AsyncFileDialog::new()
-        .set_title("选择目录")
+pub async fn pick_folder(body: Bytes) -> Response {
+    let input = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+    let mut dialog = rfd::AsyncFileDialog::new().set_title("选择目录");
+    let distro = match input.get("wslDistro") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return err_json(StatusCode::BAD_REQUEST, "请输入有效的 WSL 发行版名称"),
+    };
+    if let Some(distro) = distro {
+        let [primary, legacy] = match crate::wsl::project_path_candidates(distro, "/") {
+            Ok(paths) => paths,
+            Err(error) => return err_json(StatusCode::BAD_REQUEST, error),
+        };
+        let initial = tokio::task::spawn_blocking(move || {
+            if std::path::Path::new(&primary).is_dir() {
+                primary
+            } else if std::path::Path::new(&legacy).is_dir() {
+                legacy
+            } else {
+                primary
+            }
+        })
+        .await
+        .unwrap_or_else(|_| crate::wsl::host_path(distro, "/"));
+        dialog = dialog.set_directory(initial);
+    }
+    let picked = dialog
         .pick_folder()
         .await
         .map(|h| h.path().to_string_lossy().to_string());
-    Json(json!({ "path": picked }))
+    Json(json!({ "path": picked })).into_response()
 }
 
-pub async fn inspect_launch_options_handler(Json(body): Json<Value>) -> impl IntoResponse {
+pub async fn inspect_launch_options_handler(Json(body): Json<Value>) -> Response {
     let dir = body
         .get("path")
         .and_then(|v| v.as_str())
@@ -83,19 +108,48 @@ pub async fn inspect_launch_options_handler(Json(body): Json<Value>) -> impl Int
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let (options, spring_profiles, env_files, port) = tokio::task::spawn_blocking(move || {
-        let opts = inspect_project_launch_options(&dir);
-        let (sp, ef, p) = inspect_project_environments(&dir, command.as_deref());
-        (opts, sp, ef, p)
+    let distro = match body.get("wslDistro") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return err_json(StatusCode::BAD_REQUEST, "请输入有效的 WSL 发行版名称"),
+    };
+    let linux = distro.is_some();
+    let candidates = if let Some(distro) = distro {
+        match crate::wsl::project_path_candidates(distro, &dir) {
+            Ok(paths) => Some(paths),
+            Err(error) => return err_json(StatusCode::BAD_REQUEST, error),
+        }
+    } else {
+        None
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let resolved_dir = if let Some([primary, legacy]) = candidates {
+            if std::path::Path::new(&primary).is_dir() {
+                primary
+            } else if std::path::Path::new(&legacy).is_dir() {
+                legacy
+            } else {
+                return None;
+            }
+        } else {
+            dir
+        };
+        let opts = inspect_project_launch_options(&resolved_dir, linux);
+        let (sp, ef, p) = inspect_project_environments(&resolved_dir, command.as_deref());
+        Some((opts, sp, ef, p))
     })
-    .await
-    .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new(), None));
+    .await;
+    let (options, spring_profiles, env_files, port) = match result {
+        Ok(Some(inspected)) => inspected,
+        Ok(None) => return err_json(StatusCode::BAD_REQUEST, "无法读取 WSL 项目目录，请确认发行版和路径"),
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "扫描项目目录失败"),
+    };
     Json(json!({
         "options": options,
         "springProfiles": spring_profiles,
         "envFiles": env_files,
         "port": port,
-    }))
+    })).into_response()
 }
 
 pub async fn get_window_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {

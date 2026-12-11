@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { Worker } from 'node:worker_threads';
 import type { LaunchOption, ScannedServiceCandidate, ServiceConfig } from '../shared/types.js';
 import { detectProjectRuntimeRequirement } from './runtimeManager.js';
 
@@ -369,36 +370,140 @@ export function scanWorkspaceDirectory(
   return candidates;
 }
 
-export async function openNativeFolderDialog(): Promise<string | null> {
+export async function openNativeFolderDialog(initialPath?: string): Promise<string | null> {
   const customPicker = (globalThis as Record<string, unknown>).__servicedeckPickFolder as
-    | (() => Promise<string | null>)
+    | ((initialPath?: string) => Promise<string | null>)
     | undefined;
   if (typeof customPicker === 'function') {
-    return customPicker();
+    return customPicker(initialPath);
   }
 
   const psScript = `
-Add-Type -AssemblyName System.Windows.Forms
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.Description = '选择要扫描的项目根目录'
-$dialog.ShowNewFolderButton = $false
-$top = New-Object System.Windows.Forms.Form
-$top.TopMost = $true
-$top.MinimizeBox = $false
-$top.MaximizeBox = $false
-$result = $dialog.ShowDialog($top)
-$top.Dispose()
-if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
-  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-  Write-Output $dialog.SelectedPath
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$selected = $null
+try {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class ServiceDeckFolderPicker {
+  [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+  private class FileOpenDialog {}
+
+  [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IFileDialog {
+    [PreserveSig] int Show(IntPtr parent);
+    void SetFileTypes();
+    void SetFileTypeIndex();
+    void GetFileTypeIndex();
+    void Advise();
+    void Unadvise();
+    void SetOptions(uint fos);
+    void GetOptions(out uint fos);
+    void SetDefaultFolder(IShellItem psi);
+    void SetFolder(IShellItem psi);
+    void GetFolder(out IShellItem ppsi);
+    void GetCurrentSelection(out IShellItem ppsi);
+    void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+    void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+    void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+    void SetOkButtonLabel();
+    void SetFileNameLabel();
+    void GetResult(out IShellItem ppsi);
+    void AddPlace();
+    void SetDefaultExtension();
+    void Close();
+    void SetClientGuid();
+    void ClearClientData();
+    void SetFilter();
+  }
+
+  [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IShellItem {
+    void BindToHandler();
+    void GetParent();
+    void GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
+    void GetAttributes();
+    void Compare();
+  }
+
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+  private static extern int SHCreateItemFromParsingName(string pszPath, IntPtr pbc, [MarshalAs(UnmanagedType.LPStruct)] Guid riid, out IShellItem ppv);
+
+  [DllImport("user32.dll")]
+  private static extern IntPtr GetForegroundWindow();
+
+  public static string Pick(string title, string initialPath) {
+    var dialog = (IFileDialog)new FileOpenDialog();
+    try {
+      uint options;
+      dialog.GetOptions(out options);
+      dialog.SetOptions(options | 0x00000020u | 0x00000040u | 0x00000800u);
+      if (!string.IsNullOrEmpty(title)) dialog.SetTitle(title);
+      if (!string.IsNullOrEmpty(initialPath)) {
+        IShellItem folder;
+        if (SHCreateItemFromParsingName(initialPath, IntPtr.Zero, typeof(IShellItem).GUID, out folder) == 0 && folder != null) {
+          dialog.SetFolder(folder);
+          dialog.SetDefaultFolder(folder);
+          Marshal.ReleaseComObject(folder);
+        }
+      }
+      int hr = dialog.Show(GetForegroundWindow());
+      if (hr != 0) return null;
+      IShellItem item;
+      dialog.GetResult(out item);
+      if (item == null) return null;
+      try {
+        string path;
+        item.GetDisplayName(0x80058000u, out path);
+        return path;
+      } finally {
+        Marshal.ReleaseComObject(item);
+      }
+    } finally {
+      Marshal.ReleaseComObject(dialog);
+    }
+  }
+}
+'@
+  $selected = [ServiceDeckFolderPicker]::Pick('选择要扫描的项目根目录', $env:SERVICEDECK_PICKER_START)
+} catch {
+  Add-Type -AssemblyName System.Windows.Forms
+  $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+  $dialog.Description = '选择要扫描的项目根目录'
+  $dialog.ShowNewFolderButton = $false
+  if ($env:SERVICEDECK_PICKER_START) { $dialog.SelectedPath = $env:SERVICEDECK_PICKER_START }
+  $top = New-Object System.Windows.Forms.Form
+  $top.TopMost = $true
+  $top.MinimizeBox = $false
+  $top.MaximizeBox = $false
+  $result = $dialog.ShowDialog($top)
+  $top.Dispose()
+  if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+    $selected = $dialog.SelectedPath
+  }
+}
+if ($selected) {
+  Write-Output $selected
 }
 `.trim();
+
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  if (initialPath) {
+    childEnv.SERVICEDECK_PICKER_START = initialPath;
+  } else {
+    delete childEnv.SERVICEDECK_PICKER_START;
+  }
 
   try {
     const { stdout } = await execFileAsync(
       'powershell.exe',
       ['-NoProfile', '-STA', '-Command', psScript],
-      { timeout: 120000, windowsHide: true }
+      {
+        timeout: 120000,
+        windowsHide: true,
+        env: childEnv,
+      }
     );
     const selected = stdout.trim();
     return selected || null;
@@ -524,12 +629,14 @@ function collectExecutableJars(dir: string, relPrefix: string): Array<{ name: st
   }
 }
 
-export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
+export function inspectProjectLaunchOptions(dirStr: string, linux = false): LaunchOption[] {
   if (!dirStr?.trim() || !fs.existsSync(dirStr)) return [];
   const options: LaunchOption[] = [];
   const seenCmds = new Set<string>();
+  const shellArg = (value: string) =>
+    linux && !/^[\w./:@+-]+$/.test(value) ? "'" + value.replaceAll("'", "'\\''") + "'" : value;
   const pushOpt = (opt: LaunchOption) => {
-    const key = opt.command.toLowerCase();
+    const key = linux ? opt.command : opt.command.toLowerCase();
     if (!seenCmds.has(key)) {
       seenCmds.add(key);
       options.push(opt);
@@ -555,7 +662,8 @@ export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
     fs.existsSync(settingsKts) ||
     fs.existsSync(settingsGroovy)
   ) {
-    const gCmd = fs.existsSync(path.join(dirStr, 'gradlew.bat')) ? '.\\gradlew.bat' : 'gradle';
+    const wrapper = linux ? 'gradlew' : 'gradlew.bat';
+    const gCmd = fs.existsSync(path.join(dirStr, wrapper)) ? (linux ? './gradlew' : '.\\gradlew.bat') : 'gradle';
     const rootBuild = readIfExists(gradleKts) || readIfExists(gradleGroovy);
     if (rootBuild.includes('org.springframework.boot') || rootBuild.includes('spring-boot')) {
       pushOpt({
@@ -582,7 +690,7 @@ export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
     for (const t of extractGradleCustomTasks(rootBuild)) {
       pushOpt({
         label: `Task · ${t}`,
-        command: `${gCmd} ${t}`,
+        command: `${gCmd} ${shellArg(t)}`,
         category: 'task',
         buildTool: 'gradle',
         description: '来自 build.gradle 自定义任务',
@@ -607,7 +715,7 @@ export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
       if (modHasBoot || collectSpringMainClasses(modDir, 1).length > 0) {
         pushOpt({
           label: `模块 · ${gradlePath}:bootRun`,
-          command: `${gCmd} ${gradlePath}:bootRun`,
+          command: `${gCmd} ${shellArg(gradlePath + ':bootRun')}`,
           category: 'module',
           buildTool: 'gradle',
           description: `子模块 ${m} 的 Spring Boot 启动`,
@@ -615,7 +723,7 @@ export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
       } else if (modHasApp) {
         pushOpt({
           label: `模块 · ${gradlePath}:run`,
-          command: `${gCmd} ${gradlePath}:run`,
+          command: `${gCmd} ${shellArg(gradlePath + ':run')}`,
           category: 'module',
           buildTool: 'gradle',
           description: `子模块 ${m} 的 run 任务`,
@@ -626,7 +734,7 @@ export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
         if (tl.includes('run') || tl.includes('start') || tl.includes('boot') || tl.includes('serve')) {
           pushOpt({
             label: `模块任务 · ${gradlePath}:${t}`,
-            command: `${gCmd} ${gradlePath}:${t}`,
+            command: `${gCmd} ${shellArg(gradlePath + ':' + t)}`,
             category: 'task',
             buildTool: 'gradle',
             description: `来自子模块 ${m}`,
@@ -648,7 +756,7 @@ export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
     for (const j of collectExecutableJars(path.join(dirStr, 'build', 'libs'), 'build/libs')) {
       pushOpt({
         label: `JAR · ${j.name}`,
-        command: `java -jar ${j.rel}`,
+        command: `java -jar ${shellArg(j.rel)}`,
         category: 'jar',
         buildTool: 'jar',
         description: '直接运行已打包的可执行 JAR',
@@ -659,7 +767,8 @@ export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
   // 2. Maven
   const pomPath = path.join(dirStr, 'pom.xml');
   if (fs.existsSync(pomPath)) {
-    const mCmd = fs.existsSync(path.join(dirStr, 'mvnw.cmd')) ? '.\\mvnw.cmd' : 'mvn';
+    const wrapper = linux ? 'mvnw' : 'mvnw.cmd';
+    const mCmd = fs.existsSync(path.join(dirStr, wrapper)) ? (linux ? './mvnw' : '.\\mvnw.cmd') : 'mvn';
     const pom = readIfExists(pomPath);
     if (pom.includes('spring-boot') || pom.includes('org.springframework.boot')) {
       pushOpt({
@@ -675,7 +784,7 @@ export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
       if (m) {
         pushOpt({
           label: `模块 · ${m} (spring-boot:run)`,
-          command: `${mCmd} -pl ${m} spring-boot:run`,
+          command: `${mCmd} -pl ${shellArg(m)} spring-boot:run`,
           category: 'module',
           buildTool: 'maven',
           description: '来自 pom.xml <modules>',
@@ -694,7 +803,7 @@ export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
     for (const j of collectExecutableJars(path.join(dirStr, 'target'), 'target')) {
       pushOpt({
         label: `JAR · ${j.name}`,
-        command: `java -jar ${j.rel}`,
+        command: `java -jar ${shellArg(j.rel)}`,
         category: 'jar',
         buildTool: 'jar',
         description: '直接运行 target 目录下的可执行 JAR',
@@ -709,7 +818,8 @@ export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { scripts?: Record<string, string> };
       const pm = detectNodePackageManager(dirStr);
       for (const [k, v] of Object.entries(pkg.scripts || {})) {
-        const cmd = pm === 'yarn' ? `yarn ${k}` : pm === 'pnpm' ? `pnpm ${k}` : `npm run ${k}`;
+        const script = shellArg(k);
+        const cmd = pm === 'yarn' ? `yarn ${script}` : pm === 'pnpm' ? `pnpm ${script}` : `npm run ${script}`;
         pushOpt({
           label: `script · ${k}`,
           command: cmd,
@@ -723,4 +833,107 @@ export function inspectProjectLaunchOptions(dirStr: string): LaunchOption[] {
   }
 
   return options;
+}
+
+export interface ProjectInspectionResult {
+  options: LaunchOption[];
+  springProfiles: string[];
+  envFiles: string[];
+  port?: number;
+}
+
+function emptyInspectionResult(): ProjectInspectionResult {
+  return { options: [], springProfiles: [], envFiles: [] };
+}
+
+/**
+ * Offload slow UNC / WSL 9P filesystem scans to a worker thread so the HTTP/WS
+ * event loop stays responsive when scanning large directories over `\\wsl.localhost\`.
+ */
+export async function inspectProjectAsync(
+  dirStr: string,
+  command?: string,
+  linux = false,
+  includeLaunchOptions = true,
+  timeoutMs = 15_000,
+): Promise<ProjectInspectionResult> {
+  const runSync = (): ProjectInspectionResult => {
+    const options = includeLaunchOptions ? inspectProjectLaunchOptions(dirStr, linux) : [];
+    const { springProfiles, envFiles, port } = inspectProjectEnvironments(dirStr, command);
+    return { options, springProfiles, envFiles, port };
+  };
+
+  if (!linux && !dirStr.startsWith('\\\\')) {
+    return runSync();
+  }
+
+  const moduleUrl = import.meta.url;
+  if (
+    !moduleUrl.endsWith('.js') &&
+    !moduleUrl.endsWith('.mjs') &&
+    !moduleUrl.endsWith('.ts') &&
+    !moduleUrl.endsWith('.mts')
+  ) {
+    return runSync();
+  }
+
+  return new Promise<ProjectInspectionResult>((resolve) => {
+    const workerCode = `
+      import { parentPort, workerData } from 'node:worker_threads';
+      let mod;
+      try {
+        mod = await import(workerData.moduleUrl);
+      } catch {
+        parentPort.postMessage({ __loadError: true });
+        process.exit(0);
+      }
+      try {
+        const options = workerData.includeLaunchOptions
+          ? mod.inspectProjectLaunchOptions(workerData.dirStr, workerData.linux)
+          : [];
+        const env = mod.inspectProjectEnvironments(workerData.dirStr, workerData.command);
+        parentPort.postMessage({ options, ...env });
+      } catch {
+        parentPort.postMessage({ options: [], springProfiles: [], envFiles: [] });
+      }
+    `;
+    let settled = false;
+    let timedOut = false;
+    const finish = (result: ProjectInspectionResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    try {
+      const worker = new Worker(workerCode, {
+        eval: true,
+        workerData: { moduleUrl, dirStr, command, linux, includeLaunchOptions },
+      });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        void worker.terminate();
+        finish(emptyInspectionResult());
+      }, Math.max(1, timeoutMs));
+      worker.once('message', (msg: ProjectInspectionResult | { __loadError: true }) => {
+        clearTimeout(timer);
+        if ('__loadError' in msg && msg.__loadError) {
+          finish(runSync());
+          return;
+        }
+        finish(msg as ProjectInspectionResult);
+      });
+      worker.once('error', () => {
+        clearTimeout(timer);
+        finish(timedOut ? emptyInspectionResult() : runSync());
+      });
+      worker.once('exit', (code) => {
+        clearTimeout(timer);
+        if (!settled && code !== 0) {
+          finish(timedOut ? emptyInspectionResult() : runSync());
+        }
+      });
+    } catch {
+      finish(runSync());
+    }
+  });
 }

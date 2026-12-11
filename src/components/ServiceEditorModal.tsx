@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -24,7 +24,6 @@ import type {
   EnvPreset,
   EnvVarItem,
   LaunchOption,
-  LogEntry,
   ResolvedEnvPreview,
   RuntimeInstall,
   RuntimeKind,
@@ -34,8 +33,11 @@ import type {
   ServiceType,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { useLiveLogs, type LiveLogStore } from '../lib/liveLogs';
+import { parseWslFolder, useWslDistros } from '../lib/wsl';
 import type { AddServicePrefill } from './AddServiceQuickModal';
 import { EnvVarRow } from './EnvVarRow';
+import { WslDistroField } from './WslDistroField';
 
 type SpringBuildTool = 'maven' | 'gradle' | 'jar' | 'custom';
 type EditorSectionTab = 'launch' | 'env' | 'deps';
@@ -77,7 +79,7 @@ interface ServiceEditorModalProps {
   defaultGroupId?: string | null;
   depStatus?: ServiceDependencyStatus | null;
   isPreparing?: boolean;
-  recentLogs?: LogEntry[];
+  logStore: LiveLogStore;
   npmRegistry?: string | null;
   onRefreshRuntimes?: () => Promise<void>;
   onRunServiceSetup?: (
@@ -104,7 +106,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   defaultGroupId = null,
   depStatus: externalDepStatus = null,
   isPreparing = false,
-  recentLogs = [],
+  logStore,
   npmRegistry,
   onRefreshRuntimes,
   onRunServiceSetup,
@@ -143,10 +145,14 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const [name, setName] = useState(initial?.name || prefill?.name || '');
   const [type, setType] = useState<ServiceType>(initialType);
   const [cwd, setCwd] = useState(initial?.cwd || prefill?.cwd || '');
-  const [useWsl, setUseWsl] = useState(Boolean(initial?.wslDistro || prefill?.useWsl));
-  const [wslDistro, setWslDistro] = useState(initial?.wslDistro || '');
-  const [distros, setDistros] = useState<string[]>([]);
-  const [distroListUnavailable, setDistroListUnavailable] = useState(false);
+  const [useWsl, setUseWsl] = useState(Boolean(initial?.wslDistro || prefill?.wslDistro));
+  const pastedWsl = parseWslFolder(cwd);
+  const effectiveUseWsl = useWsl || Boolean(pastedWsl);
+  const {
+    distro: wslDistro, setDistro: setWslDistro, distros, unavailable: distroListUnavailable,
+  } = useWslDistros(effectiveUseWsl, initial?.wslDistro || prefill?.wslDistro);
+  const effectiveDistro = pastedWsl?.distro || (useWsl ? wslDistro.trim() : '');
+  const effectiveCwd = pastedWsl?.cwd ?? cwd.trim();
   const [envFilePath, setEnvFilePath] = useState('');
   const [command, setCommand] = useState(initialCommand);
   const [args, setArgs] = useState(initial?.args || '');
@@ -187,6 +193,9 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     initial?.discoveredEnvFiles || []
   );
   const [scanningLaunchOpts, setScanningLaunchOpts] = useState(false);
+  const [launchScanError, setLaunchScanError] = useState('');
+  const launchScanId = useRef(0);
+  const canScan = Boolean(effectiveCwd && (!effectiveUseWsl || (effectiveDistro && effectiveCwd.startsWith('/'))));
   const [localDepStatus, setLocalDepStatus] = useState<ServiceDependencyStatus | null>(
     externalDepStatus
   );
@@ -194,19 +203,6 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const [pickingRuntimeDir, setPickingRuntimeDir] = useState(false);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    if (!useWsl) return;
-    let active = true;
-    void api.listWslDistros().then(({ distros: names }) => {
-      if (!active) return;
-      setDistros(names);
-      setDistroListUnavailable(names.length === 0);
-    }).catch(() => {
-      if (active) setDistroListUnavailable(true);
-    });
-    return () => { active = false; };
-  }, [useWsl]);
 
   useEffect(() => {
     setLocalDepStatus(externalDepStatus);
@@ -243,16 +239,22 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   }, [initial?.id, selectedPresetId, showEnvPreview]);
 
   const loadLaunchOptions = async (dirPath: string, cmdText?: string) => {
-    const trimmed = dirPath.trim();
-    if (useWsl || !trimmed) {
+    const folder = parseWslFolder(dirPath);
+    const scanUseWsl = useWsl || Boolean(folder);
+    const scanDistro = folder?.distro || (useWsl ? wslDistro.trim() : undefined);
+    const trimmed = folder?.cwd ?? dirPath.trim();
+    const scanId = ++launchScanId.current;
+    setLaunchScanError('');
+    if (!trimmed || (scanUseWsl && (!scanDistro || !trimmed.startsWith('/')))) {
       setLaunchOptions([]);
       setDetectedProfiles([]);
-      setDetectedEnvFiles([]);
+      setScanningLaunchOpts(false);
       return;
     }
     setScanningLaunchOpts(true);
     try {
-      const res = await api.inspectLaunchOptions(trimmed, cmdText);
+      const res = await api.inspectLaunchOptions(trimmed, cmdText, scanUseWsl ? scanDistro : undefined);
+      if (scanId !== launchScanId.current) return;
       setLaunchOptions(res.options || []);
       setDetectedProfiles(res.springProfiles || []);
       const nextEnvFiles = res.envFiles || [];
@@ -272,7 +274,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
           }));
           setPresets(seeded);
           setSelectedPresetId(seeded[0].id);
-        } else if (type === 'node' && nextEnvFiles.length > 0) {
+        } else if (nextEnvFiles.length > 0) {
           const seeded: EnvPreset[] = nextEnvFiles.map((ef, i) => ({
             id: `preset-${Date.now()}-${i}`,
             name: ef === '.env' ? 'default' : ef.replace(/^\.env\./, ''),
@@ -285,27 +287,27 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
           setSelectedPresetId(seeded[0].id);
         }
       }
-    } catch {
-      setLaunchOptions([]);
-      setDetectedProfiles([]);
+    } catch (error) {
+      if (scanId === launchScanId.current) {
+        setLaunchOptions([]);
+        setDetectedProfiles([]);
+        if (scanUseWsl) setLaunchScanError((error as Error).message);
+      }
     } finally {
-      setScanningLaunchOpts(false);
+      if (scanId === launchScanId.current) setScanningLaunchOpts(false);
     }
   };
 
   useEffect(() => {
-    const trimmed = cwd.trim();
-    if (!trimmed) {
-      setLaunchOptions([]);
-      setDetectedProfiles([]);
-      return;
-    }
     const timer = setTimeout(() => {
-      void loadLaunchOptions(trimmed, command);
+      void loadLaunchOptions(cwd, command);
     }, 220);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      launchScanId.current++;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cwd, command, useWsl]);
+  }, [cwd, command, useWsl, wslDistro]);
 
   const javaRuntimes = installedRuntimes.filter((r) => r.kind === 'java');
   const mavenRuntimes = installedRuntimes.filter((r) => r.kind === 'maven');
@@ -359,7 +361,8 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     setSpringBuildTool(next);
     const trimmed = command.trim();
     if (KNOWN_DEFAULT_SPRING_COMMANDS.has(trimmed) && DEFAULT_SPRING_COMMANDS[next]) {
-      setCommand(DEFAULT_SPRING_COMMANDS[next]);
+      const detected = useWsl ? launchOptions.find((option) => option.buildTool === next) : undefined;
+      setCommand(detected?.command || (useWsl && next === 'gradle' ? 'gradle bootRun' : DEFAULT_SPRING_COMMANDS[next]));
     }
   };
 
@@ -373,14 +376,33 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     }
   };
 
+  const applyWslFolder = (path: string): boolean => {
+    const folder = parseWslFolder(path);
+    if (!folder) return false;
+    setUseWsl(true);
+    setWslDistro(folder.distro);
+    setCwd(folder.cwd);
+    return true;
+  };
+
   const handlePickFolder = async () => {
-    const res = await api.pickFolder();
-    if (res.path) {
-      setCwd(res.path);
+    try {
+      const { path } = await api.pickFolder(effectiveUseWsl ? effectiveDistro : undefined);
+      if (!path) return;
+      if (!applyWslFolder(path)) {
+        if (effectiveUseWsl) {
+          setError('请选择 WSL 发行版内的目录，或输入该目录的 Linux 路径');
+          return;
+        }
+        setCwd(path);
+      }
+      setError('');
       if (!name) {
-        const seg = res.path.split(/[\\/]/).filter(Boolean).pop();
+        const seg = path.split(/[\\/]/).filter(Boolean).pop();
         if (seg) setName(seg);
       }
+    } catch (error) {
+      setError((error as Error).message);
     }
   };
 
@@ -437,19 +459,40 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 
   // Non-destructive refresh: inspects current cwd draft and merges newly discovered presets without losing modal edits
   const handleRefreshEnvsInsideModal = async () => {
-    if (!cwd.trim()) {
-      setEnvTip('请先填写项目工作目录');
+    if (!canScan) {
+      setEnvTip(effectiveUseWsl ? '请先选择发行版和 Linux 项目目录' : '请先填写项目工作目录');
       return;
     }
     setRefreshingEnvs(true);
     setEnvTip(null);
     try {
-      const res = await api.inspectLaunchOptions(cwd.trim(), command);
+      const res = await api.inspectLaunchOptions(
+        effectiveCwd,
+        command,
+        effectiveUseWsl ? effectiveDistro : undefined
+      );
       setLaunchOptions(res.options || []);
       setDetectedProfiles(res.springProfiles || []);
       setDetectedEnvFiles(res.envFiles || []);
       const existingNames = new Set(presets.map((p) => p.name.toLowerCase()));
       const added: EnvPreset[] = [];
+      const addEnvFilePresets = () => {
+        for (const ef of res.envFiles || []) {
+          const cleanName = ef === '.env' ? 'default' : ef.replace(/^\.env\./, '');
+          if (!cleanName || existingNames.has(cleanName.toLowerCase())) continue;
+          existingNames.add(cleanName.toLowerCase());
+          added.push({
+            id: `preset-${Date.now()}-${added.length}-${Math.random().toString(36).slice(2, 5)}`,
+            name: cleanName,
+            color: PRESET_COLORS[(presets.length + added.length) % PRESET_COLORS.length],
+            envFiles:
+              ef === '.env'
+                ? ['.env']
+                : ['.env', ef].filter((x) => (res.envFiles || []).includes(x)),
+            vars: [],
+          });
+        }
+      };
       if (type === 'spring') {
         for (const prof of res.springProfiles || []) {
           if (existingNames.has(prof.toLowerCase())) continue;
@@ -463,22 +506,11 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
             vars: [],
           });
         }
-      } else if (type === 'node') {
-        for (const ef of res.envFiles || []) {
-          const cleanName = ef === '.env' ? 'default' : ef.replace(/^\.env\./, '');
-          if (existingNames.has(cleanName.toLowerCase())) continue;
-          existingNames.add(cleanName.toLowerCase());
-          added.push({
-            id: `preset-${Date.now()}-${added.length}-${Math.random().toString(36).slice(2, 5)}`,
-            name: cleanName,
-            color: PRESET_COLORS[(presets.length + added.length) % PRESET_COLORS.length],
-            envFiles:
-              ef === '.env'
-                ? ['.env']
-                : ['.env', ef].filter((x) => (res.envFiles || []).includes(x)),
-            vars: [],
-          });
+        if ((res.springProfiles || []).length === 0 && (res.envFiles || []).length > 0) {
+          addEnvFilePresets();
         }
+      } else {
+        addEnvFilePresets();
       }
       if (added.length > 0) {
         setPresets((prev) => [...prev, ...added]);
@@ -487,8 +519,8 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
       } else {
         setEnvTip(`已重新扫描目录，未发现新的环境预设（当前共 ${presets.length} 个）`);
       }
-    } catch {
-      setEnvTip('扫描项目环境失败');
+    } catch (error) {
+      setEnvTip((error as Error).message || '扫描项目环境失败');
     } finally {
       setRefreshingEnvs(false);
     }
@@ -515,12 +547,16 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !cwd.trim() || !command.trim()) {
+    const wslFolder = parseWslFolder(cwd);
+    const targetIsWsl = useWsl || Boolean(wslFolder);
+    const targetDistro = wslFolder?.distro ?? wslDistro.trim();
+    const projectDir = wslFolder?.cwd ?? cwd.trim();
+    if (!name.trim() || !projectDir || !command.trim()) {
       setSectionTab('launch');
       setError('请填写服务名称、工作目录和启动命令');
       return;
     }
-    if (useWsl && (!wslDistro.trim() || !cwd.trim().startsWith('/'))) {
+    if (targetIsWsl && (!targetDistro || !projectDir.startsWith('/'))) {
       setSectionTab('launch');
       setError('请选择或填写 WSL 发行版，并输入 Linux 绝对路径');
       return;
@@ -531,8 +567,8 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
       const payload: Partial<ServiceConfig> = {
         name: name.trim(),
         type,
-        cwd: cwd.trim(),
-        wslDistro: (useWsl ? wslDistro.trim() : null) as string | undefined,
+        cwd: projectDir,
+        wslDistro: (targetIsWsl ? targetDistro : null) as string | undefined,
         command: command.trim(),
         args: (args.trim() || null) as unknown as string | undefined,
         port: port ? Number(port) : undefined,
@@ -570,7 +606,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
       };
 
       await onSave(payload, initial?.id, selectedGroupId || null, {
-        runSetupAfterCreate: !useWsl && !initial && runSetupAfterCreate,
+        runSetupAfterCreate: !targetIsWsl && !initial && runSetupAfterCreate,
       });
       onClose();
     } catch (err: unknown) {
@@ -608,7 +644,11 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     return Array.from(set);
   }, [detectedEnvFiles, currentPreset?.envFiles]);
 
-  const setupTailLogs = useMemo(() => recentLogs.slice(-12), [recentLogs]);
+  const setupServiceIds = useMemo(
+    () => initial?.id && sectionTab === 'deps' ? [initial.id] : [],
+    [initial?.id, sectionTab]
+  );
+  const setupTailLogs = useLiveLogs(logStore, setupServiceIds, false, 12);
 
   return (
     <div
@@ -761,9 +801,11 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                     <label htmlFor="service-execution-target" className="block text-[11px] text-[#9aa0ae] mb-1">执行环境</label>
                     <select
                       id="service-execution-target"
-                      value={useWsl ? 'wsl' : 'windows'}
+                      value={effectiveUseWsl ? 'wsl' : 'windows'}
                       onChange={(e) => {
-                        setUseWsl(e.target.value === 'wsl');
+                        const nextWsl = e.target.value === 'wsl';
+                        setUseWsl(nextWsl);
+                        if (!nextWsl && pastedWsl) setCwd('');
                         setSectionTab('launch');
                       }}
                       className="w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
@@ -773,22 +815,17 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                     </select>
                   </div>
 
-                  {useWsl && (
-                    <div>
-                      <label htmlFor="service-wsl-distro" className="block text-[11px] text-[#9aa0ae] mb-1">WSL 发行版 *</label>
-                      <input
-                        id="service-wsl-distro"
-                        list="service-wsl-distros"
-                        value={wslDistro}
-                        onChange={(e) => setWslDistro(e.target.value)}
-                        placeholder="Ubuntu"
-                        className="w-full h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
-                      />
-                      <datalist id="service-wsl-distros">
-                        {distros.map((distro) => <option key={distro} value={distro} />)}
-                      </datalist>
-                      {distroListUnavailable && <p className="mt-1 text-[10.5px] text-[#8d94a3]">未读取到已安装的发行版，可手动填写名称。</p>}
-                    </div>
+                  {effectiveUseWsl && (
+                    <WslDistroField
+                      value={pastedWsl?.distro ?? wslDistro}
+                      distros={distros}
+                      unavailable={distroListUnavailable}
+                      onChange={(name) => {
+                        setUseWsl(true);
+                        if (pastedWsl) setCwd(pastedWsl.cwd);
+                        setWslDistro(name);
+                      }}
+                    />
                   )}
 
                   <div>
@@ -797,17 +834,19 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                       <input
                         value={cwd}
                         onChange={(e) => setCwd(e.target.value)}
-                        placeholder={useWsl ? '/home/user/my-service' : 'D:\\Projects\\my-service'}
+                        onBlur={() => applyWslFolder(cwd)}
+                        placeholder={effectiveUseWsl ? '/home/user/my-service' : 'D:\\Projects\\my-service'}
                         className="flex-1 h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
                       />
-                      {!useWsl && <button
+                      <button
                         type="button"
+                        disabled={effectiveUseWsl && !effectiveDistro}
                         onClick={() => void handlePickFolder()}
-                        className="px-2.5 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.09] text-xs text-[#dfe1e5] flex items-center gap-1 cursor-pointer shrink-0"
+                        className="px-2.5 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.09] text-xs text-[#dfe1e5] flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50"
                       >
                         <FolderOpen className="w-3.5 h-3.5 text-[#f0c674]" />
                         浏览
-                      </button>}
+                      </button>
                     </div>
                   </div>
 
@@ -832,10 +871,10 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   <div>
                     <div className="text-xs font-semibold text-white">启动方式与启动命令</div>
                     <div className="text-[11px] text-[#8d94a3]">
-                      {useWsl ? '在发行版的 Bash 登录环境中执行 Linux 命令' : '自动扫描项目的脚本 / Maven・Gradle 任务・启动类・JAR，点击即选'}
+                      自动扫描项目脚本和启动命令，点击即可选用
                     </div>
                   </div>
-                  {!useWsl && cwd.trim() && (
+                  {canScan && (
                     <button
                       type="button"
                       disabled={scanningLaunchOpts}
@@ -849,6 +888,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                     </button>
                   )}
                 </div>
+                {launchScanError && <p className="text-[11px] text-[#f0c674]">{launchScanError}</p>}
 
                 {type === 'spring' && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -906,7 +946,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   </div>
                 </div>
 
-                {!useWsl && cwd.trim() && visibleLaunchOptions.length > 0 && (
+                {canScan && visibleLaunchOptions.length > 0 && (
                   <div className="space-y-1.5 pt-1">
                     <div className="text-[10.5px] text-[#8d94a3] flex items-center gap-1">
                       <Sparkles className="w-3 h-3 text-[#56a8f5]" />
@@ -1099,11 +1139,11 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                       环境预设与配置文件（.env / Spring Profile）
                     </div>
                     <div className="text-[11px] text-[#8d94a3]">
-                      {useWsl ? '管理环境变量和 Linux .env 文件' : '管理 dev / test / prod 等预设，或重新扫描目录合并新环境（保留当前未保存修改）'}
+                      重新扫描项目目录可合并新环境，并保留已有预设
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    {!useWsl && <button
+                    <button
                       type="button"
                       disabled={refreshingEnvs}
                       onClick={() => void handleRefreshEnvsInsideModal()}
@@ -1113,7 +1153,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                         className={`w-3.5 h-3.5 text-[#38bdf8] ${refreshingEnvs ? 'animate-spin' : ''}`}
                       />
                       刷新环境
-                    </button>}
+                    </button>
                     <button
                       type="button"
                       onClick={() => setAddingPreset((v) => !v)}

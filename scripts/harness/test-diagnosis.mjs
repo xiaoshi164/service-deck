@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { inspectProjectAsync, inspectProjectLaunchOptions } from '../../dist-server/server/scanner.js';
+import { wslProjectPath, wslProjectPathCandidates } from '../../dist-server/server/wsl.js';
 import {
   diagnoseLatestFailure,
   formatStartupDuration,
@@ -68,7 +70,8 @@ import {
   parseSha256SumsManifest,
   verifyUpdateExe,
 } from '../../dist-server/server/updater.js';
-import { mergeLogEntries } from '../../dist-server/shared/logSync.js';
+import { LiveLogStore, mergeGroupLogTail, mergeLogEntries } from '../../dist-server/shared/logSync.js';
+import { createMcpController } from '../../dist-server/server/mcp.js';
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import {
@@ -77,6 +80,86 @@ import {
   sanitizeMcpPrefix,
 } from '../../dist-server/server/mcpGateway.js';
 import { normalizeOnlineMcpQuery } from '../../dist-server/server/mcpRegistrySearch.js';
+
+test('WSL project inspection suggests Linux wrappers and preserves Windows suggestions', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'servicedeck-wsl-inspect-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'pom.xml'), '<project>spring-boot</project>');
+    fs.writeFileSync(path.join(dir, 'build.gradle'), 'plugins { id "org.springframework.boot" }');
+    for (const wrapper of ['mvnw', 'mvnw.cmd', 'gradlew', 'gradlew.bat']) {
+      fs.writeFileSync(path.join(dir, wrapper), '');
+    }
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+      scripts: { dev: 'vite', Dev: 'vite', 'test shell': 'node app.js' },
+    }));
+    fs.mkdirSync(path.join(dir, 'target'));
+    fs.writeFileSync(path.join(dir, 'target', 'my app.jar'), '');
+
+    const linux = inspectProjectLaunchOptions(dir, true).map(({ command }) => command);
+    assert.ok(linux.includes('./mvnw spring-boot:run'));
+    assert.ok(linux.includes('./gradlew bootRun'));
+    assert.ok(linux.includes("java -jar 'target/my app.jar'"));
+    assert.ok(linux.includes("npm run 'test shell'"));
+    assert.ok(linux.includes('npm run dev') && linux.includes('npm run Dev'));
+    assert.ok(!linux.some((command) => /\.(cmd|bat)\b/.test(command)));
+
+    const windows = inspectProjectLaunchOptions(dir).map(({ command }) => command);
+    assert.ok(windows.includes('.\\mvnw.cmd spring-boot:run'));
+    assert.ok(windows.includes('.\\gradlew.bat bootRun'));
+    assert.equal(
+      wslProjectPath('Ubuntu', '/home/dev/../项目目录'),
+      '\\\\wsl.localhost\\Ubuntu\\home\\项目目录',
+    );
+    assert.deepEqual(
+      wslProjectPathCandidates('Ubuntu', '/home/dev/../项目目录'),
+      [
+        '\\\\wsl.localhost\\Ubuntu\\home\\项目目录',
+        '\\\\wsl$\\Ubuntu\\home\\项目目录',
+      ],
+    );
+    assert.equal(
+      wslProjectPath('Test Distro', '/home/dev'),
+      '\\\\wsl.localhost\\Test Distro\\home\\dev',
+    );
+    assert.throws(() => wslProjectPath('..', '/home/dev'));
+    assert.throws(() => wslProjectPath(' Ubuntu ', '/home/dev'));
+    assert.throws(() => wslProjectPath(' .. ', '/home/dev'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('inspectProjectAsync runs off-thread for linux scans and never falls back to main thread on timeout', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'servicedeck-async-inspect-'));
+  const origExists = fs.existsSync;
+  try {
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+      scripts: { dev: 'vite --port 5173' },
+    }));
+    fs.writeFileSync(path.join(dir, '.env'), 'PORT=5173\n');
+
+    let mainThreadChecks = 0;
+    fs.existsSync = (...args) => {
+      mainThreadChecks += 1;
+      return origExists(...args);
+    };
+
+    const result = await inspectProjectAsync(dir, undefined, true, true);
+    assert.equal(mainThreadChecks, 0, 'Worker scan must not call fs.existsSync on main thread');
+    assert.ok(result.options.some((o) => o.command === 'npm run dev'));
+    assert.deepEqual(result.envFiles, ['.env']);
+    assert.equal(result.port, 5173);
+
+    // Timeout must terminate worker and return safely without running sync fallback on main thread
+    const timedOut = await inspectProjectAsync(dir, undefined, true, true, 1);
+    assert.equal(mainThreadChecks, 0, 'Timed-out worker scan must not fall back to main thread');
+    assert.ok(Array.isArray(timedOut.options));
+    assert.ok(Array.isArray(timedOut.envFiles));
+  } finally {
+    fs.existsSync = origExists;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function mkEntry(id, stream, level, plain) {
   return {
@@ -1663,6 +1746,21 @@ test('Updater enforces PE + SHA-256 verification and setup PowerShell script gat
   }
 });
 
+test('group log tails preserve time and ID order across services and clock changes', () => {
+  const log = (id, ts, serviceId) => ({ ...mkEntry(id, 'stdout', 'INFO', String(id)), ts, serviceId });
+  const sources = [
+    [log(1, 12, 'frontend'), log(3, 15, 'frontend'), log(5, 11, 'frontend')],
+    [],
+    [log(2, 12, 'api'), log(4, 13, 'api'), log(6, 15, 'api')],
+    [log(7, 14, 'worker')],
+  ];
+  const all = sources.flat().sort((a, b) => a.ts - b.ts || a.id - b.id);
+  assert.deepEqual(mergeGroupLogTail(sources, 4), all.slice(-4));
+  assert.deepEqual(mergeGroupLogTail(sources, 15), all);
+  assert.deepEqual(sources[0].map(({ id }) => id), [1, 3, 5]);
+  assert.deepEqual(mergeGroupLogTail([], 10), []);
+});
+
 test('mergeLogEntries and ProcessManager.getLogsSince deduplicate and backfill reconnect gaps', () => {
   // 1. Out-of-order & overlapping WS + HTTP backfill batches merge cleanly without duplicates
   const existing = [mkEntry(1, 'stdout', 'INFO', 'boot 1'), mkEntry(2, 'stdout', 'INFO', 'boot 2'), mkEntry(5, 'stdout', 'INFO', 'live 5')];
@@ -1713,4 +1811,176 @@ test('mergeLogEntries and ProcessManager.getLogsSince deduplicate and backfill r
   } finally {
     pm.dispose();
   }
+});
+
+test('LiveLogStore notifies sibling subscribers even if another reader flushes pending logs early', () => {
+  const store = new LiveLogStore();
+  let sub1Notified = 0;
+  let sub2Notified = 0;
+  try {
+    const u1 = store.subscribe(['svc-1'], () => { sub1Notified += 1; });
+    const u2 = store.subscribe(['svc-1'], () => { sub2Notified += 1; });
+
+    store.receive('svc-1', [mkEntry(1, 'stdout', 'INFO', 'line-1')]);
+    // Consumer 1 reads snapshot before scheduled flush commits pending batch
+    assert.deepEqual(store.get('svc-1').map((e) => e.id), [1]);
+
+    // Scheduled flush must still notify Consumer 2
+    store.flush();
+    assert.equal(sub1Notified, 1);
+    assert.equal(sub2Notified, 1);
+    assert.deepEqual(store.get('svc-1').map((e) => e.id), [1]);
+
+    u1();
+    u2();
+  } finally {
+    store.dispose();
+  }
+});
+
+test('LiveLogStore queues concurrent resync with safe cursor so gaps are never permanently dropped', async () => {
+  const store = new LiveLogStore();
+  try {
+    const requestedAfterIds = [];
+    let releaseFirst;
+    const firstGate = new Promise((r) => { releaseFirst = r; });
+
+    const fetcher = async (afterId) => {
+      requestedAfterIds.push(afterId);
+      if (requestedAfterIds.length === 1) {
+        await firstGate;
+        return {
+          entries: [
+            mkEntry(1, 'stdout', 'INFO', 'line-1'),
+            mkEntry(2, 'stdout', 'INFO', 'line-2'),
+          ],
+          reset: false,
+        };
+      }
+      const serverLogs = [
+        mkEntry(1, 'stdout', 'INFO', 'line-1'),
+        mkEntry(2, 'stdout', 'INFO', 'line-2'),
+        mkEntry(3, 'stdout', 'INFO', 'missed-3'),
+        mkEntry(4, 'stdout', 'INFO', 'live-4'),
+      ];
+      return {
+        entries: afterId === undefined ? serverLogs : serverLogs.filter((e) => e.id > afterId),
+        reset: false,
+      };
+    };
+
+    // 1. Initial full fetch is in flight
+    const p1 = store.syncHistory('svc-1', fetcher);
+    // 2. Mid-stream resync arrives while fetch 1 is still in flight (log 3 dropped)
+    store.flush(true);
+    const p2 = store.syncHistory('svc-1', fetcher, { incremental: true });
+    assert.equal(await p2, 'queued');
+    // 3. Live log 4 arrives and flushes before fetch 1 resolves
+    store.receive('svc-1', [mkEntry(4, 'stdout', 'INFO', 'live-4')]);
+    store.flush(true);
+    // 4. Release fetch 1 -> follow-up must backfill from cursor 2 (not 4!) and recover log 3
+    releaseFirst();
+    assert.equal(await p1, 'ok');
+
+    assert.deepEqual(requestedAfterIds, [undefined, 2]);
+    assert.deepEqual(
+      store.get('svc-1').map((e) => e.id),
+      [1, 2, 3, 4]
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
+test('MCP diagnose_service omits raw log excerpts by default and enforces UTF-8 byte budget when enabled', async () => {
+  const serviceId = 'svc-mcp-diag';
+  const cfg = createEmptyConfig();
+  cfg.mcp = { enabled: true, mode: 'full', modeConfirmedByUser: true };
+  cfg.services.push({
+    id: serviceId,
+    name: 'diag-fixture',
+    type: 'node',
+    cwd: os.tmpdir(),
+    command: 'node app.js',
+    presets: [],
+    vars: [],
+  });
+  const logs = Array.from({ length: 12 }, (_, idx) => {
+    const id = idx + 1;
+    const plain =
+      id === 12
+        ? `Caused by: java.lang.IllegalStateException: 报错详情 ${'中文错误日志'.repeat(90)}`
+        : `Error line ${id}: ${'异常上下文数据'.repeat(90)}`;
+    return {
+      id,
+      serviceId,
+      ts: 1_760_000_000_000 + id,
+      stream: 'stderr',
+      level: 'ERROR',
+      raw: plain,
+      plain,
+    };
+  });
+  const runtime = {
+    serviceId,
+    status: 'error',
+    exitCode: 1,
+    detectedUrls: [],
+    errorCount: 12,
+    warnCount: 0,
+    logCount: 12,
+    lastError: '最后错误 '.repeat(200),
+  };
+  const fakePm = {
+    getRuntime: () => runtime,
+    getLogs: () => logs,
+    getAllRuntimes: () => ({ [serviceId]: runtime }),
+  };
+
+  const controller = createMcpController({
+    getConfig: () => cfg,
+    commitConfig: async (fn) => fn(cfg),
+    pm: fakePm,
+    getPort: () => 19527,
+    getAuthToken: () => 'test-token',
+  });
+
+  async function callDiag(args) {
+    let payload = null;
+    const req = {
+      headers: {},
+      body: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'diagnose_service', arguments: { service: serviceId, ...args } },
+      },
+    };
+    const res = {
+      setHeader() { return this; },
+      status() { return this; },
+      json(body) { payload = body; return this; },
+    };
+    await controller.handlePost(req, res);
+    const text = payload.result.content[0].text;
+    return { text, bytes: Buffer.byteLength(text, 'utf8'), parsed: JSON.parse(text) };
+  }
+
+  const compact = await callDiag({});
+  assert.ok(compact.bytes < 2500, `Default diagnosis should be compact, got ${compact.bytes} bytes`);
+  assert.equal('copyText' in compact.parsed.diagnosis, false);
+  assert.equal('recentErrorLogs' in compact.parsed, false);
+  assert.equal(compact.parsed.diagnosis.entryId, 12);
+  assert.deepEqual(compact.parsed.recentErrorLogIds, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  assert.ok(Buffer.byteLength(compact.parsed.lastError, 'utf8') <= 512);
+
+  const bounded = await callDiag({ includeLogExcerpt: true, maxBytes: 1024 });
+  assert.equal(typeof bounded.parsed.diagnosis.copyText, 'string');
+  assert.ok(bounded.parsed.diagnosis.copyText.length > 0);
+  assert.ok(Array.isArray(bounded.parsed.recentErrorLogs) && bounded.parsed.recentErrorLogs.length > 0);
+  const excerptBytes =
+    Buffer.byteLength(bounded.parsed.diagnosis.copyText, 'utf8') +
+    Buffer.byteLength(bounded.parsed.recentErrorLogs.join('\n'), 'utf8');
+  assert.ok(excerptBytes <= 1024, `Expected excerpt budget <= 1024, got ${excerptBytes}`);
+  assert.ok(!bounded.text.includes('\uFFFD'), 'UTF-8 clipping must not produce replacement chars');
 });

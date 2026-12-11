@@ -51,11 +51,10 @@ import {
   parseProjectAnalysisOutput,
 } from './aiCli.js';
 import { resolveServiceEffectivePort, resolveServiceExecution } from './envResolver.js';
-import { listWslDistros, validateWslTarget } from './wsl.js';
+import { listWslDistros, resolveExistingWslDir, validateWslTarget, wslProjectPath } from './wsl.js';
 import { commitConfigSecretsWithSave, configOwnsSecretRef, getSecret } from './secrets.js';
 import {
-  inspectProjectEnvironments,
-  inspectProjectLaunchOptions,
+  inspectProjectAsync,
   openNativeFolderDialog,
   scanWorkspaceDirectory,
 } from './scanner.js';
@@ -1070,20 +1069,27 @@ app.post('/api/services/:id/refresh-envs', async (req, res) => {
     res.status(404).json({ error: '未找到服务' });
     return;
   }
-  if (currentSvc.wslDistro) {
-    res.status(400).json({ error: '请在环境预设中手动添加 WSL .env 文件' });
-    return;
-  }
-  const { springProfiles, envFiles, port } = inspectProjectEnvironments(
-    currentSvc.cwd,
-    currentSvc.command
-  );
   const presetColors = ['#57965C', '#E5C07B', '#F75464', '#3574F0', '#C77DBB', '#2AACB8'];
   try {
+    let dir = currentSvc.cwd;
+    if (currentSvc.wslDistro) {
+      const resolved = await resolveExistingWslDir(currentSvc.wslDistro, currentSvc.cwd);
+      if (!resolved) throw new HttpCommitError(400, '无法读取 WSL 项目目录，请确认发行版和路径');
+      dir = resolved;
+    }
+    const { springProfiles, envFiles, port } = await inspectProjectAsync(
+      dir,
+      currentSvc.command,
+      Boolean(currentSvc.wslDistro),
+      false,
+    );
     const out = await commitConfig((draft) => {
       const idx = draft.services.findIndex((s) => s.id === id);
       if (idx === -1) throw new HttpCommitError(404, '未找到服务');
       const svc = draft.services[idx];
+      if (svc.cwd !== currentSvc.cwd || svc.wslDistro !== currentSvc.wslDistro) {
+        throw new HttpCommitError(400, '项目目录已更改，请重新扫描');
+      }
       const existingNames = new Set(svc.presets.map((p) => p.name.toLowerCase()));
       const existingProfiles = new Set(
         svc.presets
@@ -2016,16 +2022,35 @@ app.post('/api/scan', async (req, res) => {
   }
 });
 
-app.post('/api/system/pick-folder', async (_req, res) => {
-  const selected = await openNativeFolderDialog();
-  res.json({ path: selected });
+app.post('/api/system/pick-folder', async (req, res) => {
+  try {
+    const distro = req.body?.wslDistro;
+    const initialPath = distro == null
+      ? undefined
+      : (await resolveExistingWslDir(distro, '/')) ?? wslProjectPath(distro, '/');
+    const selected = await openNativeFolderDialog(initialPath);
+    res.json({ path: selected });
+  } catch (error) {
+    res.status(400).json({ error: (error as Error).message });
+  }
 });
 
-app.post('/api/system/inspect-launch-options', (req, res) => {
-  const dir = String(req.body?.path || '').trim();
+app.post('/api/system/inspect-launch-options', async (req, res) => {
+  let dir = String(req.body?.path || '').trim();
+  const distro = req.body?.wslDistro;
+  const linux = distro != null;
+  if (linux) {
+    try {
+      const resolved = await resolveExistingWslDir(distro, dir);
+      if (!resolved) throw new Error('无法读取 WSL 项目目录，请确认发行版和路径');
+      dir = resolved;
+    } catch (error) {
+      res.status(400).json({ error: (error as Error).message });
+      return;
+    }
+  }
   const command = typeof req.body?.command === 'string' ? req.body.command.trim() : undefined;
-  const options = inspectProjectLaunchOptions(dir);
-  const { springProfiles, envFiles, port } = inspectProjectEnvironments(dir, command);
+  const { options, springProfiles, envFiles, port } = await inspectProjectAsync(dir, command, linux, true);
   res.json({ options, springProfiles, envFiles, port });
 });
 

@@ -1,6 +1,6 @@
 {
   "name": "service-deck",
-  "version": "2.23.0",
+  "version": "2.23.1",
   "private": true,
   "license": "MIT",
   "author": "ServiceDeck",
@@ -22,6 +22,7 @@
     "harness:all": "npm run typecheck && npm run build && npm run harness:invariants && npm run harness:unit && npm run harness:verify"
   },
   "dependencies": {
+    "@tanstack/react-virtual": "3.14.34",
     "cors": "^2.8.5",
     "express": "^5.1.0",
     "lucide-react": "^0.511.0",

@@ -231,7 +231,7 @@
   },
   {
     "name": "diagnose_service",
-    "description": "Diagnose the latest service failure, including the root cause and relevant stack frame.",
+    "description": "Diagnose the latest service failure, returning root cause, stack frame and error log IDs.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -241,7 +241,15 @@
         },
         "includeLogExcerpt": {
           "type": "boolean",
-          "description": "Include markdown log excerpt in diagnosis.copyText (default: true)."
+          "default": false,
+          "description": "Include bounded copyText and recentErrorLogs (default: false)."
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 16384,
+          "default": 4096,
+          "description": "UTF-8 budget for included excerpts."
         }
       },
       "required": [
@@ -334,6 +342,17 @@
         "expectBodyContains": {
           "type": "string",
           "description": "Required probe body substring."
+        },
+        "includeLogExcerpt": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include bounded failure excerpts (default: false)."
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 16384,
+          "default": 4096
         }
       },
       "required": [
