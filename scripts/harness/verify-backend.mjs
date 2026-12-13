@@ -552,11 +552,23 @@ process.exit(1);
         assert.equal(probeRes.isError, false, probeRes.text);
         assert.equal(probeRes.parsed?.ok, true);
 
+        // REST on-demand HTTP probe used by Service Health Panel
+        const restProbe = await apiJson(baseUrl, token, 'POST', `/api/services/${svcId}/probe-http`, {
+          path: '/ping',
+          expectedStatus: 200,
+        });
+        assert.equal(restProbe.status, 200);
+        assert.equal(restProbe.json?.ok, true);
+        assert.equal(restProbe.json?.status, 200);
+        assert.equal(typeof restProbe.json?.latencyMs, 'number');
+
         // Direct diagnose_service on healthy service
         const diagRes = await mcpTool(baseUrl, token, 'diagnose_service', { service: svcId });
         assert.equal(diagRes.isError, false, diagRes.text);
         assert.equal(diagRes.parsed?.healthy, true);
         assert.equal(diagRes.parsed?.diagnosis, null);
+        assert.ok(diagRes.parsed?.startupTimeline && typeof diagRes.parsed?.latestLogId === 'number');
+        assert.ok(verifyRes.parsed?.comparison && verifyRes.parsed.comparison.previousStatus === 'stopped');
 
         // Stop service and verify TCP port is ACTUALLY closed
         const stopRes = await mcpTool(baseUrl, token, 'stop_service', { service: svcId });
@@ -2251,6 +2263,156 @@ http.get('http://127.0.0.1:' + upPort, (res) => {
           await apiJson(baseUrl, token, 'POST', `/api/groups/${dagGrpId}/stop`, {}).catch(() => {});
           await apiJson(baseUrl, token, 'DELETE', `/api/groups/${dagGrpId}`).catch(() => {});
         }
+      },
+      results
+    );
+
+    // 17. Slow-start readiness contract: NEVER falsely pass at 2.5s before TCP port & readyPattern
+    await runTest(
+      'Readiness contract: slow-start service does not falsely pass at 2.5s and passes once truly ready',
+      async () => {
+        const slowPort = await getFreePort();
+        const slowScript = path.join(fixturesDir, 'slow-start-service.cjs');
+        fs.writeFileSync(
+          slowScript,
+          `const http = require('node:http');
+const port = Number(process.env.PORT);
+console.log('Booting slow Spring-like app...');
+setTimeout(() => {
+  // Decoy dependency log that must NOT prematurely mark service ready
+  console.log('Redis client ready at 127.0.0.1:6379');
+}, 150);
+const server = http.createServer((_req, res) => {
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ ready: true }));
+});
+setTimeout(() => {
+  server.listen(port, '127.0.0.1', () => {
+    console.log('SLOW_SERVICE_READY on http://127.0.0.1:' + port);
+  });
+}, 3500);
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+`,
+          'utf-8'
+        );
+
+        const createSlow = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-slow-start-svc',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${slowScript}"`,
+          port: slowPort,
+          readyPattern: 'SLOW_SERVICE_READY',
+          vars: [{ key: 'PORT', value: String(slowPort), enabled: true }],
+        });
+        assert.ok(createSlow.status === 200 || createSlow.status === 201);
+        const slowId = createSlow.json.id;
+        createdServiceIds.push(slowId);
+
+        // Wait 2700ms (past the legacy 2.5s false-ready timer, before the 3.5s real bind)
+        const earlyVerify = await mcpTool(baseUrl, token, 'verify_service', {
+          service: slowId,
+          action: 'start',
+          waitTimeoutMs: 2700,
+        });
+        assert.equal(earlyVerify.isError, false, earlyVerify.text);
+        assert.equal(
+          earlyVerify.parsed?.verdict,
+          'fail',
+          `Slow service must NOT falsely pass at 2.7s: ${earlyVerify.text}`
+        );
+        assert.equal(earlyVerify.parsed?.status, 'starting');
+        assert.equal(earlyVerify.parsed?.readiness?.status, 'timeout');
+        assert.equal(await isTcpPortOpen(slowPort), false, 'Port should still be closed at 2.7s');
+
+        // Wait until the already-starting service finishes binding and printing readyPattern
+        let readyRes = null;
+        for (let i = 0; i < 20; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          const check = await mcpTool(baseUrl, token, 'verify_service', {
+            service: slowId,
+            action: 'check_only',
+            healthPath: '/health',
+            expectedStatus: 200,
+            expectBodyContains: '"ready":true',
+          });
+          if (check.parsed?.verdict === 'pass') {
+            readyRes = check;
+            break;
+          }
+        }
+        assert.ok(readyRes, 'Slow service should transition to pass once port listens and readyPattern matches');
+        assert.equal(readyRes.parsed?.status, 'running');
+        assert.equal(readyRes.parsed?.readiness?.status, 'ready');
+        assert.equal(readyRes.parsed?.readiness?.method, 'tcp');
+        assert.ok(
+          Number(readyRes.parsed?.startupDurationMs || 0) >= 3000,
+          `Expected realistic startupDurationMs >= 3000, got ${readyRes.parsed?.startupDurationMs}`
+        );
+
+        await mcpTool(baseUrl, token, 'stop_service', { service: slowId });
+        await new Promise((r) => setTimeout(r, 250));
+        assert.equal(await isTcpPortOpen(slowPort), false);
+      },
+      results
+    );
+
+    // 18. Regex-only readiness contract (no port configured): must wait for readyPattern past 2.5s
+    await runTest(
+      'Readiness contract: regex-only worker waits for readyPattern instead of 2.5s fallback',
+      async () => {
+        const workerScript = path.join(fixturesDir, 'regex-only-worker.cjs');
+        fs.writeFileSync(
+          workerScript,
+          `console.log('Worker initializing...');
+setTimeout(() => {
+  console.log('WORKER_BOOT_COMPLETE');
+}, 3200);
+const keepAlive = setInterval(() => {}, 10000);
+process.on('SIGTERM', () => { clearInterval(keepAlive); process.exit(0); });
+`,
+          'utf-8'
+        );
+
+        const createWorker = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-regex-worker',
+          type: 'custom',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${workerScript}"`,
+          readyPattern: 'WORKER_BOOT_COMPLETE',
+        });
+        assert.ok(createWorker.status === 200 || createWorker.status === 201);
+        const workerId = createWorker.json.id;
+        createdServiceIds.push(workerId);
+
+        const early = await mcpTool(baseUrl, token, 'verify_service', {
+          service: workerId,
+          action: 'start',
+          waitTimeoutMs: 2650,
+        });
+        assert.equal(early.parsed?.verdict, 'fail', `Regex worker must not pass at 2.65s: ${early.text}`);
+        assert.equal(early.parsed?.status, 'starting');
+        assert.equal(early.parsed?.readiness?.status, 'timeout');
+        assert.equal(early.parsed?.readiness?.method, 'regex');
+
+        let ready = null;
+        for (let i = 0; i < 16; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          const check = await mcpTool(baseUrl, token, 'verify_service', {
+            service: workerId,
+            action: 'check_only',
+          });
+          if (check.parsed?.verdict === 'pass') {
+            ready = check;
+            break;
+          }
+        }
+        assert.ok(ready, 'Regex-only worker should pass once readyPattern appears');
+        assert.equal(ready.parsed?.status, 'running');
+        assert.equal(ready.parsed?.readiness?.status, 'ready');
+        assert.equal(ready.parsed?.readiness?.method, 'regex');
+
+        await mcpTool(baseUrl, token, 'stop_service', { service: workerId });
       },
       results
     );

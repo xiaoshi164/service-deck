@@ -1,7 +1,8 @@
 use crate::env_resolver::resolve_service_execution;
 use crate::models::{
-    now_ms, AppConfig, LogEntry, ServiceConfig, ServiceGroup, ServiceRuntime,
-    ServiceRuntimeStatus, WsServerMessage,
+    now_ms, AppConfig, LogEntry, ServiceConfig, ServiceGroup, ServiceReadinessInfo,
+    ServiceReadinessMethod, ServiceReadinessStatus, ServiceRuntime, ServiceRuntimeStatus,
+    WsServerMessage,
 };
 use crate::port_manager::{
     get_alive_pids, get_process_memory_map, hide_window, list_descendant_pids,
@@ -96,6 +97,13 @@ const MAX_LOG_LINES: usize = 10_000;
 fn ansi_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07").unwrap())
+}
+
+fn default_ready_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|started on https?://|running (?:on|at) https?://|SERVICE_READY|Local:\s*https?://").unwrap()
+    })
 }
 
 pub fn strip_ansi(text: &str) -> String {
@@ -226,7 +234,16 @@ struct ManagedProc {
     stopping: bool,
     stdin_tx: mpsc::UnboundedSender<String>,
     ready_notify: Arc<Notify>,
+    probe_wake: Arc<Notify>,
     wsl: Option<WslService>,
+    target_port: Option<u16>,
+    explicit_ready_pattern: Option<String>,
+    explicit_ready_re: Option<Regex>,
+    was_port_open_before_spawn: bool,
+    pattern_matched: bool,
+    port_listening: bool,
+    default_ready_matched: bool,
+    ready_method: ServiceReadinessMethod,
 }
 
 pub struct ProcessManager {
@@ -507,12 +524,73 @@ impl ProcessManager {
         snapshot
     }
 
+    async fn mark_service_ready(
+        &self,
+        service_id: &str,
+        run_token: u64,
+        method: ServiceReadinessMethod,
+        port_for_url: Option<u16>,
+    ) -> Option<u64> {
+        let (ready_notify, probe_wake) = {
+            let procs = self.procs.read().await;
+            match procs.get(service_id) {
+                Some(p) if p.run_token == run_token && !p.stopping => {
+                    (Arc::clone(&p.ready_notify), Arc::clone(&p.probe_wake))
+                }
+                _ => return None,
+            }
+        };
+        let dur_ms = {
+            let mut rts = self.runtimes.write().await;
+            let Some(cur) = rts.get_mut(service_id) else {
+                return None;
+            };
+            if cur.status != ServiceRuntimeStatus::Starting {
+                return None;
+            }
+            let ready_now = now_ms();
+            let dur = cur
+                .started_at
+                .map(|sa| ready_now.saturating_sub(sa))
+                .unwrap_or(0);
+            cur.status = ServiceRuntimeStatus::Running;
+            cur.ready_at = Some(ready_now);
+            cur.startup_duration_ms = Some(dur);
+            cur.readiness = Some(ServiceReadinessInfo {
+                status: ServiceReadinessStatus::Ready,
+                method,
+                duration_ms: Some(dur),
+                reason: None,
+            });
+            if let Some(port) = port_for_url {
+                if cur.detected_port.is_none() {
+                    cur.detected_port = Some(port);
+                }
+                let url = format!("http://127.0.0.1:{}", port);
+                if !cur.detected_urls.contains(&url) {
+                    cur.detected_urls.push(url);
+                }
+            }
+            self.broadcast(&WsServerMessage::Status {
+                runtime: cur.clone(),
+            });
+            dur
+        };
+        {
+            let mut dirty = self.dirty_status_ids.lock().await;
+            dirty.remove(service_id);
+        }
+        ready_notify.notify_waiters();
+        probe_wake.notify_waiters();
+        Some(dur_ms)
+    }
+
     async fn push_log(
         &self,
         service_id: &str,
         raw: String,
         stream: &str,
-        ready_pattern: Option<&str>,
+        _ready_pattern: Option<&str>,
         expected_run_token: Option<u64>,
     ) {
         if let Some(tok) = expected_run_token {
@@ -553,8 +631,9 @@ impl ProcessManager {
             entry
         };
 
-        let mut became_ready = false;
         let mut counter_dirty = false;
+        let mut was_starting = false;
+        let mut extracted_port: Option<u16> = None;
         {
             let mut rts = self.runtimes.write().await;
             if let Some(rt) = rts.get_mut(service_id) {
@@ -570,6 +649,7 @@ impl ProcessManager {
 
                 if stream != "system" {
                     let (urls, port) = extract_urls_and_port(&plain);
+                    extracted_port = port;
                     if let Some(p) = port.filter(|_| wsl_port.is_none()) {
                         if rt.detected_port != Some(p) {
                             rt.detected_port = Some(p);
@@ -582,29 +662,7 @@ impl ProcessManager {
                             immediate_dirty = true;
                         }
                     }
-                    if rt.status == ServiceRuntimeStatus::Starting && wsl_port.is_none() {
-                        let matched_ready = if let Some(pat) = ready_pattern {
-                            Regex::new(&format!("(?i){}", pat))
-                                .map(|re| re.is_match(&plain))
-                                .unwrap_or(false)
-                        } else {
-                            static DEFAULT_READY: OnceLock<Regex> = OnceLock::new();
-                            let re = DEFAULT_READY.get_or_init(|| {
-                                Regex::new(r"(?i)Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|started on https?://|running (?:on|at) https?://|SERVICE_READY|Local:\s*https?://").unwrap()
-                            });
-                            re.is_match(&plain)
-                        };
-                        if matched_ready || port.is_some() {
-                            rt.status = ServiceRuntimeStatus::Running;
-                            let ready_now = now_ms();
-                            rt.ready_at = Some(ready_now);
-                            if let Some(sa) = rt.started_at {
-                                rt.startup_duration_ms = Some(ready_now.saturating_sub(sa));
-                            }
-                            became_ready = true;
-                            immediate_dirty = true;
-                        }
-                    }
+                    was_starting = rt.status == ServiceRuntimeStatus::Starting;
                 }
 
                 if immediate_dirty {
@@ -621,10 +679,88 @@ impl ProcessManager {
             dirty.insert(service_id.to_string());
         }
 
-        if became_ready {
-            let procs = self.procs.read().await;
-            if let Some(p) = procs.get(service_id) {
-                p.ready_notify.notify_waiters();
+        if stream != "system" && was_starting {
+            enum ReadyLogAction {
+                None,
+                Wake(Arc<Notify>),
+                ReadyNow(ServiceReadinessMethod, Option<u16>, u64),
+            }
+            let action = {
+                let mut procs = self.procs.write().await;
+                if let Some(p) = procs.get_mut(service_id) {
+                    let token_ok = expected_run_token.map_or(true, |tok| p.run_token == tok);
+                    if token_ok && !p.stopping {
+                        if let Some(ref re) = p.explicit_ready_re {
+                            if !p.pattern_matched && re.is_match(&plain) {
+                                p.pattern_matched = true;
+                                if wsl_port.is_some() {
+                                    ReadyLogAction::None
+                                } else if let Some(tp) = p.target_port {
+                                    if p.port_listening {
+                                        ReadyLogAction::ReadyNow(
+                                            ServiceReadinessMethod::Tcp,
+                                            Some(tp),
+                                            p.run_token,
+                                        )
+                                    } else {
+                                        ReadyLogAction::Wake(Arc::clone(&p.probe_wake))
+                                    }
+                                } else {
+                                    ReadyLogAction::ReadyNow(
+                                        ServiceReadinessMethod::Regex,
+                                        None,
+                                        p.run_token,
+                                    )
+                                }
+                            } else {
+                                ReadyLogAction::None
+                            }
+                        } else if wsl_port.is_none() && p.target_port.is_some() {
+                            let tp = p.target_port.unwrap();
+                            if !p.default_ready_matched
+                                && (default_ready_re().is_match(&plain)
+                                    || extracted_port == Some(tp))
+                            {
+                                p.default_ready_matched = true;
+                                if p.port_listening {
+                                    ReadyLogAction::ReadyNow(
+                                        ServiceReadinessMethod::Tcp,
+                                        Some(tp),
+                                        p.run_token,
+                                    )
+                                } else {
+                                    ReadyLogAction::Wake(Arc::clone(&p.probe_wake))
+                                }
+                            } else {
+                                ReadyLogAction::None
+                            }
+                        } else if wsl_port.is_none()
+                            && (default_ready_re().is_match(&plain) || extracted_port.is_some())
+                        {
+                            p.default_ready_matched = true;
+                            ReadyLogAction::ReadyNow(
+                                ServiceReadinessMethod::Regex,
+                                None,
+                                p.run_token,
+                            )
+                        } else {
+                            ReadyLogAction::None
+                        }
+                    } else {
+                        ReadyLogAction::None
+                    }
+                } else {
+                    ReadyLogAction::None
+                }
+            };
+            match action {
+                ReadyLogAction::Wake(wake) => wake.notify_one(),
+                ReadyLogAction::ReadyNow(method, port_opt, tok) => {
+                    let _ = self
+                        .mark_service_ready(service_id, tok, method, port_opt)
+                        .await;
+                }
+                ReadyLogAction::None => {}
             }
         }
 
@@ -693,10 +829,35 @@ impl ProcessManager {
                 .and_then(|old| old.startup_duration_ms.or(old.prev_startup_duration_ms))
         };
 
+        let explicit_ready_pattern = service
+            .ready_pattern
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let explicit_ready_re = explicit_ready_pattern
+            .as_deref()
+            .and_then(|pat| Regex::new(&format!("(?i){}", pat)).ok());
+        let has_explicit_ready_re = explicit_ready_re.is_some();
+        let target_port = resolved.preview.port;
+        let ready_method = if target_port.is_some() {
+            ServiceReadinessMethod::Tcp
+        } else if has_explicit_ready_re {
+            ServiceReadinessMethod::Regex
+        } else {
+            ServiceReadinessMethod::Process
+        };
+
         let rt = ServiceRuntime {
             wsl_distro: service.wsl_distro.clone(),
             service_id: service.id.clone(),
             status: ServiceRuntimeStatus::Starting,
+            readiness: Some(ServiceReadinessInfo {
+                status: ServiceReadinessStatus::Pending,
+                method: ready_method.clone(),
+                duration_ms: None,
+                reason: None,
+            }),
             pid: None,
             started_at: Some(now_ms()),
             ready_at: None,
@@ -807,6 +968,16 @@ impl ProcessManager {
             }
         }
 
+        let was_port_open_before_spawn = if service.wsl_distro.is_none() {
+            if let Some(port) = target_port {
+                probe_tcp_port(port).await
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let mut wsl = None;
         let mut startup_input = None;
         let spawn_result = async {
@@ -850,9 +1021,20 @@ impl ProcessManager {
                 .await;
                 let mut rts = self.runtimes.write().await;
                 if let Some(cur) = rts.get_mut(&service.id) {
+                    let stopped_at = now_ms();
+                    cur.readiness = Some(ServiceReadinessInfo {
+                        status: ServiceReadinessStatus::Failed,
+                        method: ready_method.clone(),
+                        duration_ms: Some(
+                            cur.started_at
+                                .map(|sa| stopped_at.saturating_sub(sa))
+                                .unwrap_or(0),
+                        ),
+                        reason: Some(e.to_string()),
+                    });
                     cur.status = ServiceRuntimeStatus::Error;
                     cur.last_error = Some(e.to_string());
-                    cur.stopped_at = Some(now_ms());
+                    cur.stopped_at = Some(stopped_at);
                     self.broadcast(&WsServerMessage::Status {
                         runtime: cur.clone(),
                     });
@@ -864,6 +1046,7 @@ impl ProcessManager {
         let pid = if wsl.is_some() { None } else { child.id() };
         let run_token = self.next_run_token.fetch_add(1, Ordering::Relaxed);
         let ready_notify = Arc::new(Notify::new());
+        let probe_wake = Arc::new(Notify::new());
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         let mut tracked_pids = HashSet::new();
         if let Some(p) = pid {
@@ -890,7 +1073,16 @@ impl ProcessManager {
                     stopping: false,
                     stdin_tx,
                     ready_notify: Arc::clone(&ready_notify),
+                    probe_wake: Arc::clone(&probe_wake),
                     wsl: wsl.clone(),
+                    target_port,
+                    explicit_ready_pattern,
+                    explicit_ready_re,
+                    was_port_open_before_spawn,
+                    pattern_matched: false,
+                    port_listening: false,
+                    default_ready_matched: false,
+                    ready_method: ready_method.clone(),
                 },
             );
         }
@@ -935,7 +1127,7 @@ impl ProcessManager {
         let pm_fb = Arc::clone(self);
         let sid_fb = service.id.clone();
         let notify_fb = Arc::clone(&ready_notify);
-        let target_port = resolved.preview.port;
+        let probe_wake_fb = Arc::clone(&probe_wake);
         let wsl_probe = wsl.clone();
         tokio::spawn(async move {
             if let Some(target) = wsl_probe {
@@ -943,10 +1135,20 @@ impl ProcessManager {
                 return;
             }
             if let Some(port) = target_port {
-                // Real TCP port readiness probe: wait until the port actively accepts connections
-                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                let max_wait_ms: u64 = 55_000;
-                let started_probe = std::time::Instant::now();
+                // Real TCP port readiness probe: never falsely mark Running on timeout
+                let already_signaled = pm_fb
+                    .procs
+                    .read()
+                    .await
+                    .get(&sid_fb)
+                    .map(|p| p.run_token == run_token && (p.pattern_matched || p.default_ready_matched))
+                    .unwrap_or(false);
+                if !already_signaled {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                        _ = probe_wake_fb.notified() => {}
+                    }
+                }
                 loop {
                     let same_and_starting = {
                         let same_run = pm_fb
@@ -973,100 +1175,62 @@ impl ProcessManager {
                     }
 
                     if probe_tcp_port(port).await {
-                        let transitioned_ms: Option<u64> = {
-                            let mut rts = pm_fb.runtimes.write().await;
-                            if let Some(cur) = rts.get_mut(&sid_fb) {
-                                if cur.status == ServiceRuntimeStatus::Starting {
-                                    cur.status = ServiceRuntimeStatus::Running;
-                                    let ready_now = now_ms();
-                                    cur.ready_at = Some(ready_now);
-                                    let dur = cur.started_at.map(|sa| ready_now.saturating_sub(sa));
-                                    cur.startup_duration_ms = dur;
-                                    if cur.detected_port.is_none() {
-                                        cur.detected_port = Some(port);
+                        let can_ready = {
+                            let mut procs = pm_fb.procs.write().await;
+                            if let Some(p) = procs.get_mut(&sid_fb) {
+                                if p.run_token == run_token && !p.stopping {
+                                    p.port_listening = true;
+                                    if p.explicit_ready_re.is_some() {
+                                        p.pattern_matched
+                                    } else {
+                                        !p.was_port_open_before_spawn || p.default_ready_matched
                                     }
-                                    let url = format!("http://127.0.0.1:{}", port);
-                                    if !cur.detected_urls.contains(&url) {
-                                        cur.detected_urls.push(url);
-                                    }
-                                    pm_fb.broadcast(&WsServerMessage::Status {
-                                        runtime: cur.clone(),
-                                    });
-                                    notify_fb.notify_waiters();
-                                    Some(dur.unwrap_or(0))
                                 } else {
-                                    None
+                                    false
                                 }
                             } else {
-                                None
+                                false
                             }
                         };
-                        if let Some(dur_ms) = transitioned_ms {
-                            pm_fb
-                                .push_log(
+                        if can_ready {
+                            if let Some(dur_ms) = pm_fb
+                                .mark_service_ready(
                                     &sid_fb,
-                                    format!(
-                                        "\x1b[32m✓ TCP 端口 :{} 探活已连通，服务就绪（启动耗时 {:.1}s）\x1b[0m",
-                                        port,
-                                        dur_ms as f64 / 1000.0
-                                    ),
-                                    "system",
-                                    None,
-                                    Some(run_token),
+                                    run_token,
+                                    ServiceReadinessMethod::Tcp,
+                                    Some(port),
                                 )
-                                .await;
-                        }
-                        break;
-                    }
-
-                    if started_probe.elapsed().as_millis() as u64 >= max_wait_ms {
-                        let mut rts = pm_fb.runtimes.write().await;
-                        if let Some(cur) = rts.get_mut(&sid_fb) {
-                            if cur.status == ServiceRuntimeStatus::Starting {
-                                cur.status = ServiceRuntimeStatus::Running;
-                                let ready_now = now_ms();
-                                cur.ready_at = Some(ready_now);
-                                if let Some(sa) = cur.started_at {
-                                    cur.startup_duration_ms = Some(ready_now.saturating_sub(sa));
-                                }
-                                pm_fb.broadcast(&WsServerMessage::Status {
-                                    runtime: cur.clone(),
-                                });
-                                notify_fb.notify_waiters();
+                                .await
+                            {
+                                pm_fb
+                                    .push_log(
+                                        &sid_fb,
+                                        format!(
+                                            "\x1b[32m✓ TCP 端口 :{} 探活已连通，服务就绪（启动耗时 {:.1}s）\x1b[0m",
+                                            port,
+                                            dur_ms as f64 / 1000.0
+                                        ),
+                                        "system",
+                                        None,
+                                        Some(run_token),
+                                    )
+                                    .await;
                             }
+                            break;
                         }
-                        break;
                     }
 
-                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(350)) => {}
+                        _ = probe_wake_fb.notified() => {}
+                    }
                 }
-            } else {
-                // Non-network service fallback (no port configured)
+            } else if !has_explicit_ready_re {
+                // Process-alive fallback ONLY when neither port nor readyPattern is configured
                 tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-                let same_run = pm_fb
-                    .procs
-                    .read()
-                    .await
-                    .get(&sid_fb)
-                    .map(|p| p.run_token == run_token)
-                    .unwrap_or(false);
-                if same_run {
-                    let mut rts = pm_fb.runtimes.write().await;
-                    if let Some(cur) = rts.get_mut(&sid_fb) {
-                        if cur.status == ServiceRuntimeStatus::Starting {
-                            cur.status = ServiceRuntimeStatus::Running;
-                            let ready_now = now_ms();
-                            cur.ready_at = Some(ready_now);
-                            if let Some(sa) = cur.started_at {
-                                cur.startup_duration_ms = Some(ready_now.saturating_sub(sa));
-                            }
-                            pm_fb.broadcast(&WsServerMessage::Status {
-                                runtime: cur.clone(),
-                            });
-                            notify_fb.notify_waiters();
-                        }
-                    }
-                }
+                let _ = pm_fb
+                    .mark_service_ready(&sid_fb, run_token, ServiceReadinessMethod::Process, None)
+                    .await;
             }
         });
 
@@ -1117,11 +1281,14 @@ impl ProcessManager {
         let pm_wait = Arc::clone(self);
         let sid_wait = service.id.clone();
         let notify_wait = Arc::clone(&ready_notify);
+        let probe_wake_wait = Arc::clone(&probe_wake);
+        let ready_method_wait = ready_method.clone();
         tokio::spawn(async move {
             let exit_code = match child.wait().await {
                 Ok(status) => status.code(),
                 Err(_) => None,
             };
+            probe_wake_wait.notify_waiters();
             if wsl.is_some() {
                 let _ = tokio::time::timeout(Duration::from_secs(1), async {
                     if let Some(task) = stdout_task { let _ = task.await; }
@@ -1154,41 +1321,59 @@ impl ProcessManager {
             if is_clean_exit {
                 let surviving = get_alive_pids(&tracked).await;
                 if !surviving.is_empty() {
-                    let mut procs = pm_wait.procs.write().await;
-                    if let Some(p) = procs.get_mut(&sid_wait) {
-                        if p.run_token == run_token && !p.stopping {
-                            p.tracked_pids = surviving.iter().copied().collect();
-                            drop(procs);
-                            {
-                                let mut rts = pm_wait.runtimes.write().await;
-                                if let Some(cur) = rts.get_mut(&sid_wait) {
-                                    cur.pid = surviving.first().copied();
-                                    cur.status = ServiceRuntimeStatus::Running;
+                    let can_fallback_ready = {
+                        let mut procs = pm_wait.procs.write().await;
+                        if let Some(p) = procs.get_mut(&sid_wait) {
+                            if p.run_token == run_token && !p.stopping {
+                                p.tracked_pids = surviving.iter().copied().collect();
+                                Some(p.target_port.is_none() && p.explicit_ready_re.is_none())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(fallback_ready) = can_fallback_ready {
+                        {
+                            let mut rts = pm_wait.runtimes.write().await;
+                            if let Some(cur) = rts.get_mut(&sid_wait) {
+                                cur.pid = surviving.first().copied();
+                                if !fallback_ready {
                                     pm_wait.broadcast(&WsServerMessage::Status {
                                         runtime: cur.clone(),
                                     });
                                 }
                             }
-                            notify_wait.notify_waiters();
-                            let pids_str = surviving
-                                .iter()
-                                .map(|x| x.to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            pm_wait
-                                .push_log(
+                        }
+                        if fallback_ready {
+                            let _ = pm_wait
+                                .mark_service_ready(
                                     &sid_wait,
-                                    format!(
-                                        "\x1b[33m⚠ 外层启动进程已退出，但托管子进程仍在运行 (PID: {})，继续跟踪中\x1b[0m",
-                                        pids_str
-                                    ),
-                                    "system",
+                                    run_token,
+                                    ServiceReadinessMethod::Process,
                                     None,
-                                    Some(run_token),
                                 )
                                 .await;
-                            return;
                         }
+                        let pids_str = surviving
+                            .iter()
+                            .map(|x| x.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        pm_wait
+                            .push_log(
+                                &sid_wait,
+                                format!(
+                                    "\x1b[33m⚠ 外层启动进程已退出，但托管子进程仍在运行 (PID: {})，继续跟踪中\x1b[0m",
+                                    pids_str
+                                ),
+                                "system",
+                                None,
+                                Some(run_token),
+                            )
+                            .await;
+                        return;
                     }
                 }
             }
@@ -1224,8 +1409,24 @@ impl ProcessManager {
             {
                 let mut rts = pm_wait.runtimes.write().await;
                 if let Some(cur) = rts.get_mut(&sid_wait) {
+                    let stopped_at = now_ms();
+                    if cur.status == ServiceRuntimeStatus::Starting {
+                        cur.readiness = Some(ServiceReadinessInfo {
+                            status: ServiceReadinessStatus::Failed,
+                            method: ready_method_wait,
+                            duration_ms: Some(
+                                cur.started_at
+                                    .map(|sa| stopped_at.saturating_sub(sa))
+                                    .unwrap_or(0),
+                            ),
+                            reason: Some(match exit_code {
+                                Some(c) => format!("进程在就绪前退出 (exit code: {})", c),
+                                None => "进程在就绪前退出".into(),
+                            }),
+                        });
+                    }
                     cur.exit_code = exit_code;
-                    cur.stopped_at = Some(now_ms());
+                    cur.stopped_at = Some(stopped_at);
                     cur.memory_mb = None;
                     if wsl.is_some() { cur.pid = None; }
                     cur.status = if exit_code == Some(0) || (wsl.is_none() && exit_code.is_none()) {
@@ -1278,15 +1479,35 @@ impl ProcessManager {
                 let Some(rt) = rts.get_mut(&service_id) else { return; };
                 if let Some(status) = status.filter(|_| !p.stopping) {
                     let elapsed = now_ms().saturating_sub(rt.started_at.unwrap_or_else(now_ms));
+                    let has_explicit = p.explicit_ready_re.is_some();
                     ready = rt.status == ServiceRuntimeStatus::Starting
-                        && if wsl.port.is_some() { status.listening } else { elapsed >= 2500 };
+                        && if wsl.port.is_some() {
+                            status.listening && (!has_explicit || p.pattern_matched)
+                        } else if has_explicit {
+                            p.pattern_matched
+                        } else {
+                            elapsed >= 2500
+                        };
                     let changed = rt.pid != status.pid || rt.memory_mb != Some(status.memory_mb);
                     rt.pid = status.pid;
                     rt.memory_mb = Some(status.memory_mb);
                     if ready {
+                        let method = if wsl.port.is_some() {
+                            ServiceReadinessMethod::Tcp
+                        } else if has_explicit {
+                            ServiceReadinessMethod::Regex
+                        } else {
+                            ServiceReadinessMethod::Process
+                        };
                         rt.status = ServiceRuntimeStatus::Running;
                         rt.ready_at = Some(now_ms());
                         rt.startup_duration_ms = Some(elapsed);
+                        rt.readiness = Some(ServiceReadinessInfo {
+                            status: ServiceReadinessStatus::Ready,
+                            method,
+                            duration_ms: Some(elapsed),
+                            reason: None,
+                        });
                         if let Some(port) = wsl.port {
                             let url = format!("http://127.0.0.1:{port}");
                             if !rt.detected_urls.contains(&url) { rt.detected_urls.push(url); }
@@ -1315,6 +1536,7 @@ impl ProcessManager {
             match procs.get_mut(service_id) {
                 Some(p) => {
                     p.stopping = true;
+                    p.probe_wake.notify_waiters();
                     (p.run_token, p.tracked_pids.iter().copied().collect::<Vec<_>>(), p.wsl.clone())
                 }
                 None => {
@@ -1442,6 +1664,7 @@ impl ProcessManager {
                 .entry(service_id.to_string())
                 .or_insert_with(|| ServiceRuntime::stopped(service_id.to_string()));
             rt.status = ServiceRuntimeStatus::Stopped;
+            rt.readiness = None;
             rt.stopped_at = Some(now_ms());
             rt.memory_mb = None;
             if wsl.is_some() { rt.pid = None; }
@@ -1488,13 +1711,13 @@ impl ProcessManager {
     }
 
     pub async fn wait_for_ready(&self, service_id: &str, timeout_ms: u64) {
-        let notify = self
+        let proc_info = self
             .procs
             .read()
             .await
             .get(service_id)
-            .map(|p| Arc::clone(&p.ready_notify));
-        let Some(n) = notify else {
+            .map(|p| (Arc::clone(&p.ready_notify), p.run_token));
+        let Some((n, run_token)) = proc_info else {
             return;
         };
         let notified = n.notified();
@@ -1511,11 +1734,68 @@ impl ProcessManager {
         if !still_starting {
             return;
         }
-        let _ = tokio::time::timeout(
+        let timed_out = tokio::time::timeout(
             std::time::Duration::from_millis(timeout_ms),
             notified,
         )
-        .await;
+        .await
+        .is_err();
+
+        if timed_out {
+            let pending_state = {
+                let procs = self.procs.read().await;
+                procs
+                    .get(service_id)
+                    .filter(|p| p.run_token == run_token && !p.stopping)
+                    .map(|p| {
+                        (
+                            p.ready_method.clone(),
+                            p.target_port,
+                            p.port_listening,
+                            p.explicit_ready_pattern.clone(),
+                            p.pattern_matched,
+                        )
+                    })
+            };
+            if let Some((method, target_port, port_listening, explicit_pat, pattern_matched)) =
+                pending_state
+            {
+                let mut rts = self.runtimes.write().await;
+                if let Some(cur) = rts.get_mut(service_id) {
+                    if cur.status == ServiceRuntimeStatus::Starting {
+                        let dur = cur
+                            .started_at
+                            .map(|sa| now_ms().saturating_sub(sa))
+                            .unwrap_or(0);
+                        let mut missing: Vec<String> = Vec::new();
+                        if let Some(port) = target_port {
+                            if !port_listening {
+                                missing.push(format!("TCP 端口 :{} 尚未监听", port));
+                            }
+                        }
+                        if let Some(pat) = explicit_pat {
+                            if !pattern_matched {
+                                missing.push(format!("就绪日志正则 /{}/ 未匹配", pat));
+                            }
+                        }
+                        let detail = if missing.is_empty() {
+                            "进程未在限定时间内就绪".to_string()
+                        } else {
+                            missing.join("，且")
+                        };
+                        cur.readiness = Some(ServiceReadinessInfo {
+                            status: ServiceReadinessStatus::Timeout,
+                            method,
+                            duration_ms: Some(dur),
+                            reason: Some(format!("等待就绪超时 ({}ms)：{}", timeout_ms, detail)),
+                        });
+                        self.broadcast(&WsServerMessage::Status {
+                            runtime: cur.clone(),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     pub async fn start_group(

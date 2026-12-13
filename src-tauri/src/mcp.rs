@@ -145,35 +145,53 @@ fn build_mcp_diagnosis_bundle(
     (diag_val, recent_error_log_ids, Some(recent_error_logs))
 }
 
-const WRITE_TOOLS: &[&str] = &[
-    "start_service",
-    "restart_service",
-    "stop_service",
-    "start_group",
-    "stop_group",
-    "clear_logs",
-    "kill_port",
-    "verify_service",
-];
+struct BuiltinToolMeta {
+    name: String,
+    is_write: bool,
+    schema: Value,
+}
+
+fn builtin_tool_catalog() -> &'static [BuiltinToolMeta] {
+    static TOOLS: OnceLock<Vec<BuiltinToolMeta>> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        let raw: Vec<Value> = serde_json::from_str(include_str!("../../shared/mcp-tools.json"))
+            .expect("valid built-in MCP tool catalog");
+        raw.into_iter()
+            .map(|item| {
+                let name = item["name"].as_str().unwrap_or_default().to_string();
+                let is_write = item["access"].as_str() == Some("write");
+                let schema = json!({
+                    "name": item["name"],
+                    "description": item["description"],
+                    "inputSchema": item["inputSchema"],
+                });
+                BuiltinToolMeta {
+                    name,
+                    is_write,
+                    schema,
+                }
+            })
+            .collect()
+    })
+}
+
+pub fn is_write_tool(name: &str) -> bool {
+    builtin_tool_catalog()
+        .iter()
+        .any(|tool| tool.is_write && tool.name == name)
+}
 
 pub fn builtin_tools(mode: &str) -> Vec<Value> {
-    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
-    let tools = TOOLS.get_or_init(|| {
-        serde_json::from_str(include_str!("../../shared/mcp-tools.json"))
-            .expect("valid built-in MCP tool catalog")
-    });
-    tools.iter()
-        .filter(|tool| {
-            let name = tool["name"].as_str().unwrap_or_default();
-            mode == "full" || !WRITE_TOOLS.contains(&name)
-        })
-        .cloned()
+    builtin_tool_catalog()
+        .iter()
+        .filter(|tool| mode == "full" || !tool.is_write)
+        .map(|tool| tool.schema.clone())
         .collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LoopbackProbeResult {
+pub(crate) struct LoopbackProbeResult {
     ok: bool,
     url: String,
     method: String,
@@ -202,7 +220,7 @@ fn validate_loopback_url(raw_url: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
-fn resolve_service_probe_url(
+pub(crate) fn resolve_service_probe_url(
     svc: &ServiceConfig,
     rt: Option<&ServiceRuntime>,
     raw_path: &str,
@@ -232,7 +250,7 @@ fn resolve_service_probe_url(
     ))
 }
 
-async fn run_loopback_http_probe(
+pub(crate) async fn run_loopback_http_probe(
     raw_url: &str,
     method_str: &str,
     expected_status: Option<u16>,
@@ -507,7 +525,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
     let cfg = state.config.read().await.clone();
     let mcp_cfg = cfg.mcp.clone().unwrap_or_default();
 
-    if mcp_cfg.mode != "full" && WRITE_TOOLS.contains(&name) {
+    if mcp_cfg.mode != "full" && is_write_tool(name) {
         return Err(
             "ServiceDeck MCP 当前处于「只读模式」，不允许执行写操作。请在 ServiceDeck 顶部的 MCP 设置中显式切换为「完整控制模式」。".into(),
         );
@@ -528,6 +546,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                         "cwd": s.cwd,
                         "command": s.command,
                         "status": rt.map(|r| &r.status),
+                        "readiness": rt.and_then(|r| r.readiness.as_ref()),
                         "pid": rt.filter(|r| r.wsl_distro.is_none()).and_then(|r| r.pid),
                         "lastError": rt.and_then(|r| r.last_error.clone()),
                         "activePreset": rt.and_then(|r| r.active_preset_name.clone()).or_else(|| {
@@ -536,6 +555,8 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                         "availablePresets": s.presets.iter().map(|p| &p.name).collect::<Vec<_>>(),
                         "port": rt.and_then(|r| r.detected_port).or(s.port),
                         "urls": rt.map(|r| &r.detected_urls),
+                        "startupDurationMs": rt.and_then(|r| r.startup_duration_ms),
+                        "prevStartupDurationMs": rt.and_then(|r| r.prev_startup_duration_ms),
                         "errorCount": rt.map(|r| r.error_count).unwrap_or(0),
                         "warnCount": rt.map(|r| r.warn_count).unwrap_or(0),
                         "logCount": rt.map(|r| r.log_count).unwrap_or(0),
@@ -552,16 +573,31 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 .groups
                 .iter()
                 .map(|g| {
+                    let edges: Vec<Value> = g
+                        .items
+                        .iter()
+                        .flat_map(|it| {
+                            it.depends_on
+                                .iter()
+                                .map(|dep| json!({ "from": dep, "to": it.service_id }))
+                        })
+                        .collect();
                     let members: Vec<Value> = g
                         .items
                         .iter()
                         .map(|it| {
                             let svc = cfg.services.iter().find(|s| s.id == it.service_id);
                             let rt = rts.get(&it.service_id);
+                            let blocked_reason = rt
+                                .filter(|r| r.status == ServiceRuntimeStatus::Stopped)
+                                .and_then(|r| r.last_error.as_deref());
                             json!({
                                 "serviceId": it.service_id,
                                 "name": svc.map(|s| s.name.as_str()).unwrap_or(&it.service_id),
                                 "status": rt.map(|r| &r.status),
+                                "readiness": rt.and_then(|r| r.readiness.as_ref()),
+                                "dependsOn": it.depends_on,
+                                "blockedReason": blocked_reason,
                             })
                         })
                         .collect();
@@ -570,6 +606,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                         "name": g.name,
                         "launchMode": g.launch_mode,
                         "defaultPresetName": g.default_preset_name,
+                        "dependencyEdges": edges,
                         "members": members,
                     })
                 })
@@ -824,6 +861,60 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let wait_for_ready = args
+                .get("waitForReady")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if wait_for_ready {
+                state.pm.start_group(grp.clone(), cfg.clone(), preset).await;
+                let latest_cfg = state.config.read().await.clone();
+                let rts = state.pm.get_all_runtimes(&latest_cfg.services).await;
+                let mut all_running = !grp.items.is_empty();
+                let mut failed_names: Vec<String> = Vec::new();
+                let members: Vec<Value> = grp
+                    .items
+                    .iter()
+                    .map(|it| {
+                        let svc = latest_cfg.services.iter().find(|s| s.id == it.service_id);
+                        let rt = rts.get(&it.service_id);
+                        let is_run = rt
+                            .map(|r| r.status == ServiceRuntimeStatus::Running)
+                            .unwrap_or(false);
+                        let svc_name = svc.map(|s| s.name.as_str()).unwrap_or(&it.service_id);
+                        if !is_run {
+                            all_running = false;
+                            let st_str = rt
+                                .map(|r| format!("{:?}", r.status).to_lowercase())
+                                .unwrap_or_else(|| "stopped".into());
+                            failed_names.push(format!("{}({})", svc_name, st_str));
+                        }
+                        let blocked_reason = rt
+                            .filter(|r| r.status != ServiceRuntimeStatus::Running)
+                            .and_then(|r| r.last_error.as_deref());
+                        json!({
+                            "serviceId": it.service_id,
+                            "name": svc_name,
+                            "status": rt.map(|r| &r.status).unwrap_or(&ServiceRuntimeStatus::Stopped),
+                            "readiness": rt.and_then(|r| r.readiness.as_ref()),
+                            "port": rt.and_then(|r| r.detected_port).or_else(|| svc.and_then(|s| s.port)),
+                            "blockedReason": blocked_reason,
+                        })
+                    })
+                    .collect();
+                let verdict = if all_running { "pass" } else { "fail" };
+                let summary = if all_running {
+                    format!("编排组「{}」全部 {} 个服务已按依赖就绪", grp.name, members.len())
+                } else {
+                    format!("编排组「{}」未全部就绪：{}", grp.name, failed_names.join("、"))
+                };
+                return Ok(serde_json::to_string(&json!({
+                    "group": { "id": grp.id, "name": grp.name },
+                    "verdict": verdict,
+                    "summary": summary,
+                    "members": members,
+                }))
+                .unwrap_or_default());
+            }
             let pm = Arc::clone(&state.pm);
             let cfg_clone = cfg.clone();
             tokio::spawn(async move {
@@ -881,7 +972,16 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 .get(&svc.id)
                 .cloned()
                 .unwrap_or_else(|| ServiceRuntime::stopped(svc.id.clone()));
-            let logs = state.pm.get_logs(&svc.id, None).await;
+            let all_logs = state.pm.get_logs(&svc.id, None).await;
+            let after_id = args
+                .get("afterId")
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0);
+            let logs: Vec<LogEntry> = match after_id {
+                Some(aid) => all_logs.iter().filter(|l| l.id > aid).cloned().collect(),
+                None => all_logs.clone(),
+            };
+            let latest_log_id = all_logs.last().map(|l| l.id);
             let raw_diag = diagnose_latest_failure(&logs, Some(&svc), Some(&rt_owned), true);
             let (diag_out, recent_error_log_ids, recent_error_logs) =
                 build_mcp_diagnosis_bundle(&logs, raw_diag.as_ref(), include_excerpt, max_bytes);
@@ -909,9 +1009,20 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                     "urls": rt_owned.detected_urls,
                 },
                 "status": rt_owned.status,
+                "readiness": &rt_owned.readiness,
                 "healthy": healthy,
                 "exitCode": rt_owned.exit_code,
                 "startupDurationMs": rt_owned.startup_duration_ms,
+                "latestLogId": latest_log_id,
+                "startupTimeline": {
+                    "startedAt": rt_owned.started_at,
+                    "readyAt": rt_owned.ready_at,
+                    "stoppedAt": rt_owned.stopped_at,
+                    "startupDurationMs": rt_owned.startup_duration_ms,
+                    "prevStartupDurationMs": rt_owned.prev_startup_duration_ms,
+                    "exitCode": rt_owned.exit_code,
+                    "readiness": &rt_owned.readiness,
+                },
                 "errorCount": rt_owned.error_count,
                 "warnCount": rt_owned.warn_count,
                 "lastError": last_error,
@@ -1027,10 +1138,24 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             }
 
             let cur_rts = state.pm.get_all_runtimes(&cfg.services).await;
-            let cur_running = cur_rts
-                .get(&svc.id)
-                .map(|r| r.status == ServiceRuntimeStatus::Running)
+            let prev_rt = cur_rts.get(&svc.id);
+            let prev_status = prev_rt
+                .map(|r| r.status.clone())
+                .unwrap_or(ServiceRuntimeStatus::Stopped);
+            let prev_error_count = prev_rt.map(|r| r.error_count).unwrap_or(0);
+            let prev_startup_duration_ms = prev_rt.and_then(|r| r.startup_duration_ms);
+            let prev_had_failure = prev_rt
+                .map(|r| {
+                    r.status == ServiceRuntimeStatus::Error
+                        || r.error_count > 0
+                        || matches!(
+                            r.readiness.as_ref().map(|rd| &rd.status),
+                            Some(crate::models::ServiceReadinessStatus::Timeout)
+                                | Some(crate::models::ServiceReadinessStatus::Failed)
+                        )
+                })
                 .unwrap_or(false);
+            let cur_running = prev_status == ServiceRuntimeStatus::Running;
             let should_launch = action == "restart"
                 || action == "start"
                 || (action == "ensure_running" && !cur_running);
@@ -1129,6 +1254,13 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 let reason = raw_diag
                     .as_ref()
                     .map(|d| format!(", 根因: {}", d.headline))
+                    .or_else(|| {
+                        rt_owned
+                            .readiness
+                            .as_ref()
+                            .and_then(|r| r.reason.as_deref())
+                            .map(|msg| format!(", {}", msg))
+                    })
                     .unwrap_or_default();
                 format!(
                     "服务「{}」未能就绪（status={:?}{}）",
@@ -1155,12 +1287,19 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 },
                 "action": action,
                 "status": rt_owned.status,
+                "readiness": rt_owned.readiness,
                 "pid": rt_owned.pid.filter(|_| rt_owned.wsl_distro.is_none()),
                 "port": rt_owned.detected_port.or(latest_svc.port),
                 "urls": rt_owned.detected_urls,
                 "startupDurationMs": rt_owned.startup_duration_ms,
                 "errorCount": rt_owned.error_count,
                 "warnCount": rt_owned.warn_count,
+                "comparison": {
+                    "previousStatus": prev_status,
+                    "previousErrorCount": prev_error_count,
+                    "previousStartupDurationMs": prev_startup_duration_ms,
+                    "resolvedPreviousFailure": prev_had_failure && verdict == "pass",
+                },
                 "httpProbe": http_probe,
                 "diagnosis": diagnosis,
                 "recentErrorLogIds": recent_error_log_ids,
@@ -1875,9 +2014,9 @@ mod tests {
         assert!(names.contains(&"diagnose_service"));
         assert!(names.contains(&"probe_service_http"));
         assert!(names.contains(&"verify_service"));
-        assert!(WRITE_TOOLS.contains(&"verify_service"));
-        assert!(!WRITE_TOOLS.contains(&"diagnose_service"));
-        assert!(!WRITE_TOOLS.contains(&"probe_service_http"));
+        assert!(is_write_tool("verify_service"));
+        assert!(!is_write_tool("diagnose_service"));
+        assert!(!is_write_tool("probe_service_http"));
     }
 
     #[test]

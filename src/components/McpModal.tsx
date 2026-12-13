@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { McpCallRecord, McpClientStatus, McpConfig } from '../../shared/types';
+import mcpToolCatalog from '../../shared/mcp-tools.json';
 import { api } from '../lib/api';
 
 interface McpModalProps {
@@ -29,31 +30,17 @@ const TOOL_GROUPS = [
     title: '只读查询工具（默认只读模式可用）',
     badge: 'READ',
     color: 'text-[#4ade80] bg-[#4ade80]/12 border-[#4ade80]/30',
-    tools: [
-      { name: 'list_services', desc: '获取全部服务状态、环境、PID、端口、错误数' },
-      { name: 'list_groups', desc: '获取全部编排组及成员运行状态' },
-      { name: 'get_service_status', desc: '默认返回状态摘要，传 detail=full 可查看生效命令、环境和最近日志' },
-      { name: 'get_logs', desc: '按服务/编排组、日志级别 (ERROR/WARN)、关键字检索实时日志' },
-      { name: 'list_ports', desc: '查看本机监听端口及服务冲突情况' },
-      { name: 'list_runtimes', desc: '查看已发现和下载的 JDK / Node / Maven 运行环境' },
-      { name: 'diagnose_service', desc: '结构化提取最近一次启动报错根因与业务栈帧（低噪直给 AI）' },
-      { name: 'probe_service_http', desc: '对本机回环服务发起安全 HTTP 健康探活并校验状态码/响应体' },
-    ],
+    tools: mcpToolCatalog
+      .filter((tool) => tool.access === 'read')
+      .map((tool) => ({ name: tool.name, desc: tool.uiDesc || tool.description })),
   },
   {
     title: '控制与写操作工具（需显式开启「完整控制模式」）',
     badge: 'WRITE',
     color: 'text-[#56a8f5] bg-[#3574f0]/15 border-[#3574f0]/35',
-    tools: [
-      { name: 'verify_service', desc: 'Runtime Harness 一站式验证：重启 → 等待真就绪 → HTTP 探活 → 失败自动诊断' },
-      { name: 'start_service', desc: '按指定环境 (dev/test/prod) 启动服务并等待就绪' },
-      { name: 'restart_service', desc: '重启服务（支持切换环境后生效）' },
-      { name: 'stop_service', desc: '停止服务并清理全部子进程树' },
-      { name: 'start_group', desc: '按 DAG 依赖一键启动整个编排组' },
-      { name: 'stop_group', desc: '一键停止整个编排组内的全部服务' },
-      { name: 'clear_logs', desc: '清空指定服务的控制台日志' },
-      { name: 'kill_port', desc: '一键释放指定端口或 PID 的占用进程树' },
-    ],
+    tools: mcpToolCatalog
+      .filter((tool) => tool.access === 'write')
+      .map((tool) => ({ name: tool.name, desc: tool.uiDesc || tool.description })),
   },
 ];
 

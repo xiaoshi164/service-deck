@@ -35,6 +35,7 @@ import type {
   ServiceConfig,
   ServiceDependencyStatus,
   ServiceGroup,
+  ServiceHttpProbeResult,
   ServiceRuntime,
   ServiceScenario,
   UpdateCheckResult,
@@ -165,6 +166,15 @@ export const api = {
     request<{ ok: boolean }>(`/api/services/${encodeURIComponent(id)}/stdin`, {
       method: 'POST',
       body: JSON.stringify({ input }),
+    }),
+
+  probeServiceHttp: (
+    id: string,
+    body?: { path?: string; method?: string; expectedStatus?: number; timeoutMs?: number }
+  ) =>
+    request<ServiceHttpProbeResult>(`/api/services/${encodeURIComponent(id)}/probe-http`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
     }),
 
   batchAction: (action: 'start' | 'stop' | 'restart', serviceIds: string[], presetName?: string) =>

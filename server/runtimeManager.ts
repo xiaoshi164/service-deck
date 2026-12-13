@@ -643,19 +643,53 @@ async function whereExecutable(cmd: string): Promise<string[]> {
   }
 }
 
-let cachedAutoRuntimes: RuntimeInstall[] | null = null;
-let lastScanTs = 0;
+const RUNTIME_CACHE_TTL_MS = 15_000;
+const MAX_RUNTIME_PROBE_CONCURRENCY = 6;
 
-export async function discoverAllRuntimes(
-  config: AppConfig,
-  forceRefresh = false
-): Promise<RuntimeInstall[]> {
-  const storageDir = config.runtimeStorageDir || DEFAULT_RUNTIME_STORAGE_DIR;
+interface RuntimeCacheEntry {
+  entries: RuntimeInstall[];
+  scannedAt: number;
+}
 
-  if (!forceRefresh && cachedAutoRuntimes && Date.now() - lastScanTs < 15000) {
-    return mergeCustomAndDetected(config.customRuntimes || [], cachedAutoRuntimes);
-  }
+const cachedByStorage = new Map<string, RuntimeCacheEntry>();
+const inFlightScans = new Map<string, Promise<RuntimeInstall[]>>();
+let cacheGeneration = 0;
 
+const discoveryStats = {
+  scanCount: 0,
+  coalescedCount: 0,
+  cacheHitCount: 0,
+};
+
+export function getRuntimeDiscoveryStats(): {
+  scanCount: number;
+  coalescedCount: number;
+  cacheHitCount: number;
+} {
+  return { ...discoveryStats };
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      results[idx] = await fn(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+async function scanAutoRuntimes(storageDir: string): Promise<RuntimeInstall[]> {
   const candidateJobs: Array<{ dir: string; kind: RuntimeKind; source: RuntimeInstall['source'] }> = [];
   const seenDirs = new Set<string>();
   const addCandidate = (dir: string | undefined, kind: RuntimeKind, source: RuntimeInstall['source']) => {
@@ -749,13 +783,57 @@ export async function discoverAllRuntimes(
     }
   }
 
-  const probed = await Promise.all(
-    candidateJobs.map((job) => inspectRuntimeDirectory(job.dir, job.kind, job.source))
+  const probed = await mapWithConcurrency(
+    candidateJobs,
+    MAX_RUNTIME_PROBE_CONCURRENCY,
+    (job) => inspectRuntimeDirectory(job.dir, job.kind, job.source)
   );
+  return probed.filter((r): r is RuntimeInstall => r !== null);
+}
 
-  cachedAutoRuntimes = probed.filter((r): r is RuntimeInstall => r !== null);
-  lastScanTs = Date.now();
-  return mergeCustomAndDetected(config.customRuntimes || [], cachedAutoRuntimes);
+export async function discoverAllRuntimes(
+  config: AppConfig,
+  forceRefresh = false
+): Promise<RuntimeInstall[]> {
+  const storageDir = config.runtimeStorageDir || DEFAULT_RUNTIME_STORAGE_DIR;
+  const storageKey = normalizeDirForId(storageDir);
+
+  if (forceRefresh) {
+    cacheGeneration += 1;
+    cachedByStorage.delete(storageKey);
+    inFlightScans.delete(storageKey);
+  } else {
+    const cached = cachedByStorage.get(storageKey);
+    if (cached && Date.now() - cached.scannedAt < RUNTIME_CACHE_TTL_MS) {
+      discoveryStats.cacheHitCount += 1;
+      return mergeCustomAndDetected(config.customRuntimes || [], cached.entries);
+    }
+
+    const existing = inFlightScans.get(storageKey);
+    if (existing) {
+      discoveryStats.coalescedCount += 1;
+      const detected = await existing;
+      return mergeCustomAndDetected(config.customRuntimes || [], detected);
+    }
+  }
+
+  discoveryStats.scanCount += 1;
+  const scanGen = cacheGeneration;
+  const scanPromise = scanAutoRuntimes(storageDir).then((detected) => {
+    if (scanGen === cacheGeneration) {
+      cachedByStorage.set(storageKey, { entries: detected, scannedAt: Date.now() });
+    }
+    return detected;
+  });
+  inFlightScans.set(storageKey, scanPromise);
+  try {
+    const detected = await scanPromise;
+    return mergeCustomAndDetected(config.customRuntimes || [], detected);
+  } finally {
+    if (inFlightScans.get(storageKey) === scanPromise) {
+      inFlightScans.delete(storageKey);
+    }
+  }
 }
 
 function mergeCustomAndDetected(
@@ -782,8 +860,9 @@ function mergeCustomAndDetected(
 }
 
 export function invalidateRuntimeCache(): void {
-  cachedAutoRuntimes = null;
-  lastScanTs = 0;
+  cacheGeneration += 1;
+  cachedByStorage.clear();
+  inFlightScans.clear();
 }
 
 export function matchBestRuntime(

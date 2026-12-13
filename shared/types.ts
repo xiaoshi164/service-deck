@@ -546,10 +546,33 @@ export interface ServiceDependencyStatus {
 
 export type ServiceRuntimeStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
 
+export type ServiceReadinessStatus = 'pending' | 'ready' | 'timeout' | 'failed';
+export type ServiceReadinessMethod = 'tcp' | 'http' | 'regex' | 'process';
+
+export interface ServiceReadinessInfo {
+  status: ServiceReadinessStatus;
+  method: ServiceReadinessMethod;
+  durationMs?: number;
+  reason?: string;
+}
+
+export interface ServiceHttpProbeResult {
+  ok: boolean;
+  url: string;
+  method: string;
+  status: number | null;
+  expectedStatus: number | null;
+  latencyMs: number;
+  bodyMatch: boolean | null;
+  bodyPreview: string;
+  error: string | null;
+}
+
 export interface ServiceRuntime {
   wslDistro?: string;
   serviceId: string;
   status: ServiceRuntimeStatus;
+  readiness?: ServiceReadinessInfo;
   pid?: number;
   startedAt?: number;
   readyAt?: number;

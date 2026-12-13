@@ -16,16 +16,19 @@ import { killProcessTree, listListeningPorts } from './portManager.js';
 import { getAppVersion } from './updater.js';
 import { diagnoseLatestFailure, type ErrorDiagnosis } from '../shared/errorDiagnosis.js';
 
-const WRITE_TOOLS = new Set([
-  'start_service',
-  'restart_service',
-  'stop_service',
-  'start_group',
-  'stop_group',
-  'clear_logs',
-  'kill_port',
-  'verify_service',
-]);
+interface BuiltinToolCatalogEntry {
+  name: string;
+  access: 'read' | 'write';
+  description: string;
+  uiDesc?: string;
+  inputSchema: Record<string, unknown>;
+}
+
+const TOOL_CATALOG = toolDefinitions as BuiltinToolCatalogEntry[];
+
+const WRITE_TOOLS = new Set(
+  TOOL_CATALOG.filter((tool) => tool.access === 'write').map((tool) => tool.name)
+);
 
 const SENSITIVE_KEY_PARTS = [
   'token',
@@ -67,10 +70,12 @@ function summarizeArgs(args: Record<string, unknown>, authToken: string): string
 }
 
 export function builtinTools(mode?: string) {
-  return mode === 'full' ? toolDefinitions : toolDefinitions.filter(tool => !WRITE_TOOLS.has(tool.name));
+  return TOOL_CATALOG.filter((tool) => mode === 'full' || tool.access !== 'write').map(
+    ({ name, description, inputSchema }) => ({ name, description, inputSchema })
+  );
 }
 
-interface LoopbackProbeResult {
+export interface LoopbackProbeResult {
   ok: boolean;
   url: string;
   method: string;
@@ -100,7 +105,7 @@ function validateLoopbackUrl(rawUrl: string): URL {
   return parsed;
 }
 
-async function runLoopbackHttpProbe(opts: {
+export async function runLoopbackHttpProbe(opts: {
   url: string;
   method?: string;
   expectedStatus?: number;
@@ -172,7 +177,7 @@ async function runLoopbackHttpProbe(opts: {
   }
 }
 
-function resolveServiceProbeUrl(
+export function resolveServiceProbeUrl(
   svc: ServiceConfig,
   rtPort: number | undefined,
   rtUrls: string[],
@@ -388,6 +393,7 @@ export function createMcpController(deps: {
               cwd: s.cwd,
               command: s.command,
               status: rt?.status ?? 'stopped',
+              readiness: rt?.readiness ?? null,
               pid: rt?.wslDistro ? undefined : rt?.pid,
               lastError: rt?.lastError,
               activePreset:
@@ -396,6 +402,8 @@ export function createMcpController(deps: {
               availablePresets: s.presets.map((p) => p.name),
               port: rt?.detectedPort ?? s.port,
               urls: rt?.detectedUrls ?? [],
+              startupDurationMs: rt?.startupDurationMs ?? null,
+              prevStartupDurationMs: rt?.prevStartupDurationMs ?? null,
               errorCount: rt?.errorCount ?? 0,
               warnCount: rt?.warnCount ?? 0,
               logCount: rt?.logCount ?? 0,
@@ -413,11 +421,21 @@ export function createMcpController(deps: {
             name: g.name,
             launchMode: g.launchMode,
             defaultPresetName: g.defaultPresetName,
-            members: g.items.map((it) => ({
-              serviceId: it.serviceId,
-              name: cfg.services.find((s) => s.id === it.serviceId)?.name || it.serviceId,
-              status: rts[it.serviceId]?.status ?? 'stopped',
-            })),
+            dependencyEdges: g.items.flatMap((it) =>
+              (it.dependsOn || []).map((dep) => ({ from: dep, to: it.serviceId }))
+            ),
+            members: g.items.map((it) => {
+              const rt = rts[it.serviceId];
+              return {
+                serviceId: it.serviceId,
+                name: cfg.services.find((s) => s.id === it.serviceId)?.name || it.serviceId,
+                status: rt?.status ?? 'stopped',
+                readiness: rt?.readiness ?? null,
+                dependsOn: it.dependsOn || [],
+                blockedReason:
+                  rt?.status === 'stopped' && rt.lastError ? rt.lastError : null,
+              };
+            }),
           }))
         );
       }
@@ -580,7 +598,37 @@ export function createMcpController(deps: {
 
       case 'start_group': {
         const grp = findGroup(cfg.groups, String(args.group || ''));
-        void deps.pm.startGroup(grp, cfg, args.preset ? String(args.preset) : undefined);
+        const preset = args.preset ? String(args.preset) : undefined;
+        if (args.waitForReady === true) {
+          await deps.pm.startGroup(grp, cfg, preset);
+          const latestCfg = deps.getConfig();
+          const rts = deps.pm.getAllRuntimes(latestCfg.services);
+          const members = grp.items.map((it) => {
+            const svc = latestCfg.services.find((s) => s.id === it.serviceId);
+            const rt = rts[it.serviceId];
+            return {
+              serviceId: it.serviceId,
+              name: svc?.name || it.serviceId,
+              status: rt?.status ?? 'stopped',
+              readiness: rt?.readiness ?? null,
+              port: rt?.detectedPort ?? svc?.port ?? null,
+              blockedReason: rt?.status !== 'running' && rt?.lastError ? rt.lastError : null,
+            };
+          });
+          const allRunning = members.length > 0 && members.every((m) => m.status === 'running');
+          const failedNames = members
+            .filter((m) => m.status !== 'running')
+            .map((m) => `${m.name}(${m.status})`);
+          return JSON.stringify({
+            group: { id: grp.id, name: grp.name },
+            verdict: allRunning ? 'pass' : 'fail',
+            summary: allRunning
+              ? `编排组「${grp.name}」全部 ${members.length} 个服务已按依赖就绪`
+              : `编排组「${grp.name}」未全部就绪：${failedNames.join('、')}`,
+            members,
+          });
+        }
+        void deps.pm.startGroup(grp, cfg, preset);
         return `已触发编排组「${grp.name}」启动。`;
       }
 
@@ -615,7 +663,13 @@ export function createMcpController(deps: {
       case 'diagnose_service': {
         const svc = findService(cfg.services, String(args.service || ''));
         const rt = deps.pm.getRuntime(svc.id);
-        const logs = deps.pm.getLogs(svc.id);
+        const allLogs = deps.pm.getLogs(svc.id);
+        const afterId =
+          args.afterId !== undefined && Number.isFinite(Number(args.afterId)) && Number(args.afterId) > 0
+            ? Math.floor(Number(args.afterId))
+            : undefined;
+        const logs = afterId !== undefined ? allLogs.filter((l) => l.id > afterId) : allLogs;
+        const latestLogId = allLogs.length > 0 ? allLogs[allLogs.length - 1].id : null;
         const { includeLogExcerpt, maxBytes } = parseDiagExcerptOptions(args);
         const rawDiag = diagnoseLatestFailure(logs, svc, rt, { allowNonErrorStatus: true });
         const { diagnosis, recentErrorLogIds, recentErrorLogs } = buildMcpDiagnosisBundle(
@@ -636,9 +690,20 @@ export function createMcpController(deps: {
               urls: rt.detectedUrls,
             },
             status: rt.status,
+            readiness: rt.readiness ?? null,
             healthy,
             exitCode: rt.exitCode ?? null,
             startupDurationMs: rt.startupDurationMs ?? null,
+            latestLogId,
+            startupTimeline: {
+              startedAt: rt.startedAt ?? null,
+              readyAt: rt.readyAt ?? null,
+              stoppedAt: rt.stoppedAt ?? null,
+              startupDurationMs: rt.startupDurationMs ?? null,
+              prevStartupDurationMs: rt.prevStartupDurationMs ?? null,
+              exitCode: rt.exitCode ?? null,
+              readiness: rt.readiness ?? null,
+            },
             errorCount: rt.errorCount,
             warnCount: rt.warnCount,
             lastError: rt.lastError ? clipUtf8(rt.lastError, MAX_LAST_ERROR_BYTES) : null,
@@ -702,6 +767,16 @@ export function createMcpController(deps: {
         }
 
         const currentRt = deps.pm.getRuntime(svc.id);
+        const previousSnapshot = {
+          previousStatus: currentRt.status,
+          previousErrorCount: currentRt.errorCount,
+          previousStartupDurationMs: currentRt.startupDurationMs ?? null,
+          hadFailure:
+            currentRt.status === 'error' ||
+            currentRt.readiness?.status === 'timeout' ||
+            currentRt.readiness?.status === 'failed' ||
+            currentRt.errorCount > 0,
+        };
         const shouldLaunch =
           action === 'restart' ||
           action === 'start' ||
@@ -767,11 +842,13 @@ export function createMcpController(deps: {
         const runtimePassed = rt.status === 'running';
         const probePassed = !healthPath || Boolean(httpProbe?.ok);
         const verdict = runtimePassed && probePassed ? 'pass' : 'fail';
+        const readinessDetail =
+          rt.readiness?.reason ? `, ${rt.readiness.reason}` : '';
         const summary =
           verdict === 'pass'
             ? `服务「${latestSvc.name}」验证通过（status=running${httpProbe ? `, HTTP ${httpProbe.status} ${httpProbe.latencyMs}ms` : ''}）`
             : !runtimePassed
-              ? `服务「${latestSvc.name}」未能就绪（status=${rt.status}${rawDiag ? `, 根因: ${rawDiag.headline}` : ''}）`
+              ? `服务「${latestSvc.name}」未能就绪（status=${rt.status}${rawDiag ? `, 根因: ${rawDiag.headline}` : readinessDetail}）`
               : `服务「${latestSvc.name}」进程运行中，但 HTTP 探活失败：${httpProbe?.error || 'unknown'}`;
 
         return JSON.stringify(
@@ -781,12 +858,19 @@ export function createMcpController(deps: {
             service: { id: latestSvc.id, name: latestSvc.name, type: latestSvc.type },
             action,
             status: rt.status,
+            readiness: rt.readiness ?? null,
             pid: rt.wslDistro ? null : rt.pid ?? null,
             port: rt.detectedPort ?? latestSvc.port ?? null,
             urls: rt.detectedUrls,
             startupDurationMs: rt.startupDurationMs ?? null,
             errorCount: rt.errorCount,
             warnCount: rt.warnCount,
+            comparison: {
+              previousStatus: previousSnapshot.previousStatus,
+              previousErrorCount: previousSnapshot.previousErrorCount,
+              previousStartupDurationMs: previousSnapshot.previousStartupDurationMs,
+              resolvedPreviousFailure: previousSnapshot.hadFailure && verdict === 'pass',
+            },
             httpProbe,
             diagnosis,
             recentErrorLogIds,

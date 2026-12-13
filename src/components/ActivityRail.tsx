@@ -1,11 +1,12 @@
 import React, { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { FlaskConical, Network, Plug, Settings, Terminal } from 'lucide-react';
+import { Activity, FlaskConical, Network, Plug, Settings, Terminal } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 
-export type RailTab = 'console' | 'scenarios' | 'mcp_hub';
+export type RailTab = 'console' | 'health' | 'scenarios' | 'mcp_hub';
 
 interface ActivityRailProps {
   effectiveRailTab: RailTab;
+  unhealthyServiceCount: number;
   scenarioCount: number;
   mcpHubServerCount: number;
   conflictCount: number;
@@ -13,6 +14,7 @@ interface ActivityRailProps {
   hasSettingsNotice: boolean;
   latestUpdateVersion?: string;
   onSelectConsole: () => void;
+  onSelectHealth: () => void;
   onSelectScenarios: () => void;
   onSelectMcpHub: () => void;
   onOpenPorts: () => void;
@@ -21,6 +23,7 @@ interface ActivityRailProps {
 
 export function ActivityRail({
   effectiveRailTab,
+  unhealthyServiceCount,
   scenarioCount,
   mcpHubServerCount,
   conflictCount,
@@ -28,6 +31,7 @@ export function ActivityRail({
   hasSettingsNotice,
   latestUpdateVersion,
   onSelectConsole,
+  onSelectHealth,
   onSelectScenarios,
   onSelectMcpHub,
   onOpenPorts,
@@ -37,6 +41,7 @@ export function ActivityRail({
   const groupRef = useRef<HTMLDivElement | null>(null);
   const iconRefs = useRef<Record<RailTab, HTMLSpanElement | null>>({
     console: null,
+    health: null,
     scenarios: null,
     mcp_hub: null,
   });
@@ -113,6 +118,40 @@ export function ActivityRail({
             />
           </span>
           <span>{tr('控制台', 'Console')}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onSelectHealth}
+          title={tr('服务健康度、就绪状态与按需 HTTP 探活', 'Service Health & Readiness')}
+          className={`sd-press group relative z-[1] w-full py-1 px-0.5 rounded-2xl flex flex-col items-center gap-1 text-[10.5px] cursor-pointer ${
+            effectiveRailTab === 'health'
+              ? 'text-[var(--on-primary-container)] font-semibold'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <span
+            ref={(el) => {
+              iconRefs.current.health = el;
+            }}
+            className={`w-12 h-8 rounded-full flex items-center justify-center transition-colors ${
+              effectiveRailTab === 'health'
+                ? ''
+                : 'group-hover:bg-[var(--surface-hover)]/70'
+            }`}
+          >
+            <Activity
+              className={`w-[18px] h-[18px] transition-transform ${
+                effectiveRailTab === 'health' ? 'scale-105' : ''
+              }`}
+            />
+          </span>
+          <span>{tr('健康度', 'Health')}</span>
+          {unhealthyServiceCount > 0 && (
+            <span className="sd-solid-cta absolute top-0.5 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#f87171] text-white font-mono text-[9.5px] font-semibold inline-flex items-center justify-center shadow-sm">
+              {unhealthyServiceCount}
+            </span>
+          )}
         </button>
 
         <button

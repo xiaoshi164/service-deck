@@ -140,6 +140,7 @@ export class LiveLogStore {
   private readonly changed = new Set<string>();
   private readonly subscribers = new Map<string, Set<Listener>>();
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private activeAttachments = 0;
   private disposed = false;
 
   get(serviceId: string): LogEntry[] {
@@ -339,10 +340,41 @@ export class LiveLogStore {
     if (changed.length > 0) this.notify(changed);
   }
 
+  attach(): () => void {
+    this.activeAttachments += 1;
+    this.disposed = false;
+    for (const id of this.subscribers.keys()) {
+      if (this.pending.has(id) || this.changed.has(id)) {
+        this.schedule();
+        break;
+      }
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.detach();
+    };
+  }
+
+  detach() {
+    if (this.activeAttachments > 0) {
+      this.activeAttachments -= 1;
+    }
+    if (this.activeAttachments === 0) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.requests.clear();
+      this.pendingSync.clear();
+    }
+  }
+
   dispose() {
     this.disposed = true;
+    this.activeAttachments = 0;
     clearTimeout(this.timer);
     this.timer = undefined;
+    this.requests.clear();
     this.pendingSync.clear();
   }
 

@@ -928,6 +928,35 @@ pub enum ServiceRuntimeStatus {
     Error,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceReadinessStatus {
+    Pending,
+    Ready,
+    Timeout,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceReadinessMethod {
+    Tcp,
+    Http,
+    Regex,
+    Process,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceReadinessInfo {
+    pub status: ServiceReadinessStatus,
+    pub method: ServiceReadinessMethod,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceRuntime {
@@ -935,6 +964,8 @@ pub struct ServiceRuntime {
     pub wsl_distro: Option<String>,
     pub service_id: String,
     pub status: ServiceRuntimeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<ServiceReadinessInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -976,6 +1007,7 @@ impl ServiceRuntime {
             wsl_distro: None,
             service_id,
             status: ServiceRuntimeStatus::Stopped,
+            readiness: None,
             pid: None,
             started_at: None,
             ready_at: None,

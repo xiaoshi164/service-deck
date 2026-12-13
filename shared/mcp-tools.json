@@ -1,7 +1,9 @@
 [
   {
     "name": "list_services",
+    "access": "read",
     "description": "List services, status, startup commands, presets, ports and error counts.",
+    "uiDesc": "获取全部服务状态、环境、PID、端口、错误数",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -10,7 +12,9 @@
   },
   {
     "name": "list_groups",
+    "access": "read",
     "description": "List groups and member service states.",
+    "uiDesc": "获取全部编排组及成员运行状态",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -19,7 +23,9 @@
   },
   {
     "name": "get_service_status",
+    "access": "read",
     "description": "Get service state. Set detail to full for the environment preview and recent logs.",
+    "uiDesc": "默认返回状态摘要，传 detail=full 可查看生效命令、环境和最近日志",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -43,7 +49,9 @@
   },
   {
     "name": "get_logs",
+    "access": "read",
     "description": "Read filtered logs for a service or group. Defaults to the newest 40 lines. Pass the returned afterId to read new entries in order. An oversized line is clipped.",
+    "uiDesc": "按服务/编排组、日志级别 (ERROR/WARN)、关键字检索实时日志",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -87,7 +95,9 @@
   },
   {
     "name": "list_ports",
+    "access": "read",
     "description": "List Windows listening TCP ports, owners and service conflicts.",
+    "uiDesc": "查看本机监听端口及服务冲突情况",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -99,7 +109,9 @@
   },
   {
     "name": "list_runtimes",
+    "access": "read",
     "description": "List installed Java, Node.js and Maven runtimes.",
+    "uiDesc": "查看已发现和下载的 JDK / Node / Maven 运行环境",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -108,7 +120,9 @@
   },
   {
     "name": "start_service",
+    "access": "write",
     "description": "Start a service with optional environment preset and wait-for-ready.",
+    "uiDesc": "按指定环境 (dev/test/prod) 启动服务并等待就绪",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -132,7 +146,9 @@
   },
   {
     "name": "restart_service",
+    "access": "write",
     "description": "Restart a service, optionally switching environment preset.",
+    "uiDesc": "重启服务（支持切换环境后生效）",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -153,7 +169,9 @@
   },
   {
     "name": "stop_service",
+    "access": "write",
     "description": "Stop a running service and terminate its entire child process tree.",
+    "uiDesc": "停止服务并清理全部子进程树",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -168,7 +186,9 @@
   },
   {
     "name": "start_group",
+    "access": "write",
     "description": "Start an orchestration group with optional unified environment preset.",
+    "uiDesc": "按 DAG 依赖一键启动整个编排组",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -177,6 +197,11 @@
         },
         "preset": {
           "type": "string"
+        },
+        "waitForReady": {
+          "type": "boolean",
+          "default": false,
+          "description": "Wait for DAG launch and return per-service readiness verdict."
         }
       },
       "required": [
@@ -186,7 +211,9 @@
   },
   {
     "name": "stop_group",
+    "access": "write",
     "description": "Stop all services in an orchestration group.",
+    "uiDesc": "一键停止整个编排组内的全部服务",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -201,7 +228,9 @@
   },
   {
     "name": "clear_logs",
+    "access": "write",
     "description": "Clear buffered console logs for a service.",
+    "uiDesc": "清空指定服务的控制台日志",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -216,7 +245,9 @@
   },
   {
     "name": "kill_port",
+    "access": "write",
     "description": "Terminate the process tree occupying a listening TCP port or PID.",
+    "uiDesc": "一键释放指定端口或 PID 的占用进程树",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -231,13 +262,20 @@
   },
   {
     "name": "diagnose_service",
+    "access": "read",
     "description": "Diagnose the latest service failure, returning root cause, stack frame and error log IDs.",
+    "uiDesc": "结构化提取最近一次启动报错根因与业务栈帧（低噪直给 AI）",
     "inputSchema": {
       "type": "object",
       "properties": {
         "service": {
           "type": "string",
           "description": "Service name or ID."
+        },
+        "afterId": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Only analyze error logs newer than this log ID."
         },
         "includeLogExcerpt": {
           "type": "boolean",
@@ -259,7 +297,9 @@
   },
   {
     "name": "probe_service_http",
+    "access": "read",
     "description": "Probe a loopback URL or managed service. Check HTTP status and optional body text.",
+    "uiDesc": "对本机回环服务发起安全 HTTP 健康探活并校验状态码/响应体",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -301,7 +341,9 @@
   },
   {
     "name": "verify_service",
+    "access": "write",
     "description": "Start or restart a service, wait for readiness and optionally probe HTTP. Returns pass/fail with failure diagnosis.",
+    "uiDesc": "Runtime Harness 一站式验证：重启 → 等待真就绪 → HTTP 探活 → 失败自动诊断",
     "inputSchema": {
       "type": "object",
       "properties": {

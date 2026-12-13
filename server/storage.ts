@@ -90,10 +90,59 @@ export function createEmptyConfig(): AppConfig {
   };
 }
 
+const SLEEP_VIEW = new Int32Array(new SharedArrayBuffer(4));
+
 function sleepSync(ms: number): void {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    // brief busy-wait only during transient Windows rename lock retry
+  Atomics.wait(SLEEP_VIEW, 0, 0, ms);
+}
+
+function sleepAsync(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function atomicWriteFile(targetPath: string, content: string): Promise<void> {
+  const dir = path.dirname(targetPath);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+
+  let fh: fs.promises.FileHandle | null = null;
+  try {
+    fh = await fs.promises.open(tmpPath, 'wx', 0o600);
+    await fh.writeFile(content, 'utf-8');
+    await fh.sync();
+    await fh.close();
+    fh = null;
+
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        await fs.promises.rename(tmpPath, targetPath);
+        return;
+      } catch (err: unknown) {
+        lastErr = err;
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') {
+          await sleepAsync(35);
+          continue;
+        }
+        break;
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    if (fh !== null) {
+      try {
+        await fh.close();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      await fs.promises.unlink(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
   }
 }
 
@@ -146,11 +195,12 @@ export function atomicWriteFileSync(targetPath: string, content: string): void {
 // Serialized write chain for config.json to prevent concurrent write races
 let writeQueue: Promise<void> = Promise.resolve();
 
-export function saveConfigSerialized(config: AppConfig): Promise<void> {
+export function saveConfigSerialized(config: AppConfig, customDataDir?: string): Promise<void> {
+  const targetFile = customDataDir
+    ? path.join(path.resolve(customDataDir), 'config.json')
+    : CONFIG_FILE;
   const serialized = JSON.stringify(config, null, 2);
-  const task = writeQueue.then(() => {
-    atomicWriteFileSync(CONFIG_FILE, serialized);
-  });
+  const task = writeQueue.then(() => atomicWriteFile(targetFile, serialized));
   // Keep queue alive even if one write fails
   writeQueue = task.catch(() => {});
   return task;

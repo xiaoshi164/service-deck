@@ -71,6 +71,9 @@ const GroupScenariosPanel = lazy(() =>
 const McpHubPanel = lazy(() =>
   import('./components/McpHubPanel').then((m) => ({ default: m.McpHubPanel }))
 );
+const ServiceHealthPanel = lazy(() =>
+  import('./components/ServiceHealthPanel').then((m) => ({ default: m.ServiceHealthPanel }))
+);
 const AddServiceQuickModal = lazy(() =>
   import('./components/AddServiceQuickModal').then((m) => ({ default: m.AddServiceQuickModal }))
 );
@@ -143,8 +146,8 @@ export function App() {
 
   const [target, setTarget] = useState<ActiveTarget>(null);
   const [scenarioGroupId, setScenarioGroupId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'console' | 'scenarios' | 'mcp_hub'>('console');
-  const [groupTab, setGroupTab] = useState<'console' | 'config'>('console');
+  const [activeTab, setActiveTab] = useState<'console' | 'health' | 'scenarios' | 'mcp_hub'>('console');
+  const [groupTab, setGroupTab] = useState<'console' | 'topology' | 'config'>('console');
   const [serviceTab, setServiceTab] = useState<'console' | 'files'>('console');
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState(282);
@@ -326,7 +329,7 @@ export function App() {
     return () => clearTimeout(updateTimer);
   }, [loadBootstrap, loadRuntimes]);
 
-  useEffect(() => () => logStore.dispose(), [logStore]);
+  useEffect(() => logStore.attach(), [logStore]);
 
   // Log history tracking & incremental gap-fill after WebSocket reconnect
   const fetchedIdsRef = useRef<Set<string>>(new Set());
@@ -893,9 +896,25 @@ export function App() {
     }
   };
 
-  const effectiveRailTab: 'console' | 'scenarios' | 'mcp_hub' = activeTab;
+  const effectiveRailTab: 'console' | 'health' | 'scenarios' | 'mcp_hub' = activeTab;
   const mcpHubServerCount = config.mcpHub?.servers?.length || 0;
-  // Services sidebar belongs strictly to Console; Scenarios & MCP Hub are clean dedicated workspaces
+  const conflictServiceIds = useMemo(
+    () => new Set(conflictByServiceId.keys()),
+    [conflictByServiceId]
+  );
+  const unhealthyServiceCount = useMemo(
+    () =>
+      config.services.filter((s) => {
+        const rt = runtimes[s.id];
+        return (
+          rt?.status === 'error' ||
+          rt?.readiness?.status === 'timeout' ||
+          (rt?.status === 'running' && rt.errorCount > 0)
+        );
+      }).length,
+    [config.services, runtimes]
+  );
+  // Services sidebar belongs strictly to Console; Health, Scenarios & MCP Hub are dedicated workspaces
   const showServicesSidebar = activeTab === 'console';
   const hasSettingsNotice =
     Boolean(updateCheck?.hasUpdate) ||
@@ -980,6 +999,7 @@ export function App() {
       <div className="flex-1 flex min-h-0 gap-2 overflow-hidden">
         <ActivityRail
           effectiveRailTab={effectiveRailTab}
+          unhealthyServiceCount={unhealthyServiceCount}
           scenarioCount={activeScenarioGroup?.scenarios?.length || 0}
           mcpHubServerCount={mcpHubServerCount}
           conflictCount={conflictByServiceId.size}
@@ -987,6 +1007,7 @@ export function App() {
           hasSettingsNotice={hasSettingsNotice}
           latestUpdateVersion={updateCheck?.hasUpdate ? updateCheck.latestVersion : undefined}
           onSelectConsole={() => setActiveTab('console')}
+          onSelectHealth={() => setActiveTab('health')}
           onSelectScenarios={() => {
             if (!scenarioGroupId && activeScenarioGroup) {
               setScenarioGroupId(activeScenarioGroup.id);
@@ -1137,7 +1158,28 @@ export function App() {
 
         {/* Right Floating Detail & Log Console Surface */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0 rounded-[20px] bg-[var(--surface-1)] shadow-[var(--shadow-card)] overflow-hidden">
-          {activeTab === 'mcp_hub' ? (
+          {activeTab === 'health' ? (
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center text-xs text-[#8d94a3]">
+                  <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#56a8f5]" />
+                  正在加载服务健康度面板...
+                </div>
+              }
+            >
+              <ServiceHealthPanel
+                services={config.services}
+                runtimes={runtimes}
+                effectivePorts={effectivePorts}
+                conflictServiceIds={conflictServiceIds}
+                onJumpToService={(sid) => {
+                  setTarget({ kind: 'service', id: sid });
+                  setActiveTab('console');
+                }}
+                onShowToast={showToast}
+              />
+            </Suspense>
+          ) : activeTab === 'mcp_hub' ? (
             <Suspense
               fallback={
                 <div className="flex-1 flex items-center justify-center text-xs text-[#8d94a3]">

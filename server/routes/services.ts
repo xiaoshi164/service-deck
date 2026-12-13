@@ -1,0 +1,691 @@
+import type { ServiceConfig } from '../../shared/types.js';
+import { resolveArtifactFilePath } from '../browserRunner.js';
+import {
+  cancelServiceSetup,
+  inspectServiceDependencies,
+  startServiceSetup,
+} from '../dependencyManager.js';
+import { resolveServiceExecution } from '../envResolver.js';
+import { resolveServiceProbeUrl, runLoopbackHttpProbe } from '../mcp.js';
+import { detectProjectRuntimeRequirement, discoverAllRuntimes } from '../runtimeManager.js';
+import { suggestScenarioCommands } from '../scenarioRunner.js';
+import { inspectProjectAsync } from '../scanner.js';
+import {
+  WorkspaceFileError,
+  buildWorkspaceFileTree,
+  readWorkspaceFile,
+  writeWorkspaceFile,
+} from '../workspaceFiles.js';
+import { resolveExistingWslDir, validateWslTarget } from '../wsl.js';
+import { HttpCommitError, type ServerRouteContext } from './context.js';
+
+export function registerServiceRoutes(ctx: ServerRouteContext): void {
+  const { app, getConfig, commitConfig, sendCommitError, pm, scenarioRunner } = ctx;
+
+  // --- Services CRUD ---
+  app.post('/api/services', async (req, res) => {
+    const body = req.body as Partial<ServiceConfig>;
+    if (!body.name || !body.cwd || !body.command) {
+      res.status(400).json({ error: '服务名称、工作目录和启动命令不能为空' });
+      return;
+    }
+    const now = Date.now();
+    if (body.wslDistro != null) {
+      try {
+        validateWslTarget(body.wslDistro, body.cwd.trim());
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+        return;
+      }
+    }
+    const svc: ServiceConfig = {
+      id: body.id || `svc-${now}-${Math.random().toString(36).slice(2, 7)}`,
+      name: body.name.trim(),
+      type: body.type || 'custom',
+      category: body.category?.trim() || undefined,
+      cwd: body.cwd.trim(),
+      wslDistro: body.wslDistro ?? undefined,
+      command: body.command.trim(),
+      args: body.args?.trim() || undefined,
+      port: body.port ? Number(body.port) : undefined,
+      springBuildTool: body.springBuildTool,
+      jvmArgs: body.jvmArgs?.trim() || undefined,
+      springConfigFiles: body.springConfigFiles || [],
+      discoveredEnvFiles: body.discoveredEnvFiles || [],
+      envGroupIds: body.envGroupIds || [],
+      vars: body.vars || [],
+      presets: body.presets || [],
+      activePresetId: body.activePresetId || body.presets?.[0]?.id,
+      readyPattern: body.readyPattern?.trim() || undefined,
+      requiredRuntime:
+        body.requiredRuntime ||
+        (body.wslDistro
+          ? undefined
+          : detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom')),
+      javaRuntimeId: body.javaRuntimeId,
+      nodeRuntimeId: body.nodeRuntimeId,
+      mavenRuntimeId: body.mavenRuntimeId,
+      gradleRuntimeId: body.gradleRuntimeId,
+      setupCommand: body.setupCommand?.trim() || undefined,
+      autoSetupOnMissing: body.autoSetupOnMissing === true ? true : undefined,
+      scenarios: body.scenarios || [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    try {
+      await commitConfig((draft) => {
+        draft.services.push(svc);
+      });
+      res.json(svc);
+    } catch (err) {
+      sendCommitError(res, err);
+    }
+  });
+
+  app.post('/api/services/batch-import', async (req, res) => {
+    const items = (req.body?.services || []) as Partial<ServiceConfig>[];
+    const now = Date.now();
+    try {
+      const created = await commitConfig((draft) => {
+        const list: ServiceConfig[] = [];
+        for (const body of items) {
+          if (!body.name || !body.cwd || !body.command) continue;
+          if (body.wslDistro != null) {
+            try {
+              validateWslTarget(body.wslDistro, body.cwd.trim());
+            } catch {
+              continue;
+            }
+          }
+          const svc: ServiceConfig = {
+            id: `svc-${now}-${Math.random().toString(36).slice(2, 8)}`,
+            name: body.name.trim(),
+            type: body.type || 'custom',
+            category: body.category?.trim() || undefined,
+            cwd: body.cwd.trim(),
+            wslDistro: body.wslDistro ?? undefined,
+            command: body.command.trim(),
+            args: body.args?.trim() || undefined,
+            port: body.port ? Number(body.port) : undefined,
+            springBuildTool: body.springBuildTool,
+            jvmArgs: body.jvmArgs?.trim() || undefined,
+            springConfigFiles: body.springConfigFiles || [],
+            discoveredEnvFiles: body.discoveredEnvFiles || [],
+            envGroupIds: body.envGroupIds || [],
+            vars: body.vars || [],
+            presets: body.presets || [],
+            activePresetId: body.activePresetId || body.presets?.[0]?.id,
+            readyPattern: body.readyPattern?.trim() || undefined,
+            requiredRuntime:
+              body.requiredRuntime ||
+              (body.wslDistro
+                ? undefined
+                : detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom')),
+            javaRuntimeId: body.javaRuntimeId,
+            nodeRuntimeId: body.nodeRuntimeId,
+            mavenRuntimeId: body.mavenRuntimeId,
+            gradleRuntimeId: body.gradleRuntimeId,
+            setupCommand: body.setupCommand?.trim() || undefined,
+            autoSetupOnMissing: body.autoSetupOnMissing === true ? true : undefined,
+            scenarios: body.scenarios || [],
+            createdAt: now,
+            updatedAt: now,
+          };
+          draft.services.push(svc);
+          list.push(svc);
+        }
+        return list;
+      });
+      res.json({ created, config: getConfig() });
+    } catch (err) {
+      sendCommitError(res, err);
+    }
+  });
+
+  app.put('/api/services/:id', async (req, res) => {
+    const id = req.params.id;
+    const patch = req.body as Partial<ServiceConfig>;
+    try {
+      const updated = await commitConfig((draft) => {
+        const idx = draft.services.findIndex((s) => s.id === id);
+        if (idx === -1) throw new HttpCommitError(404, '未找到对应服务');
+        const existing = draft.services[idx];
+        const next: ServiceConfig = {
+          ...existing,
+          ...patch,
+          id: existing.id,
+          updatedAt: Date.now(),
+        };
+        // Normalize explicit null clears (e.g. switching runtime back to "auto") to undefined
+        const nullableKeys: Array<keyof ServiceConfig> = [
+          'javaRuntimeId',
+          'nodeRuntimeId',
+          'mavenRuntimeId',
+          'gradleRuntimeId',
+          'activePresetId',
+          'args',
+          'jvmArgs',
+          'readyPattern',
+          'category',
+          'setupCommand',
+          'wslDistro',
+        ];
+        for (const k of nullableKeys) {
+          if ((next as unknown as Record<string, unknown>)[k] === null) {
+            delete (next as unknown as Record<string, unknown>)[k];
+          }
+        }
+        if (next.wslDistro !== undefined) {
+          try {
+            validateWslTarget(next.wslDistro, next.cwd);
+          } catch (err) {
+            throw new HttpCommitError(400, (err as Error).message);
+          }
+        }
+        draft.services[idx] = next;
+        return next;
+      });
+      res.json(updated);
+    } catch (err) {
+      sendCommitError(res, err);
+    }
+  });
+
+  app.delete('/api/services/:id', async (req, res) => {
+    const id = req.params.id;
+    try {
+      await pm.stopService(id);
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: `停止服务失败，已取消删除: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return;
+    }
+    try {
+      await commitConfig((draft) => {
+        draft.services = draft.services.filter((s) => s.id !== id);
+        for (const g of draft.groups) {
+          g.items = g.items.filter((it) => it.serviceId !== id);
+        }
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      sendCommitError(res, err);
+    }
+  });
+
+  // --- Env Preview & Detection ---
+  app.post('/api/services/:id/preview-env', async (req, res) => {
+    const config = getConfig();
+    const svc = config.services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    const { presetId, presetName } = req.body || {};
+    const allRuntimes = svc.wslDistro ? [] : await discoverAllRuntimes(config);
+    const { preview } = resolveServiceExecution(svc, config, presetId, presetName, allRuntimes);
+    res.json(preview);
+  });
+
+  app.post('/api/services/:id/detect-runtime', async (req, res) => {
+    const id = req.params.id;
+    try {
+      const out = await commitConfig((draft) => {
+        const idx = draft.services.findIndex((s) => s.id === id);
+        if (idx === -1) throw new HttpCommitError(404, '未找到服务');
+        const svc = draft.services[idx];
+        const reqInfo = svc.wslDistro ? undefined : detectProjectRuntimeRequirement(svc.cwd, svc.type);
+        draft.services[idx] = { ...svc, requiredRuntime: reqInfo, updatedAt: Date.now() };
+        return { service: draft.services[idx], requiredRuntime: reqInfo };
+      });
+      res.json(out);
+    } catch (err) {
+      sendCommitError(res, err);
+    }
+  });
+
+  app.post('/api/services/:id/refresh-envs', async (req, res) => {
+    const id = req.params.id;
+    const currentSvc = getConfig().services.find((s) => s.id === id);
+    if (!currentSvc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    const presetColors = ['#57965C', '#E5C07B', '#F75464', '#3574F0', '#C77DBB', '#2AACB8'];
+    try {
+      let dir = currentSvc.cwd;
+      if (currentSvc.wslDistro) {
+        const resolved = await resolveExistingWslDir(currentSvc.wslDistro, currentSvc.cwd);
+        if (!resolved) throw new HttpCommitError(400, '无法读取 WSL 项目目录，请确认发行版和路径');
+        dir = resolved;
+      }
+      const { springProfiles, envFiles, port } = await inspectProjectAsync(
+        dir,
+        currentSvc.command,
+        Boolean(currentSvc.wslDistro),
+        false
+      );
+      const out = await commitConfig((draft) => {
+        const idx = draft.services.findIndex((s) => s.id === id);
+        if (idx === -1) throw new HttpCommitError(404, '未找到服务');
+        const svc = draft.services[idx];
+        if (svc.cwd !== currentSvc.cwd || svc.wslDistro !== currentSvc.wslDistro) {
+          throw new HttpCommitError(400, '项目目录已更改，请重新扫描');
+        }
+        const existingNames = new Set(svc.presets.map((p) => p.name.toLowerCase()));
+        const existingProfiles = new Set(
+          svc.presets
+            .map((p) => p.springProfile?.trim().toLowerCase())
+            .filter((x): x is string => Boolean(x))
+        );
+        const addedNames: string[] = [];
+        const now = Date.now();
+        const nextPresets = [...svc.presets];
+
+        const addEnvFilePresets = () => {
+          for (const ef of envFiles) {
+            const cleanName = ef === '.env' ? 'default' : ef.replace(/^\.env\./, '');
+            if (!cleanName || existingNames.has(cleanName.toLowerCase())) continue;
+            existingNames.add(cleanName.toLowerCase());
+            const files =
+              ef === '.env'
+                ? ['.env']
+                : envFiles.includes('.env')
+                  ? ['.env', ef]
+                  : [ef];
+            nextPresets.push({
+              id: `preset-${now}-${addedNames.length}-${Math.random().toString(36).slice(2, 6)}`,
+              name: cleanName,
+              color: presetColors[nextPresets.length % presetColors.length],
+              envFiles: files,
+              vars: [],
+            });
+            addedNames.push(cleanName);
+          }
+        };
+
+        if (svc.type === 'spring') {
+          for (const prof of springProfiles) {
+            const key = prof.toLowerCase();
+            if (existingNames.has(key) || existingProfiles.has(key)) continue;
+            existingNames.add(key);
+            existingProfiles.add(key);
+            nextPresets.push({
+              id: `preset-${now}-${addedNames.length}-${Math.random().toString(36).slice(2, 6)}`,
+              name: prof,
+              color: presetColors[nextPresets.length % presetColors.length],
+              springProfile: prof,
+              envFiles: [],
+              vars: [],
+            });
+            addedNames.push(prof);
+          }
+          if (springProfiles.length === 0 && envFiles.length > 0) {
+            addEnvFilePresets();
+          }
+        } else {
+          addEnvFilePresets();
+        }
+
+        const validActive =
+          svc.activePresetId && nextPresets.some((p) => p.id === svc.activePresetId)
+            ? svc.activePresetId
+            : nextPresets[0]?.id;
+
+        const updated: ServiceConfig = {
+          ...svc,
+          discoveredEnvFiles: envFiles,
+          presets: nextPresets,
+          activePresetId: validActive,
+          port: svc.port ?? port,
+          updatedAt: now,
+        };
+        draft.services[idx] = updated;
+        return {
+          service: updated,
+          addedNames,
+          totalPresets: nextPresets.length,
+          springProfiles,
+          envFiles,
+        };
+      });
+      res.json(out);
+    } catch (err) {
+      sendCommitError(res, err);
+    }
+  });
+
+  // --- Service Runtime Actions ---
+  app.post('/api/services/:id/start', async (req, res) => {
+    const id = req.params.id;
+    const svc = getConfig().services.find((s) => s.id === id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    try {
+      const { presetId, presetName, clearPreviousLogs } = req.body || {};
+      if (
+        presetId &&
+        svc.presets.some((p) => p.id === presetId) &&
+        svc.activePresetId !== presetId
+      ) {
+        await commitConfig((draft) => {
+          const s = draft.services.find((item) => item.id === id);
+          if (s) s.activePresetId = presetId;
+        });
+      }
+      const latestConfig = getConfig();
+      const freshSvc = latestConfig.services.find((s) => s.id === id) || svc;
+      if (freshSvc.autoSetupOnMissing) {
+        const dep = inspectServiceDependencies(freshSvc);
+        if (dep.status === 'missing' && dep.effectiveCommand) {
+          await startServiceSetup(pm, freshSvc, latestConfig, {
+            startAfter: true,
+            presetId,
+            presetName,
+            clearPreviousLogs: Boolean(clearPreviousLogs),
+            reasonLabel: '检测到缺少依赖，启动前自动准备环境',
+          });
+          res.json(pm.getRuntime(freshSvc.id));
+          return;
+        }
+      }
+      const rt = await pm.startService(freshSvc, latestConfig, {
+        presetId,
+        presetName,
+        clearPreviousLogs,
+      });
+      res.json(rt);
+    } catch (err: unknown) {
+      sendCommitError(res, err);
+    }
+  });
+
+  app.get('/api/services/:id/deps', (req, res) => {
+    const svc = getConfig().services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    res.json(inspectServiceDependencies(svc));
+  });
+
+  app.post('/api/services/:id/setup', async (req, res) => {
+    const config = getConfig();
+    const svc = config.services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    try {
+      const { command, startAfter, presetId, presetName, clearPreviousLogs } = req.body || {};
+      const out = await startServiceSetup(pm, svc, config, {
+        command: typeof command === 'string' ? command : undefined,
+        startAfter: Boolean(startAfter),
+        presetId: typeof presetId === 'string' ? presetId : undefined,
+        presetName: typeof presetName === 'string' ? presetName : undefined,
+        clearPreviousLogs: Boolean(clearPreviousLogs),
+      });
+      res.json({ ...out, runtime: pm.getRuntime(svc.id) });
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.put('/api/settings/npm-registry', async (req, res) => {
+    const raw = req.body?.npmRegistry;
+    const cleaned = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+    try {
+      await commitConfig((draft) => {
+        draft.npmRegistry = cleaned;
+      });
+      res.json({ npmRegistry: cleaned ?? null });
+    } catch (err) {
+      sendCommitError(res, err);
+    }
+  });
+
+  app.post('/api/services/:id/stop', async (req, res) => {
+    try {
+      await cancelServiceSetup(req.params.id);
+      const rt = await pm.stopService(req.params.id);
+      res.json(rt);
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/services/:id/restart', async (req, res) => {
+    const id = req.params.id;
+    const svc = getConfig().services.find((s) => s.id === id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    try {
+      const { presetId, presetName } = req.body || {};
+      if (
+        presetId &&
+        svc.presets.some((p) => p.id === presetId) &&
+        svc.activePresetId !== presetId
+      ) {
+        await commitConfig((draft) => {
+          const s = draft.services.find((item) => item.id === id);
+          if (s) s.activePresetId = presetId;
+        });
+      }
+      const latestConfig = getConfig();
+      const freshSvc = latestConfig.services.find((s) => s.id === id) || svc;
+      const rt = await pm.restartService(freshSvc, latestConfig, { presetId, presetName });
+      res.json(rt);
+    } catch (err: unknown) {
+      sendCommitError(res, err);
+    }
+  });
+
+  app.post('/api/services/:id/stdin', (req, res) => {
+    const text = String(req.body?.input ?? '');
+    const ok = pm.sendInput(req.params.id, text);
+    if (!ok) {
+      res.status(400).json({ error: '服务未运行或不支持标准输入' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/services/:id/probe-http', async (req, res) => {
+    const svc = getConfig().services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    try {
+      const rt = pm.getRuntime(svc.id);
+      const rawPath = typeof req.body?.path === 'string' ? req.body.path : '/';
+      const url = resolveServiceProbeUrl(svc, rt.detectedPort, rt.detectedUrls, rawPath);
+      const probe = await runLoopbackHttpProbe({
+        url,
+        method: typeof req.body?.method === 'string' ? req.body.method : 'GET',
+        expectedStatus:
+          req.body?.expectedStatus !== undefined ? Number(req.body.expectedStatus) : undefined,
+        expectBodyContains:
+          typeof req.body?.expectBodyContains === 'string'
+            ? req.body.expectBodyContains
+            : undefined,
+        timeoutMs: req.body?.timeoutMs !== undefined ? Number(req.body.timeoutMs) : 5000,
+        authToken: ctx.authToken,
+      });
+      res.json(probe);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // --- Logs ---
+  app.get('/api/services/:id/logs', (req, res) => {
+    const limit = req.query.limit ? Number(req.query.limit) : undefined;
+    const afterId = req.query.afterId ? Number(req.query.afterId) : undefined;
+    if (afterId && Number.isFinite(afterId) && afterId > 0) {
+      res.json(pm.getLogsSince(req.params.id, { limit, afterId }));
+      return;
+    }
+    res.json({ entries: pm.getLogs(req.params.id, limit), reset: false });
+  });
+
+  app.post('/api/services/:id/logs/clear', (req, res) => {
+    pm.clearLogs(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/logs/multi', (req, res) => {
+    const serviceIds = (req.body?.serviceIds || []) as string[];
+    const merged = serviceIds
+      .flatMap((id) => pm.getLogs(id))
+      .sort((a, b) => a.ts - b.ts || a.id - b.id);
+    res.json({ entries: merged.slice(-10000) });
+  });
+
+  // --- Batch Actions ---
+  app.post('/api/services/batch-action', async (req, res) => {
+    const config = getConfig();
+    const { action, serviceIds, presetName } = req.body as {
+      action: 'start' | 'stop' | 'restart';
+      serviceIds: string[];
+      presetName?: string;
+    };
+    const serviceMap = new Map(config.services.map((s) => [s.id, s]));
+    const errors: string[] = [];
+    for (const id of serviceIds || []) {
+      try {
+        if (action === 'stop') {
+          await pm.stopService(id);
+        } else if (action === 'start') {
+          const svc = serviceMap.get(id);
+          if (svc) await pm.startService(svc, config, { presetName });
+        } else if (action === 'restart') {
+          const svc = serviceMap.get(id);
+          if (svc) await pm.restartService(svc, config, { presetName });
+        }
+      } catch (err: unknown) {
+        errors.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (errors.length > 0) {
+      res.status(500).json({ error: errors.join('; ') });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // --- Service Workspace File Explorer & Editor ---
+  app.get('/api/services/:id/files/tree', (req, res) => {
+    const svc = getConfig().services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    try {
+      const includeIgnored = req.query.includeIgnored === 'true' || req.query.includeIgnored === '1';
+      res.json(buildWorkspaceFileTree(svc.cwd, includeIgnored));
+    } catch (err: unknown) {
+      if (err instanceof WorkspaceFileError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/services/:id/files/content', (req, res) => {
+    const svc = getConfig().services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    try {
+      const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+      res.json(readWorkspaceFile(svc.cwd, relPath));
+    } catch (err: unknown) {
+      if (err instanceof WorkspaceFileError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.put('/api/services/:id/files/content', (req, res) => {
+    const svc = getConfig().services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    try {
+      const relPath = typeof req.body?.path === 'string' ? req.body.path : '';
+      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+      const createIfMissing = req.body?.createIfMissing === true;
+      res.json(writeWorkspaceFile(svc.cwd, relPath, content, createIfMissing));
+    } catch (err: unknown) {
+      if (err instanceof WorkspaceFileError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // --- Service Scenario Testing ---
+  app.get('/api/services/:id/scenarios/runs', (req, res) => {
+    const svc = getConfig().services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    res.json({ runs: scenarioRunner.getRuns(svc.id) });
+  });
+
+  app.get('/api/services/:id/scenarios/suggestions', (req, res) => {
+    const svc = getConfig().services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    res.json({ commands: suggestScenarioCommands(svc) });
+  });
+
+  app.post('/api/services/:id/scenarios/:scenarioId/run', (req, res) => {
+    const config = getConfig();
+    const svc = config.services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    const scenario = (svc.scenarios || []).find((sc) => sc.id === req.params.scenarioId);
+    if (!scenario) {
+      res.status(404).json({ error: '未找到对应测试场景' });
+      return;
+    }
+    const presetId =
+      typeof req.body?.presetId === 'string' ? req.body.presetId.trim() || undefined : undefined;
+    const run = scenarioRunner.startRun(svc, config, scenario, presetId);
+    res.json({ run });
+  });
+
+  app.post('/api/services/:id/scenarios/runs/:runId/cancel', (req, res) => {
+    const ok = scenarioRunner.cancelRun(req.params.runId);
+    res.json({ ok });
+  });
+
+  app.get('/api/scenarios/artifacts/:runId/:file', (req, res) => {
+    const fullPath = resolveArtifactFilePath(req.params.runId, req.params.file);
+    if (!fullPath) {
+      res.status(404).json({ error: '未找到截图产物' });
+      return;
+    }
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.sendFile(fullPath);
+  });
+}

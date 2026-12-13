@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import {
   FlaskConical,
+  GitBranch,
   Layers,
   Pencil,
   Play,
@@ -14,6 +15,7 @@ import { api } from '../lib/api';
 import type { LiveLogStore } from '../lib/liveLogs';
 import { LogConsole } from './LogConsole';
 import { GroupConfigPanel } from './GroupConfigPanel';
+import { GroupTopologyPanel } from './GroupTopologyPanel';
 import { SlidingSegmentedControl } from './FluidControls';
 
 interface GroupWorkspaceViewProps {
@@ -24,9 +26,9 @@ interface GroupWorkspaceViewProps {
   logStore: LiveLogStore;
   serviceNameMap: Map<string, ServiceConfig>;
   selectedGroupPresetName: string;
-  groupTab: 'console' | 'config';
+  groupTab: 'console' | 'topology' | 'config';
   logFontSize: number;
-  onChangeGroupTab: (tab: 'console' | 'config') => void;
+  onChangeGroupTab: (tab: 'console' | 'topology' | 'config') => void;
   onOpenScenarios: () => void;
   onEditGroup: (grp: ServiceGroup) => void;
   onJumpToService: (serviceId: string) => void;
@@ -166,6 +168,15 @@ export function GroupWorkspaceView({
                 ),
               },
               {
+                value: 'topology',
+                label: (
+                  <>
+                    <GitBranch className="w-3.5 h-3.5" />
+                    <span>依赖拓扑</span>
+                  </>
+                ),
+              },
+              {
                 value: 'config',
                 label: (
                   <>
@@ -219,6 +230,17 @@ export function GroupWorkspaceView({
             exportFileName={activeGroup.name}
             fontSize={logFontSize}
             onChangeFontSize={onChangeLogFontSize}
+          />
+        ) : groupTab === 'topology' ? (
+          <GroupTopologyPanel
+            group={activeGroup}
+            services={services}
+            runtimes={runtimes}
+            effectivePorts={effectivePorts}
+            selectedGroupPresetName={selectedGroupPresetName}
+            onJumpToService={onJumpToService}
+            onOpenConfig={() => onChangeGroupTab('config')}
+            onShowToast={onShowToast}
           />
         ) : (
           <GroupConfigPanel

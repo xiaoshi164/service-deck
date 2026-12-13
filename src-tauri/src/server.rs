@@ -499,6 +499,7 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/services/{id}/stop", post(stop_service))
         .route("/api/services/{id}/restart", post(restart_service))
         .route("/api/services/{id}/stdin", post(send_stdin))
+        .route("/api/services/{id}/probe-http", post(probe_service_http_handler))
         .route("/api/services/{id}/logs", get(get_logs))
         .route("/api/services/{id}/logs/clear", post(clear_logs))
         .route("/api/services/{id}/files/tree", get(get_service_file_tree))
@@ -1428,6 +1429,52 @@ async fn send_stdin(
         Json(json!({ "ok": true })).into_response()
     } else {
         err_json(StatusCode::BAD_REQUEST, "服务未运行或不支持标准输入")
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ProbeHttpReq {
+    path: Option<String>,
+    method: Option<String>,
+    expected_status: Option<u16>,
+    expect_body_contains: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+async fn probe_service_http_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<ProbeHttpReq>>,
+) -> Response {
+    let svc = {
+        let cfg = state.config.read().await;
+        cfg.services.iter().find(|s| s.id == id).cloned()
+    };
+    let Some(svc) = svc else {
+        return err_json(StatusCode::NOT_FOUND, "未找到服务");
+    };
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let rt = state.pm.get_runtime(&svc.id).await;
+    let raw_path = req.path.as_deref().unwrap_or("/");
+    let url = match crate::mcp::resolve_service_probe_url(&svc, Some(&rt), raw_path) {
+        Ok(u) => u,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+    let method = req.method.as_deref().unwrap_or("GET");
+    let timeout_ms = req.timeout_ms.unwrap_or(5000);
+    match crate::mcp::run_loopback_http_probe(
+        &url,
+        method,
+        req.expected_status,
+        req.expect_body_contains.as_deref(),
+        timeout_ms,
+        &state.auth_token,
+    )
+    .await
+    {
+        Ok(probe) => Json(probe).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }
 

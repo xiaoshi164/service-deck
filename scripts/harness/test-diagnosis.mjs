@@ -14,10 +14,19 @@ import {
   renderGroupScenarioReportHtml,
 } from '../../dist-server/shared/groupScenarioReportHtml.js';
 import {
+  collectUpstreamChain,
+  computeGroupTopologyLayout,
+} from '../../dist-server/shared/dagLayout.js';
+import {
+  SD_AUTH_CAPTURE_SCRIPT,
   formatPromptInputLines,
   resolveEffectiveScenarioInputs,
 } from '../../dist-server/server/playwrightAuthVault.js';
 import {
+  SD_HELPERS_SOURCE,
+  SD_LOADER_HOOKS_SOURCE,
+  SD_REGISTER_SOURCE,
+  SD_REPORTER_SOURCE,
   buildIsolatedPlaywrightEnv,
   evaluatePlaywrightHardGates,
   extractLastJsonObject,
@@ -55,10 +64,18 @@ import {
   sealConfigSecrets,
 } from '../../dist-server/server/secrets.js';
 import {
+  atomicWriteFile,
   createEmptyConfig,
   loadConfigDetailed,
   saveConfig,
+  saveConfigSerialized,
 } from '../../dist-server/server/storage.js';
+import { LogRingBuffer } from '../../dist-server/server/logRingBuffer.js';
+import {
+  discoverAllRuntimes,
+  getRuntimeDiscoveryStats,
+  invalidateRuntimeCache,
+} from '../../dist-server/server/runtimeManager.js';
 import {
   ProcessManager,
   sanitizeGroupDependencies,
@@ -71,7 +88,7 @@ import {
   verifyUpdateExe,
 } from '../../dist-server/server/updater.js';
 import { LiveLogStore, mergeGroupLogTail, mergeLogEntries } from '../../dist-server/shared/logSync.js';
-import { createMcpController } from '../../dist-server/server/mcp.js';
+import { builtinTools, createMcpController } from '../../dist-server/server/mcp.js';
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import {
@@ -1983,4 +2000,339 @@ test('MCP diagnose_service omits raw log excerpts by default and enforces UTF-8 
     Buffer.byteLength(bounded.parsed.recentErrorLogs.join('\n'), 'utf8');
   assert.ok(excerptBytes <= 1024, `Expected excerpt budget <= 1024, got ${excerptBytes}`);
   assert.ok(!bounded.text.includes('\uFFFD'), 'UTF-8 clipping must not produce replacement chars');
+});
+
+test('LiveLogStore attach/detach lifecycle survives React StrictMode unmount-remount', async () => {
+  const store = new LiveLogStore();
+
+  // Mount 1 -> simulated StrictMode unmount -> Mount 2 on the SAME store instance
+  const detach1 = store.attach();
+  detach1();
+  const detach2 = store.attach();
+
+  try {
+    let notifications = 0;
+    const unsub = store.subscribe(['svc-strict'], () => {
+      notifications += 1;
+    });
+
+    let fetchCount = 0;
+    const outcome = await store.syncHistory('svc-strict', async () => {
+      fetchCount += 1;
+      return {
+        entries: [mkEntry(1, 'stdout', 'INFO', 'history-line-1')],
+        reset: false,
+      };
+    });
+    assert.equal(outcome, 'ok', 'syncHistory must succeed after StrictMode remount');
+    assert.equal(fetchCount, 1, 'history fetcher must be invoked once');
+
+    store.receive('svc-strict', [mkEntry(2, 'stdout', 'INFO', 'live-line-2')]);
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.ok(notifications >= 1, 'subscribers must receive flush notifications after remount');
+    const entries = store.get('svc-strict');
+    assert.deepEqual(
+      entries.map((e) => e.id),
+      [1, 2]
+    );
+    unsub();
+  } finally {
+    detach2();
+  }
+
+  // Explicit dispose still disables sync until re-attached
+  store.dispose();
+  const staleOutcome = await store.syncHistory('svc-strict', async () => ({ entries: [] }));
+  assert.equal(staleOutcome, 'stale');
+});
+
+test('LogRingBuffer maintains O(1) ring semantics, byte cap, and O(log N) cursor queries', () => {
+  const ring = new LogRingBuffer(10_000);
+  for (let i = 1; i <= 15_000; i++) {
+    ring.push(mkEntry(i, 'stdout', 'INFO', `ring-line-${i}`));
+  }
+  assert.equal(ring.length, 10_000);
+  assert.equal(ring.hasEvicted, true);
+  assert.equal(ring.at(0)?.id, 5001);
+  assert.equal(ring.last()?.id, 15_000);
+
+  const tail = ring.toArray(5);
+  assert.deepEqual(
+    tail.map((e) => e.id),
+    [14996, 14997, 14998, 14999, 15000]
+  );
+
+  // Incremental cursor inside buffer
+  const delta = ring.getSince({ afterId: 14997 });
+  assert.equal(delta.reset, false);
+  assert.deepEqual(
+    delta.entries.map((e) => e.id),
+    [14998, 14999, 15000]
+  );
+
+  // Cursor at very latest ID returns empty without reset
+  const upToDate = ring.getSince({ afterId: 15000 });
+  assert.equal(upToDate.reset, false);
+  assert.equal(upToDate.entries.length, 0);
+
+  // Cursor beyond latest ID triggers reset
+  const futureCursor = ring.getSince({ afterId: 20000, limit: 3 });
+  assert.equal(futureCursor.reset, true);
+  assert.deepEqual(
+    futureCursor.entries.map((e) => e.id),
+    [14998, 14999, 15000]
+  );
+
+  // Cursor evicted due to ring wrap does NOT trigger reset
+  const evictedCursor = ring.getSince({ afterId: 100, limit: 2 });
+  assert.equal(evictedCursor.reset, false);
+  assert.deepEqual(
+    evictedCursor.entries.map((e) => e.id),
+    [14999, 15000]
+  );
+
+  // After clear (non-evicted buffer missing anchor) triggers reset
+  ring.clear();
+  ring.push(mkEntry(15001, 'stdout', 'INFO', 'after-clear'));
+  const afterClear = ring.getSince({ afterId: 14999 });
+  assert.equal(afterClear.reset, true);
+  assert.deepEqual(
+    afterClear.entries.map((e) => e.id),
+    [15001]
+  );
+
+  // Byte cap evicts older huge lines while always retaining at least the latest entry
+  const smallByteRing = new LogRingBuffer(100, 2048);
+  const bigLine = 'X'.repeat(400); // ~1728 bytes estimated
+  smallByteRing.push(mkEntry(1, 'stdout', 'INFO', bigLine));
+  smallByteRing.push(mkEntry(2, 'stdout', 'INFO', bigLine));
+  assert.equal(smallByteRing.length, 1);
+  assert.equal(smallByteRing.last()?.id, 2);
+  assert.equal(smallByteRing.hasEvicted, true);
+});
+
+test('discoverAllRuntimes coalesces concurrent cold scans and keys cache by runtimeStorageDir', async () => {
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'servicedeck-rt-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'servicedeck-rt-b-'));
+  try {
+    invalidateRuntimeCache();
+    const before = getRuntimeDiscoveryStats();
+    const cfgA = createEmptyConfig();
+    cfgA.runtimeStorageDir = dirA;
+
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => discoverAllRuntimes(cfgA, false))
+    );
+    assert.equal(results.length, 8);
+    const afterBurst = getRuntimeDiscoveryStats();
+    assert.equal(
+      afterBurst.scanCount - before.scanCount,
+      1,
+      '8 concurrent cold scans on same storageDir must coalesce into exactly 1 scan'
+    );
+    assert.equal(
+      afterBurst.coalescedCount - before.coalescedCount,
+      7,
+      '7 concurrent callers must join the single in-flight scan'
+    );
+
+    // Subsequent call hits warm cache without starting a scan
+    await discoverAllRuntimes(cfgA, false);
+    const afterHit = getRuntimeDiscoveryStats();
+    assert.equal(afterHit.scanCount, afterBurst.scanCount);
+    assert.equal(afterHit.cacheHitCount, afterBurst.cacheHitCount + 1);
+
+    // Different storageDir triggers its own scan instead of reusing dirA cache
+    const cfgB = createEmptyConfig();
+    cfgB.runtimeStorageDir = dirB;
+    await discoverAllRuntimes(cfgB, false);
+    const afterDirB = getRuntimeDiscoveryStats();
+    assert.equal(afterDirB.scanCount, afterBurst.scanCount + 1);
+  } finally {
+    invalidateRuntimeCache();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('atomicWriteFile and saveConfigSerialized persist asynchronously without leaving temp files', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'servicedeck-async-storage-'));
+  try {
+    const rawTarget = path.join(dir, 'sample.json');
+    await atomicWriteFile(rawTarget, '{"ok":true}\n');
+    assert.equal(fs.readFileSync(rawTarget, 'utf-8'), '{"ok":true}\n');
+
+    const cfg1 = createEmptyConfig();
+    cfg1.recentScanPaths = ['first'];
+    const cfg2 = createEmptyConfig();
+    cfg2.recentScanPaths = ['second'];
+    const cfg3 = createEmptyConfig();
+    cfg3.recentScanPaths = ['final'];
+
+    await Promise.all([
+      saveConfigSerialized(cfg1, dir),
+      saveConfigSerialized(cfg2, dir),
+      saveConfigSerialized(cfg3, dir),
+    ]);
+
+    const loaded = loadConfigDetailed(dir);
+    assert.equal(loaded.warning, null);
+    assert.deepEqual(loaded.config.recentScanPaths, ['final']);
+    const leftoverTmp = fs.readdirSync(dir).filter((f) => f.endsWith('.tmp'));
+    assert.deepEqual(leftoverTmp, [], 'No .tmp files should remain after atomic writes');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Shared contracts: MCP catalog exposes clean schemas by access mode and Playwright modules match disk', () => {
+  const readonlyTools = builtinTools('readonly');
+  const fullTools = builtinTools('full');
+  assert.equal(readonlyTools.length, 8);
+  assert.equal(fullTools.length, 16);
+  for (const tool of fullTools) {
+    assert.deepEqual(
+      Object.keys(tool).sort(),
+      ['description', 'inputSchema', 'name'],
+      `MCP tool ${tool.name} must not leak internal catalog fields (access/uiDesc)`
+    );
+  }
+  const readonlyNames = new Set(readonlyTools.map((t) => t.name));
+  assert.ok(readonlyNames.has('diagnose_service'));
+  assert.ok(readonlyNames.has('probe_service_http'));
+  assert.ok(!readonlyNames.has('verify_service'));
+  assert.ok(!readonlyNames.has('start_service'));
+
+  const pwPairs = [
+    ['sd-helpers.mjs', SD_HELPERS_SOURCE],
+    ['sd-reporter.mjs', SD_REPORTER_SOURCE],
+    ['sd-loader-hooks.mjs', SD_LOADER_HOOKS_SOURCE],
+    ['sd-register.mjs', SD_REGISTER_SOURCE],
+    ['sd-auth-capture.mjs', SD_AUTH_CAPTURE_SCRIPT],
+  ];
+  for (const [fileName, loaded] of pwPairs) {
+    const onDisk = fs.readFileSync(path.join(process.cwd(), 'shared', 'playwright', fileName), 'utf-8');
+    assert.equal(loaded, onDisk, `Loaded ${fileName} must match shared/playwright/${fileName}`);
+    assert.ok(loaded.trim().length > 0);
+  }
+});
+
+test('DAG topology layout computes strict layers, breaks cycles, and collects upstream startup chains', () => {
+  const diamond = [
+    { serviceId: 'web', dependsOn: ['api'] },
+    { serviceId: 'api', dependsOn: ['db', 'redis'] },
+    { serviceId: 'db' },
+    { serviceId: 'redis' },
+  ];
+  const layout = computeGroupTopologyLayout(diamond);
+  assert.equal(layout.hasExplicitDeps, true);
+  assert.equal(layout.layerCount, 3);
+  assert.equal(layout.nodes.length, 4);
+  assert.equal(layout.edges.length, 3);
+
+  const byId = new Map(layout.nodes.map((n) => [n.serviceId, n]));
+  assert.equal(byId.get('db').layer, 0);
+  assert.equal(byId.get('redis').layer, 0);
+  assert.equal(byId.get('api').layer, 1);
+  assert.equal(byId.get('web').layer, 2);
+  assert.ok(byId.get('db').x < byId.get('api').x);
+  assert.ok(byId.get('api').x < byId.get('web').x);
+
+  const chain = collectUpstreamChain(diamond, 'web');
+  assert.equal(chain[chain.length - 1], 'web');
+  assert.ok(chain.indexOf('db') < chain.indexOf('api'));
+  assert.ok(chain.indexOf('redis') < chain.indexOf('api'));
+  assert.ok(chain.indexOf('api') < chain.indexOf('web'));
+
+  // Cycle breaking should not hang or throw
+  const cyclic = computeGroupTopologyLayout([
+    { serviceId: 'a', dependsOn: ['b'] },
+    { serviceId: 'b', dependsOn: ['a'] },
+  ]);
+  assert.equal(cyclic.nodes.length, 2);
+  assert.equal(cyclic.edges.length, 1);
+});
+
+test('MCP diagnose_service supports incremental afterId delta filtering and startupTimeline', async () => {
+  const serviceId = 'svc-delta';
+  const cfg = {
+    ...createEmptyConfig(),
+    mcp: { enabled: true, mode: 'readonly', modeConfirmedByUser: false },
+    services: [
+      {
+        id: serviceId,
+        name: 'delta-api',
+        type: 'node',
+        cwd: process.cwd(),
+        command: 'node index.js',
+        port: 18088,
+        envGroupIds: [],
+        vars: [],
+        presets: [],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+  };
+  const logs = [
+    mkEntry(10, 'stderr', 'ERROR', 'Error: listen EADDRINUSE: address already in use :::18088'),
+    mkEntry(11, 'stdout', 'INFO', 'Recovered on retry'),
+  ];
+  const runtime = {
+    serviceId,
+    status: 'running',
+    startedAt: 1000,
+    readyAt: 2200,
+    startupDurationMs: 1200,
+    prevStartupDurationMs: 1500,
+    readiness: { status: 'ready', method: 'tcp', durationMs: 1200 },
+    detectedUrls: ['http://127.0.0.1:18088'],
+    errorCount: 1,
+    warnCount: 0,
+    logCount: 2,
+  };
+  const controller = createMcpController({
+    getConfig: () => cfg,
+    commitConfig: async (fn) => fn(cfg),
+    pm: {
+      getRuntime: () => runtime,
+      getLogs: () => logs,
+      getAllRuntimes: () => ({ [serviceId]: runtime }),
+    },
+    getPort: () => 19527,
+    getAuthToken: () => 'test-token',
+  });
+
+  async function callDiag(args) {
+    let payload = null;
+    await controller.handlePost(
+      {
+        headers: {},
+        body: {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'diagnose_service', arguments: { service: serviceId, ...args } },
+        },
+      },
+      {
+        setHeader() { return this; },
+        status() { return this; },
+        json(body) { payload = body; return this; },
+      }
+    );
+    return JSON.parse(payload.result.content[0].text);
+  }
+
+  const full = await callDiag({});
+  assert.equal(full.latestLogId, 11);
+  assert.equal(full.startupTimeline.startupDurationMs, 1200);
+  assert.equal(full.startupTimeline.readiness.method, 'tcp');
+  assert.equal(full.diagnosis.category, 'port_conflict');
+
+  const deltaAfterError = await callDiag({ afterId: 10 });
+  assert.equal(deltaAfterError.latestLogId, 11);
+  assert.equal(deltaAfterError.diagnosis, null);
+  assert.deepEqual(deltaAfterError.recentErrorLogIds, []);
 });

@@ -10,23 +10,35 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::process::Command;
+use tokio::sync::{watch, Semaphore};
 
-struct RuntimeCache {
-    entries: Vec<RuntimeInstall>,
-    storage_dir: String,
-    scanned_at_ms: u64,
+const RUNTIME_CACHE_TTL_MS: u64 = 15_000;
+const MAX_RUNTIME_PROBE_CONCURRENCY: usize = 6;
+
+struct RuntimeDiscoveryState {
+    generation: u64,
+    cache: HashMap<String, (u64, Vec<RuntimeInstall>)>,
+    in_flight: HashMap<String, (u64, watch::Receiver<Option<Vec<RuntimeInstall>>>)>,
 }
 
-fn runtime_cache() -> &'static StdMutex<Option<RuntimeCache>> {
-    static CACHE: OnceLock<StdMutex<Option<RuntimeCache>>> = OnceLock::new();
-    CACHE.get_or_init(|| StdMutex::new(None))
+fn runtime_state() -> &'static StdMutex<RuntimeDiscoveryState> {
+    static STATE: OnceLock<StdMutex<RuntimeDiscoveryState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        StdMutex::new(RuntimeDiscoveryState {
+            generation: 0,
+            cache: HashMap::new(),
+            in_flight: HashMap::new(),
+        })
+    })
 }
 
 pub fn invalidate_runtime_cache() {
-    if let Ok(mut g) = runtime_cache().lock() {
-        *g = None;
+    if let Ok(mut g) = runtime_state().lock() {
+        g.generation = g.generation.wrapping_add(1);
+        g.cache.clear();
+        g.in_flight.clear();
     }
 }
 
@@ -796,17 +808,56 @@ pub async fn discover_all_runtimes(config: &AppConfig) -> Vec<RuntimeInstall> {
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(default_runtime_storage_dir);
-    let storage_key = storage_dir.to_string_lossy().to_lowercase();
+    let storage_key = normalize_dir_for_id(&storage_dir);
 
-    if let Ok(guard) = runtime_cache().lock() {
-        if let Some(ref cached) = *guard {
-            if cached.storage_dir == storage_key
-                && now_ms().saturating_sub(cached.scanned_at_ms) < 15_000
-            {
-                return merge_custom_and_detected(&config.custom_runtimes, &cached.entries);
-            }
-        }
+    enum ScanRole {
+        Cached(Vec<RuntimeInstall>),
+        Follower(watch::Receiver<Option<Vec<RuntimeInstall>>>),
+        Leader(u64, watch::Sender<Option<Vec<RuntimeInstall>>>),
     }
+
+    let role = {
+        let mut guard = runtime_state().lock().unwrap_or_else(|e| e.into_inner());
+        let cached_hit = guard
+            .cache
+            .get(&storage_key)
+            .filter(|(scanned_at_ms, _)| now_ms().saturating_sub(*scanned_at_ms) < RUNTIME_CACHE_TTL_MS)
+            .map(|(_, entries)| entries.clone());
+        if let Some(entries) = cached_hit {
+            ScanRole::Cached(entries)
+        } else if let Some((_, rx)) = guard
+            .in_flight
+            .get(&storage_key)
+            .filter(|(in_flight_gen, _)| *in_flight_gen == guard.generation)
+        {
+            ScanRole::Follower(rx.clone())
+        } else {
+            let my_gen = guard.generation;
+            let (tx, rx) = watch::channel(None);
+            guard.in_flight.insert(storage_key.clone(), (my_gen, rx));
+            ScanRole::Leader(my_gen, tx)
+        }
+    };
+
+    let (my_gen, leader_tx) = match role {
+        ScanRole::Cached(entries) => {
+            return merge_custom_and_detected(&config.custom_runtimes, &entries);
+        }
+        ScanRole::Follower(mut rx) => {
+            loop {
+                if let Some(entries) = rx.borrow_and_update().clone() {
+                    return merge_custom_and_detected(&config.custom_runtimes, &entries);
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            // Leader exited without publishing; fall through to perform a direct scan
+            let guard = runtime_state().lock().unwrap_or_else(|e| e.into_inner());
+            (guard.generation, None)
+        }
+        ScanRole::Leader(leader_gen, tx) => (leader_gen, Some(tx)),
+    };
 
     let mut jobs: Vec<(PathBuf, RuntimeKind, RuntimeSource)> = Vec::new();
     let mut seen: HashSet<(RuntimeKind, String)> = HashSet::new();
@@ -925,9 +976,12 @@ pub async fn discover_all_runtimes(config: &AppConfig) -> Vec<RuntimeInstall> {
         }
     }
 
-    let mut handles = Vec::new();
+    let sem = Arc::new(Semaphore::new(MAX_RUNTIME_PROBE_CONCURRENCY));
+    let mut handles = Vec::with_capacity(jobs.len());
     for (dir, kind, source) in jobs {
+        let sem_clone = Arc::clone(&sem);
         handles.push(tokio::spawn(async move {
+            let _permit = sem_clone.acquire_owned().await.ok()?;
             inspect_runtime_directory(&dir.to_string_lossy(), Some(kind), source).await
         }));
     }
@@ -939,12 +993,23 @@ pub async fn discover_all_runtimes(config: &AppConfig) -> Vec<RuntimeInstall> {
         }
     }
 
-    if let Ok(mut guard) = runtime_cache().lock() {
-        *guard = Some(RuntimeCache {
-            entries: detected.clone(),
-            storage_dir: storage_key,
-            scanned_at_ms: now_ms(),
-        });
+    if let Ok(mut guard) = runtime_state().lock() {
+        if guard.generation == my_gen {
+            guard
+                .cache
+                .insert(storage_key.clone(), (now_ms(), detected.clone()));
+        }
+        if guard
+            .in_flight
+            .get(&storage_key)
+            .map(|(g, _)| *g == my_gen)
+            .unwrap_or(false)
+        {
+            guard.in_flight.remove(&storage_key);
+        }
+    }
+    if let Some(tx) = leader_tx {
+        let _ = tx.send(Some(detected.clone()));
     }
 
     merge_custom_and_detected(&config.custom_runtimes, &detected)

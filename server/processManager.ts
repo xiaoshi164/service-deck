@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import type {
   AppConfig,
   LogEntry,
@@ -7,9 +8,11 @@ import type {
   ServiceConfig,
   ServiceGroup,
   ServiceGroupItem,
+  ServiceReadinessMethod,
   ServiceRuntime,
 } from '../shared/types.js';
 import { resolveServiceExecution } from './envResolver.js';
+import { DEFAULT_MAX_LOG_LINES, LogRingBuffer } from './logRingBuffer.js';
 import {
   getAlivePids,
   getProcessMemoryMap,
@@ -21,8 +24,33 @@ import { discoverAllRuntimes } from './runtimeManager.js';
 import { StreamTextDecoder } from './textDecoder.js';
 import { WslService } from './wsl.js';
 
-const MAX_LOG_LINES = 10000;
+const MAX_LOG_LINES = DEFAULT_MAX_LOG_LINES;
 const ANSI_REGEX = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g;
+const DEFAULT_READY_RE =
+  /(Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|started on https?:\/\/|running (?:on|at) https?:\/\/|SERVICE_READY|Local:\s*https?:\/\/)/i;
+
+function probeTcpHost(host: string, port: number, timeoutMs = 250): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host, port });
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
+async function probeTcpPort(port: number): Promise<boolean> {
+  if (await probeTcpHost('127.0.0.1', port)) return true;
+  return probeTcpHost('::1', port);
+}
 
 export function stripAnsi(text: string): string {
   return text.replace(ANSI_REGEX, '');
@@ -103,6 +131,15 @@ interface ManagedProcess {
   stderrRemainder: string;
   readyResolvers: Array<() => void>;
   inFlightStop?: Promise<ServiceRuntime>;
+  targetPort?: number;
+  explicitReadyRe: RegExp | null;
+  explicitReadyPattern?: string;
+  wasPortOpenBeforeSpawn: boolean;
+  patternMatched: boolean;
+  portListening: boolean;
+  defaultReadyMatched: boolean;
+  readyMethod: ServiceReadinessMethod;
+  probeWake?: () => void;
 }
 
 export interface ProcessManagerOptions {
@@ -116,7 +153,7 @@ export class ProcessManager {
   private processes = new Map<string, ManagedProcess>();
   private lifecycle = new Map<string, Promise<unknown>>();
   private runtimes = new Map<string, ServiceRuntime>();
-  private logs = new Map<string, LogEntry[]>();
+  private logs = new Map<string, LogRingBuffer>();
   private pendingBroadcast = new Map<string, LogEntry[]>();
   private dirtyStatusIds = new Set<string>();
   private flushTimer: NodeJS.Timeout | null = null;
@@ -199,43 +236,29 @@ export class ProcessManager {
   }
 
   public getLogs(serviceId: string, limit?: number): LogEntry[] {
-    const list = this.logs.get(serviceId) || [];
-    if (limit && list.length > limit) {
-      return list.slice(list.length - limit);
-    }
-    return list;
+    const buf = this.logs.get(serviceId);
+    return buf ? buf.toArray(limit) : [];
   }
 
   public getLogsSince(
     serviceId: string,
     options?: { limit?: number; afterId?: number }
   ): { entries: LogEntry[]; reset: boolean } {
-    const list = this.logs.get(serviceId) || [];
-    const limit = options?.limit && options.limit > 0 ? options.limit : undefined;
-    const afterId = options?.afterId && options.afterId > 0 ? options.afterId : undefined;
-
-    if (!afterId) {
-      const entries = limit && list.length > limit ? list.slice(list.length - limit) : list;
-      return { entries, reset: false };
+    const buf = this.logs.get(serviceId);
+    if (!buf) {
+      const afterId = options?.afterId && options.afterId > 0 ? options.afterId : undefined;
+      return { entries: [], reset: Boolean(afterId) };
     }
-    if (list.length === 0) {
-      return { entries: [], reset: true };
-    }
-    const lastServerId = list[list.length - 1].id;
-    const anchorPresent = list.some((e) => e.id === afterId);
-    if (lastServerId < afterId || (list.length < MAX_LOG_LINES && !anchorPresent)) {
-      const entries = limit && list.length > limit ? list.slice(list.length - limit) : list;
-      return { entries, reset: true };
-    }
-    let filtered = list.filter((e) => e.id > afterId);
-    if (limit && filtered.length > limit) {
-      filtered = filtered.slice(filtered.length - limit);
-    }
-    return { entries: filtered, reset: false };
+    return buf.getSince(options);
   }
 
   public clearLogs(serviceId: string): void {
-    this.logs.set(serviceId, []);
+    const existing = this.logs.get(serviceId);
+    if (existing) {
+      existing.clear();
+    } else {
+      this.logs.set(serviceId, new LogRingBuffer(MAX_LOG_LINES));
+    }
     this.pendingBroadcast.delete(serviceId);
     const rt = this.runtimes.get(serviceId);
     if (rt) {
@@ -307,13 +330,10 @@ export class ProcessManager {
 
     let buf = this.logs.get(serviceId);
     if (!buf) {
-      buf = [];
+      buf = new LogRingBuffer(MAX_LOG_LINES);
       this.logs.set(serviceId, buf);
     }
     buf.push(entry);
-    if (buf.length > MAX_LOG_LINES) {
-      buf.splice(0, buf.length - MAX_LOG_LINES);
-    }
 
     const rt = this.runtimes.get(serviceId);
     let immediateDirty = false;
@@ -342,17 +362,45 @@ export class ProcessManager {
           }
         }
 
-        if (rt.status === 'starting' && !wslPort) {
-          const readyRe = service?.readyPattern
-            ? safeRegExp(service.readyPattern)
-            : /(Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|started on https?:\/\/|running (?:on|at) https?:\/\/|SERVICE_READY|Local:\s*https?:\/\/)/i;
-          if ((readyRe && readyRe.test(plain)) || port !== undefined) {
-            rt.status = 'running';
-            immediateDirty = true;
-            const managed = this.processes.get(serviceId);
-            if (managed) {
-              const resolvers = managed.readyResolvers.splice(0);
-              resolvers.forEach((fn) => fn());
+        if (rt.status === 'starting') {
+          const managed = this.processes.get(serviceId);
+          if (managed && (runToken === undefined || managed.runToken === runToken)) {
+            if (managed.explicitReadyRe) {
+              if (!managed.patternMatched && managed.explicitReadyRe.test(plain)) {
+                managed.patternMatched = true;
+                if (wslPort) {
+                  // WSL port listening is tracked in monitorWsl
+                } else if (managed.targetPort) {
+                  if (managed.portListening) {
+                    this.markServiceReady(serviceId, managed, 'tcp', managed.targetPort);
+                    immediateDirty = false;
+                  } else {
+                    managed.probeWake?.();
+                  }
+                } else {
+                  this.markServiceReady(serviceId, managed, 'regex');
+                  immediateDirty = false;
+                }
+              }
+            } else if (!wslPort && managed.targetPort) {
+              if (
+                !managed.defaultReadyMatched &&
+                (DEFAULT_READY_RE.test(plain) || (port !== undefined && port === managed.targetPort))
+              ) {
+                managed.defaultReadyMatched = true;
+                if (managed.portListening) {
+                  this.markServiceReady(serviceId, managed, 'tcp', managed.targetPort);
+                  immediateDirty = false;
+                } else {
+                  managed.probeWake?.();
+                }
+              }
+            } else if (!wslPort) {
+              if (DEFAULT_READY_RE.test(plain) || port !== undefined) {
+                managed.defaultReadyMatched = true;
+                this.markServiceReady(serviceId, managed, 'regex');
+                immediateDirty = false;
+              }
             }
           }
         }
@@ -443,11 +491,29 @@ export class ProcessManager {
       allRuntimes
     );
 
+    const explicitReadyPattern = service.readyPattern?.trim() || undefined;
+    const explicitReadyRe = explicitReadyPattern ? safeRegExp(explicitReadyPattern) : null;
+    const targetPort = preview.port;
+    const readyMethod: ServiceReadinessMethod = targetPort
+      ? 'tcp'
+      : explicitReadyRe
+        ? 'regex'
+        : 'process';
+    const prevRt = this.runtimes.get(service.id);
+    const prevStartupDurationMs = prevRt?.startupDurationMs ?? prevRt?.prevStartupDurationMs;
+
     const rt: ServiceRuntime = {
       wslDistro: service.wslDistro,
       serviceId: service.id,
       status: 'starting',
+      readiness: {
+        status: 'pending',
+        method: readyMethod,
+      },
       startedAt: Date.now(),
+      readyAt: undefined,
+      startupDurationMs: undefined,
+      prevStartupDurationMs,
       stoppedAt: undefined,
       exitCode: undefined,
       activePresetId: preset?.id,
@@ -501,6 +567,9 @@ export class ProcessManager {
       }
     }
 
+    const wasPortOpenBeforeSpawn =
+      !service.wslDistro && targetPort ? await probeTcpPort(targetPort) : false;
+
     let wsl: WslService | undefined;
     let child: ChildProcess;
     try {
@@ -523,6 +592,12 @@ export class ProcessManager {
       rt.status = 'error';
       rt.lastError = (error as Error).message;
       rt.stoppedAt = Date.now();
+      rt.readiness = {
+        status: 'failed',
+        method: readyMethod,
+        durationMs: Math.max(0, rt.stoppedAt - (rt.startedAt ?? rt.stoppedAt)),
+        reason: rt.lastError,
+      };
       this.onStatusChange({ ...rt });
       this.pushLog(service.id, `\x1b[31m✖ 进程启动失败: ${rt.lastError}\x1b[0m`, 'system');
       throw error;
@@ -544,6 +619,14 @@ export class ProcessManager {
       stdoutRemainder: '',
       stderrRemainder: '',
       readyResolvers: [],
+      targetPort,
+      explicitReadyRe,
+      explicitReadyPattern,
+      wasPortOpenBeforeSpawn,
+      patternMatched: false,
+      portListening: false,
+      defaultReadyMatched: false,
+      readyMethod,
     };
     this.processes.set(service.id, managed);
 
@@ -557,19 +640,28 @@ export class ProcessManager {
           if (!cur || cur.runToken !== runToken) return;
           for (const p of desc) cur.trackedPids.add(p);
         });
-      }, 600);
+      }, 600).unref?.();
     }
 
-    const readyFallbackTimer = wsl ? undefined : setTimeout(() => {
-      const currentRt = this.runtimes.get(service.id);
-      if (this.processes.get(service.id)?.runToken === runToken && currentRt?.status === 'starting') {
-        currentRt.status = 'running';
-        this.onStatusChange({ ...currentRt });
-        const resolvers = managed.readyResolvers.splice(0);
-        resolvers.forEach((fn) => fn());
-      }
-    }, 2500);
-    if (wsl) void this.monitorWsl(service.id, managed, wsl);
+    let readyFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    if (wsl) {
+      void this.monitorWsl(service.id, managed, wsl);
+    } else if (targetPort) {
+      void this.monitorTcpReadiness(service.id, managed, targetPort);
+    } else if (!explicitReadyRe) {
+      // Process-alive fallback ONLY when neither port nor readyPattern is configured
+      readyFallbackTimer = setTimeout(() => {
+        const currentRt = this.runtimes.get(service.id);
+        if (
+          this.processes.get(service.id) === managed &&
+          !managed.inFlightStop &&
+          currentRt?.status === 'starting'
+        ) {
+          this.markServiceReady(service.id, managed, 'process');
+        }
+      }, 2500);
+      readyFallbackTimer.unref?.();
+    }
 
     const stdoutDecoder = new StreamTextDecoder();
     const stderrDecoder = new StreamTextDecoder();
@@ -591,15 +683,25 @@ export class ProcessManager {
 
     child.on('error', (err) => {
       clearTimeout(readyFallbackTimer);
+      managed.probeWake?.();
       if (this.processes.get(service.id)?.runToken !== runToken) return;
       managed.rootExited = true;
       if (wsl) void wsl.discard().catch(() => {});
       this.pushLog(service.id, `\x1b[31m✖ 进程启动失败: ${err.message}\x1b[0m`, 'system', service, runToken);
       const currentRt = this.runtimes.get(service.id);
       if (currentRt) {
+        const stoppedAt = Date.now();
+        if (currentRt.status === 'starting') {
+          currentRt.readiness = {
+            status: 'failed',
+            method: managed.readyMethod,
+            durationMs: Math.max(0, stoppedAt - (currentRt.startedAt ?? stoppedAt)),
+            reason: err.message,
+          };
+        }
         currentRt.status = 'error';
         currentRt.lastError = err.message;
-        currentRt.stoppedAt = Date.now();
+        currentRt.stoppedAt = stoppedAt;
         this.onStatusChange({ ...currentRt });
       }
       this.processes.delete(service.id);
@@ -609,6 +711,7 @@ export class ProcessManager {
     child.on('close', (code, signal) => {
       clearTimeout(readyFallbackTimer);
       managed.rootExited = true;
+      managed.probeWake?.();
       if (this.processes.get(service.id)?.runToken !== runToken) {
         // Stale exit callback from an older instance; do NOT overwrite the newer instance!
         managed.readyResolvers.splice(0).forEach((fn) => fn());
@@ -645,10 +748,12 @@ export class ProcessManager {
             const currentRt = this.runtimes.get(service.id);
             if (currentRt) {
               currentRt.pid = surviving[0];
-              currentRt.status = 'running';
-              this.onStatusChange({ ...currentRt });
+              if (currentRt.status === 'starting' && !managed.targetPort && !managed.explicitReadyRe) {
+                this.markServiceReady(service.id, managed, 'process');
+              } else {
+                this.onStatusChange({ ...currentRt });
+              }
             }
-            managed.readyResolvers.splice(0).forEach((fn) => fn());
             this.pushLog(
               service.id,
               `\x1b[33m⚠ 外层启动进程已退出，但托管子进程仍在运行 (PID: ${surviving.join(', ')})，继续跟踪中\x1b[0m`,
@@ -675,8 +780,17 @@ export class ProcessManager {
 
         const currentRt = this.runtimes.get(service.id);
         if (currentRt) {
+          const stoppedAt = Date.now();
+          if (currentRt.status === 'starting') {
+            currentRt.readiness = {
+              status: 'failed',
+              method: managed.readyMethod,
+              durationMs: Math.max(0, stoppedAt - (currentRt.startedAt ?? stoppedAt)),
+              reason: `进程在就绪前退出 (exit code: ${code ?? 'null'}${signal ? `, signal: ${signal}` : ''})`,
+            };
+          }
           currentRt.exitCode = code;
-          currentRt.stoppedAt = Date.now();
+          currentRt.stoppedAt = stoppedAt;
           currentRt.memoryMb = undefined;
           if (wsl) currentRt.pid = undefined;
           currentRt.status = code === 0 || (!wsl && code === null) ? 'stopped' : 'error';
@@ -695,6 +809,101 @@ export class ProcessManager {
     return { ...rt };
   }
 
+  private markServiceReady(
+    serviceId: string,
+    managed: ManagedProcess,
+    method: ServiceReadinessMethod,
+    portForUrl?: number,
+    logMsg?: string
+  ): boolean {
+    if (this.processes.get(serviceId) !== managed || managed.inFlightStop) return false;
+    const rt = this.runtimes.get(serviceId);
+    if (!rt || rt.status !== 'starting') return false;
+
+    const readyNow = Date.now();
+    const elapsed = Math.max(0, readyNow - (rt.startedAt ?? readyNow));
+    rt.status = 'running';
+    rt.readyAt = readyNow;
+    rt.startupDurationMs = elapsed;
+    rt.readiness = {
+      status: 'ready',
+      method,
+      durationMs: elapsed,
+    };
+    if (portForUrl) {
+      if (!rt.detectedPort) {
+        rt.detectedPort = portForUrl;
+      }
+      const url = `http://127.0.0.1:${portForUrl}`;
+      if (!rt.detectedUrls.includes(url)) {
+        rt.detectedUrls.push(url);
+      }
+    }
+    this.dirtyStatusIds.delete(serviceId);
+    this.onStatusChange({ ...rt });
+    managed.readyResolvers.splice(0).forEach((fn) => fn());
+    managed.probeWake?.();
+    if (logMsg) {
+      this.pushLog(serviceId, logMsg, 'system', undefined, managed.runToken);
+    }
+    return true;
+  }
+
+  private async monitorTcpReadiness(
+    serviceId: string,
+    managed: ManagedProcess,
+    targetPort: number
+  ): Promise<void> {
+    const waitSlice = (ms: number) =>
+      new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (managed.probeWake === finish) managed.probeWake = undefined;
+          resolve();
+        };
+        managed.probeWake = finish;
+        const timer = setTimeout(finish, ms);
+        timer.unref?.();
+      });
+
+    const stillWaiting = () => {
+      if (this.processes.get(serviceId) !== managed || managed.inFlightStop) return false;
+      const rt = this.runtimes.get(serviceId);
+      return Boolean(rt && rt.status === 'starting');
+    };
+
+    if (!managed.patternMatched && !managed.defaultReadyMatched) {
+      await waitSlice(250);
+    }
+
+    while (stillWaiting()) {
+      if (await probeTcpPort(targetPort)) {
+        if (!stillWaiting()) break;
+        managed.portListening = true;
+        const canReady = managed.explicitReadyRe
+          ? managed.patternMatched
+          : !managed.wasPortOpenBeforeSpawn || managed.defaultReadyMatched;
+        if (canReady) {
+          const rt = this.runtimes.get(serviceId);
+          const durSec = ((Date.now() - (rt?.startedAt ?? Date.now())) / 1000).toFixed(1);
+          this.markServiceReady(
+            serviceId,
+            managed,
+            'tcp',
+            targetPort,
+            `\x1b[32m✓ TCP 端口 :${targetPort} 探活已连通，服务就绪（启动耗时 ${durSec}s）\x1b[0m`
+          );
+          break;
+        }
+      }
+      await waitSlice(350);
+    }
+    managed.probeWake = undefined;
+  }
+
   private async monitorWsl(serviceId: string, managed: ManagedProcess, wsl: WslService): Promise<void> {
     const current = () => this.processes.get(serviceId) === managed && !managed.rootExited;
     while (current()) {
@@ -704,14 +913,30 @@ export class ProcessManager {
       if (!current()) break;
       if (status && !managed.inFlightStop) {
         const elapsed = Date.now() - (rt.startedAt ?? Date.now());
-        const ready = rt.status === 'starting' && (wsl.port ? status.listening : elapsed >= 2500);
+        const ready =
+          rt.status === 'starting' &&
+          (wsl.port
+            ? status.listening && (!managed.explicitReadyRe || managed.patternMatched)
+            : managed.explicitReadyRe
+              ? managed.patternMatched
+              : elapsed >= 2500);
         const changed = rt.pid !== status.pid || rt.memoryMb !== status.memoryMb;
         rt.pid = status.pid;
         rt.memoryMb = status.memoryMb;
         if (ready) {
+          const method: ServiceReadinessMethod = wsl.port
+            ? 'tcp'
+            : managed.explicitReadyRe
+              ? 'regex'
+              : 'process';
           rt.status = 'running';
           rt.readyAt = Date.now();
           rt.startupDurationMs = elapsed;
+          rt.readiness = {
+            status: 'ready',
+            method,
+            durationMs: elapsed,
+          };
           if (wsl.port) {
             const url = `http://127.0.0.1:${wsl.port}`;
             if (!rt.detectedUrls.includes(url)) rt.detectedUrls.push(url);
@@ -826,9 +1051,11 @@ export class ProcessManager {
     }
 
     // All tracked processes confirmed dead -> safely clear tracking & broadcast stopped
+    managed.probeWake?.();
     this.processes.delete(serviceId);
     managed.readyResolvers.splice(0).forEach((fn) => fn());
     liveRt.status = 'stopped';
+    liveRt.readiness = undefined;
     liveRt.stoppedAt = Date.now();
     liveRt.memoryMb = undefined;
     if (managed.wsl) liveRt.pid = undefined;
@@ -886,10 +1113,38 @@ export class ProcessManager {
           clearTimeout(timer);
           timer = null;
         }
+        const idx = managed.readyResolvers.indexOf(done);
+        if (idx !== -1) managed.readyResolvers.splice(idx, 1);
         resolve();
       };
       managed.readyResolvers.push(done);
-      timer = setTimeout(done, timeoutMs);
+      timer = setTimeout(() => {
+        const curRt = this.runtimes.get(serviceId);
+        if (
+          this.processes.get(serviceId) === managed &&
+          !managed.inFlightStop &&
+          curRt?.status === 'starting'
+        ) {
+          const durationMs = Math.max(0, Date.now() - (curRt.startedAt ?? Date.now()));
+          const missing: string[] = [];
+          if (managed.targetPort && !managed.portListening) {
+            missing.push(`TCP 端口 :${managed.targetPort} 尚未监听`);
+          }
+          if (managed.explicitReadyPattern && !managed.patternMatched) {
+            missing.push(`就绪日志正则 /${managed.explicitReadyPattern}/ 未匹配`);
+          }
+          const detail = missing.length > 0 ? missing.join('，且') : '进程未在限定时间内就绪';
+          curRt.readiness = {
+            status: 'timeout',
+            method: managed.readyMethod,
+            durationMs,
+            reason: `等待就绪超时 (${timeoutMs}ms)：${detail}`,
+          };
+          this.onStatusChange({ ...curRt });
+        }
+        done();
+      }, timeoutMs);
+      timer.unref?.();
     });
   }
 

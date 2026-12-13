@@ -89,55 +89,54 @@ function checkMcpParity() {
   const uiModal = readText('src/components/McpModal.tsx');
 
   const catalog = JSON.parse(readText('shared/mcp-tools.json'));
-  const nodeTools = new Set(catalog.map(tool => tool.name));
-  const nodeHandlers = new Set([...nodeMcp.matchAll(/case '([a-z_]+)':/g)].map(m => m[1]));
+  const nodeTools = new Set(catalog.map((tool) => tool.name));
+  const nodeHandlers = new Set([...nodeMcp.matchAll(/case '([a-z_]+)':/g)].map((m) => m[1]));
   const rustDispatch = extractBlock(rustMcp, /async fn execute_tool/, 'pub async fn mcp_post');
   const rustArms = [...rustDispatch.matchAll(/^        ((?:"[a-z_]+"(?: \| )?)+) =>/gm)];
-  const rustHandlers = new Set(rustArms.flatMap(arm => [...arm[1].matchAll(/"([a-z_]+)"/g)].map(m => m[1])));
+  const rustHandlers = new Set(
+    rustArms.flatMap((arm) => [...arm[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]))
+  );
   for (const tool of nodeTools) {
     if (!nodeHandlers.has(tool) || !rustHandlers.has(tool)) fail(`Missing MCP handler for ${tool}`);
   }
-  if (!nodeTools.size || nodeTools.size !== catalog.length) fail('Empty or duplicate MCP catalog entries');
-
-  // UI TOOL_GROUPS
-  const uiBlock = extractBlock(uiModal, /const TOOL_GROUPS\s*=\s*\[/, '];');
-  const uiTools = new Set(
-    [...uiBlock.matchAll(/name:\s*'([^']+)'/g)]
-      .flatMap((m) => m[1].split('/').map((s) => s.trim()))
-      .filter(Boolean)
-  );
-
-  const missingInUi = setDiff(nodeTools, uiTools);
-  const extraInUi = setDiff(uiTools, nodeTools);
-  if (missingInUi.length > 0 || extraInUi.length > 0) {
-    fail(
-      `McpModal.tsx TOOL_GROUPS drift vs backend: missingInUi=[${missingInUi}], extraInUi=[${extraInUi}]`
-    );
-  } else {
-    ok(`McpModal.tsx TOOL_GROUPS parity OK (${uiTools.size} tools listed)`);
+  if (!nodeTools.size || nodeTools.size !== catalog.length) {
+    fail('Empty or duplicate MCP catalog entries');
   }
 
-  // WRITE_TOOLS parity
-  const nodeWriteBlock = extractBlock(nodeMcp, /const WRITE_TOOLS\s*=\s*new Set\(\[/, ']);');
-  const nodeWrites = new Set([...nodeWriteBlock.matchAll(/'([a-z0-9_]+)'/g)].map((m) => m[1]));
-
-  const rustWriteBlock = extractBlock(rustMcp, /const WRITE_TOOLS:\s*&\[&str\]\s*=\s*&\[/, '];');
-  const rustWrites = new Set([...rustWriteBlock.matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]));
-
-  const writeDiffA = setDiff(nodeWrites, rustWrites);
-  const writeDiffB = setDiff(rustWrites, nodeWrites);
-  if (nodeWrites.size === 0 || writeDiffA.length > 0 || writeDiffB.length > 0) {
-    fail(
-      `MCP WRITE_TOOLS drift: nodeOnly=[${writeDiffA}], rustOnly=[${writeDiffB}]`
-    );
-  } else {
-    ok(`MCP WRITE_TOOLS parity OK (${nodeWrites.size} write tools identical in Node and Rust)`);
+  // Single-source-of-truth access & UI metadata validation in shared/mcp-tools.json
+  const readTools = [];
+  const writeTools = [];
+  for (const tool of catalog) {
+    if (tool.access === 'read') readTools.push(tool.name);
+    else if (tool.access === 'write') writeTools.push(tool.name);
+    else fail(`shared/mcp-tools.json entry "${tool.name}" missing valid access ("read" | "write")`);
+    if (typeof tool.uiDesc !== 'string' || !tool.uiDesc.trim()) {
+      fail(`shared/mcp-tools.json entry "${tool.name}" missing non-empty uiDesc`);
+    }
+  }
+  if (readTools.length === 0 || writeTools.length === 0) {
+    fail(`Expected both read and write tools in shared/mcp-tools.json (got ${readTools.length} read, ${writeTools.length} write)`);
   }
 
-  // Ensure every WRITE_TOOL exists in tool definitions
-  const unknownWrites = setDiff(nodeWrites, nodeTools);
-  if (unknownWrites.length > 0) {
-    fail(`WRITE_TOOLS references undefined tool(s): ${unknownWrites.join(', ')}`);
+  // Ensure Node, Rust, and UI all derive permissions/listings from shared/mcp-tools.json
+  const nodeUsesCatalog =
+    nodeMcp.includes("shared/mcp-tools.json") && nodeMcp.includes("tool.access === 'write'");
+  const rustUsesCatalog =
+    rustMcp.includes('include_str!("../../shared/mcp-tools.json")') &&
+    rustMcp.includes('item["access"].as_str() == Some("write")');
+  const uiUsesCatalog =
+    uiModal.includes("shared/mcp-tools.json") &&
+    uiModal.includes("tool.access === 'read'") &&
+    uiModal.includes("tool.access === 'write'");
+
+  if (!nodeUsesCatalog || !rustUsesCatalog || !uiUsesCatalog) {
+    fail(
+      `MCP single-source catalog drift: node=${nodeUsesCatalog}, rust=${rustUsesCatalog}, ui=${uiUsesCatalog}`
+    );
+  } else {
+    ok(
+      `MCP single-source catalog parity OK (${catalog.length} tools: ${readTools.length} read, ${writeTools.length} write shared by Node, Rust, and UI)`
+    );
   }
 }
 
@@ -169,14 +168,15 @@ function normalizeRoute(route) {
 }
 
 function checkRouteParity() {
-  const nodeIndex = readText('server/index.ts');
+  const nodeRouteFiles = ['server/index.ts', ...walkSourceFiles('server/routes')];
+  const nodeRoutes = new Set();
+  for (const rel of nodeRouteFiles) {
+    const src = readText(rel);
+    for (const m of src.matchAll(/app\.(?:get|post|put|delete)\(\s*'(\/api\/[^']+)'/g)) {
+      nodeRoutes.add(normalizeRoute(m[1]));
+    }
+  }
   const rustServer = readText('src-tauri/src/server.rs');
-
-  const nodeRoutes = new Set(
-    [...nodeIndex.matchAll(/app\.(?:get|post|put|delete)\(\s*'(\/api\/[^']+)'/g)].map((m) =>
-      normalizeRoute(m[1])
-    )
-  );
   const rustRoutes = new Set(
     [...rustServer.matchAll(/\.route\(\s*"(\/api\/[^"]+)"/g)].map((m) => normalizeRoute(m[1]))
   );
@@ -199,7 +199,7 @@ function checkRouteParity() {
     );
   } else {
     ok(
-      `HTTP API route parity OK (${nodeRoutes.size} shared routes, ${documentedRustOnly.size} documented Rust-only desktop routes)`
+      `HTTP API route parity OK (${nodeRoutes.size} shared routes across ${nodeRouteFiles.length} Node files, ${documentedRustOnly.size} documented Rust-only desktop routes)`
     );
   }
 }
@@ -244,41 +244,42 @@ function checkFileHotspots() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Playwright Runner embedded JS helper/reporter/sandbox parity (Node vs Rust)
+// 6. Playwright Runner shared JS runtime modules parity (Node vs Rust)
 // ---------------------------------------------------------------------------
 function checkPlaywrightHelperParity() {
   const tsText = readText('server/playwrightRunner.ts');
   const rsText = readText('src-tauri/src/playwright_runner.rs');
   const tsVault = readText('server/playwrightAuthVault.ts');
   const rsVault = readText('src-tauri/src/playwright_auth_vault.rs');
-  const pairs = [
-    ['SD_HELPERS_SOURCE', tsText, rsText],
-    ['SD_REPORTER_SOURCE', tsText, rsText],
-    ['SD_LOADER_HOOKS_SOURCE', tsText, rsText],
-    ['SD_REGISTER_SOURCE', tsText, rsText],
-    ['SD_AUTH_CAPTURE_SCRIPT', tsVault, rsVault],
+  const modules = [
+    ['SD_HELPERS_SOURCE', 'sd-helpers.mjs', tsText, rsText],
+    ['SD_REPORTER_SOURCE', 'sd-reporter.mjs', tsText, rsText],
+    ['SD_LOADER_HOOKS_SOURCE', 'sd-loader-hooks.mjs', tsText, rsText],
+    ['SD_REGISTER_SOURCE', 'sd-register.mjs', tsText, rsText],
+    ['SD_AUTH_CAPTURE_SCRIPT', 'sd-auth-capture.mjs', tsVault, rsVault],
   ];
-  for (const [name, tsSrc, rsSrc] of pairs) {
-    const tsMatch = tsSrc.match(new RegExp(`export const ${name}\\s*=\\s*\`([\\s\\S]*?\\r?\\n)\`;`));
-    const rsMatch = rsSrc.match(
-      new RegExp(`pub\\(crate\\)\\s+const\\s+${name}:\\s*&str\\s*=\\s*r###"([\\s\\S]*?)"###;`)
-    );
-    if (!tsMatch || !rsMatch) {
-      fail(`Missing ${name} in Node TS or Rust source`);
+  for (const [constName, fileName, tsSrc, rsSrc] of modules) {
+    const sharedRel = path.join('shared', 'playwright', fileName);
+    const sharedFull = path.join(ROOT, sharedRel);
+    if (!fs.existsSync(sharedFull) || fs.readFileSync(sharedFull, 'utf-8').trim().length === 0) {
+      fail(`Missing or empty shared Playwright module: ${sharedRel}`);
       return;
     }
-    const tsDecoded = tsMatch[1]
-      .replace(/\r\n/g, '\n')
-      .replace(/\\`/g, '`')
-      .replace(/\\\$\{/g, '${')
-      .replace(/\\\\/g, '\\');
-    const rsDecoded = rsMatch[1].replace(/\r\n/g, '\n');
-    if (tsDecoded !== rsDecoded) {
-      fail(`${name} drifted between Node TS and Rust`);
+    const tsLoadsShared =
+      tsSrc.includes(constName) && tsSrc.includes(`'${fileName}'`);
+    const rsIncludesShared = rsSrc.includes(
+      `include_str!("../../shared/playwright/${fileName}")`
+    );
+    if (!tsLoadsShared || !rsIncludesShared) {
+      fail(
+        `${constName} must load shared/playwright/${fileName} in both Node (ok=${tsLoadsShared}) and Rust (ok=${rsIncludesShared})`
+      );
       return;
     }
   }
-  ok(`Playwright embedded JS parity OK (${pairs.length} runtime modules identical in Node and Rust)`);
+  ok(
+    `Playwright shared JS runtime modules OK (${modules.length} modules loaded from shared/playwright/ in both Node and Rust)`
+  );
 }
 
 // ---------------------------------------------------------------------------
