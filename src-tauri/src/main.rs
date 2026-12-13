@@ -101,16 +101,42 @@ async fn discover_target(client: &reqwest::Client) -> Result<DiscoveredTarget, S
     ))
 }
 
+// A group can spend its full per-service budget on each sequential member.
+// Let the backend own that deadline instead of timing out an in-flight launch.
+fn forward_timeout(body: &serde_json::Value) -> Option<Duration> {
+    if body["method"] == "tools/call" {
+        let params = &body["params"];
+        match params["name"].as_str() {
+            Some("start_group") if params["arguments"]["waitForReady"] == true => return None,
+            // 120s readiness plus stop/start and four HTTP attempts.
+            Some("verify_service") => return Some(Duration::from_secs(180)),
+            _ => {}
+        }
+    }
+    Some(Duration::from_secs(60))
+}
+
+fn safe_to_retry(result: &Result<reqwest::Response, reqwest::Error>) -> bool {
+    match result {
+        Err(err) => err.is_connect() && !err.is_timeout(),
+        Ok(response) => response.status().as_u16() == 401,
+    }
+}
+
 async fn forward_request(
     client: &reqwest::Client,
     target: &DiscoveredTarget,
     body_text: &str,
+    timeout: Option<Duration>,
     session_id: Option<&str>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let mut req = client
         .post(&target.endpoint)
         .header("Content-Type", "application/json")
         .body(body_text.to_string());
+    if let Some(limit) = timeout {
+        req = req.timeout(limit);
+    }
     if let Some(ref tok) = target.auth_token {
         req = req.header("Authorization", format!("Bearer {}", tok));
     }
@@ -141,7 +167,8 @@ fn run_stdio_mcp_bridge() {
 
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("Failed to build HTTP client for MCP stdio bridge");
 
@@ -183,15 +210,13 @@ fn run_stdio_mcp_bridge() {
             &client,
             target_ref,
             trimmed,
+            forward_timeout(&body),
             session_id.as_deref(),
         ));
 
-        // If connection failed or auth rotated (e.g. desktop restarted on a new port), re-discover once
-        let should_retry = match &resp_res {
-            Err(_) => true,
-            Ok(r) => r.status().as_u16() == 401,
-        };
-        if should_retry {
+        // Only retry a connection that was never established or an explicit
+        // auth rejection. A timeout/reset may have already executed a write.
+        if safe_to_retry(&resp_res) {
             let old_port = target_ref.port;
             eprintln!(
                 "[servicedeck-mcp] request to port {} failed or unauthorized, rediscovering ServiceDeck...",
@@ -203,7 +228,9 @@ fn run_stdio_mcp_bridge() {
                 Ok(new_target) => {
                     cached_target = Some(new_target);
                     let new_ref = cached_target.as_ref().unwrap();
-                    resp_res = rt.block_on(forward_request(&client, new_ref, trimmed, None));
+                    resp_res = rt.block_on(forward_request(
+                        &client, new_ref, trimmed, forward_timeout(&body), None,
+                    ));
                 }
                 Err(discover_err) => {
                     eprintln!("[servicedeck-mcp] rediscovery failed: {}", discover_err);
@@ -272,10 +299,11 @@ fn run_stdio_mcp_bridge() {
                         &mut stdout,
                         id,
                         -32000,
-                        format!(
-                            "无法连接到正在运行的 ServiceDeck: {}。请确认 ServiceDeck 桌面程序已启动。",
-                            err
-                        ),
+                        if err.is_connect() && !err.is_timeout() {
+                            format!("无法连接到 ServiceDeck: {}", err)
+                        } else {
+                            format!("未收到完整响应，操作可能已执行。请先检查服务状态: {}", err)
+                        },
                     );
                 }
             }
@@ -293,4 +321,37 @@ fn main() {
         return;
     }
     service_deck_lib::run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bridge_accounts_for_per_member_timeouts() {
+        let mut request = json!({"method":"tools/call", "params":{
+            "name":"start_group", "arguments":{"waitForReady":true,"waitTimeoutMs":120000}
+        }});
+        assert_eq!(forward_timeout(&request), None);
+        request["params"]["name"] = json!("verify_service");
+        assert!(forward_timeout(&request).unwrap() > Duration::from_secs(145));
+        request["params"]["name"] = json!("list_services");
+        assert_eq!(forward_timeout(&request), Some(Duration::from_secs(60)));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_post_is_not_replayed() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let target = DiscoveredTarget {
+            port,
+            endpoint: format!("http://127.0.0.1:{}/mcp", port),
+            auth_token: None,
+        };
+        let result = forward_request(&client, &target, "{}", Some(Duration::from_millis(200)), None).await;
+        assert!(result.as_ref().unwrap_err().is_timeout());
+        assert!(!safe_to_retry(&result));
+    }
 }

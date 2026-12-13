@@ -5,6 +5,48 @@ export const DEFAULT_MAX_LOG_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_MAX_LOG_ENTRY_BYTES = 256 * 1024;
 const ENTRY_FIXED_OVERHEAD_BYTES = 128;
 
+/** Bound a pipe before it reaches the ring, even if the producer never sends a newline. */
+export class LogLineReader {
+  private pending = '';
+  private skipping = false;
+  private previousCR = false;
+  private readonly limit = Math.floor(DEFAULT_MAX_LOG_ENTRY_BYTES / 4);
+
+  constructor(private readonly emit: (line: string) => void) {}
+
+  push(chunk: string): void {
+    if (!chunk) return;
+    let start = this.previousCR && chunk.startsWith('\n') ? 1 : 0;
+    this.previousCR = chunk.endsWith('\r');
+    while (start < chunk.length) {
+      const boundary = chunk.slice(start).search(/[\r\n]/);
+      const end = boundary < 0 ? chunk.length : start + boundary;
+      if (!this.skipping) {
+        const room = this.limit - this.pending.length;
+        this.pending += chunk.slice(start, Math.min(end, start + room));
+        if (end - start > room) {
+          if (/[\uD800-\uDBFF]$/.test(this.pending)) this.pending = this.pending.slice(0, -1);
+          this.emit(this.pending + '... [truncated]');
+          this.pending = '';
+          this.skipping = true;
+        }
+      }
+      if (boundary < 0) return;
+      if (!this.skipping) this.emit(this.pending);
+      this.pending = '';
+      this.skipping = false;
+      start = end + (chunk[end] === '\r' && chunk[end + 1] === '\n' ? 2 : 1);
+    }
+  }
+
+  finish(): void {
+    if (this.pending) this.emit(this.pending);
+    this.pending = '';
+    this.skipping = false;
+    this.previousCR = false;
+  }
+}
+
 function estimateEntryBytes(entry: LogEntry): number {
   return (entry.raw.length + entry.plain.length) * 2 + ENTRY_FIXED_OVERHEAD_BYTES;
 }

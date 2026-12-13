@@ -523,7 +523,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
     try {
       const rt = pm.getRuntime(svc.id);
       const rawPath = typeof req.body?.path === 'string' ? req.body.path : '/';
-      const url = resolveServiceProbeUrl(svc, rt.detectedPort, rt.detectedUrls, rawPath);
+      const url = resolveServiceProbeUrl(svc, rt.detectedPort, rawPath);
       const probe = await runLoopbackHttpProbe({
         url,
         method: typeof req.body?.method === 'string' ? req.body.method : 'GET',

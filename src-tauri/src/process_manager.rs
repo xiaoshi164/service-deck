@@ -1,5 +1,5 @@
 use crate::env_resolver::resolve_service_execution;
-use crate::log_ring_buffer::LogRingBuffer;
+use crate::log_ring_buffer::{LogRingBuffer, DEFAULT_MAX_LOG_ENTRY_BYTES};
 use crate::models::{
     now_ms, AppConfig, LogEntry, ServiceConfig, ServiceGroup, ServiceReadinessInfo,
     ServiceReadinessMethod, ServiceReadinessStatus, ServiceRuntime, ServiceRuntimeStatus,
@@ -21,7 +21,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
@@ -64,6 +64,43 @@ fn decode_line_bytes(bytes: &[u8]) -> String {
     }
     let (cow, _, _) = encoding_rs::GB18030.decode(trimmed);
     cow.into_owned()
+}
+
+// Bound read_until itself. Emit a single prefix, then drain the rest of
+// the physical line in bounded chunks without decoding or broadcasting it.
+#[derive(Default)]
+struct LogLineReader {
+    buf: Vec<u8>,
+    skipping: bool,
+}
+
+impl LogLineReader {
+    async fn next<R: AsyncBufRead + Unpin>(&mut self, reader: &mut R) -> Option<String> {
+        const LIMIT: usize = DEFAULT_MAX_LOG_ENTRY_BYTES / 2;
+        loop {
+            self.buf.clear();
+            let mut limited = (&mut *reader).take((LIMIT + 1) as u64);
+            if limited.read_until(b'\n', &mut self.buf).await.ok()? == 0 {
+                return None;
+            }
+            let complete = self.buf.ends_with(b"\n");
+            if self.skipping {
+                self.skipping = !complete;
+                continue;
+            }
+            if complete || self.buf.len() <= LIMIT {
+                return Some(decode_line_bytes(&self.buf));
+            }
+            self.skipping = true;
+            let mut prefix = &self.buf[..LIMIT];
+            if let Err(err) = std::str::from_utf8(prefix) {
+                if err.error_len().is_none() {
+                    prefix = &prefix[..err.valid_up_to()];
+                }
+            }
+            return Some(format!("{}... [truncated]", decode_line_bytes(prefix)));
+        }
+    }
 }
 
 fn detect_log_level(plain: &str, stream: &str) -> &'static str {
@@ -124,6 +161,14 @@ fn extract_urls_and_port(plain: &str) -> (Vec<String>, Option<u16>) {
         .map(|m| m.as_str().trim_end_matches(['.', ',', ';']).to_string())
         .collect();
 
+    // Incidental URLs remain visible but are not probe targets.
+    static IGNORE_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    let ignore_re = IGNORE_LINE_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:ECONNREFUSED|ECONNRESET|connect\s+to|upstream|proxy|_URL=|target=|\b(?:metrics|debugger|inspector)\b)").unwrap()
+    });
+    if ignore_re.is_match(plain) {
+        return (urls, None);
+    }
     let port_res = PORT_PATTERNS.get_or_init(|| {
         vec![
             Regex::new(r"(?i)Tomcat started on port\(s\):\s*(\d{2,5})").unwrap(),
@@ -147,25 +192,20 @@ fn extract_urls_and_port(plain: &str) -> (Vec<String>, Option<u16>) {
             }
         }
     }
-    if port.is_none() && !urls.is_empty() {
-        static IGNORE_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    if port.is_none() && !urls.is_empty()
+        && (default_ready_re().is_match(plain) || plain.trim() == urls[0].as_str())
+    {
         static LOOPBACK_PORT_RE: OnceLock<Regex> = OnceLock::new();
-        let ignore_re = IGNORE_LINE_RE.get_or_init(|| {
-            Regex::new(r"(?i)(?:ECONNREFUSED|ECONNRESET|connect\s+to|upstream|proxy|_URL=|target=)")
-                .unwrap()
-        });
         let lb_re = LOOPBACK_PORT_RE.get_or_init(|| {
             Regex::new(r"(?i)^https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):(\d{2,5})")
                 .unwrap()
         });
-        if !ignore_re.is_match(plain) {
-            for u in &urls {
-                if let Some(caps) = lb_re.captures(u) {
-                    if let Ok(p) = caps[1].parse::<u16>() {
-                        if p > 0 {
-                            port = Some(p);
-                            break;
-                        }
+        for u in &urls {
+            if let Some(caps) = lb_re.captures(u) {
+                if let Ok(p) = caps[1].parse::<u16>() {
+                    if p > 0 {
+                        port = Some(p);
+                        break;
                     }
                 }
             }
@@ -192,7 +232,14 @@ struct ManagedProc {
     ready_method: ServiceReadinessMethod,
 }
 
+pub(crate) enum LaunchPolicy {
+    Replace,
+    Ensure,
+    Group(tokio::sync::watch::Receiver<bool>),
+}
+
 pub struct ProcessManager {
+    pub(crate) active_groups: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     procs: RwLock<HashMap<String, ManagedProc>>,
     lifecycle: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     pub(crate) runtimes: RwLock<HashMap<String, ServiceRuntime>>,
@@ -210,6 +257,7 @@ impl ProcessManager {
         let pm = Arc::new(Self {
             procs: RwLock::new(HashMap::new()),
             lifecycle: Mutex::new(HashMap::new()),
+            active_groups: std::sync::Mutex::new(HashMap::new()),
             runtimes: RwLock::new(HashMap::new()),
             logs: RwLock::new(HashMap::new()),
             pending_logs: Mutex::new(HashMap::new()),
@@ -561,7 +609,8 @@ impl ProcessManager {
                     let (urls, port) = extract_urls_and_port(&plain);
                     extracted_port = port;
                     if let Some(p) = port.filter(|_| wsl_port.is_none()) {
-                        if rt.detected_port != Some(p) {
+                        // Keep the resolved launch port, including preset and env overrides.
+                        if rt.detected_port.is_none() {
                             rt.detected_port = Some(p);
                             immediate_dirty = true;
                         }
@@ -689,7 +738,32 @@ impl ProcessManager {
         preset_name: Option<String>,
         clear_previous_logs: bool,
     ) -> Result<ServiceRuntime, String> {
+        self.start_with_policy(
+            service, config, preset_id, preset_name, clear_previous_logs, LaunchPolicy::Replace,
+        ).await
+    }
+
+    pub(crate) async fn start_with_policy(
+        self: &Arc<Self>,
+        service: ServiceConfig,
+        config: AppConfig,
+        preset_id: Option<String>,
+        preset_name: Option<String>,
+        clear_previous_logs: bool,
+        policy: LaunchPolicy,
+    ) -> Result<ServiceRuntime, String> {
         let _guard = self.lock_service(&service.id).await;
+        if let LaunchPolicy::Group(cancel) = &policy {
+            if *cancel.borrow() {
+                return Err("编排启动已取消".into());
+            }
+        }
+        if !matches!(policy, LaunchPolicy::Replace) {
+            let current = self.get_runtime(&service.id).await;
+            if matches!(current.status, ServiceRuntimeStatus::Starting | ServiceRuntimeStatus::Running) {
+                return Ok(current);
+            }
+        }
         if self.procs.read().await.contains_key(&service.id) {
             // Confirm old instance stopped before launching a new one
             self.stop_current_service(&service.id).await?;
@@ -1137,18 +1211,9 @@ impl ProcessManager {
             let rpat = service.ready_pattern.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
-                let mut buf = Vec::new();
-                loop {
-                    buf.clear();
-                    match reader.read_until(b'\n', &mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let line = decode_line_bytes(&buf);
-                            pm_out
-                                .push_log(&sid, line, "stdout", rpat.as_deref(), Some(run_token))
-                                .await;
-                        }
-                    }
+                let mut lines = LogLineReader::default();
+                while let Some(line) = lines.next(&mut reader).await {
+                    pm_out.push_log(&sid, line, "stdout", rpat.as_deref(), Some(run_token)).await;
                 }
             })
         });
@@ -1159,18 +1224,9 @@ impl ProcessManager {
             let rpat = service.ready_pattern.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
-                let mut buf = Vec::new();
-                loop {
-                    buf.clear();
-                    match reader.read_until(b'\n', &mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let line = decode_line_bytes(&buf);
-                            pm_err
-                                .push_log(&sid, line, "stderr", rpat.as_deref(), Some(run_token))
-                                .await;
-                        }
-                    }
+                let mut lines = LogLineReader::default();
+                while let Some(line) = lines.next(&mut reader).await {
+                    pm_err.push_log(&sid, line, "stderr", rpat.as_deref(), Some(run_token)).await;
                 }
             })
         });
@@ -1740,6 +1796,30 @@ impl ProcessManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incidental_urls_are_not_listener_hints() {
+        let (urls, port) = extract_urls_and_port("Metrics listening on http://127.0.0.1:9001");
+        assert_eq!(urls.len(), 1);
+        assert_eq!(port, None);
+        assert_eq!(extract_urls_and_port("Docs: http://localhost:9002").1, None);
+        assert_eq!(extract_urls_and_port("Local: http://localhost:9003").1, Some(9003));
+    }
+
+    #[tokio::test]
+    async fn giant_pipe_line_is_bounded_and_the_next_line_survives() {
+        let input = format!("{}🙂{}\r\nnext\nlast", "a".repeat(DEFAULT_MAX_LOG_ENTRY_BYTES / 2 - 1), "x".repeat(2_000_000));
+        let mut reader = input.as_bytes();
+        let mut lines = LogLineReader::default();
+        let first = lines.next(&mut reader).await.unwrap();
+        assert!(first.ends_with("... [truncated]"));
+        assert!(!first.contains('�'));
+        assert!(reader.len() > 1_000_000);
+        assert_eq!(lines.next(&mut reader).await.as_deref(), Some("next"));
+        assert_eq!(lines.next(&mut reader).await.as_deref(), Some("last"));
+        assert_eq!(lines.next(&mut reader).await, None);
+        assert!(lines.buf.capacity() <= DEFAULT_MAX_LOG_ENTRY_BYTES + 2);
+    }
 
     #[tokio::test]
     async fn get_logs_since_returns_incremental_delta_and_detects_clear_reset() {

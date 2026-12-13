@@ -2957,6 +2957,129 @@ process.on('SIGTERM', () => { clearInterval(keep); process.exit(0); });
       },
       results
     );
+
+    // Bad write arguments must never be tried against a user's live groups.
+    if (!externalMode) {
+      await runTest('MCP rejects ambiguous targets and invalid actions, preserves presets, startup and probe port', async () => {
+        const port = await getFreePort();
+        const script = path.join(fixturesDir, 'guarded-start.cjs');
+        const gate = path.join(fixturesDir, 'allow-guarded-start');
+        const starts = path.join(fixturesDir, 'guarded-starts');
+        fs.writeFileSync(script, `
+const fs = require('node:fs');
+const http = require('node:http');
+fs.appendFileSync(${JSON.stringify(starts)}, 'x');
+const metrics = http.createServer((req, res) => res.end('metrics'));
+metrics.listen(0, '127.0.0.1', () => {
+  console.log('Metrics: http://127.0.0.1:' + metrics.address().port + '/metrics');
+  const interval = setInterval(() => {
+    if (!fs.existsSync(${JSON.stringify(gate)})) return;
+    clearInterval(interval);
+    http.createServer((req, res) => {
+      res.writeHead(503);
+      res.end('unhealthy-main');
+    }).listen(${port}, '127.0.0.1', () => {
+      console.log('GUARDED_READY');
+      process.stdout.write('x'.repeat(2 * 1024 * 1024));
+    });
+  }, 25);
+});
+`);
+        const created = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-guarded', type: 'node', cwd: fixturesDir, port,
+          command: `"${process.execPath}" "${script}"`, readyPattern: 'GUARDED_READY',
+          presets: [{ id: 'dev', name: 'dev', envFiles: [] }, { id: 'test', name: 'test', envFiles: [] }],
+          activePresetId: 'dev',
+        });
+        const service = created.json.id;
+        assert.ok(service);
+        createdServiceIds.push(service);
+        const call = (args) => mcpTool(baseUrl, token, 'verify_service', { service, ...args });
+        for (const action of ['check-only', '', null, false, 1]) {
+          assert.equal((await call({ action })).isError, true);
+        }
+        assert.equal(fs.existsSync(starts), false);
+        const start = await mcpTool(baseUrl, token, 'start_service', { service, waitForReady: false });
+        assert.equal(start.isError, false, start.text);
+        assert.equal(start.parsed.runtime.status, 'starting');
+        const checking = await call({ action: 'check_only', preset: 'test' });
+        assert.equal(checking.parsed.status, 'starting');
+        const boot = await apiJson(baseUrl, token, 'GET', '/api/bootstrap');
+        assert.equal(boot.json.config.services.find((s) => s.id === service).activePresetId, 'dev');
+        const release = setTimeout(() => fs.writeFileSync(gate, 'ok'), 300);
+        try {
+          const verified = await call({ action: 'ensure_running', healthPath: '/health', waitTimeoutMs: 10000 });
+          assert.equal(verified.isError, false, verified.text);
+          assert.equal(verified.parsed.status, 'running', verified.text);
+          assert.equal(verified.parsed.pid, start.parsed.runtime.pid);
+          assert.equal(fs.readFileSync(starts, 'utf8'), 'x');
+          assert.equal(verified.parsed.httpProbe.url, `http://127.0.0.1:${port}/health`);
+          assert.equal(verified.parsed.httpProbe.status, 503);
+          assert.equal(verified.parsed.verdict, 'fail');
+          const logs = await mcpTool(baseUrl, token, 'get_logs', { service, keyword: 'truncated' });
+          // The MCP preview clips the suffix, but the keyword filter sees the full stored entry.
+          assert.match(logs.text, /x{100}/);
+        } finally {
+          clearTimeout(release);
+          await mcpTool(baseUrl, token, 'stop_service', { service });
+        }
+      }, results);
+
+      await runTest('Group stop cancels queued starts and empty or ambiguous MCP group names do nothing', async () => {
+        const groups = [];
+        const members = [];
+        for (const name of ['first', 'second']) {
+          const script = path.join(fixturesDir, `cancel-${name}.cjs`);
+          fs.writeFileSync(script, `require('node:fs').writeFileSync('cancel-${name}.marker', 'x');
+console.log('CANCEL_READY');
+setInterval(() => {}, 10000);`);
+          const created = await apiJson(baseUrl, token, 'POST', '/api/services', {
+            name: 'harness-cancel-' + name, type: 'node', cwd: fixturesDir, readyPattern: 'CANCEL_READY',
+            command: `"${process.execPath}" "${script}"`,
+          });
+          assert.ok(created.json.id);
+          members.push(created.json.id);
+          createdServiceIds.push(created.json.id);
+        }
+        try {
+          for (const suffix of ['a', 'b']) {
+            const group = await apiJson(baseUrl, token, 'POST', '/api/groups', {
+              name: 'guarded-group-' + suffix, launchMode: 'sequential',
+              items: [{ serviceId: members[0], delayMs: 3000 }, { serviceId: members[1] }],
+            });
+            assert.ok(group.json.id);
+            groups.push(group.json.id);
+          }
+          for (const name of ['start_group', 'stop_group']) {
+            for (const group of [undefined, '   ', 'guarded-group-', null, 42]) {
+              assert.equal((await mcpTool(baseUrl, token, name, { group })).isError, true);
+            }
+          }
+          const pending = mcpTool(baseUrl, token, 'start_group', { group: groups[0], waitForReady: true });
+          let ready = false;
+          for (let i = 0; i < 100; i++) {
+            const boot = await apiJson(baseUrl, token, 'GET', '/api/bootstrap');
+            if (boot.json.runtimes?.[members[0]]?.status === 'running') {
+              ready = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          const stopped = await apiJson(baseUrl, token, 'POST', `/api/groups/${groups[0]}/stop`, {});
+          const result = await pending;
+          assert.ok(ready);
+          assert.equal(stopped.status, 200);
+          assert.equal(result.parsed.verdict, 'fail');
+          assert.equal(result.parsed.members[1].waitOutcome, 'blocked');
+          assert.equal(fs.existsSync(path.join(fixturesDir, 'cancel-second.marker')), false);
+        } finally {
+          for (const id of groups) {
+            await apiJson(baseUrl, token, 'POST', `/api/groups/${id}/stop`, {});
+            await apiJson(baseUrl, token, 'DELETE', `/api/groups/${id}`);
+          }
+        }
+      }, results);
+    }
   } finally {
     // Cleanup temporary services & restore MCP mode when targeting external server
     if (baseUrl && token) {

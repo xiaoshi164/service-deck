@@ -366,7 +366,7 @@
             "start",
             "check_only"
           ],
-          "description": "Default restart."
+          "description": "Omit for restart. ensure_running waits for an existing startup. check_only never changes the preset or launches a process."
         },
         "preset": {
           "type": "string",

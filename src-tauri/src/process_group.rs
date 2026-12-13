@@ -2,7 +2,7 @@ use crate::models::{
     AppConfig, ServiceConfig, ServiceGroup, ServiceGroupItem, ServiceReadinessStatus,
     ServiceRuntime, ServiceRuntimeStatus, WsServerMessage,
 };
-use crate::process_manager::ProcessManager;
+use crate::process_manager::{LaunchPolicy, ProcessManager};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -237,6 +237,13 @@ pub fn validate_ready_pattern(pattern: Option<&str>) -> Result<Option<String>, S
     Ok(Some(trimmed.to_string()))
 }
 
+async fn wait_group_delay(ms: u64, cancel: &mut watch::Receiver<bool>) {
+    tokio::select! {
+        _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
+        _ = cancel.wait_for(|stopped| *stopped) => {}
+    }
+}
+
 impl ProcessManager {
     async fn evaluate_after_wait(
         &self,
@@ -279,11 +286,43 @@ impl ProcessManager {
         }
     }
 
-    pub async fn start_group(
+    // Register synchronously, before the HTTP/MCP caller spawns the future.
+    // All launches of the same group share cancellation until the next stop.
+    pub fn start_group(
         self: &Arc<Self>,
         group: ServiceGroup,
         config: AppConfig,
         options: StartGroupOptions,
+    ) -> impl std::future::Future<Output = StartGroupResult> + Send + 'static {
+        let cancel = {
+            let mut groups = self.active_groups.lock().unwrap();
+            groups.retain(|_, tx| tx.receiver_count() > 0);
+            groups.entry(group.id.clone()).or_insert_with(|| watch::channel(false).0).subscribe()
+        };
+        let pm = Arc::clone(self);
+        async move {
+            let ids: Vec<_> = group.items.iter().map(|i| i.service_id.clone()).collect();
+            let mut result = pm.run_group(group, config, options, cancel.clone()).await;
+            if *cancel.borrow() {
+                for service_id in ids {
+                    result.members.insert(service_id.clone(), GroupMemberStartOutcome {
+                        service_id,
+                        ok: false,
+                        wait_outcome: GroupMemberWaitStatus::Blocked,
+                        reason: Some("编排启动已取消".into()),
+                    });
+                }
+            }
+            result
+        }
+    }
+
+    async fn run_group(
+        self: &Arc<Self>,
+        group: ServiceGroup,
+        config: AppConfig,
+        options: StartGroupOptions,
+        mut cancel: watch::Receiver<bool>,
     ) -> StartGroupResult {
         let target_preset = options
             .preset_name_override
@@ -412,6 +451,7 @@ impl ProcessManager {
                         })
                         .collect();
                 let my_tx = tx_map.remove(&item_service_id);
+                let mut cancel = cancel.clone();
                 let must_wait_ready = depended_by_someone.contains(&item_service_id)
                     || item.wait_for_ready == Some(true)
                     || wait_for_all_ready;
@@ -517,13 +557,19 @@ impl ProcessManager {
                         .await;
                     }
 
+                    if *cancel.borrow() {
+                        return finish(false, Some("编排启动已取消".into()), GroupMemberWaitStatus::Blocked, None);
+                    }
                     let cur_status = pm.get_runtime(&svc.id).await.status;
                     let was_already_running = cur_status == ServiceRuntimeStatus::Running;
                     if cur_status != ServiceRuntimeStatus::Running
                         && cur_status != ServiceRuntimeStatus::Starting
                     {
                         if let Err(e) = pm
-                            .start_service(svc.clone(), cfg, item.preset_id, pname, false)
+                            .start_with_policy(
+                                svc.clone(), cfg, item.preset_id, pname, false,
+                                LaunchPolicy::Group(cancel.clone()),
+                            )
                             .await
                         {
                             let msg = format!("启动失败: {}", e);
@@ -575,7 +621,7 @@ impl ProcessManager {
 
                     if let Some(ms) = item.delay_ms {
                         if ms > 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                            wait_group_delay(ms, &mut cancel).await;
                         }
                     }
                     finish(true, None, wait_outcome, None)
@@ -614,6 +660,7 @@ impl ProcessManager {
                 } else {
                     target_preset.clone()
                 };
+                let cancel = cancel.clone();
                 let item_wait = wait_for_all_ready || item.wait_for_ready == Some(true);
                 handles.push(tokio::spawn(async move {
                     let st = pm.get_runtime(&svc.id).await.status;
@@ -627,7 +674,10 @@ impl ProcessManager {
                     }
                     if st != ServiceRuntimeStatus::Starting {
                         if let Err(e) = pm
-                            .start_service(svc.clone(), cfg, item.preset_id, pname, false)
+                            .start_with_policy(
+                                svc.clone(), cfg, item.preset_id, pname, false,
+                                LaunchPolicy::Group(cancel.clone()),
+                            )
                             .await
                         {
                             return GroupMemberStartOutcome {
@@ -674,6 +724,9 @@ impl ProcessManager {
         }
 
         for item in unique_items {
+            if *cancel.borrow() {
+                break;
+            }
             let item_service_id = item.service_id.clone();
             let Some(svc) = service_map.get(&item_service_id).cloned() else {
                 member_outcomes.insert(
@@ -707,7 +760,10 @@ impl ProcessManager {
             };
             if st != ServiceRuntimeStatus::Starting {
                 if let Err(e) = self
-                    .start_service(svc.clone(), config.clone(), item.preset_id, pname, false)
+                    .start_with_policy(
+                        svc.clone(), config.clone(), item.preset_id, pname, false,
+                        LaunchPolicy::Group(cancel.clone()),
+                    )
                     .await
                 {
                     member_outcomes.insert(
@@ -754,7 +810,7 @@ impl ProcessManager {
             }
             if let Some(ms) = item.delay_ms {
                 if ms > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    wait_group_delay(ms, &mut cancel).await;
                 }
             }
         }
@@ -764,6 +820,9 @@ impl ProcessManager {
     }
 
     pub async fn stop_group(&self, group: &ServiceGroup) -> Result<(), String> {
+        if let Some(tx) = self.active_groups.lock().unwrap().remove(&group.id) {
+            let _ = tx.send(true);
+        }
         let mut failures = Vec::new();
         for item in group.items.iter().rev() {
             if let Err(e) = self.stop_service(&item.service_id).await {
@@ -781,6 +840,21 @@ impl ProcessManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_cancels_even_an_unpolled_launch_and_preserves_new_runs() {
+        let (tx, _) = tokio::sync::broadcast::channel(8);
+        let pm = ProcessManager::new(tx);
+        let group: ServiceGroup = serde_json::from_value(serde_json::json!({
+            "id":"g", "name":"g", "items":[{"serviceId":"a"}]
+        })).unwrap();
+        let config = crate::storage::create_empty_config();
+        let pending = pm.start_group(group.clone(), config.clone(), StartGroupOptions::default());
+        pm.stop_group(&group).await.unwrap();
+        let new_run = pm.start_group(group, config, StartGroupOptions::default());
+        assert_eq!(pending.await.members["a"].wait_outcome, GroupMemberWaitStatus::Blocked);
+        assert_eq!(new_run.await.members["a"].wait_outcome, GroupMemberWaitStatus::Missing);
+    }
 
     fn mk_item(id: &str, deps: &[&str]) -> ServiceGroupItem {
         ServiceGroupItem {

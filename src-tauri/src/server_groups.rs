@@ -275,20 +275,16 @@ pub async fn start_group(
         }
     };
     let pm = Arc::clone(&state.pm);
-    tokio::spawn(async move {
-        let _ = pm
-            .start_group(
-                group,
-                cfg,
-                StartGroupOptions {
-                    preset_name_override: pname,
-                    wait_for_all_ready: false,
-                    wait_timeout_ms: None,
-                    target_service_id,
-                },
-            )
-            .await;
-    });
+    tokio::spawn(pm.start_group(
+        group,
+        cfg,
+        StartGroupOptions {
+            preset_name_override: pname,
+            wait_for_all_ready: false,
+            wait_timeout_ms: None,
+            target_service_id,
+        },
+    ));
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -320,16 +316,13 @@ pub async fn restart_group(
     }
     let pname = body.and_then(|b| b.0.preset_name);
     let pm = Arc::clone(&state.pm);
-    tokio::spawn(async move {
-        pm.start_group(
-            group,
-            cfg,
-            StartGroupOptions {
-                preset_name_override: pname,
-                ..Default::default()
-            },
-        )
-        .await;
-    });
+    tokio::spawn(pm.start_group(
+        group,
+        cfg,
+        StartGroupOptions {
+            preset_name_override: pname,
+            ..Default::default()
+        },
+    ));
     Json(json!({ "ok": true })).into_response()
 }

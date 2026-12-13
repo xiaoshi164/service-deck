@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import net from 'node:net';
 import type {
   AppConfig,
@@ -12,7 +13,7 @@ import type {
   ServiceRuntime,
 } from '../shared/types.js';
 import { resolveServiceExecution } from './envResolver.js';
-import { DEFAULT_MAX_LOG_LINES, LogRingBuffer } from './logRingBuffer.js';
+import { DEFAULT_MAX_LOG_LINES, LogLineReader, LogRingBuffer } from './logRingBuffer.js';
 import {
   getAlivePids,
   getProcessMemoryMap,
@@ -84,6 +85,11 @@ function extractUrlsAndPort(plain: string): { urls: string[]; port?: number } {
     }
   }
 
+  // Keep incidental URLs visible, but do not infer a listener from a
+  // dependency, metrics endpoint or debugger address.
+  if (/(?:ECONNREFUSED|ECONNRESET|connect\s+to|upstream|proxy|_URL=|target=|\b(?:metrics|debugger|inspector)\b)/i.test(plain)) {
+    return { urls };
+  }
   let port: number | undefined;
   const strongPortPatterns = [
     /Tomcat started on port\(s\):\s*(\d{2,5})/i,
@@ -105,7 +111,7 @@ function extractUrlsAndPort(plain: string): { urls: string[]; port?: number } {
   if (
     port === undefined &&
     urls.length > 0 &&
-    !/(?:ECONNREFUSED|ECONNRESET|connect\s+to|upstream|proxy|_URL=|target=)/i.test(plain)
+    (DEFAULT_READY_RE.test(plain) || plain.trim() === urls[0])
   ) {
     for (const u of urls) {
       const lm = u.match(/^https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):(\d{2,5})/i);
@@ -127,8 +133,6 @@ interface ManagedProcess {
   rootExited: boolean;
   trackedPids: Set<number>;
   wsl?: WslService;
-  stdoutRemainder: string;
-  stderrRemainder: string;
   readyResolvers: Array<() => void>;
   inFlightStop?: Promise<ServiceRuntime>;
   targetPort?: number;
@@ -178,6 +182,7 @@ export interface StartGroupResult {
 }
 
 export class ProcessManager {
+  private activeGroups = new Map<string, Set<AbortController>>();
   private processes = new Map<string, ManagedProcess>();
   private lifecycle = new Map<string, Promise<unknown>>();
   private runtimes = new Map<string, ServiceRuntime>();
@@ -379,7 +384,9 @@ export class ProcessManager {
       if (stream !== 'system') {
         const { urls, port } = extractUrlsAndPort(plain);
         const wslPort = this.processes.get(serviceId)?.wsl?.port;
-        if (!wslPort && port && rt.detectedPort !== port) {
+        // The resolved launch port (including preset/env overrides) is authoritative.
+        // A log URL is only a discovery hint when we have no port yet.
+        if (!wslPort && port && !rt.detectedPort) {
           rt.detectedPort = port;
           immediateDirty = true;
         }
@@ -478,9 +485,22 @@ export class ProcessManager {
   public startService(
     service: ServiceConfig,
     config: AppConfig,
-    options?: { presetId?: string; presetName?: string; clearPreviousLogs?: boolean }
+    options?: {
+      presetId?: string;
+      presetName?: string;
+      clearPreviousLogs?: boolean;
+      onlyIfStopped?: boolean;
+      signal?: AbortSignal;
+    }
   ): Promise<ServiceRuntime> {
-    return this.withLifecycle(service.id, () => this.launchService(service, config, options));
+    return this.withLifecycle(service.id, async () => {
+      if (options?.signal?.aborted) throw new Error('编排启动已取消');
+      if (options?.onlyIfStopped) {
+        const current = this.getRuntime(service.id);
+        if (current.status === 'running' || current.status === 'starting') return current;
+      }
+      return this.launchService(service, config, options);
+    });
   }
 
   private async launchService(
@@ -635,8 +655,6 @@ export class ProcessManager {
       rootExited: false,
       trackedPids,
       wsl,
-      stdoutRemainder: '',
-      stderrRemainder: '',
       readyResolvers: [],
       targetPort,
       explicitReadyRe,
@@ -684,21 +702,10 @@ export class ProcessManager {
 
     const stdoutDecoder = new StreamTextDecoder();
     const stderrDecoder = new StreamTextDecoder();
-    const handleDecoded = (decoded: string, stream: 'stdout' | 'stderr') => {
-      if (!decoded) return;
-      if (this.processes.get(service.id)?.runToken !== runToken) return;
-      const text = decoded.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-      const key = stream === 'stdout' ? 'stdoutRemainder' : 'stderrRemainder';
-      const combined = managed[key] + text;
-      const lines = combined.split('\n');
-      managed[key] = lines.pop() ?? '';
-      for (const line of lines) {
-        this.pushLog(service.id, line, stream, service, runToken);
-      }
-    };
-
-    child.stdout?.on('data', (chunk: Buffer) => handleDecoded(stdoutDecoder.push(chunk), 'stdout'));
-    child.stderr?.on('data', (chunk: Buffer) => handleDecoded(stderrDecoder.push(chunk), 'stderr'));
+    const stdoutLines = new LogLineReader((line) => this.pushLog(service.id, line, 'stdout', service, runToken));
+    const stderrLines = new LogLineReader((line) => this.pushLog(service.id, line, 'stderr', service, runToken));
+    child.stdout?.on('data', (chunk: Buffer) => stdoutLines.push(stdoutDecoder.push(chunk)));
+    child.stderr?.on('data', (chunk: Buffer) => stderrLines.push(stderrDecoder.push(chunk)));
 
     child.on('error', (err) => {
       clearTimeout(readyFallbackTimer);
@@ -737,16 +744,10 @@ export class ProcessManager {
         return;
       }
 
-      handleDecoded(stdoutDecoder.finish(), 'stdout');
-      handleDecoded(stderrDecoder.finish(), 'stderr');
-      if (managed.stdoutRemainder) {
-        this.pushLog(service.id, managed.stdoutRemainder, 'stdout', service, runToken);
-        managed.stdoutRemainder = '';
-      }
-      if (managed.stderrRemainder) {
-        this.pushLog(service.id, managed.stderrRemainder, 'stderr', service, runToken);
-        managed.stderrRemainder = '';
-      }
+      stdoutLines.push(stdoutDecoder.finish());
+      stderrLines.push(stderrDecoder.finish());
+      stdoutLines.finish();
+      stderrLines.finish();
 
       // If stopService() is actively managing termination, let stopService() verify descendants & finalize status!
       if (managed.inFlightStop) {
@@ -1187,6 +1188,40 @@ export class ProcessManager {
     config: AppConfig,
     presetOrOptions?: string | StartGroupOptions
   ): Promise<StartGroupResult> {
+    const controller = new AbortController();
+    const runs = this.activeGroups.get(group.id) ?? new Set<AbortController>();
+    this.activeGroups.set(group.id, runs);
+    runs.add(controller);
+    try {
+      const result = await ProcessManager.runGroup(this, group, config, controller.signal, presetOrOptions);
+      if (controller.signal.aborted) {
+        for (const item of group.items) {
+          result.members[item.serviceId] = {
+            serviceId: item.serviceId, ok: false, waitOutcome: 'blocked', reason: '编排启动已取消',
+          };
+        }
+      }
+      return result;
+    } finally {
+      runs.delete(controller);
+      if (!runs.size && this.activeGroups.get(group.id) === runs) this.activeGroups.delete(group.id);
+    }
+  }
+
+  private static async runGroup(
+    pm: ProcessManager,
+    group: ServiceGroup,
+    config: AppConfig,
+    signal: AbortSignal,
+    presetOrOptions?: string | StartGroupOptions
+  ): Promise<StartGroupResult> {
+    const waitDelay = async (ms: number) => {
+      try {
+        await delay(ms, undefined, { signal });
+      } catch (err) {
+        if (!signal.aborted) throw err;
+      }
+    };
     const opts: StartGroupOptions =
       typeof presetOrOptions === 'string'
         ? { presetNameOverride: presetOrOptions }
@@ -1201,7 +1236,7 @@ export class ProcessManager {
     const memberOutcomes: Record<string, GroupMemberStartOutcome> = {};
 
     const evaluateAfterWait = (serviceId: string, timeoutBudgetMs: number): GroupMemberStartOutcome => {
-      const afterRt = this.getRuntime(serviceId);
+      const afterRt = pm.getRuntime(serviceId);
       if (afterRt.status === 'running') {
         return { serviceId, ok: true, waitOutcome: 'ready' };
       }
@@ -1269,19 +1304,19 @@ export class ProcessManager {
       }
 
       const logSys = (sid: string, msg: string) => {
-        if (typeof this.pushLog === 'function') {
-          this.pushLog(sid, msg, 'system');
+        if (typeof pm.pushLog === 'function') {
+          pm.pushLog(sid, msg, 'system');
         }
       };
 
       const markBlockedRuntime = (sid: string, errMsg: string) => {
-        if (this.runtimes instanceof Map) {
-          const cur = this.getRuntime(sid);
+        if (pm.runtimes instanceof Map) {
+          const cur = pm.getRuntime(sid);
           if (cur.status === 'stopped') {
             cur.lastError = errMsg;
-            this.runtimes.set(sid, cur);
-            if (typeof this.onStatusChange === 'function') {
-              this.onStatusChange({ ...cur });
+            pm.runtimes.set(sid, cur);
+            if (typeof pm.onStatusChange === 'function') {
+              pm.onStatusChange({ ...cur });
             }
           }
         }
@@ -1347,11 +1382,17 @@ export class ProcessManager {
             logSys(svc.id, '\x1b[32m✓ 上游依赖已满足，开始启动当前服务\x1b[0m');
           }
 
-          const curStatus = this.getRuntime(svc.id).status;
+          if (signal.aborted) {
+            finish({ ok: false, reason: '编排启动已取消' }, 'blocked');
+            return;
+          }
+          const curStatus = pm.getRuntime(svc.id).status;
           const wasAlreadyRunning = curStatus === 'running';
           if (curStatus !== 'running' && curStatus !== 'starting') {
             try {
-              await this.startService(svc, config, {
+              await pm.startService(svc, config, {
+                signal,
+                onlyIfStopped: true,
                 presetId: item.presetId,
                 presetName: item.presetId ? undefined : targetPresetName,
               });
@@ -1367,7 +1408,7 @@ export class ProcessManager {
           let waitOutcome: GroupMemberWaitStatus = wasAlreadyRunning ? 'already_running' : 'started';
           if (mustWaitReady) {
             if (!wasAlreadyRunning) {
-              await this.waitForServiceReady(svc.id, waitTimeoutMs);
+              await pm.waitForServiceReady(svc.id, waitTimeoutMs);
               const evalRes = evaluateAfterWait(svc.id, waitTimeoutMs);
               if (!evalRes.ok) {
                 finish(
@@ -1383,7 +1424,7 @@ export class ProcessManager {
               waitOutcome = 'ready';
             }
           } else {
-            const afterRt = this.getRuntime(svc.id);
+            const afterRt = pm.getRuntime(svc.id);
             if (afterRt.status === 'error') {
               finish(
                 { ok: false, reason: '启动异常退出' },
@@ -1395,7 +1436,7 @@ export class ProcessManager {
           }
 
           if (item.delayMs && item.delayMs > 0) {
-            await new Promise((r) => setTimeout(r, item.delayMs));
+            await waitDelay(item.delayMs);
           }
           finish({ ok: true }, waitOutcome);
         })
@@ -1416,7 +1457,7 @@ export class ProcessManager {
             };
             return;
           }
-          const st = this.getRuntime(svc.id).status;
+          const st = pm.getRuntime(svc.id).status;
           if (st === 'running') {
             memberOutcomes[svc.id] = {
               serviceId: svc.id,
@@ -1427,7 +1468,9 @@ export class ProcessManager {
           }
           if (st !== 'starting') {
             try {
-              await this.startService(svc, config, {
+              await pm.startService(svc, config, {
+                signal,
+                onlyIfStopped: true,
                 presetId: item.presetId,
                 presetName: item.presetId ? undefined : targetPresetName,
               });
@@ -1444,10 +1487,10 @@ export class ProcessManager {
             }
           }
           if (waitForAllReady || item.waitForReady) {
-            await this.waitForServiceReady(svc.id, waitTimeoutMs);
+            await pm.waitForServiceReady(svc.id, waitTimeoutMs);
             memberOutcomes[svc.id] = evaluateAfterWait(svc.id, waitTimeoutMs);
           } else {
-            const afterRt = this.getRuntime(svc.id);
+            const afterRt = pm.getRuntime(svc.id);
             memberOutcomes[svc.id] =
               afterRt.status === 'error'
                 ? {
@@ -1464,6 +1507,7 @@ export class ProcessManager {
     }
 
     for (const item of uniqueItems) {
+      if (signal.aborted) break;
       const svc = serviceMap.get(item.serviceId);
       if (!svc) {
         memberOutcomes[item.serviceId] = {
@@ -1474,7 +1518,7 @@ export class ProcessManager {
         };
         continue;
       }
-      const st = this.getRuntime(svc.id).status;
+      const st = pm.getRuntime(svc.id).status;
       if (st === 'running') {
         memberOutcomes[svc.id] = {
           serviceId: svc.id,
@@ -1485,7 +1529,9 @@ export class ProcessManager {
       }
       if (st !== 'starting') {
         try {
-          await this.startService(svc, config, {
+          await pm.startService(svc, config, {
+            signal,
+            onlyIfStopped: true,
             presetId: item.presetId,
             presetName: item.presetId ? undefined : targetPresetName,
           });
@@ -1503,10 +1549,10 @@ export class ProcessManager {
       }
       if (item.waitForReady || waitForAllReady) {
         const seqTimeout = waitForAllReady ? waitTimeoutMs : 15000;
-        await this.waitForServiceReady(svc.id, seqTimeout);
+        await pm.waitForServiceReady(svc.id, seqTimeout);
         memberOutcomes[svc.id] = evaluateAfterWait(svc.id, seqTimeout);
       } else {
-        const afterRt = this.getRuntime(svc.id);
+        const afterRt = pm.getRuntime(svc.id);
         memberOutcomes[svc.id] =
           afterRt.status === 'error'
             ? {
@@ -1518,13 +1564,16 @@ export class ProcessManager {
             : { serviceId: svc.id, ok: true, waitOutcome: 'started' };
       }
       if (item.delayMs && item.delayMs > 0) {
-        await new Promise((r) => setTimeout(r, item.delayMs));
+        await waitDelay(item.delayMs);
       }
     }
     return { members: memberOutcomes };
   }
 
   public async stopGroup(group: ServiceGroup): Promise<void> {
+    const runs = this.activeGroups.get(group.id);
+    this.activeGroups.delete(group.id);
+    runs?.forEach((run) => run.abort());
     const reversed = [...group.items].reverse();
     const failures: string[] = [];
     for (const item of reversed) {

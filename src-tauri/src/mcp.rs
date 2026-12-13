@@ -1,3 +1,4 @@
+use crate::process_manager::LaunchPolicy;
 use crate::diagnosis::{diagnose_latest_failure, ErrorDiagnosis};
 use crate::env_resolver::resolve_service_execution;
 use crate::models::{
@@ -236,14 +237,6 @@ pub(crate) fn resolve_service_probe_url(
     if let Some(port) = rt.and_then(|r| r.detected_port).or(svc.port) {
         return Ok(format!("http://127.0.0.1:{}{}", port, path_part));
     }
-    if let Some(rt_ref) = rt {
-        for url in &rt_ref.detected_urls {
-            if validate_loopback_url(url).is_ok() {
-                let base = url.trim_end_matches('/');
-                return Ok(format!("{}{}", base, path_part));
-            }
-        }
-    }
     Err(format!(
         "服务「{}」未配置端口且尚未探测到监听端口，请传入显式 `url` 或为服务配置端口。",
         svc.name
@@ -437,17 +430,34 @@ fn find_service<'a>(services: &'a [ServiceConfig], query: &str) -> Result<&'a Se
 
 fn find_group<'a>(groups: &'a [ServiceGroup], query: &str) -> Result<&'a ServiceGroup, String> {
     let q = query.trim();
+    if q.is_empty() {
+        return Err("请提供编排组名称或 ID".into());
+    }
     if let Some(g) = groups.iter().find(|g| g.id == q) {
         return Ok(g);
     }
-    let ql = q.to_lowercase();
-    if let Some(g) = groups.iter().find(|g| g.name.to_lowercase() == ql) {
-        return Ok(g);
+    let lower = q.to_lowercase();
+    let mut matches: Vec<_> = groups.iter().filter(|g| g.name.to_lowercase() == lower).collect();
+    if matches.is_empty() {
+        matches = groups.iter().filter(|g| g.name.to_lowercase().contains(&lower)).collect();
     }
-    groups
-        .iter()
-        .find(|g| g.name.to_lowercase().contains(&ql))
-        .ok_or_else(|| format!("未找到匹配的编排组「{}」", q))
+    match matches.as_slice() {
+        [group] => Ok(*group),
+        [] => Err(format!("未找到匹配的编排组「{}」", q)),
+        _ => Err(format!("「{}」匹配多个编排组，请指定编排组 ID", q)),
+    }
+}
+
+fn verify_action(args: &Value) -> Result<&str, String> {
+    match args.get("action") {
+        None => Ok("restart"),
+        Some(Value::String(action))
+            if matches!(action.as_str(), "restart" | "ensure_running" | "start" | "check_only") =>
+        {
+            Ok(action.as_str())
+        }
+        _ => Err("无效的 action，请指定 restart、ensure_running、start 或 check_only".into()),
+    }
 }
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -971,17 +981,14 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             }
             let pm = Arc::clone(&state.pm);
             let cfg_clone = cfg.clone();
-            tokio::spawn(async move {
-                pm.start_group(
-                    grp,
-                    cfg_clone,
-                    crate::process_manager::StartGroupOptions {
-                        preset_name_override: preset,
-                        ..Default::default()
-                    },
-                )
-                .await;
-            });
+            tokio::spawn(pm.start_group(
+                grp,
+                cfg_clone,
+                crate::process_manager::StartGroupOptions {
+                    preset_name_override: preset,
+                    ..Default::default()
+                },
+            ));
             Ok("已触发编排组启动，可通过 list_services 或 get_logs(group=...) 查看进度与聚合日志。".into())
         }
 
@@ -1147,15 +1154,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         "verify_service" => {
             let query = args.get("service").and_then(|v| v.as_str()).unwrap_or("");
             let svc = find_service(&cfg.services, query)?.clone();
-            let action_raw = args
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("restart")
-                .to_ascii_lowercase();
-            let action = match action_raw.as_str() {
-                "restart" | "ensure_running" | "start" | "check_only" => action_raw.as_str(),
-                _ => "restart",
-            };
+            let action = verify_action(args)?;
             let preset_arg = args
                 .get("preset")
                 .and_then(|v| v.as_str())
@@ -1185,20 +1184,6 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 }
                 None => (None, None),
             };
-            if let Some(ref pid) = preset_id {
-                let svc_id = svc.id.clone();
-                let pid_clone = pid.clone();
-                state
-                    .commit_config(|wcfg| {
-                        if let Some(s) = wcfg.services.iter_mut().find(|s| s.id == svc_id) {
-                            s.active_preset_id = Some(pid_clone);
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(CommitError::into_message)?;
-            }
-
             let cur_rts = state.pm.get_all_runtimes(&cfg.services).await;
             let prev_rt = cur_rts.get(&svc.id);
             let prev_status = prev_rt
@@ -1218,9 +1203,24 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 })
                 .unwrap_or(false);
             let cur_running = prev_status == ServiceRuntimeStatus::Running;
+            let already_starting = prev_status == ServiceRuntimeStatus::Starting;
             let should_launch = action == "restart"
                 || action == "start"
-                || (action == "ensure_running" && !cur_running);
+                || (action == "ensure_running" && !cur_running && !already_starting);
+
+            if let Some(pid) = preset_id.as_ref().filter(|_| should_launch) {
+                let svc_id = svc.id.clone();
+                let pid_clone = pid.clone();
+                state
+                    .commit_config(|wcfg| {
+                        if let Some(s) = wcfg.services.iter_mut().find(|s| s.id == svc_id) {
+                            s.active_preset_id = Some(pid_clone);
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(CommitError::into_message)?;
+            }
 
             if action == "restart" {
                 state.pm.stop_service(&svc.id).await?;
@@ -1235,8 +1235,13 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                     .unwrap_or_else(|| svc.clone());
                 let _ = state
                     .pm
-                    .start_service(latest_svc, fresh_cfg, preset_id, preset_name, clear_prev)
+                    .start_with_policy(
+                        latest_svc, fresh_cfg, preset_id, preset_name, clear_prev,
+                        if action == "ensure_running" { LaunchPolicy::Ensure } else { LaunchPolicy::Replace },
+                    )
                     .await?;
+            }
+            if should_launch || (action == "ensure_running" && already_starting) {
                 state.pm.wait_for_ready(&svc.id, wait_timeout_ms).await;
             }
 
@@ -2061,6 +2066,21 @@ pub async fn uninstall_mcp_client(Json(body): Json<UninstallMcpClientReq>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_actions_and_ambiguous_groups_do_not_default_to_writes() {
+        assert_eq!(verify_action(&json!({})).unwrap(), "restart");
+        for value in [json!("check-only"), json!(null), json!(""), json!(false)] {
+            assert!(verify_action(&json!({"action":value})).is_err());
+        }
+        let groups: Vec<ServiceGroup> = serde_json::from_value(json!([
+            {"id":"a","name":"site-dev"}, {"id":"b","name":"site-qa"}
+        ])).unwrap();
+        assert!(find_group(&groups, " ").is_err());
+        assert!(find_group(&groups, "site").is_err());
+        assert_eq!(find_group(&groups, "b").unwrap().name, "site-qa");
+        assert_eq!(find_group(&groups, "DEV").unwrap().id, "a");
+    }
 
     #[test]
     fn loopback_url_guard_allows_local_and_rejects_remote() {

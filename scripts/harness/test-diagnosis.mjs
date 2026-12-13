@@ -70,7 +70,7 @@ import {
   saveConfig,
   saveConfigSerialized,
 } from '../../dist-server/server/storage.js';
-import { LogRingBuffer } from '../../dist-server/server/logRingBuffer.js';
+import { LogLineReader, LogRingBuffer } from '../../dist-server/server/logRingBuffer.js';
 import {
   discoverAllRuntimes,
   getRuntimeDiscoveryStats,
@@ -89,7 +89,7 @@ import {
   verifyUpdateExe,
 } from '../../dist-server/server/updater.js';
 import { LiveLogStore, mergeGroupLogTail, mergeLogEntries } from '../../dist-server/shared/logSync.js';
-import { builtinTools, createMcpController } from '../../dist-server/server/mcp.js';
+import { builtinTools, createMcpController, resolveServiceProbeUrl } from '../../dist-server/server/mcp.js';
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import {
@@ -1578,6 +1578,7 @@ test('ProcessManager.startGroup enforces dependsOn readiness order in parallel m
     ['worker', 'stopped'],
   ]);
   const mockPm1 = {
+    activeGroups: new Map(),
     getRuntime: (id) => ({ serviceId: id, status: states1.get(id) || 'stopped', detectedUrls: [], errorCount: 0, warnCount: 0, logCount: 0 }),
     startService: async (svc) => {
       events.push(`start:${svc.id}`);
@@ -1631,6 +1632,7 @@ test('ProcessManager.startGroup enforces dependsOn readiness order in parallel m
     ['worker', 'stopped'],
   ]);
   const mockPm2 = {
+    activeGroups: new Map(),
     runtimes: new Map(),
     onStatusChange: () => {},
     pushLog: (sid, msg) => logs2.push({ sid, msg }),
@@ -2390,6 +2392,7 @@ test('ProcessManager.startGroup honors waitForAllReady across parallel, sequenti
     const waited = [];
     const runtimes = new Map();
     const pm = {
+      activeGroups: new Map(),
       runtimes,
       getRuntime(id) {
         return runtimes.get(id) || { serviceId: id, status: 'stopped', detectedUrls: [], errorCount: 0, warnCount: 0, logCount: 0 };
@@ -2639,6 +2642,7 @@ test('ProcessManager.startGroup & MCP start_group preserve per-member timeout ev
 
   const runtimes = new Map();
   const pm = {
+    activeGroups: new Map(),
     runtimes,
     getRuntime(id) {
       return (
@@ -2866,5 +2870,87 @@ test('MCP verify_service re-reads runtime and logs after HTTP probe to catch pro
     assert.ok(parsed.recentErrorLogIds.length >= 1);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('LogLineReader emits one bounded prefix before newline and resumes after split CRLF', () => {
+  const lines = [];
+  const reader = new LogLineReader((line) => lines.push(line));
+  reader.push('a'.repeat(65535));
+  reader.push('🙂');
+  for (let i = 0; i < 64; i++) reader.push('b'.repeat(32768));
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0], 'a'.repeat(65535) + '... [truncated]');
+  reader.push('\r');
+  reader.push('\nnext line\r\n\nlast');
+  reader.finish();
+  assert.deepEqual(lines.slice(1), ['next line', '', 'last']);
+});
+
+test('A stopped group cannot launch a delayed sequential or DAG member, and can be started again', async () => {
+  for (const dag of [false, true]) {
+    const pm = new ProcessManager({ onStatusChange() {}, onLogsBatch() {}, onLogsCleared() {} });
+    const trace = [];
+    const cfg = { services: [{ id: 'a' }, { id: 'b' }] };
+    const group = {
+      id: 'g', launchMode: 'sequential',
+      items: [{ serviceId: 'a', delayMs: 30000 }, { serviceId: 'b', dependsOn: dag ? ['a'] : [] }],
+    };
+    pm.startService = async (svc) => {
+      trace.push(svc.id);
+      pm.runtimes.set(svc.id, { ...pm.getRuntime(svc.id), status: 'running' });
+    };
+    pm.stopService = async (id) => pm.runtimes.set(id, { ...pm.getRuntime(id), status: 'stopped' });
+    try {
+      const pending = pm.startGroup(group, cfg);
+      await new Promise((resolve) => setImmediate(resolve));
+      await pm.stopGroup(group);
+      const result = await pending;
+      assert.equal(result.members.b.waitOutcome, 'blocked');
+      assert.deepEqual(trace, ['a']);
+      group.items[0].delayMs = 0;
+      await pm.startGroup(group, cfg);
+      assert.deepEqual(trace, ['a', 'a', 'b']);
+    } finally {
+      pm.dispose();
+    }
+  }
+});
+
+test('Concurrent ensure requests recheck process state under the lifecycle lock', async () => {
+  const pm = new ProcessManager({ onStatusChange() {}, onLogsBatch() {}, onLogsCleared() {} });
+  let launches = 0;
+  pm.launchService = async (svc) => {
+    launches++;
+    const rt = { ...pm.getRuntime(svc.id), status: 'starting' };
+    pm.runtimes.set(svc.id, rt);
+    return rt;
+  };
+  try {
+    const start = () => pm.startService({ id: 'a' }, {}, { onlyIfStopped: true });
+    await Promise.all([start(), start()]);
+    assert.equal(launches, 1);
+  } finally {
+    pm.dispose();
+  }
+});
+
+test('Incidental log URLs remain visible without becoming service probe targets', () => {
+  const pm = new ProcessManager({ onStatusChange() {}, onLogsBatch() {}, onLogsCleared() {} });
+  const svc = { id: 'a', name: 'demo' };
+  try {
+    pm.getRuntime(svc.id);
+    pm.appendExternalLog(svc.id, 'Metrics listening on http://127.0.0.1:9001', 'stdout');
+    pm.appendExternalLog(svc.id, 'Docs: http://localhost:9002', 'stdout');
+    const rt = pm.getRuntime(svc.id);
+    assert.equal(rt.detectedUrls.length, 2);
+    assert.equal(rt.detectedPort, undefined);
+    assert.throws(() => resolveServiceProbeUrl(svc, rt.detectedPort, '/health'));
+    pm.appendExternalLog(svc.id, 'Local: http://localhost:9003', 'stdout');
+    pm.appendExternalLog(svc.id, 'Listening on port 9004', 'stdout');
+    assert.equal(resolveServiceProbeUrl(svc, pm.getRuntime(svc.id).detectedPort, '/health'),
+      'http://127.0.0.1:9003/health');
+  } finally {
+    pm.dispose();
   }
 });

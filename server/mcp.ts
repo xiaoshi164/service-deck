@@ -180,18 +180,12 @@ export async function runLoopbackHttpProbe(opts: {
 export function resolveServiceProbeUrl(
   svc: ServiceConfig,
   rtPort: number | undefined,
-  rtUrls: string[],
   rawPath?: string
 ): string {
   const pathPart = rawPath && rawPath.trim() ? (rawPath.trim().startsWith('/') ? rawPath.trim() : `/${rawPath.trim()}`) : '/';
   const port = rtPort ?? svc.port;
   if (port) {
     return `http://127.0.0.1:${port}${pathPart}`;
-  }
-  const firstLocal = rtUrls.find((u) => /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(u));
-  if (firstLocal) {
-    const base = firstLocal.replace(/\/+$/, '');
-    return `${base}${pathPart}`;
   }
   throw new Error(`服务「${svc.name}」未配置端口且尚未探测到监听端口，请传入显式 \`url\` 或为服务配置端口。`);
 }
@@ -251,12 +245,16 @@ function findService(services: ServiceConfig[], query: string): ServiceConfig {
   throw new Error(`服务名「${q}」匹配到多个服务: ${partial.map((s) => s.name).join(', ')}`);
 }
 
-function findGroup(groups: ServiceGroup[], query: string): ServiceGroup {
-  const q = (query || '').trim();
-  const exact = groups.find((g) => g.id === q || g.name.toLowerCase() === q.toLowerCase());
-  if (exact) return exact;
-  const partial = groups.find((g) => g.name.toLowerCase().includes(q.toLowerCase()));
-  if (partial) return partial;
+function findGroup(groups: ServiceGroup[], query: unknown): ServiceGroup {
+  const q = typeof query === 'string' ? query.trim() : '';
+  if (!q) throw new Error('请提供编排组名称或 ID');
+  const byId = groups.find((g) => g.id === q);
+  if (byId) return byId;
+  const lower = q.toLowerCase();
+  const exact = groups.filter((g) => g.name.toLowerCase() === lower);
+  const matches = exact.length ? exact : groups.filter((g) => g.name.toLowerCase().includes(lower));
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) throw new Error(`「${q}」匹配多个编排组，请指定编排组 ID`);
   throw new Error(`未找到匹配的编排组「${q}」`);
 }
 
@@ -597,7 +595,7 @@ export function createMcpController(deps: {
       }
 
       case 'start_group': {
-        const grp = findGroup(cfg.groups, String(args.group || ''));
+        const grp = findGroup(cfg.groups, args.group);
         const preset = args.preset ? String(args.preset) : undefined;
         if (args.waitForReady === true) {
           const waitTimeoutMs =
@@ -666,7 +664,7 @@ export function createMcpController(deps: {
       }
 
       case 'stop_group': {
-        const grp = findGroup(cfg.groups, String(args.group || ''));
+        const grp = findGroup(cfg.groups, args.group);
         await deps.pm.stopGroup(grp);
         return `已停止编排组「${grp.name}」内的全部服务。`;
       }
@@ -758,7 +756,7 @@ export function createMcpController(deps: {
         } else if (svcQuery) {
           const svc = findService(cfg.services, svcQuery);
           const rt = deps.pm.getRuntime(svc.id);
-          targetUrl = resolveServiceProbeUrl(svc, rt.detectedPort, rt.detectedUrls, pathArg);
+          targetUrl = resolveServiceProbeUrl(svc, rt.detectedPort, pathArg);
         } else {
           throw new Error('请提供 `service` 或 `url` 参数');
         }
@@ -776,10 +774,10 @@ export function createMcpController(deps: {
 
       case 'verify_service': {
         const svc = findService(cfg.services, String(args.service || ''));
-        const actionRaw = String(args.action || 'restart').toLowerCase();
-        const action = ['restart', 'ensure_running', 'start', 'check_only'].includes(actionRaw)
-          ? actionRaw
-          : 'restart';
+        const action = args.action === undefined ? 'restart' : args.action;
+        if (typeof action !== 'string' || !['restart', 'ensure_running', 'start', 'check_only'].includes(action)) {
+          throw new Error('无效的 action，请指定 restart、ensure_running、start 或 check_only');
+        }
         const presetArg = String(args.preset || '').trim();
         const waitTimeoutMs = Math.min(120000, Math.max(2000, Number(args.waitTimeoutMs || 25000)));
         const clearPrev =
@@ -792,13 +790,6 @@ export function createMcpController(deps: {
               (p) => p.id === presetArg || p.name.toLowerCase() === presetArg.toLowerCase()
             )
           : undefined;
-        if (foundPreset && svc.activePresetId !== foundPreset.id) {
-          await deps.commitConfig((draft) => {
-            const target = draft.services.find((s) => s.id === svc.id);
-            if (target) target.activePresetId = foundPreset.id;
-          });
-        }
-
         const currentRt = deps.pm.getRuntime(svc.id);
         const previousSnapshot = {
           previousStatus: currentRt.status,
@@ -813,7 +804,14 @@ export function createMcpController(deps: {
         const shouldLaunch =
           action === 'restart' ||
           action === 'start' ||
-          (action === 'ensure_running' && currentRt.status !== 'running');
+          (action === 'ensure_running' && currentRt.status !== 'running' && currentRt.status !== 'starting');
+
+        if (shouldLaunch && foundPreset && svc.activePresetId !== foundPreset.id) {
+          await deps.commitConfig((draft) => {
+            const target = draft.services.find((s) => s.id === svc.id);
+            if (target) target.activePresetId = foundPreset.id;
+          });
+        }
 
         if (action === 'restart') {
           await deps.pm.stopService(svc.id);
@@ -825,8 +823,11 @@ export function createMcpController(deps: {
             presetId: foundPreset?.id,
             presetName: !foundPreset && presetArg ? presetArg : undefined,
             clearPreviousLogs: clearPrev,
+            onlyIfStopped: action === 'ensure_running',
           });
-          await deps.pm.waitForServiceReady(latestSvc.id, waitTimeoutMs);
+        }
+        if (shouldLaunch || (action === 'ensure_running' && currentRt.status === 'starting')) {
+          await deps.pm.waitForServiceReady(svc.id, waitTimeoutMs);
         }
 
         const latestCfg = deps.getConfig();
@@ -836,12 +837,7 @@ export function createMcpController(deps: {
 
         let httpProbe: LoopbackProbeResult | null = null;
         if (healthPath && rt.status === 'running') {
-          const probeUrl = resolveServiceProbeUrl(
-            latestSvc,
-            rt.detectedPort,
-            rt.detectedUrls,
-            healthPath
-          );
+          const probeUrl = resolveServiceProbeUrl(latestSvc, rt.detectedPort, healthPath);
           for (let attempt = 0; attempt < 4; attempt++) {
             httpProbe = await runLoopbackHttpProbe({
               url: probeUrl,
