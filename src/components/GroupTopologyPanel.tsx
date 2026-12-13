@@ -62,14 +62,8 @@ export function GroupTopologyPanel({
         return;
       }
       const presetName = selectedGroupPresetName || group.defaultPresetName || undefined;
-      for (const sid of toStart) {
-        const item = group.items.find((it) => it.serviceId === sid);
-        await api.startService(sid, {
-          presetId: item?.presetId,
-          presetName: item?.presetId ? undefined : presetName,
-        });
-      }
-      onShowToast(`已按依赖顺序触发启动 ${toStart.length} 个服务`);
+      await api.startGroup(group.id, presetName, targetServiceId);
+      onShowToast(`已提交后端按 DAG 依赖链启动（涉及 ${toStart.length} 个未运行服务）`);
     } catch (err: unknown) {
       onShowToast(
         `启动依赖链失败: ${err instanceof Error ? err.message : String(err)}`,

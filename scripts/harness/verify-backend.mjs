@@ -2416,6 +2416,292 @@ process.on('SIGTERM', () => { clearInterval(keepAlive); process.exit(0); });
       },
       results
     );
+
+    // 19. TCP readiness re-verification (flapping port) & invalid readyPattern rejection
+    await runTest(
+      'Readiness hardening: closed TCP port cannot falsely pass and invalid readyPattern is rejected with 400',
+      async () => {
+        // 19a. Invalid readyPattern must be rejected on create & update
+        const badCreate = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-invalid-regex-svc',
+          type: 'custom',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" -e "console.log('hi')"`,
+          readyPattern: '[',
+        });
+        assert.equal(
+          badCreate.status,
+          400,
+          `POST /api/services with broken readyPattern must return 400, got ${badCreate.status}: ${badCreate.text}`
+        );
+
+        const flapPort = await getFreePort();
+        const flapScript = path.join(fixturesDir, 'flapping-tcp-service.cjs');
+        fs.writeFileSync(
+          flapScript,
+          `const net = require('node:net');
+const port = Number(process.env.PORT);
+const srv = net.createServer((s) => s.end());
+srv.listen(port, '127.0.0.1', () => {
+  console.log('Temp port opened on ' + port);
+  setTimeout(() => {
+    srv.close(() => {
+      console.log('Temp port closed');
+      setTimeout(() => {
+        console.log('FLAP_READY_LINE');
+      }, 300);
+    });
+  }, 500);
+});
+const keepAlive = setInterval(() => {}, 10000);
+process.on('SIGTERM', () => { clearInterval(keepAlive); process.exit(0); });
+`,
+          'utf-8'
+        );
+
+        const createFlap = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-flapping-tcp-svc',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${flapScript}"`,
+          port: flapPort,
+          readyPattern: 'FLAP_READY_LINE',
+          vars: [{ key: 'PORT', value: String(flapPort), enabled: true }],
+        });
+        assert.ok(createFlap.status === 200 || createFlap.status === 201);
+        const flapId = createFlap.json.id;
+        createdServiceIds.push(flapId);
+
+        const badUpdate = await apiJson(baseUrl, token, 'PUT', `/api/services/${flapId}`, {
+          readyPattern: '(',
+        });
+        assert.equal(
+          badUpdate.status,
+          400,
+          `PUT /api/services/:id with broken readyPattern must return 400, got ${badUpdate.status}`
+        );
+
+        // Port opens for 500ms, closes, then FLAP_READY_LINE is printed -> must NOT falsely pass!
+        const flapVerify = await mcpTool(baseUrl, token, 'verify_service', {
+          service: flapId,
+          action: 'start',
+          waitTimeoutMs: 2200,
+        });
+        assert.equal(flapVerify.isError, false, flapVerify.text);
+        assert.equal(
+          flapVerify.parsed?.verdict,
+          'fail',
+          `Service whose TCP port closed before ready log must NOT pass: ${flapVerify.text}`
+        );
+        assert.equal(flapVerify.parsed?.status, 'starting');
+        assert.equal(flapVerify.parsed?.readiness?.status, 'timeout');
+        assert.equal(await isTcpPortOpen(flapPort), false);
+
+        await mcpTool(baseUrl, token, 'stop_service', { service: flapId });
+      },
+      results
+    );
+
+    // 20. MCP start_group(waitForReady=true), targetServiceId DAG chain blocking, & verify_service resolvedPreviousFailure
+    await runTest(
+      'Orchestration & MCP hardening: start_group(waitForReady) waits in parallel mode, targetServiceId blocks downstream on failure, and check_only does not false-report recovery',
+      async () => {
+        const parPort = await getFreePort();
+        const parSlowScript = path.join(fixturesDir, 'parallel-slow-ready.cjs');
+        fs.writeFileSync(
+          parSlowScript,
+          `const http = require('node:http');
+const port = Number(process.env.PORT);
+const emitErr = process.env.EMIT_ERR === '1';
+setTimeout(() => {
+  const srv = http.createServer((req, res) => { res.end('ok'); });
+  srv.listen(port, '127.0.0.1', () => {
+    console.log('PARALLEL_SLOW_READY :' + port);
+    if (emitErr) {
+      console.error('ERROR: synthetic non-fatal startup warning error');
+    }
+  });
+}, 1400);
+`,
+          'utf-8'
+        );
+
+        const failUpScript = path.join(fixturesDir, 'chain-upstream-fail.cjs');
+        fs.writeFileSync(
+          failUpScript,
+          `console.error('FATAL: chain upstream failed'); process.exit(1);\n`,
+          'utf-8'
+        );
+
+        const markerFile = path.join(fixturesDir, 'downstream-should-not-run.marker');
+        if (fs.existsSync(markerFile)) fs.unlinkSync(markerFile);
+        const downCheckScript = path.join(fixturesDir, 'chain-downstream-marker.cjs');
+        fs.writeFileSync(
+          downCheckScript,
+          `const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(markerFile)}, 'started');
+setInterval(() => {}, 10000);
+`,
+          'utf-8'
+        );
+
+        const sPar = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-par-slow',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${parSlowScript}"`,
+          port: parPort,
+          readyPattern: 'PARALLEL_SLOW_READY',
+          vars: [
+            { key: 'PORT', value: String(parPort), enabled: true },
+            { key: 'EMIT_ERR', value: '1', enabled: true },
+          ],
+        });
+        const sUpFail = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-chain-up-fail',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${failUpScript}"`,
+        });
+        const sDownTarget = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-chain-down-target',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${downCheckScript}"`,
+        });
+        const sSide = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-chain-side-unrelated',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${downCheckScript}"`,
+        });
+        const parId = sPar.json.id;
+        const upFailId = sUpFail.json.id;
+        const downTargetId = sDownTarget.json.id;
+        const sideId = sSide.json.id;
+        createdServiceIds.push(parId, upFailId, downTargetId, sideId);
+
+        const parGrpRes = await apiJson(baseUrl, token, 'POST', '/api/groups', {
+          name: '并行慢启动等待验证组',
+          launchMode: 'parallel',
+          items: [{ serviceId: parId }],
+        });
+        const chainGrpRes = await apiJson(baseUrl, token, 'POST', '/api/groups', {
+          name: '拓扑子链阻塞验证组',
+          launchMode: 'parallel',
+          items: [
+            { serviceId: upFailId },
+            { serviceId: downTargetId, dependsOn: [upFailId] },
+            { serviceId: sideId },
+          ],
+        });
+        assert.equal(parGrpRes.status, 200);
+        assert.equal(chainGrpRes.status, 200);
+        const parGrpId = parGrpRes.json.id;
+        const chainGrpId = chainGrpRes.json.id;
+
+        try {
+          // 20a. MCP start_group(waitForReady=true) in parallel mode MUST wait for 1.4s slow service
+          const grpStart = await mcpTool(baseUrl, token, 'start_group', {
+            group: parGrpId,
+            waitForReady: true,
+            waitTimeoutMs: 15000,
+          });
+          assert.equal(grpStart.isError, false, grpStart.text);
+          assert.equal(
+            grpStart.parsed?.verdict,
+            'pass',
+            `start_group(waitForReady=true) in parallel mode must wait until slow service is running: ${grpStart.text}`
+          );
+          assert.equal(grpStart.parsed?.members?.[0]?.status, 'running');
+
+          // 20b. verify_service(check_only) on running service with ERROR log must NOT report resolvedPreviousFailure=true
+          await new Promise((r) => setTimeout(r, 150));
+          const checkWithErr = await mcpTool(baseUrl, token, 'verify_service', {
+            service: parId,
+            action: 'check_only',
+          });
+          assert.equal(checkWithErr.parsed?.verdict, 'pass');
+          assert.ok(
+            Number(checkWithErr.parsed?.comparison?.previousErrorCount || 0) >= 1,
+            `Expected previousErrorCount >= 1, got ${checkWithErr.text}`
+          );
+          assert.equal(
+            checkWithErr.parsed?.comparison?.resolvedPreviousFailure,
+            false,
+            `check_only without recovery must NOT claim resolvedPreviousFailure=true: ${checkWithErr.text}`
+          );
+
+          // Fix EMIT_ERR=0 and restart -> now resolvedPreviousFailure MUST be true
+          await apiJson(baseUrl, token, 'PUT', `/api/services/${parId}`, {
+            vars: [
+              { key: 'PORT', value: String(parPort), enabled: true },
+              { key: 'EMIT_ERR', value: '0', enabled: true },
+            ],
+          });
+          const fixedVerify = await mcpTool(baseUrl, token, 'verify_service', {
+            service: parId,
+            action: 'restart',
+            waitTimeoutMs: 15000,
+          });
+          assert.equal(fixedVerify.parsed?.verdict, 'pass', fixedVerify.text);
+          assert.equal(fixedVerify.parsed?.errorCount, 0);
+          assert.equal(
+            fixedVerify.parsed?.comparison?.resolvedPreviousFailure,
+            true,
+            `Clean restart after errors should report resolvedPreviousFailure=true: ${fixedVerify.text}`
+          );
+          await mcpTool(baseUrl, token, 'stop_service', { service: parId });
+
+          // 20c. POST /api/groups/:id/start with invalid targetServiceId returns 400
+          const badTarget = await apiJson(
+            baseUrl,
+            token,
+            'POST',
+            `/api/groups/${chainGrpId}/start`,
+            { targetServiceId: 'non-existent-svc' }
+          );
+          assert.equal(badTarget.status, 400);
+
+          // 20d. POST /api/groups/:id/start with targetServiceId blocks downstream when upstream fails & leaves unrelated side untouched
+          const chainStart = await apiJson(
+            baseUrl,
+            token,
+            'POST',
+            `/api/groups/${chainGrpId}/start`,
+            { targetServiceId: downTargetId }
+          );
+          assert.equal(chainStart.status, 200);
+
+          let boot = null;
+          for (let i = 0; i < 40; i++) {
+            await new Promise((r) => setTimeout(r, 150));
+            boot = await apiJson(baseUrl, token, 'GET', '/api/bootstrap');
+            if (
+              boot.json.runtimes?.[upFailId]?.status === 'error' &&
+              (boot.json.runtimes?.[downTargetId]?.lastError || '').includes('上游依赖')
+            ) {
+              break;
+            }
+          }
+          assert.equal(boot.json.runtimes?.[upFailId]?.status, 'error');
+          assert.equal(boot.json.runtimes?.[downTargetId]?.status, 'stopped');
+          assert.match(boot.json.runtimes?.[downTargetId]?.lastError || '', /上游依赖/);
+          assert.equal(boot.json.runtimes?.[sideId]?.status, 'stopped');
+          assert.equal(
+            fs.existsSync(markerFile),
+            false,
+            'Neither blocked downstream nor unrelated side service should have started'
+          );
+        } finally {
+          await apiJson(baseUrl, token, 'POST', `/api/groups/${parGrpId}/stop`, {}).catch(() => {});
+          await apiJson(baseUrl, token, 'POST', `/api/groups/${chainGrpId}/stop`, {}).catch(() => {});
+          await apiJson(baseUrl, token, 'DELETE', `/api/groups/${parGrpId}`).catch(() => {});
+          await apiJson(baseUrl, token, 'DELETE', `/api/groups/${chainGrpId}`).catch(() => {});
+        }
+      },
+      results
+    );
   } finally {
     // Cleanup temporary services & restore MCP mode when targeting external server
     if (baseUrl && token) {

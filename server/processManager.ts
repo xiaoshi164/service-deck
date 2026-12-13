@@ -140,6 +140,7 @@ interface ManagedProcess {
   defaultReadyMatched: boolean;
   readyMethod: ServiceReadinessMethod;
   probeWake?: () => void;
+  probeWakePending?: boolean;
 }
 
 export interface ProcessManagerOptions {
@@ -147,6 +148,13 @@ export interface ProcessManagerOptions {
   onLogsBatch: (serviceId: string, entries: LogEntry[]) => void;
   onLogsCleared: (serviceId: string) => void;
   terminator?: (seedPids: number[]) => Promise<TerminateTreeResult>;
+}
+
+export interface StartGroupOptions {
+  presetNameOverride?: string;
+  waitForAllReady?: boolean;
+  waitTimeoutMs?: number;
+  targetServiceId?: string;
 }
 
 export class ProcessManager {
@@ -371,12 +379,8 @@ export class ProcessManager {
                 if (wslPort) {
                   // WSL port listening is tracked in monitorWsl
                 } else if (managed.targetPort) {
-                  if (managed.portListening) {
-                    this.markServiceReady(serviceId, managed, 'tcp', managed.targetPort);
-                    immediateDirty = false;
-                  } else {
-                    managed.probeWake?.();
-                  }
+                  // Always re-verify live TCP connectivity before marking ready
+                  this.wakeTcpProbe(managed);
                 } else {
                   this.markServiceReady(serviceId, managed, 'regex');
                   immediateDirty = false;
@@ -388,12 +392,7 @@ export class ProcessManager {
                 (DEFAULT_READY_RE.test(plain) || (port !== undefined && port === managed.targetPort))
               ) {
                 managed.defaultReadyMatched = true;
-                if (managed.portListening) {
-                  this.markServiceReady(serviceId, managed, 'tcp', managed.targetPort);
-                  immediateDirty = false;
-                } else {
-                  managed.probeWake?.();
-                }
+                this.wakeTcpProbe(managed);
               }
             } else if (!wslPort) {
               if (DEFAULT_READY_RE.test(plain) || port !== undefined) {
@@ -491,8 +490,8 @@ export class ProcessManager {
       allRuntimes
     );
 
-    const explicitReadyPattern = service.readyPattern?.trim() || undefined;
-    const explicitReadyRe = explicitReadyPattern ? safeRegExp(explicitReadyPattern) : null;
+    const explicitReadyPattern = validateReadyPattern(service.readyPattern);
+    const explicitReadyRe = explicitReadyPattern ? new RegExp(explicitReadyPattern, 'i') : null;
     const targetPort = preview.port;
     const readyMethod: ServiceReadinessMethod = targetPort
       ? 'tcp'
@@ -683,7 +682,7 @@ export class ProcessManager {
 
     child.on('error', (err) => {
       clearTimeout(readyFallbackTimer);
-      managed.probeWake?.();
+      this.wakeTcpProbe(managed);
       if (this.processes.get(service.id)?.runToken !== runToken) return;
       managed.rootExited = true;
       if (wsl) void wsl.discard().catch(() => {});
@@ -711,7 +710,7 @@ export class ProcessManager {
     child.on('close', (code, signal) => {
       clearTimeout(readyFallbackTimer);
       managed.rootExited = true;
-      managed.probeWake?.();
+      this.wakeTcpProbe(managed);
       if (this.processes.get(service.id)?.runToken !== runToken) {
         // Stale exit callback from an older instance; do NOT overwrite the newer instance!
         managed.readyResolvers.splice(0).forEach((fn) => fn());
@@ -842,11 +841,19 @@ export class ProcessManager {
     this.dirtyStatusIds.delete(serviceId);
     this.onStatusChange({ ...rt });
     managed.readyResolvers.splice(0).forEach((fn) => fn());
-    managed.probeWake?.();
+    this.wakeTcpProbe(managed);
     if (logMsg) {
       this.pushLog(serviceId, logMsg, 'system', undefined, managed.runToken);
     }
     return true;
+  }
+
+  private wakeTcpProbe(managed: ManagedProcess): void {
+    if (managed.probeWake) {
+      managed.probeWake();
+    } else {
+      managed.probeWakePending = true;
+    }
   }
 
   private async monitorTcpReadiness(
@@ -856,6 +863,11 @@ export class ProcessManager {
   ): Promise<void> {
     const waitSlice = (ms: number) =>
       new Promise<void>((resolve) => {
+        if (managed.probeWakePending) {
+          managed.probeWakePending = false;
+          resolve();
+          return;
+        }
         let done = false;
         const finish = () => {
           if (done) return;
@@ -880,9 +892,10 @@ export class ProcessManager {
     }
 
     while (stillWaiting()) {
-      if (await probeTcpPort(targetPort)) {
-        if (!stillWaiting()) break;
-        managed.portListening = true;
+      const listening = await probeTcpPort(targetPort);
+      if (!stillWaiting()) break;
+      managed.portListening = listening;
+      if (listening) {
         const canReady = managed.explicitReadyRe
           ? managed.patternMatched
           : !managed.wasPortOpenBeforeSpawn || managed.defaultReadyMatched;
@@ -902,6 +915,7 @@ export class ProcessManager {
       await waitSlice(350);
     }
     managed.probeWake = undefined;
+    managed.probeWakePending = false;
   }
 
   private async monitorWsl(serviceId: string, managed: ManagedProcess, wsl: WslService): Promise<void> {
@@ -1051,7 +1065,7 @@ export class ProcessManager {
     }
 
     // All tracked processes confirmed dead -> safely clear tracking & broadcast stopped
-    managed.probeWake?.();
+    this.wakeTcpProbe(managed);
     this.processes.delete(serviceId);
     managed.readyResolvers.splice(0).forEach((fn) => fn());
     liveRt.status = 'stopped';
@@ -1151,22 +1165,47 @@ export class ProcessManager {
   public async startGroup(
     group: ServiceGroup,
     config: AppConfig,
-    presetNameOverride?: string
+    presetOrOptions?: string | StartGroupOptions
   ): Promise<void> {
-    const targetPresetName = presetNameOverride || group.defaultPresetName;
+    const opts: StartGroupOptions =
+      typeof presetOrOptions === 'string'
+        ? { presetNameOverride: presetOrOptions }
+        : presetOrOptions || {};
+    const targetPresetName = opts.presetNameOverride || group.defaultPresetName;
+    const waitForAllReady = Boolean(opts.waitForAllReady);
+    const waitTimeoutMs = Math.min(
+      120000,
+      Math.max(2000, opts.waitTimeoutMs ?? 60000)
+    );
     const serviceMap = new Map(config.services.map((s) => [s.id, s]));
 
     // Deduplicate group items by serviceId while preserving declaration order
     const seenIds = new Set<string>();
-    const uniqueItems: ServiceGroupItem[] = [];
+    const allUniqueItems: ServiceGroupItem[] = [];
     for (const item of group.items) {
       if (!seenIds.has(item.serviceId)) {
         seenIds.add(item.serviceId);
-        uniqueItems.push(item);
+        allUniqueItems.push(item);
       }
     }
 
-    const depsMap = sanitizeGroupDependencies(uniqueItems);
+    const fullDepsMap = sanitizeGroupDependencies(allUniqueItems);
+
+    let uniqueItems = allUniqueItems;
+    let depsMap = fullDepsMap;
+    if (opts.targetServiceId) {
+      const chainIds = collectUpstreamDependencyIds(fullDepsMap, allUniqueItems, opts.targetServiceId);
+      if (chainIds.size === 0) return;
+      uniqueItems = allUniqueItems.filter((it) => chainIds.has(it.serviceId));
+      depsMap = new Map<string, string[]>();
+      for (const it of uniqueItems) {
+        depsMap.set(
+          it.serviceId,
+          (fullDepsMap.get(it.serviceId) || []).filter((d) => chainIds.has(d))
+        );
+      }
+    }
+
     const hasExplicitDeps = Array.from(depsMap.values()).some((deps) => deps.length > 0);
 
     if (hasExplicitDeps) {
@@ -1270,9 +1309,10 @@ export class ProcessManager {
             }
           }
 
-          const mustWaitReady = dependedBySomeone.has(svc.id) || Boolean(item.waitForReady);
+          const mustWaitReady =
+            dependedBySomeone.has(svc.id) || Boolean(item.waitForReady) || waitForAllReady;
           if (mustWaitReady) {
-            await this.waitForServiceReady(svc.id, 60000);
+            await this.waitForServiceReady(svc.id, waitTimeoutMs);
             const afterStatus = this.getRuntime(svc.id).status;
             if (afterStatus !== 'running') {
               finish({
@@ -1304,14 +1344,19 @@ export class ProcessManager {
           const svc = serviceMap.get(item.serviceId);
           if (!svc) return;
           const st = this.getRuntime(svc.id).status;
-          if (st === 'running' || st === 'starting') return;
-          try {
-            await this.startService(svc, config, {
-              presetId: item.presetId,
-              presetName: item.presetId ? undefined : targetPresetName,
-            });
-          } catch {
-            // Do not abort launching other services in the group
+          if (st !== 'running' && st !== 'starting') {
+            try {
+              await this.startService(svc, config, {
+                presetId: item.presetId,
+                presetName: item.presetId ? undefined : targetPresetName,
+              });
+            } catch {
+              // Do not abort launching other services in the group
+              return;
+            }
+          }
+          if (waitForAllReady || item.waitForReady) {
+            await this.waitForServiceReady(svc.id, waitTimeoutMs);
           }
         })
       );
@@ -1336,8 +1381,8 @@ export class ProcessManager {
           continue;
         }
       }
-      if (item.waitForReady) {
-        await this.waitForServiceReady(svc.id, 15000);
+      if (item.waitForReady || waitForAllReady) {
+        await this.waitForServiceReady(svc.id, waitForAllReady ? waitTimeoutMs : 15000);
       }
       if (item.delayMs && item.delayMs > 0) {
         await new Promise((r) => setTimeout(r, item.delayMs));
@@ -1422,10 +1467,38 @@ export function sanitizeGroupDependencies(items: ServiceGroupItem[]): Map<string
   return depsMap;
 }
 
-function safeRegExp(pattern: string): RegExp | null {
-  try {
-    return new RegExp(pattern, 'i');
-  } catch {
-    return null;
+function collectUpstreamDependencyIds(
+  depsMap: Map<string, string[]>,
+  items: ServiceGroupItem[],
+  targetServiceId: string
+): Set<string> {
+  const result = new Set<string>();
+  if (!items.some((it) => it.serviceId === targetServiceId)) {
+    return result;
   }
+  const visit = (id: string) => {
+    if (result.has(id)) return;
+    result.add(id);
+    for (const dep of depsMap.get(id) || []) {
+      visit(dep);
+    }
+  };
+  visit(targetServiceId);
+  return result;
+}
+
+export function validateReadyPattern(pattern?: string | null): string | undefined {
+  if (pattern === undefined || pattern === null) return undefined;
+  if (typeof pattern !== 'string') {
+    throw new Error('就绪日志正则 (readyPattern) 必须是字符串');
+  }
+  const trimmed = pattern.trim();
+  if (!trimmed) return undefined;
+  try {
+    new RegExp(trimmed, 'i');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`就绪日志正则 (readyPattern) 无效: ${msg}`);
+  }
+  return trimmed;
 }

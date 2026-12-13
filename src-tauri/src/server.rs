@@ -837,6 +837,9 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
     if let Some(distro) = &wsl_distro {
         crate::wsl::validate_target(distro, &cwd)?;
     }
+    let ready_pattern = crate::process_manager::validate_ready_pattern(
+        v.get("readyPattern").and_then(|x| x.as_str()),
+    )?;
     let required_runtime = v
         .get("requiredRuntime")
         .cloned()
@@ -890,10 +893,7 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
             .unwrap_or_default(),
         presets,
         active_preset_id,
-        ready_pattern: v
-            .get("readyPattern")
-            .and_then(|x| x.as_str())
-            .map(str::to_string),
+        ready_pattern,
         required_runtime,
         java_runtime_id: v
             .get("javaRuntimeId")
@@ -1011,11 +1011,15 @@ async fn update_service(
                 }
                 base_obj.insert("updatedAt".into(), json!(now_ms()));
             }
-            let merged = serde_json::from_value::<ServiceConfig>(base_val)
+            let mut merged = serde_json::from_value::<ServiceConfig>(base_val)
                 .map_err(|_| CommitError::BadRequest("服务配置格式无效".into()))?;
             if let Some(distro) = &merged.wsl_distro {
                 crate::wsl::validate_target(distro, &merged.cwd).map_err(CommitError::BadRequest)?;
             }
+            merged.ready_pattern = crate::process_manager::validate_ready_pattern(
+                merged.ready_pattern.as_deref(),
+            )
+            .map_err(CommitError::BadRequest)?;
             let updated_id = merged.id.clone();
             *svc = merged;
             Ok(updated_id)

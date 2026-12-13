@@ -79,6 +79,7 @@ import {
 import {
   ProcessManager,
   sanitizeGroupDependencies,
+  validateReadyPattern,
 } from '../../dist-server/server/processManager.js';
 import {
   buildSetupUpdatePsScript,
@@ -2335,4 +2336,238 @@ test('MCP diagnose_service supports incremental afterId delta filtering and star
   assert.equal(deltaAfterError.latestLogId, 11);
   assert.equal(deltaAfterError.diagnosis, null);
   assert.deepEqual(deltaAfterError.recentErrorLogIds, []);
+});
+
+test('validateReadyPattern rejects broken regex and normalizes valid patterns', () => {
+  assert.equal(validateReadyPattern(undefined), undefined);
+  assert.equal(validateReadyPattern(null), undefined);
+  assert.equal(validateReadyPattern('   '), undefined);
+  assert.equal(validateReadyPattern('  SERVER_READY:\\d+  '), 'SERVER_READY:\\d+');
+  assert.throws(() => validateReadyPattern('['), /readyPattern/);
+});
+
+test('ProcessManager.startGroup honors waitForAllReady across parallel, sequential, and DAG leaf nodes, and scopes targetServiceId', async () => {
+  function mkMockPm(failIds = new Set()) {
+    const started = [];
+    const waited = [];
+    const runtimes = new Map();
+    const pm = {
+      runtimes,
+      getRuntime(id) {
+        return runtimes.get(id) || { serviceId: id, status: 'stopped', detectedUrls: [], errorCount: 0, warnCount: 0, logCount: 0 };
+      },
+      async startService(svc) {
+        started.push(svc.id);
+        runtimes.set(svc.id, {
+          serviceId: svc.id,
+          status: 'starting',
+          detectedUrls: [],
+          errorCount: 0,
+          warnCount: 0,
+          logCount: 0,
+        });
+      },
+      async waitForServiceReady(id) {
+        waited.push(id);
+        await new Promise((r) => setTimeout(r, 10));
+        runtimes.set(id, {
+          serviceId: id,
+          status: failIds.has(id) ? 'error' : 'running',
+          detectedUrls: [],
+          errorCount: failIds.has(id) ? 1 : 0,
+          warnCount: 0,
+          logCount: 0,
+        });
+      },
+      pushLog() {},
+      onStatusChange() {},
+    };
+    return { pm, started, waited, runtimes };
+  }
+
+  const services = ['db', 'api', 'web', 'other'].map((id) => ({
+    id,
+    name: id,
+    type: 'custom',
+    cwd: process.cwd(),
+    command: 'echo ok',
+    envGroupIds: [],
+    vars: [],
+    presets: [],
+    createdAt: 1,
+    updatedAt: 1,
+  }));
+  const cfg = { ...createEmptyConfig(), services };
+
+  // 1. Parallel group with waitForAllReady=true must wait for EVERY member
+  {
+    const { pm, started, waited } = mkMockPm();
+    const parallelGrp = {
+      id: 'g-par',
+      name: 'par',
+      launchMode: 'parallel',
+      items: [{ serviceId: 'db' }, { serviceId: 'api' }],
+      vars: [],
+    };
+    await ProcessManager.prototype.startGroup.call(pm, parallelGrp, cfg, {
+      waitForAllReady: true,
+      waitTimeoutMs: 5000,
+    });
+    assert.deepEqual([...started].sort(), ['api', 'db']);
+    assert.deepEqual([...waited].sort(), ['api', 'db']);
+  }
+
+  // 2. DAG group with waitForAllReady=true must also wait for leaf node even if item.waitForReady is false
+  {
+    const { pm, started, waited } = mkMockPm();
+    const dagGrp = {
+      id: 'g-dag',
+      name: 'dag',
+      launchMode: 'parallel',
+      items: [
+        { serviceId: 'db', waitForReady: false },
+        { serviceId: 'api', dependsOn: ['db'], waitForReady: false },
+      ],
+      vars: [],
+    };
+    await ProcessManager.prototype.startGroup.call(pm, dagGrp, cfg, {
+      waitForAllReady: true,
+      waitTimeoutMs: 5000,
+    });
+    assert.deepEqual(started, ['db', 'api']);
+    assert.deepEqual(waited, ['db', 'api']);
+  }
+
+  // 3. targetServiceId starts ONLY upstream chain and blocks downstream when upstream fails
+  {
+    const { pm, started, runtimes } = mkMockPm(new Set(['db']));
+    const dagGrp = {
+      id: 'g-chain',
+      name: 'chain',
+      launchMode: 'parallel',
+      items: [
+        { serviceId: 'db' },
+        { serviceId: 'api', dependsOn: ['db'] },
+        { serviceId: 'web', dependsOn: ['api'] },
+        { serviceId: 'other' },
+      ],
+      vars: [],
+    };
+    await ProcessManager.prototype.startGroup.call(pm, dagGrp, cfg, {
+      targetServiceId: 'web',
+    });
+    assert.deepEqual(started, ['db'], 'Failed upstream must block api/web and ignore unrelated other');
+    assert.equal(runtimes.get('other'), undefined);
+    assert.match(runtimes.get('api')?.lastError || '', /上游依赖/);
+    assert.match(runtimes.get('web')?.lastError || '', /上游依赖/);
+  }
+});
+
+test('MCP verify_service comparison.resolvedPreviousFailure does not false-positive on check_only or unresolved errors', async () => {
+  const serviceId = 'svc-cmp';
+  const cfg = {
+    ...createEmptyConfig(),
+    mcp: { enabled: true, mode: 'full', modeConfirmedByUser: true },
+    services: [
+      {
+        id: serviceId,
+        name: 'cmp-api',
+        type: 'node',
+        cwd: process.cwd(),
+        command: 'node index.js',
+        envGroupIds: [],
+        vars: [],
+        presets: [],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+  };
+
+  let runtime = {
+    serviceId,
+    status: 'running',
+    startedAt: 1000,
+    readyAt: 1500,
+    startupDurationMs: 500,
+    readiness: { status: 'ready', method: 'process', durationMs: 500 },
+    detectedUrls: [],
+    errorCount: 1,
+    warnCount: 0,
+    logCount: 1,
+  };
+  let logs = [mkEntry(1, 'stderr', 'ERROR', 'TypeError: boom')];
+  let nextRestartHealthy = false;
+
+  const controller = createMcpController({
+    getConfig: () => cfg,
+    commitConfig: async (fn) => fn(cfg),
+    pm: {
+      getRuntime: () => ({ ...runtime }),
+      getLogs: () => [...logs],
+      getAllRuntimes: () => ({ [serviceId]: { ...runtime } }),
+      async stopService() {
+        runtime = { ...runtime, status: 'stopped' };
+        return { ...runtime };
+      },
+      async startService() {
+        runtime = {
+          ...runtime,
+          status: 'running',
+          startedAt: runtime.startedAt + 1000,
+          readyAt: runtime.startedAt + 1400,
+          startupDurationMs: 400,
+          errorCount: nextRestartHealthy ? 0 : 1,
+          logCount: nextRestartHealthy ? 1 : 2,
+        };
+        logs = nextRestartHealthy
+          ? [mkEntry(2, 'stdout', 'INFO', 'clean boot')]
+          : [mkEntry(2, 'stderr', 'ERROR', 'TypeError: still broken')];
+        return { ...runtime };
+      },
+      async waitForServiceReady() {},
+    },
+    getPort: () => 19527,
+    getAuthToken: () => 'test-token',
+  });
+
+  async function callVerify(args) {
+    let payload = null;
+    await controller.handlePost(
+      {
+        headers: {},
+        body: {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'verify_service', arguments: { service: serviceId, ...args } },
+        },
+      },
+      {
+        setHeader() { return this; },
+        status() { return this; },
+        json(body) { payload = body; return this; },
+      }
+    );
+    return JSON.parse(payload.result.content[0].text);
+  }
+
+  // 1. check_only on running service with existing error must NOT claim resolvedPreviousFailure=true
+  const checkOnly = await callVerify({ action: 'check_only' });
+  assert.equal(checkOnly.verdict, 'pass');
+  assert.equal(checkOnly.comparison.previousErrorCount, 1);
+  assert.equal(checkOnly.comparison.resolvedPreviousFailure, false);
+
+  // 2. restart where error persists must still be false
+  nextRestartHealthy = false;
+  const stillBroken = await callVerify({ action: 'restart' });
+  assert.equal(stillBroken.verdict, 'pass');
+  assert.equal(stillBroken.comparison.resolvedPreviousFailure, false);
+
+  // 3. restart where error is gone must be true
+  nextRestartHealthy = true;
+  const fixed = await callVerify({ action: 'restart' });
+  assert.equal(fixed.verdict, 'pass');
+  assert.equal(fixed.comparison.previousErrorCount, 1);
+  assert.equal(fixed.comparison.resolvedPreviousFailure, true);
 });

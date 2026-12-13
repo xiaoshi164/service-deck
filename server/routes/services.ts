@@ -7,6 +7,7 @@ import {
 } from '../dependencyManager.js';
 import { resolveServiceExecution } from '../envResolver.js';
 import { resolveServiceProbeUrl, runLoopbackHttpProbe } from '../mcp.js';
+import { validateReadyPattern } from '../processManager.js';
 import { detectProjectRuntimeRequirement, discoverAllRuntimes } from '../runtimeManager.js';
 import { suggestScenarioCommands } from '../scenarioRunner.js';
 import { inspectProjectAsync } from '../scanner.js';
@@ -38,6 +39,13 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
         return;
       }
     }
+    let readyPattern: string | undefined;
+    try {
+      readyPattern = validateReadyPattern(body.readyPattern);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
     const svc: ServiceConfig = {
       id: body.id || `svc-${now}-${Math.random().toString(36).slice(2, 7)}`,
       name: body.name.trim(),
@@ -56,7 +64,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
       vars: body.vars || [],
       presets: body.presets || [],
       activePresetId: body.activePresetId || body.presets?.[0]?.id,
-      readyPattern: body.readyPattern?.trim() || undefined,
+      readyPattern,
       requiredRuntime:
         body.requiredRuntime ||
         (body.wslDistro
@@ -97,6 +105,12 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
               continue;
             }
           }
+          let readyPattern: string | undefined;
+          try {
+            readyPattern = validateReadyPattern(body.readyPattern);
+          } catch {
+            continue;
+          }
           const svc: ServiceConfig = {
             id: `svc-${now}-${Math.random().toString(36).slice(2, 8)}`,
             name: body.name.trim(),
@@ -115,7 +129,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
             vars: body.vars || [],
             presets: body.presets || [],
             activePresetId: body.activePresetId || body.presets?.[0]?.id,
-            readyPattern: body.readyPattern?.trim() || undefined,
+            readyPattern,
             requiredRuntime:
               body.requiredRuntime ||
               (body.wslDistro
@@ -181,6 +195,11 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
           } catch (err) {
             throw new HttpCommitError(400, (err as Error).message);
           }
+        }
+        try {
+          next.readyPattern = validateReadyPattern(next.readyPattern);
+        } catch (err) {
+          throw new HttpCommitError(400, (err as Error).message);
         }
         draft.services[idx] = next;
         return next;

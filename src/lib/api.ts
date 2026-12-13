@@ -376,10 +376,13 @@ export const api = {
       method: 'DELETE',
     }),
 
-  startGroup: (id: string, presetName?: string) =>
+  startGroup: (id: string, presetName?: string, targetServiceId?: string) =>
     request<{ ok: boolean }>(`/api/groups/${encodeURIComponent(id)}/start`, {
       method: 'POST',
-      body: JSON.stringify({ presetName }),
+      body: JSON.stringify({
+        ...(presetName ? { presetName } : {}),
+        ...(targetServiceId ? { targetServiceId } : {}),
+      }),
     }),
 
   stopGroup: (id: string) =>

@@ -201,7 +201,14 @@
         "waitForReady": {
           "type": "boolean",
           "default": false,
-          "description": "Wait for DAG launch and return per-service readiness verdict."
+          "description": "Wait for all group services (parallel, sequential, or DAG) to reach ready/failed/timeout and return per-service verdict."
+        },
+        "waitTimeoutMs": {
+          "type": "integer",
+          "minimum": 2000,
+          "maximum": 120000,
+          "default": 60000,
+          "description": "Per-service readiness wait timeout in ms when waitForReady is true."
         }
       },
       "required": [

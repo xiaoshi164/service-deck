@@ -600,7 +600,15 @@ export function createMcpController(deps: {
         const grp = findGroup(cfg.groups, String(args.group || ''));
         const preset = args.preset ? String(args.preset) : undefined;
         if (args.waitForReady === true) {
-          await deps.pm.startGroup(grp, cfg, preset);
+          const waitTimeoutMs =
+            args.waitTimeoutMs !== undefined && Number.isFinite(Number(args.waitTimeoutMs))
+              ? Math.min(120000, Math.max(2000, Math.floor(Number(args.waitTimeoutMs))))
+              : 60000;
+          await deps.pm.startGroup(grp, cfg, {
+            presetNameOverride: preset,
+            waitForAllReady: true,
+            waitTimeoutMs,
+          });
           const latestCfg = deps.getConfig();
           const rts = deps.pm.getAllRuntimes(latestCfg.services);
           const members = grp.items.map((it) => {
@@ -769,13 +777,13 @@ export function createMcpController(deps: {
         const currentRt = deps.pm.getRuntime(svc.id);
         const previousSnapshot = {
           previousStatus: currentRt.status,
+          previousStartedAt: currentRt.startedAt ?? null,
           previousErrorCount: currentRt.errorCount,
           previousStartupDurationMs: currentRt.startupDurationMs ?? null,
-          hadFailure:
+          hadNonRunningFailure:
             currentRt.status === 'error' ||
             currentRt.readiness?.status === 'timeout' ||
-            currentRt.readiness?.status === 'failed' ||
-            currentRt.errorCount > 0,
+            currentRt.readiness?.status === 'failed',
         };
         const shouldLaunch =
           action === 'restart' ||
@@ -851,6 +859,16 @@ export function createMcpController(deps: {
               ? `服务「${latestSvc.name}」未能就绪（status=${rt.status}${rawDiag ? `, 根因: ${rawDiag.headline}` : readinessDetail}）`
               : `服务「${latestSvc.name}」进程运行中，但 HTTP 探活失败：${httpProbe?.error || 'unknown'}`;
 
+        const currentHealthy = verdict === 'pass' && rt.errorCount === 0 && !rawDiag;
+        const instanceChanged =
+          shouldLaunch &&
+          ((rt.startedAt ?? null) !== previousSnapshot.previousStartedAt ||
+            previousSnapshot.previousStatus !== 'running');
+        const resolvedPreviousFailure =
+          currentHealthy &&
+          (previousSnapshot.hadNonRunningFailure ||
+            (previousSnapshot.previousErrorCount > 0 && instanceChanged));
+
         return JSON.stringify(
           {
             verdict,
@@ -869,7 +887,7 @@ export function createMcpController(deps: {
               previousStatus: previousSnapshot.previousStatus,
               previousErrorCount: previousSnapshot.previousErrorCount,
               previousStartupDurationMs: previousSnapshot.previousStartupDurationMs,
-              resolvedPreviousFailure: previousSnapshot.hadFailure && verdict === 'pass',
+              resolvedPreviousFailure,
             },
             httpProbe,
             diagnosis,

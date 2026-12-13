@@ -134,8 +134,22 @@ export function registerGroupRoutes(ctx: ServerRouteContext): void {
       res.status(404).json({ error: '未找到编排组' });
       return;
     }
-    const presetName = req.body?.presetName as string | undefined;
-    void pm.startGroup(group, config, presetName);
+    const presetName =
+      typeof req.body?.presetName === 'string' && req.body.presetName.trim()
+        ? req.body.presetName.trim()
+        : undefined;
+    const targetServiceId =
+      typeof req.body?.targetServiceId === 'string' && req.body.targetServiceId.trim()
+        ? req.body.targetServiceId.trim()
+        : undefined;
+    if (targetServiceId && !group.items.some((it) => it.serviceId === targetServiceId)) {
+      res.status(400).json({ error: '目标服务不属于当前编排组' });
+      return;
+    }
+    void pm.startGroup(group, config, {
+      presetNameOverride: presetName,
+      targetServiceId,
+    });
     res.json({ ok: true });
   });
 

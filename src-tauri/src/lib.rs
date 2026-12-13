@@ -5,6 +5,7 @@ mod dependency_manager;
 pub mod diagnosis;
 mod env_resolver;
 mod group_scenario_runner;
+mod log_ring_buffer;
 mod mcp;
 mod mcp_gateway;
 mod mcp_hub;

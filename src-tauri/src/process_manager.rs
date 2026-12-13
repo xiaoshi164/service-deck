@@ -1,4 +1,5 @@
 use crate::env_resolver::resolve_service_execution;
+use crate::log_ring_buffer::LogRingBuffer;
 use crate::models::{
     now_ms, AppConfig, LogEntry, ServiceConfig, ServiceGroup, ServiceReadinessInfo,
     ServiceReadinessMethod, ServiceReadinessStatus, ServiceRuntime, ServiceRuntimeStatus,
@@ -11,7 +12,7 @@ use crate::port_manager::{
 use crate::runtime_manager::discover_all_runtimes;
 use crate::wsl::WslService;
 use regex::Regex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -92,7 +93,49 @@ fn sanitize_group_dependencies(
     deps_map
 }
 
-const MAX_LOG_LINES: usize = 10_000;
+fn collect_upstream_dependency_ids(
+    deps_map: &HashMap<String, Vec<String>>,
+    items: &[crate::models::ServiceGroupItem],
+    target_service_id: &str,
+) -> HashSet<String> {
+    let mut result = HashSet::new();
+    if !items.iter().any(|it| it.service_id == target_service_id) {
+        return result;
+    }
+    fn visit(
+        id: &str,
+        deps_map: &HashMap<String, Vec<String>>,
+        result: &mut HashSet<String>,
+    ) {
+        if !result.insert(id.to_string()) {
+            return;
+        }
+        if let Some(deps) = deps_map.get(id) {
+            for dep in deps {
+                visit(dep, deps_map, result);
+            }
+        }
+    }
+    visit(target_service_id, deps_map, &mut result);
+    result
+}
+
+#[derive(Default, Clone)]
+pub struct StartGroupOptions {
+    pub preset_name_override: Option<String>,
+    pub wait_for_all_ready: bool,
+    pub wait_timeout_ms: Option<u64>,
+    pub target_service_id: Option<String>,
+}
+
+pub fn validate_ready_pattern(pattern: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = pattern.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    Regex::new(&format!("(?i){}", trimmed))
+        .map_err(|e| format!("就绪日志正则 (readyPattern) 无效: {}", e))?;
+    Ok(Some(trimmed.to_string()))
+}
 
 fn ansi_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -250,7 +293,7 @@ pub struct ProcessManager {
     procs: RwLock<HashMap<String, ManagedProc>>,
     lifecycle: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     runtimes: RwLock<HashMap<String, ServiceRuntime>>,
-    logs: RwLock<HashMap<String, VecDeque<LogEntry>>>,
+    logs: RwLock<HashMap<String, LogRingBuffer>>,
     pending_logs: Mutex<HashMap<String, Vec<LogEntry>>>,
     dirty_status_ids: Mutex<HashSet<String>>,
     next_log_id: AtomicU64,
@@ -403,15 +446,10 @@ impl ProcessManager {
 
     pub async fn get_logs(&self, service_id: &str, limit: Option<usize>) -> Vec<LogEntry> {
         let logs = self.logs.read().await;
-        let Some(deque) = logs.get(service_id) else {
+        let Some(buf) = logs.get(service_id) else {
             return Vec::new();
         };
-        if let Some(lim) = limit.filter(|n| *n > 0) {
-            if deque.len() > lim {
-                return deque.iter().skip(deque.len() - lim).cloned().collect();
-            }
-        }
-        deque.iter().cloned().collect()
+        buf.to_vec(limit)
     }
 
     pub async fn get_group_logs(&self, group: &ServiceGroup) -> Vec<LogEntry> {
@@ -435,43 +473,16 @@ impl ProcessManager {
         after_id: Option<u64>,
     ) -> (Vec<LogEntry>, bool) {
         let logs = self.logs.read().await;
-        let Some(deque) = logs.get(service_id) else {
+        let Some(buf) = logs.get(service_id) else {
             return (Vec::new(), after_id.filter(|n| *n > 0).is_some());
         };
-        let lim = limit.filter(|n| *n > 0);
-        let Some(aid) = after_id.filter(|n| *n > 0) else {
-            let entries = match lim {
-                Some(l) if deque.len() > l => deque.iter().skip(deque.len() - l).cloned().collect(),
-                _ => deque.iter().cloned().collect(),
-            };
-            return (entries, false);
-        };
-        if deque.is_empty() {
-            return (Vec::new(), true);
-        }
-        let last_server_id = deque.back().map(|e| e.id).unwrap_or(0);
-        let anchor_present = deque.iter().any(|e| e.id == aid);
-        if last_server_id < aid || (deque.len() < MAX_LOG_LINES && !anchor_present) {
-            let entries = match lim {
-                Some(l) if deque.len() > l => deque.iter().skip(deque.len() - l).cloned().collect(),
-                _ => deque.iter().cloned().collect(),
-            };
-            return (entries, true);
-        }
-        let mut filtered: Vec<LogEntry> = deque.iter().filter(|e| e.id > aid).cloned().collect();
-        if let Some(l) = lim {
-            if filtered.len() > l {
-                let start = filtered.len() - l;
-                filtered = filtered.split_off(start);
-            }
-        }
-        (filtered, false)
+        buf.get_since(limit, after_id)
     }
 
     pub async fn clear_logs(&self, service_id: &str) {
         {
             let mut logs = self.logs.write().await;
-            logs.insert(service_id.to_string(), VecDeque::new());
+            logs.entry(service_id.to_string()).or_default().clear();
         }
         {
             let mut pending = self.pending_logs.lock().await;
@@ -624,10 +635,7 @@ impl ProcessManager {
                 plain: plain.clone(),
             };
             let buf = logs.entry(service_id.to_string()).or_default();
-            buf.push_back(entry.clone());
-            while buf.len() > MAX_LOG_LINES {
-                buf.pop_front();
-            }
+            buf.push(entry.clone());
             entry
         };
 
@@ -695,16 +703,9 @@ impl ProcessManager {
                                 p.pattern_matched = true;
                                 if wsl_port.is_some() {
                                     ReadyLogAction::None
-                                } else if let Some(tp) = p.target_port {
-                                    if p.port_listening {
-                                        ReadyLogAction::ReadyNow(
-                                            ServiceReadinessMethod::Tcp,
-                                            Some(tp),
-                                            p.run_token,
-                                        )
-                                    } else {
-                                        ReadyLogAction::Wake(Arc::clone(&p.probe_wake))
-                                    }
+                                } else if p.target_port.is_some() {
+                                    // Always re-verify live TCP connectivity before marking ready
+                                    ReadyLogAction::Wake(Arc::clone(&p.probe_wake))
                                 } else {
                                     ReadyLogAction::ReadyNow(
                                         ServiceReadinessMethod::Regex,
@@ -722,15 +723,7 @@ impl ProcessManager {
                                     || extracted_port == Some(tp))
                             {
                                 p.default_ready_matched = true;
-                                if p.port_listening {
-                                    ReadyLogAction::ReadyNow(
-                                        ServiceReadinessMethod::Tcp,
-                                        Some(tp),
-                                        p.run_token,
-                                    )
-                                } else {
-                                    ReadyLogAction::Wake(Arc::clone(&p.probe_wake))
-                                }
+                                ReadyLogAction::Wake(Arc::clone(&p.probe_wake))
                             } else {
                                 ReadyLogAction::None
                             }
@@ -829,15 +822,14 @@ impl ProcessManager {
                 .and_then(|old| old.startup_duration_ms.or(old.prev_startup_duration_ms))
         };
 
-        let explicit_ready_pattern = service
-            .ready_pattern
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let explicit_ready_re = explicit_ready_pattern
-            .as_deref()
-            .and_then(|pat| Regex::new(&format!("(?i){}", pat)).ok());
+        let explicit_ready_pattern = validate_ready_pattern(service.ready_pattern.as_deref())?;
+        let explicit_ready_re = match explicit_ready_pattern.as_deref() {
+            Some(pat) => Some(
+                Regex::new(&format!("(?i){}", pat))
+                    .map_err(|e| format!("就绪日志正则 (readyPattern) 无效: {}", e))?,
+            ),
+            None => None,
+        };
         let has_explicit_ready_re = explicit_ready_re.is_some();
         let target_port = resolved.preview.port;
         let ready_method = if target_port.is_some() {
@@ -1174,12 +1166,13 @@ impl ProcessManager {
                         break;
                     }
 
-                    if probe_tcp_port(port).await {
-                        let can_ready = {
-                            let mut procs = pm_fb.procs.write().await;
-                            if let Some(p) = procs.get_mut(&sid_fb) {
-                                if p.run_token == run_token && !p.stopping {
-                                    p.port_listening = true;
+                    let listening = probe_tcp_port(port).await;
+                    let can_ready = {
+                        let mut procs = pm_fb.procs.write().await;
+                        if let Some(p) = procs.get_mut(&sid_fb) {
+                            if p.run_token == run_token && !p.stopping {
+                                p.port_listening = listening;
+                                if listening {
                                     if p.explicit_ready_re.is_some() {
                                         p.pattern_matched
                                     } else {
@@ -1191,33 +1184,35 @@ impl ProcessManager {
                             } else {
                                 false
                             }
-                        };
-                        if can_ready {
-                            if let Some(dur_ms) = pm_fb
-                                .mark_service_ready(
-                                    &sid_fb,
-                                    run_token,
-                                    ServiceReadinessMethod::Tcp,
-                                    Some(port),
-                                )
-                                .await
-                            {
-                                pm_fb
-                                    .push_log(
-                                        &sid_fb,
-                                        format!(
-                                            "\x1b[32m✓ TCP 端口 :{} 探活已连通，服务就绪（启动耗时 {:.1}s）\x1b[0m",
-                                            port,
-                                            dur_ms as f64 / 1000.0
-                                        ),
-                                        "system",
-                                        None,
-                                        Some(run_token),
-                                    )
-                                    .await;
-                            }
-                            break;
+                        } else {
+                            false
                         }
+                    };
+                    if can_ready {
+                        if let Some(dur_ms) = pm_fb
+                            .mark_service_ready(
+                                &sid_fb,
+                                run_token,
+                                ServiceReadinessMethod::Tcp,
+                                Some(port),
+                            )
+                            .await
+                        {
+                            pm_fb
+                                .push_log(
+                                    &sid_fb,
+                                    format!(
+                                        "\x1b[32m✓ TCP 端口 :{} 探活已连通，服务就绪（启动耗时 {:.1}s）\x1b[0m",
+                                        port,
+                                        dur_ms as f64 / 1000.0
+                                    ),
+                                    "system",
+                                    None,
+                                    Some(run_token),
+                                )
+                                .await;
+                        }
+                        break;
                     }
 
                     tokio::select! {
@@ -1802,9 +1797,13 @@ impl ProcessManager {
         self: &Arc<Self>,
         group: ServiceGroup,
         config: AppConfig,
-        preset_name_override: Option<String>,
+        options: StartGroupOptions,
     ) {
-        let target_preset = preset_name_override.or(group.default_preset_name.clone());
+        let target_preset = options
+            .preset_name_override
+            .or(group.default_preset_name.clone());
+        let wait_for_all_ready = options.wait_for_all_ready;
+        let wait_timeout_ms = options.wait_timeout_ms.unwrap_or(60_000).clamp(2_000, 120_000);
         let service_map: HashMap<String, ServiceConfig> = config
             .services
             .iter()
@@ -1813,13 +1812,40 @@ impl ProcessManager {
 
         // Deduplicate items by service_id while preserving declaration order
         let mut seen_ids = HashSet::new();
-        let unique_items: Vec<crate::models::ServiceGroupItem> = group
+        let all_unique_items: Vec<crate::models::ServiceGroupItem> = group
             .items
             .into_iter()
             .filter(|it| seen_ids.insert(it.service_id.clone()))
             .collect();
 
-        let deps_map = sanitize_group_dependencies(&unique_items);
+        let full_deps_map = sanitize_group_dependencies(&all_unique_items);
+        let (unique_items, deps_map) = if let Some(ref target_id) = options.target_service_id {
+            let chain_ids =
+                collect_upstream_dependency_ids(&full_deps_map, &all_unique_items, target_id);
+            if chain_ids.is_empty() {
+                return;
+            }
+            let filtered_items: Vec<crate::models::ServiceGroupItem> = all_unique_items
+                .into_iter()
+                .filter(|it| chain_ids.contains(&it.service_id))
+                .collect();
+            let mut filtered_deps = HashMap::new();
+            for it in &filtered_items {
+                let deps = full_deps_map
+                    .get(&it.service_id)
+                    .map(|ds| {
+                        ds.iter()
+                            .filter(|d| chain_ids.contains(*d))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                filtered_deps.insert(it.service_id.clone(), deps);
+            }
+            (filtered_items, filtered_deps)
+        } else {
+            (all_unique_items, full_deps_map)
+        };
         let has_explicit_deps = deps_map.values().any(|v| !v.is_empty());
 
         if has_explicit_deps {
@@ -1888,7 +1914,8 @@ impl ProcessManager {
                         .collect();
                 let my_tx = tx_map.remove(&item.service_id);
                 let must_wait_ready = depended_by_someone.contains(&item.service_id)
-                    || item.wait_for_ready == Some(true);
+                    || item.wait_for_ready == Some(true)
+                    || wait_for_all_ready;
 
                 handles.push(tokio::spawn(async move {
                     let finish = |ok: bool, reason: Option<String>| {
@@ -1988,7 +2015,7 @@ impl ProcessManager {
                     }
 
                     if must_wait_ready {
-                        pm.wait_for_ready(&svc.id, 60_000).await;
+                        pm.wait_for_ready(&svc.id, wait_timeout_ms).await;
                         let after_status = pm.get_runtime(&svc.id).await.status;
                         if after_status != ServiceRuntimeStatus::Running {
                             let reason = if after_status == ServiceRuntimeStatus::Starting {
@@ -2029,16 +2056,23 @@ impl ProcessManager {
                     } else {
                         target_preset.clone()
                     };
+                    let item_wait = wait_for_all_ready || item.wait_for_ready == Some(true);
                     handles.push(tokio::spawn(async move {
                         let st = pm.get_runtime(&svc.id).await.status;
-                        if st == ServiceRuntimeStatus::Running
-                            || st == ServiceRuntimeStatus::Starting
+                        if st != ServiceRuntimeStatus::Running
+                            && st != ServiceRuntimeStatus::Starting
                         {
-                            return;
+                            if pm
+                                .start_service(svc.clone(), cfg, item.preset_id, pname, false)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
-                        let _ = pm
-                            .start_service(svc, cfg, item.preset_id, pname, false)
-                            .await;
+                        if item_wait {
+                            pm.wait_for_ready(&svc.id, wait_timeout_ms).await;
+                        }
                     }));
                 }
             }
@@ -2070,8 +2104,13 @@ impl ProcessManager {
                     continue;
                 }
             }
-            if item.wait_for_ready == Some(true) {
-                self.wait_for_ready(&svc.id, 15_000).await;
+            if item.wait_for_ready == Some(true) || wait_for_all_ready {
+                let seq_timeout = if wait_for_all_ready {
+                    wait_timeout_ms
+                } else {
+                    15_000
+                };
+                self.wait_for_ready(&svc.id, seq_timeout).await;
             }
             if let Some(ms) = item.delay_ms {
                 if ms > 0 {
@@ -2191,5 +2230,34 @@ mod tests {
         assert!(reset2);
         assert_eq!(after_clear.len(), 1);
         assert_eq!(after_clear[0].plain, "after clear");
+    }
+
+    #[test]
+    fn validate_ready_pattern_accepts_valid_and_rejects_broken_regex() {
+        assert_eq!(validate_ready_pattern(None).unwrap(), None);
+        assert_eq!(validate_ready_pattern(Some("   ")).unwrap(), None);
+        assert_eq!(
+            validate_ready_pattern(Some("  READY_OK\\d+  ")).unwrap(),
+            Some("READY_OK\\d+".to_string())
+        );
+        let err = validate_ready_pattern(Some("[")).unwrap_err();
+        assert!(err.contains("readyPattern"));
+    }
+
+    #[test]
+    fn collect_upstream_dependency_ids_returns_transitive_ancestors_only() {
+        let items = vec![
+            mk_item("db", &[]),
+            mk_item("api", &["db"]),
+            mk_item("web", &["api"]),
+            mk_item("other", &[]),
+        ];
+        let deps = sanitize_group_dependencies(&items);
+        let chain = collect_upstream_dependency_ids(&deps, &items, "web");
+        assert!(chain.contains("db"));
+        assert!(chain.contains("api"));
+        assert!(chain.contains("web"));
+        assert!(!chain.contains("other"));
+        assert!(collect_upstream_dependency_ids(&deps, &items, "missing").is_empty());
     }
 }

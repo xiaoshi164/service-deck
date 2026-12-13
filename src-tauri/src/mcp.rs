@@ -866,7 +866,24 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if wait_for_ready {
-                state.pm.start_group(grp.clone(), cfg.clone(), preset).await;
+                let wait_timeout_ms = args
+                    .get("waitTimeoutMs")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.clamp(2_000, 120_000))
+                    .unwrap_or(60_000);
+                state
+                    .pm
+                    .start_group(
+                        grp.clone(),
+                        cfg.clone(),
+                        crate::process_manager::StartGroupOptions {
+                            preset_name_override: preset,
+                            wait_for_all_ready: true,
+                            wait_timeout_ms: Some(wait_timeout_ms),
+                            target_service_id: None,
+                        },
+                    )
+                    .await;
                 let latest_cfg = state.config.read().await.clone();
                 let rts = state.pm.get_all_runtimes(&latest_cfg.services).await;
                 let mut all_running = !grp.items.is_empty();
@@ -918,7 +935,15 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             let pm = Arc::clone(&state.pm);
             let cfg_clone = cfg.clone();
             tokio::spawn(async move {
-                pm.start_group(grp, cfg_clone, preset).await;
+                pm.start_group(
+                    grp,
+                    cfg_clone,
+                    crate::process_manager::StartGroupOptions {
+                        preset_name_override: preset,
+                        ..Default::default()
+                    },
+                )
+                .await;
             });
             Ok("已触发编排组启动，可通过 list_services 或 get_logs(group=...) 查看进度与聚合日志。".into())
         }
@@ -1142,12 +1167,12 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             let prev_status = prev_rt
                 .map(|r| r.status.clone())
                 .unwrap_or(ServiceRuntimeStatus::Stopped);
+            let prev_started_at = prev_rt.and_then(|r| r.started_at);
             let prev_error_count = prev_rt.map(|r| r.error_count).unwrap_or(0);
             let prev_startup_duration_ms = prev_rt.and_then(|r| r.startup_duration_ms);
-            let prev_had_failure = prev_rt
+            let prev_had_non_running_failure = prev_rt
                 .map(|r| {
                     r.status == ServiceRuntimeStatus::Error
-                        || r.error_count > 0
                         || matches!(
                             r.readiness.as_ref().map(|rd| &rd.status),
                             Some(crate::models::ServiceReadinessStatus::Timeout)
@@ -1277,6 +1302,15 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 )
             };
 
+            let current_healthy =
+                verdict == "pass" && rt_owned.error_count == 0 && raw_diag.is_none();
+            let instance_changed = should_launch
+                && (rt_owned.started_at != prev_started_at
+                    || prev_status != ServiceRuntimeStatus::Running);
+            let resolved_previous_failure = current_healthy
+                && (prev_had_non_running_failure
+                    || (prev_error_count > 0 && instance_changed));
+
             let mut payload = json!({
                 "verdict": verdict,
                 "summary": summary,
@@ -1298,7 +1332,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                     "previousStatus": prev_status,
                     "previousErrorCount": prev_error_count,
                     "previousStartupDurationMs": prev_startup_duration_ms,
-                    "resolvedPreviousFailure": prev_had_failure && verdict == "pass",
+                    "resolvedPreviousFailure": resolved_previous_failure,
                 },
                 "httpProbe": http_probe,
                 "diagnosis": diagnosis,
