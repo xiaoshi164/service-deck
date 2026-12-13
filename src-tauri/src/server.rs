@@ -837,9 +837,12 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
     if let Some(distro) = &wsl_distro {
         crate::wsl::validate_target(distro, &cwd)?;
     }
-    let ready_pattern = crate::process_manager::validate_ready_pattern(
-        v.get("readyPattern").and_then(|x| x.as_str()),
-    )?;
+    let raw_ready_pattern = match v.get("readyPattern") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err("就绪日志正则 (readyPattern) 必须是字符串".to_string()),
+    };
+    let ready_pattern = crate::process_manager::validate_ready_pattern(raw_ready_pattern)?;
     let required_runtime = v
         .get("requiredRuntime")
         .cloned()
@@ -1010,6 +1013,13 @@ async fn update_service(
                     }
                 }
                 base_obj.insert("updatedAt".into(), json!(now_ms()));
+            }
+            if let Some(raw_pat) = patch.get("readyPattern") {
+                if !raw_pat.is_null() && !raw_pat.is_string() {
+                    return Err(CommitError::BadRequest(
+                        "就绪日志正则 (readyPattern) 必须是字符串".into(),
+                    ));
+                }
             }
             let mut merged = serde_json::from_value::<ServiceConfig>(base_val)
                 .map_err(|_| CommitError::BadRequest("服务配置格式无效".into()))?;

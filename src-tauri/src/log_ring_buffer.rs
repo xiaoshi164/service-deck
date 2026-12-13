@@ -3,14 +3,53 @@ use std::collections::VecDeque;
 
 pub const DEFAULT_MAX_LOG_LINES: usize = 10_000;
 pub const DEFAULT_MAX_LOG_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_LOG_ENTRY_BYTES: usize = 256 * 1024;
+
+fn entry_fixed_overhead_bytes(entry: &LogEntry) -> usize {
+    entry.service_id.len() + entry.stream.len() + entry.level.len() + 128
+}
 
 fn estimate_entry_bytes(entry: &LogEntry) -> usize {
-    entry.raw.len()
-        + entry.plain.len()
-        + entry.service_id.len()
-        + entry.stream.len()
-        + entry.level.len()
-        + 128
+    entry.raw.len() + entry.plain.len() + entry_fixed_overhead_bytes(entry)
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn truncate_utf8_for_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let approx_suffix = format!("... [truncated {} bytes]", text.len());
+    if approx_suffix.len() >= max_bytes {
+        let end = floor_char_boundary(text, max_bytes);
+        return text[..end].to_string();
+    }
+    let keep = floor_char_boundary(text, max_bytes - approx_suffix.len());
+    let omitted = text.len() - keep;
+    format!("{}... [truncated {} bytes]", &text[..keep], omitted)
+}
+
+fn cap_entry_to_budget(mut entry: LogEntry, max_entry_bytes: usize) -> LogEntry {
+    if estimate_entry_bytes(&entry) <= max_entry_bytes {
+        return entry;
+    }
+    let overhead = entry_fixed_overhead_bytes(&entry);
+    let payload_budget = max_entry_bytes.saturating_sub(overhead);
+    let max_field_bytes = payload_budget / 2;
+    entry.raw = truncate_utf8_for_bytes(&entry.raw, max_field_bytes);
+    entry.plain = truncate_utf8_for_bytes(&entry.plain, max_field_bytes);
+    entry
 }
 
 /// Fixed-capacity ring log buffer with dual line + byte bounds and
@@ -18,6 +57,7 @@ fn estimate_entry_bytes(entry: &LogEntry) -> usize {
 pub struct LogRingBuffer {
     max_lines: usize,
     max_bytes: usize,
+    max_entry_bytes: usize,
     entries: VecDeque<LogEntry>,
     total_bytes: usize,
     evicted: bool,
@@ -31,9 +71,15 @@ impl Default for LogRingBuffer {
 
 impl LogRingBuffer {
     pub fn new(max_lines: usize, max_bytes: usize) -> Self {
+        Self::with_entry_limit(max_lines, max_bytes, DEFAULT_MAX_LOG_ENTRY_BYTES)
+    }
+
+    pub fn with_entry_limit(max_lines: usize, max_bytes: usize, max_entry_bytes: usize) -> Self {
+        let bounded_max_bytes = max_bytes.max(1024);
         Self {
             max_lines: max_lines.max(1),
-            max_bytes: max_bytes.max(1024),
+            max_bytes: bounded_max_bytes,
+            max_entry_bytes: max_entry_bytes.clamp(1024, bounded_max_bytes),
             entries: VecDeque::new(),
             total_bytes: 0,
             evicted: false,
@@ -64,9 +110,10 @@ impl LogRingBuffer {
         self.evicted = false;
     }
 
-    pub fn push(&mut self, entry: LogEntry) {
-        let entry_bytes = estimate_entry_bytes(&entry);
-        self.entries.push_back(entry);
+    pub fn push(&mut self, entry: LogEntry) -> LogEntry {
+        let bounded = cap_entry_to_budget(entry, self.max_entry_bytes);
+        let entry_bytes = estimate_entry_bytes(&bounded);
+        self.entries.push_back(bounded.clone());
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
 
         while self.entries.len() > self.max_lines {
@@ -86,6 +133,7 @@ impl LogRingBuffer {
                 self.evicted = true;
             }
         }
+        bounded
     }
 
     pub fn to_vec(&self, limit: Option<usize>) -> Vec<LogEntry> {
@@ -194,10 +242,21 @@ mod tests {
     }
 
     #[test]
-    fn retains_single_oversized_entry_safely() {
+    fn truncates_single_oversized_entry_within_strict_byte_budget() {
         let mut buf = LogRingBuffer::new(10, 1024);
-        buf.push(mk_entry(1, &"a".repeat(2000)));
+        let stored = buf.push(mk_entry(1, &"中".repeat(1000)));
         assert_eq!(buf.len(), 1);
-        assert_eq!(buf.to_vec(None)[0].id, 1);
+        assert_eq!(stored.id, 1);
+        assert!(
+            buf.byte_len() <= 1024,
+            "single oversized entry must stay within 1024 byte budget, got {}",
+            buf.byte_len()
+        );
+        assert!(
+            stored.plain.contains("[truncated "),
+            "truncated entry should include truncation marker: {}",
+            stored.plain
+        );
+        assert_eq!(buf.to_vec(None)[0].plain, stored.plain);
     }
 }

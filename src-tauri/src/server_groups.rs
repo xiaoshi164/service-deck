@@ -5,7 +5,6 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -239,53 +238,56 @@ pub async fn delete_group(
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct GroupStartReq {
-    pub preset_name: Option<String>,
-    pub target_service_id: Option<String>,
-}
-
 pub async fn start_group(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-    body: Option<Json<GroupStartReq>>,
+    body: Option<Json<Value>>,
 ) -> Response {
     let cfg = state.config.read().await.clone();
     let Some(group) = cfg.groups.iter().find(|g| g.id == id).cloned() else {
         return err_json(StatusCode::NOT_FOUND, "未找到编排组");
     };
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let pname = req
-        .preset_name
-        .as_deref()
+    let body_obj = match body {
+        None | Some(Json(Value::Null)) => serde_json::Map::new(),
+        Some(Json(Value::Object(map))) => map,
+        Some(Json(_)) => return err_json(StatusCode::BAD_REQUEST, "请求体必须是 JSON 对象"),
+    };
+    let pname = body_obj
+        .get("presetName")
+        .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let target_service_id = req
-        .target_service_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if let Some(ref tid) = target_service_id {
-        if !group.items.iter().any(|it| &it.service_id == tid) {
-            return err_json(StatusCode::BAD_REQUEST, "目标服务不属于当前编排组");
+    let target_service_id = match body_obj.get("targetServiceId") {
+        None => None,
+        Some(v) => {
+            let Some(raw) = v.as_str() else {
+                return err_json(StatusCode::BAD_REQUEST, "targetServiceId 必须是非空字符串");
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return err_json(StatusCode::BAD_REQUEST, "targetServiceId 必须是非空字符串");
+            }
+            if !group.items.iter().any(|it| it.service_id == trimmed) {
+                return err_json(StatusCode::BAD_REQUEST, "目标服务不属于当前编排组");
+            }
+            Some(trimmed.to_string())
         }
-    }
+    };
     let pm = Arc::clone(&state.pm);
     tokio::spawn(async move {
-        pm.start_group(
-            group,
-            cfg,
-            StartGroupOptions {
-                preset_name_override: pname,
-                wait_for_all_ready: false,
-                wait_timeout_ms: None,
-                target_service_id,
-            },
-        )
-        .await;
+        let _ = pm
+            .start_group(
+                group,
+                cfg,
+                StartGroupOptions {
+                    preset_name_override: pname,
+                    wait_for_all_ready: false,
+                    wait_timeout_ms: None,
+                    target_service_id,
+                },
+            )
+            .await;
     });
     Json(json!({ "ok": true })).into_response()
 }

@@ -14,6 +14,7 @@ pub mod models;
 mod playwright_auth_vault;
 mod playwright_runner;
 mod port_manager;
+mod process_group;
 mod process_manager;
 mod wsl;
 mod runtime_manager;

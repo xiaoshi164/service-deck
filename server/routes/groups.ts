@@ -134,17 +134,26 @@ export function registerGroupRoutes(ctx: ServerRouteContext): void {
       res.status(404).json({ error: '未找到编排组' });
       return;
     }
-    const presetName =
-      typeof req.body?.presetName === 'string' && req.body.presetName.trim()
-        ? req.body.presetName.trim()
-        : undefined;
-    const targetServiceId =
-      typeof req.body?.targetServiceId === 'string' && req.body.targetServiceId.trim()
-        ? req.body.targetServiceId.trim()
-        : undefined;
-    if (targetServiceId && !group.items.some((it) => it.serviceId === targetServiceId)) {
-      res.status(400).json({ error: '目标服务不属于当前编排组' });
+    if (req.body !== undefined && (req.body === null || typeof req.body !== 'object' || Array.isArray(req.body))) {
+      res.status(400).json({ error: '请求体必须是 JSON 对象' });
       return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const presetName =
+      typeof body.presetName === 'string' && body.presetName.trim()
+        ? body.presetName.trim()
+        : undefined;
+    let targetServiceId: string | undefined;
+    if (Object.prototype.hasOwnProperty.call(body, 'targetServiceId') && body.targetServiceId !== undefined) {
+      if (typeof body.targetServiceId !== 'string' || !body.targetServiceId.trim()) {
+        res.status(400).json({ error: 'targetServiceId 必须是非空字符串' });
+        return;
+      }
+      targetServiceId = body.targetServiceId.trim();
+      if (!group.items.some((it) => it.serviceId === targetServiceId)) {
+        res.status(400).json({ error: '目标服务不属于当前编排组' });
+        return;
+      }
     }
     void pm.startGroup(group, config, {
       presetNameOverride: presetName,

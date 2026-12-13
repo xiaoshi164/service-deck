@@ -2111,6 +2111,23 @@ test('LogRingBuffer maintains O(1) ring semantics, byte cap, and O(log N) cursor
   assert.equal(smallByteRing.length, 1);
   assert.equal(smallByteRing.last()?.id, 2);
   assert.equal(smallByteRing.hasEvicted, true);
+
+  // Single oversized entry must be truncated strictly within maxBytes (preserving surrogate pairs)
+  const strictSingleRing = new LogRingBuffer(10, 1024);
+  const stored = strictSingleRing.push(mkEntry(1, 'stdout', 'INFO', '🚀'.repeat(1000)));
+  assert.equal(strictSingleRing.length, 1);
+  assert.ok(
+    strictSingleRing.byteLength <= 1024,
+    `Single oversized entry must stay within 1024 bytes, got ${strictSingleRing.byteLength}`
+  );
+  assert.ok(stored.plain.includes('[truncated '), `Expected truncation marker: ${stored.plain}`);
+  assert.equal(strictSingleRing.last()?.plain, stored.plain);
+  // Ensure no lone high surrogate was left at the truncation cut boundary
+  const prefix = stored.plain.slice(0, stored.plain.indexOf('... [truncated '));
+  if (prefix.length > 0) {
+    const lastCode = prefix.charCodeAt(prefix.length - 1);
+    assert.ok(!(lastCode >= 0xd800 && lastCode <= 0xdbff), 'Must not split UTF-16 surrogate pair');
+  }
 });
 
 test('discoverAllRuntimes coalesces concurrent cold scans and keys cache by runtimeStorageDir', async () => {
@@ -2338,12 +2355,33 @@ test('MCP diagnose_service supports incremental afterId delta filtering and star
   assert.deepEqual(deltaAfterError.recentErrorLogIds, []);
 });
 
-test('validateReadyPattern rejects broken regex and normalizes valid patterns', () => {
+test('validateReadyPattern rejects broken, non-string, and non-portable regex and normalizes valid patterns', () => {
   assert.equal(validateReadyPattern(undefined), undefined);
   assert.equal(validateReadyPattern(null), undefined);
   assert.equal(validateReadyPattern('   '), undefined);
   assert.equal(validateReadyPattern('  SERVER_READY:\\d+  '), 'SERVER_READY:\\d+');
-  assert.throws(() => validateReadyPattern('['), /readyPattern/);
+  assert.equal(
+    validateReadyPattern('(?:ready|listening) on (?<port>\\d+)'),
+    '(?:ready|listening) on (?<port>\\d+)'
+  );
+  assert.throws(() => validateReadyPattern(123), /必须是字符串/);
+  assert.throws(() => validateReadyPattern({}), /必须是字符串/);
+  for (const bad of [
+    '[',
+    'ready(?=!) ',
+    'ready(?!x)',
+    '(?<=ok)ready',
+    '(?<!no)ready',
+    '(ready)\\1',
+    '(?<w>ready)\\k<w>',
+    '(?i)ready',
+    '(?P<p>\\d+)',
+    'ready\\q',
+    '[]',
+    '[^]',
+  ]) {
+    assert.throws(() => validateReadyPattern(bad), /readyPattern/, `Expected reject for ${bad}`);
+  }
 });
 
 test('ProcessManager.startGroup honors waitForAllReady across parallel, sequential, and DAG leaf nodes, and scopes targetServiceId', async () => {
@@ -2570,4 +2608,263 @@ test('MCP verify_service comparison.resolvedPreviousFailure does not false-posit
   assert.equal(fixed.verdict, 'pass');
   assert.equal(fixed.comparison.previousErrorCount, 1);
   assert.equal(fixed.comparison.resolvedPreviousFailure, true);
+});
+
+test('ProcessManager.startGroup & MCP start_group preserve per-member timeout even if service becomes ready later', async () => {
+  const services = ['svc-a', 'svc-b'].map((id) => ({
+    id,
+    name: id,
+    type: 'custom',
+    cwd: process.cwd(),
+    command: 'echo ok',
+    envGroupIds: [],
+    vars: [],
+    presets: [],
+    createdAt: 1,
+    updatedAt: 1,
+  }));
+  const seqGrp = {
+    id: 'g-seq-timeout',
+    name: 'seq-timeout',
+    launchMode: 'sequential',
+    items: [{ serviceId: 'svc-a' }, { serviceId: 'svc-b' }],
+    vars: [],
+  };
+  const cfg = {
+    ...createEmptyConfig(),
+    mcp: { enabled: true, mode: 'full', modeConfirmedByUser: true },
+    services,
+    groups: [seqGrp],
+  };
+
+  const runtimes = new Map();
+  const pm = {
+    runtimes,
+    getRuntime(id) {
+      return (
+        runtimes.get(id) || {
+          serviceId: id,
+          status: 'stopped',
+          detectedUrls: [],
+          errorCount: 0,
+          warnCount: 0,
+          logCount: 0,
+        }
+      );
+    },
+    getAllRuntimes(svcs) {
+      const out = {};
+      for (const s of svcs) out[s.id] = this.getRuntime(s.id);
+      return out;
+    },
+    async startService(svc) {
+      runtimes.set(svc.id, {
+        serviceId: svc.id,
+        status: 'starting',
+        readiness: { status: 'pending', method: 'regex' },
+        detectedUrls: [],
+        errorCount: 0,
+        warnCount: 0,
+        logCount: 0,
+      });
+    },
+    async waitForServiceReady(id, timeoutMs) {
+      if (id === 'svc-a') {
+        // svc-a times out during its wait budget...
+        runtimes.set(id, {
+          serviceId: id,
+          status: 'starting',
+          readiness: {
+            status: 'timeout',
+            method: 'regex',
+            durationMs: timeoutMs,
+            reason: `等待就绪超时 (${timeoutMs}ms)：进程未在限定时间内就绪`,
+          },
+          detectedUrls: [],
+          errorCount: 0,
+          warnCount: 0,
+          logCount: 0,
+        });
+      } else {
+        // ...and while svc-b is waiting, svc-a finally transitions to running!
+        runtimes.set('svc-a', {
+          serviceId: 'svc-a',
+          status: 'running',
+          readiness: { status: 'ready', method: 'regex', durationMs: timeoutMs + 500 },
+          detectedUrls: [],
+          errorCount: 0,
+          warnCount: 0,
+          logCount: 0,
+        });
+        runtimes.set(id, {
+          serviceId: id,
+          status: 'running',
+          readiness: { status: 'ready', method: 'regex', durationMs: 200 },
+          detectedUrls: [],
+          errorCount: 0,
+          warnCount: 0,
+          logCount: 0,
+        });
+      }
+    },
+    startGroup(group, appCfg, opts) {
+      return ProcessManager.prototype.startGroup.call(pm, group, appCfg, opts);
+    },
+    pushLog() {},
+    onStatusChange() {},
+  };
+
+  const controller = createMcpController({
+    getConfig: () => cfg,
+    commitConfig: async (fn) => fn(cfg),
+    pm,
+    getPort: () => 19527,
+    getAuthToken: () => 'test-token',
+  });
+
+  let payload = null;
+  await controller.handlePost(
+    {
+      headers: {},
+      body: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'start_group',
+          arguments: { group: seqGrp.id, waitForReady: true, waitTimeoutMs: 2000 },
+        },
+      },
+    },
+    {
+      setHeader() { return this; },
+      status() { return this; },
+      json(body) { payload = body; return this; },
+    }
+  );
+  const parsed = JSON.parse(payload.result.content[0].text);
+  assert.equal(parsed.verdict, 'fail', `Timed-out first member must fail verdict: ${JSON.stringify(parsed)}`);
+  assert.equal(parsed.members[0].status, 'running');
+  assert.equal(parsed.members[0].waitOutcome, 'timeout');
+  assert.equal(parsed.members[0].timedOut, true);
+  assert.match(parsed.members[0].blockedReason || '', /等待就绪超时/);
+  assert.equal(parsed.members[1].waitOutcome, 'ready');
+  assert.equal(parsed.members[1].timedOut, false);
+});
+
+test('MCP verify_service re-reads runtime and logs after HTTP probe to catch probe-triggered errors', async () => {
+  const http = await import('node:http');
+  let runtime = null;
+  let logs = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      // Emit error during health probe while still returning HTTP 200
+      runtime = { ...runtime, errorCount: runtime.errorCount + 1, logCount: runtime.logCount + 1 };
+      logs = [...logs, mkEntry(logs.length + 1, 'stderr', 'ERROR', 'TypeError: probe handler db timeout')];
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+
+  try {
+    const serviceId = 'svc-probe-err';
+    const cfg = {
+      ...createEmptyConfig(),
+      mcp: { enabled: true, mode: 'full', modeConfirmedByUser: true },
+      services: [
+        {
+          id: serviceId,
+          name: 'probe-err-api',
+          type: 'node',
+          cwd: process.cwd(),
+          command: 'node index.js',
+          port,
+          envGroupIds: [],
+          vars: [],
+          presets: [],
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    };
+
+    runtime = {
+      serviceId,
+      status: 'running',
+      startedAt: 1000,
+      readyAt: 1200,
+      startupDurationMs: 200,
+      readiness: { status: 'ready', method: 'tcp', durationMs: 200 },
+      detectedPort: port,
+      detectedUrls: [`http://127.0.0.1:${port}`],
+      errorCount: 1,
+      warnCount: 0,
+      logCount: 1,
+    };
+    logs = [mkEntry(1, 'stderr', 'ERROR', 'TypeError: prior failure')];
+
+    const controller = createMcpController({
+      getConfig: () => cfg,
+      commitConfig: async (fn) => fn(cfg),
+      pm: {
+        getRuntime: () => ({ ...runtime }),
+        getLogs: () => [...logs],
+        getAllRuntimes: () => ({ [serviceId]: { ...runtime } }),
+        async stopService() {
+          runtime = { ...runtime, status: 'stopped' };
+          return { ...runtime };
+        },
+        async startService() {
+          runtime = {
+            ...runtime,
+            status: 'running',
+            startedAt: runtime.startedAt + 1000,
+            readyAt: runtime.startedAt + 1200,
+            startupDurationMs: 200,
+            errorCount: 0,
+            logCount: 1,
+          };
+          logs = [mkEntry(1, 'stdout', 'INFO', 'clean boot before probe')];
+          return { ...runtime };
+        },
+        async waitForServiceReady() {},
+      },
+      getPort: () => 19527,
+      getAuthToken: () => 'test-token',
+    });
+
+    let payload = null;
+    await controller.handlePost(
+      {
+        headers: {},
+        body: {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'verify_service',
+            arguments: { service: serviceId, action: 'restart', healthPath: '/health' },
+          },
+        },
+      },
+      {
+        setHeader() { return this; },
+        status() { return this; },
+        json(body) { payload = body; return this; },
+      }
+    );
+    const parsed = JSON.parse(payload.result.content[0].text);
+    assert.equal(parsed.verdict, 'pass');
+    assert.equal(parsed.httpProbe?.ok, true);
+    assert.equal(parsed.errorCount, 1, `Probe-triggered error must be reflected: ${JSON.stringify(parsed)}`);
+    assert.equal(parsed.comparison.resolvedPreviousFailure, false);
+    assert.ok(parsed.recentErrorLogIds.length >= 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

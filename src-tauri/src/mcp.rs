@@ -871,7 +871,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                     .and_then(|v| v.as_u64())
                     .map(|n| n.clamp(2_000, 120_000))
                     .unwrap_or(60_000);
-                state
+                let start_result = state
                     .pm
                     .start_group(
                         grp.clone(),
@@ -886,7 +886,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                     .await;
                 let latest_cfg = state.config.read().await.clone();
                 let rts = state.pm.get_all_runtimes(&latest_cfg.services).await;
-                let mut all_running = !grp.items.is_empty();
+                let mut all_passed = !grp.items.is_empty();
                 let mut failed_names: Vec<String> = Vec::new();
                 let members: Vec<Value> = grp
                     .items
@@ -894,32 +894,69 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                     .map(|it| {
                         let svc = latest_cfg.services.iter().find(|s| s.id == it.service_id);
                         let rt = rts.get(&it.service_id);
+                        let outcome = start_result.members.get(&it.service_id);
                         let is_run = rt
                             .map(|r| r.status == ServiceRuntimeStatus::Running)
                             .unwrap_or(false);
+                        let timed_out = outcome
+                            .map(|o| {
+                                o.wait_outcome
+                                    == crate::process_manager::GroupMemberWaitStatus::Timeout
+                            })
+                            .unwrap_or(false);
+                        let wait_outcome = outcome
+                            .map(|o| o.wait_outcome.clone())
+                            .unwrap_or(if is_run {
+                                crate::process_manager::GroupMemberWaitStatus::Ready
+                            } else {
+                                crate::process_manager::GroupMemberWaitStatus::Failed
+                            });
+                        let member_passed = is_run
+                            && !timed_out
+                            && matches!(
+                                wait_outcome,
+                                crate::process_manager::GroupMemberWaitStatus::Ready
+                                    | crate::process_manager::GroupMemberWaitStatus::AlreadyRunning
+                            );
                         let svc_name = svc.map(|s| s.name.as_str()).unwrap_or(&it.service_id);
-                        if !is_run {
-                            all_running = false;
-                            let st_str = rt
-                                .map(|r| format!("{:?}", r.status).to_lowercase())
-                                .unwrap_or_else(|| "stopped".into());
+                        if !member_passed {
+                            all_passed = false;
+                            let st_str = if timed_out {
+                                "timeout".to_string()
+                            } else {
+                                rt.map(|r| format!("{:?}", r.status).to_lowercase())
+                                    .unwrap_or_else(|| "stopped".into())
+                            };
                             failed_names.push(format!("{}({})", svc_name, st_str));
                         }
-                        let blocked_reason = rt
-                            .filter(|r| r.status != ServiceRuntimeStatus::Running)
-                            .and_then(|r| r.last_error.as_deref());
+                        let blocked_reason = if !member_passed {
+                            outcome
+                                .and_then(|o| o.reason.as_deref())
+                                .or_else(|| {
+                                    rt.and_then(|r| {
+                                        r.readiness
+                                            .as_ref()
+                                            .and_then(|rd| rd.reason.as_deref())
+                                            .or(r.last_error.as_deref())
+                                    })
+                                })
+                        } else {
+                            None
+                        };
                         json!({
                             "serviceId": it.service_id,
                             "name": svc_name,
                             "status": rt.map(|r| &r.status).unwrap_or(&ServiceRuntimeStatus::Stopped),
+                            "waitOutcome": wait_outcome,
+                            "timedOut": timed_out,
                             "readiness": rt.and_then(|r| r.readiness.as_ref()),
                             "port": rt.and_then(|r| r.detected_port).or_else(|| svc.and_then(|s| s.port)),
                             "blockedReason": blocked_reason,
                         })
                     })
                     .collect();
-                let verdict = if all_running { "pass" } else { "fail" };
-                let summary = if all_running {
+                let verdict = if all_passed { "pass" } else { "fail" };
+                let summary = if all_passed {
                     format!("编排组「{}」全部 {} 个服务已按依赖就绪", grp.name, members.len())
                 } else {
                     format!("编排组「{}」未全部就绪：{}", grp.name, failed_names.join("、"))
@@ -1210,12 +1247,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 .find(|s| s.id == svc.id)
                 .cloned()
                 .unwrap_or(svc);
-            let rts = state.pm.get_all_runtimes(&latest_cfg.services).await;
-            let rt_owned = rts
-                .get(&latest_svc.id)
-                .cloned()
-                .unwrap_or_else(|| ServiceRuntime::stopped(latest_svc.id.clone()));
-            let logs = state.pm.get_logs(&latest_svc.id, None).await;
+            let mut rt_owned = state.pm.get_runtime(&latest_svc.id).await;
 
             let health_path = args
                 .get("healthPath")
@@ -1250,8 +1282,13 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                         }
                         tokio::time::sleep(Duration::from_millis(400)).await;
                     }
+                    // Let stdout/stderr pipes emitted while serving the HTTP probe settle before re-reading runtime & logs
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    rt_owned = state.pm.get_runtime(&latest_svc.id).await;
                 }
             }
+
+            let logs = state.pm.get_logs(&latest_svc.id, None).await;
 
             let (include_excerpt, max_bytes) = parse_diag_excerpt_options(args);
             let raw_diag = diagnose_latest_failure(&logs, Some(&latest_svc), Some(&rt_owned), true);

@@ -2,9 +2,43 @@ import type { LogEntry } from '../shared/types.js';
 
 export const DEFAULT_MAX_LOG_LINES = 10_000;
 export const DEFAULT_MAX_LOG_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_MAX_LOG_ENTRY_BYTES = 256 * 1024;
+const ENTRY_FIXED_OVERHEAD_BYTES = 128;
 
 function estimateEntryBytes(entry: LogEntry): number {
-  return (entry.raw.length + entry.plain.length) * 2 + 128;
+  return (entry.raw.length + entry.plain.length) * 2 + ENTRY_FIXED_OVERHEAD_BYTES;
+}
+
+function truncateTextForUnits(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) return text;
+  if (maxUnits <= 0) return '';
+  const approxSuffix = `... [truncated ${text.length} chars]`;
+  if (approxSuffix.length >= maxUnits) {
+    let end = maxUnits;
+    if (end > 0 && end < text.length) {
+      const code = text.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    }
+    return text.slice(0, end);
+  }
+  let keep = maxUnits - approxSuffix.length;
+  if (keep > 0 && keep < text.length) {
+    const code = text.charCodeAt(keep - 1);
+    if (code >= 0xd800 && code <= 0xdbff) keep -= 1;
+  }
+  const omitted = text.length - keep;
+  return `${text.slice(0, keep)}... [truncated ${omitted} chars]`;
+}
+
+function capEntryToBudget(entry: LogEntry, maxEntryBytes: number): LogEntry {
+  if (estimateEntryBytes(entry) <= maxEntryBytes) {
+    return entry;
+  }
+  const payloadBytes = Math.max(0, maxEntryBytes - ENTRY_FIXED_OVERHEAD_BYTES);
+  const maxFieldUnits = Math.floor(payloadBytes / 4);
+  const raw = truncateTextForUnits(entry.raw, maxFieldUnits);
+  const plain = truncateTextForUnits(entry.plain, maxFieldUnits);
+  return { ...entry, raw, plain };
 }
 
 /**
@@ -14,15 +48,21 @@ function estimateEntryBytes(entry: LogEntry): number {
 export class LogRingBuffer {
   private readonly maxLines: number;
   private readonly maxBytes: number;
+  private readonly maxEntryBytes: number;
   private slots: Array<LogEntry | undefined>;
   private head = 0;
   private count = 0;
   private totalBytes = 0;
   private evicted = false;
 
-  constructor(maxLines = DEFAULT_MAX_LOG_LINES, maxBytes = DEFAULT_MAX_LOG_BYTES) {
+  constructor(
+    maxLines = DEFAULT_MAX_LOG_LINES,
+    maxBytes = DEFAULT_MAX_LOG_BYTES,
+    maxEntryBytes = DEFAULT_MAX_LOG_ENTRY_BYTES
+  ) {
     this.maxLines = Math.max(1, maxLines);
     this.maxBytes = Math.max(1024, maxBytes);
+    this.maxEntryBytes = Math.max(1024, Math.min(maxEntryBytes, this.maxBytes));
     this.slots = new Array<LogEntry | undefined>(this.maxLines);
   }
 
@@ -42,20 +82,21 @@ export class LogRingBuffer {
     return this.maxLines;
   }
 
-  push(entry: LogEntry): void {
-    const entryBytes = estimateEntryBytes(entry);
+  push(entry: LogEntry): LogEntry {
+    const bounded = capEntryToBudget(entry, this.maxEntryBytes);
+    const entryBytes = estimateEntryBytes(bounded);
     if (this.count === this.maxLines) {
       const oldest = this.slots[this.head];
       if (oldest) {
         this.totalBytes = Math.max(0, this.totalBytes - estimateEntryBytes(oldest));
       }
-      this.slots[this.head] = entry;
+      this.slots[this.head] = bounded;
       this.head = (this.head + 1) % this.maxLines;
       this.totalBytes += entryBytes;
       this.evicted = true;
     } else {
       const writeIdx = (this.head + this.count) % this.maxLines;
-      this.slots[writeIdx] = entry;
+      this.slots[writeIdx] = bounded;
       this.count += 1;
       this.totalBytes += entryBytes;
     }
@@ -70,6 +111,7 @@ export class LogRingBuffer {
       this.count -= 1;
       this.evicted = true;
     }
+    return bounded;
   }
 
   at(logicalIndex: number): LogEntry | undefined {

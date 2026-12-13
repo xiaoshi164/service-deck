@@ -604,7 +604,7 @@ export function createMcpController(deps: {
             args.waitTimeoutMs !== undefined && Number.isFinite(Number(args.waitTimeoutMs))
               ? Math.min(120000, Math.max(2000, Math.floor(Number(args.waitTimeoutMs))))
               : 60000;
-          await deps.pm.startGroup(grp, cfg, {
+          const startResult = await deps.pm.startGroup(grp, cfg, {
             presetNameOverride: preset,
             waitForAllReady: true,
             waitTimeoutMs,
@@ -614,23 +614,48 @@ export function createMcpController(deps: {
           const members = grp.items.map((it) => {
             const svc = latestCfg.services.find((s) => s.id === it.serviceId);
             const rt = rts[it.serviceId];
+            const outcome = startResult?.members?.[it.serviceId];
+            const timedOut = outcome?.waitOutcome === 'timeout';
+            const passed =
+              outcome !== undefined
+                ? outcome.ok && rt?.status === 'running'
+                : rt?.status === 'running';
+            const blockedReason = !passed
+              ? outcome?.reason || rt?.readiness?.reason || rt?.lastError || null
+              : null;
             return {
               serviceId: it.serviceId,
               name: svc?.name || it.serviceId,
               status: rt?.status ?? 'stopped',
+              waitOutcome: outcome?.waitOutcome ?? (rt?.status === 'running' ? 'ready' : 'failed'),
+              timedOut,
               readiness: rt?.readiness ?? null,
               port: rt?.detectedPort ?? svc?.port ?? null,
-              blockedReason: rt?.status !== 'running' && rt?.lastError ? rt.lastError : null,
+              blockedReason,
             };
           });
-          const allRunning = members.length > 0 && members.every((m) => m.status === 'running');
+          const allPassed =
+            members.length > 0 &&
+            members.every(
+              (m) =>
+                m.status === 'running' &&
+                !m.timedOut &&
+                (m.waitOutcome === 'ready' || m.waitOutcome === 'already_running')
+            );
           const failedNames = members
-            .filter((m) => m.status !== 'running')
-            .map((m) => `${m.name}(${m.status})`);
+            .filter(
+              (m) =>
+                !(
+                  m.status === 'running' &&
+                  !m.timedOut &&
+                  (m.waitOutcome === 'ready' || m.waitOutcome === 'already_running')
+                )
+            )
+            .map((m) => `${m.name}(${m.timedOut ? 'timeout' : m.status})`);
           return JSON.stringify({
             group: { id: grp.id, name: grp.name },
-            verdict: allRunning ? 'pass' : 'fail',
-            summary: allRunning
+            verdict: allPassed ? 'pass' : 'fail',
+            summary: allPassed
               ? `编排组「${grp.name}」全部 ${members.length} 个服务已按依赖就绪`
               : `编排组「${grp.name}」未全部就绪：${failedNames.join('、')}`,
             members,
@@ -806,8 +831,7 @@ export function createMcpController(deps: {
 
         const latestCfg = deps.getConfig();
         const latestSvc = latestCfg.services.find((s) => s.id === svc.id) || svc;
-        const rt = deps.pm.getRuntime(latestSvc.id);
-        const logs = deps.pm.getLogs(latestSvc.id);
+        let rt = deps.pm.getRuntime(latestSvc.id);
         const healthPath = String(args.healthPath || '').trim();
 
         let httpProbe: LoopbackProbeResult | null = null;
@@ -834,7 +858,12 @@ export function createMcpController(deps: {
             if (httpProbe.ok || attempt === 3) break;
             await new Promise((r) => setTimeout(r, 400));
           }
+          // Let stdout/stderr pipes emitted while serving the HTTP probe settle before re-reading runtime & logs
+          await new Promise((r) => setTimeout(r, 60));
+          rt = deps.pm.getRuntime(latestSvc.id);
         }
+
+        const logs = deps.pm.getLogs(latestSvc.id);
 
         const { includeLogExcerpt, maxBytes } = parseDiagExcerptOptions(args);
         const rawDiag = diagnoseLatestFailure(logs, latestSvc, rt, {

@@ -157,6 +157,26 @@ export interface StartGroupOptions {
   targetServiceId?: string;
 }
 
+export type GroupMemberWaitStatus =
+  | 'ready'
+  | 'already_running'
+  | 'started'
+  | 'timeout'
+  | 'failed'
+  | 'blocked'
+  | 'missing';
+
+export interface GroupMemberStartOutcome {
+  serviceId: string;
+  ok: boolean;
+  waitOutcome: GroupMemberWaitStatus;
+  reason?: string;
+}
+
+export interface StartGroupResult {
+  members: Record<string, GroupMemberStartOutcome>;
+}
+
 export class ProcessManager {
   private processes = new Map<string, ManagedProcess>();
   private lifecycle = new Map<string, Promise<unknown>>();
@@ -341,7 +361,7 @@ export class ProcessManager {
       buf = new LogRingBuffer(MAX_LOG_LINES);
       this.logs.set(serviceId, buf);
     }
-    buf.push(entry);
+    const storedEntry = buf.push(entry);
 
     const rt = this.runtimes.get(serviceId);
     let immediateDirty = false;
@@ -418,7 +438,7 @@ export class ProcessManager {
       q = [];
       this.pendingBroadcast.set(serviceId, q);
     }
-    q.push(entry);
+    q.push(storedEntry);
     if (!this.flushTimer) {
       this.flushTimer = setTimeout(() => this.flushPendingLogs(), 30);
     }
@@ -1166,7 +1186,7 @@ export class ProcessManager {
     group: ServiceGroup,
     config: AppConfig,
     presetOrOptions?: string | StartGroupOptions
-  ): Promise<void> {
+  ): Promise<StartGroupResult> {
     const opts: StartGroupOptions =
       typeof presetOrOptions === 'string'
         ? { presetNameOverride: presetOrOptions }
@@ -1178,6 +1198,28 @@ export class ProcessManager {
       Math.max(2000, opts.waitTimeoutMs ?? 60000)
     );
     const serviceMap = new Map(config.services.map((s) => [s.id, s]));
+    const memberOutcomes: Record<string, GroupMemberStartOutcome> = {};
+
+    const evaluateAfterWait = (serviceId: string, timeoutBudgetMs: number): GroupMemberStartOutcome => {
+      const afterRt = this.getRuntime(serviceId);
+      if (afterRt.status === 'running') {
+        return { serviceId, ok: true, waitOutcome: 'ready' };
+      }
+      if (afterRt.status === 'starting' || afterRt.readiness?.status === 'timeout') {
+        return {
+          serviceId,
+          ok: false,
+          waitOutcome: 'timeout',
+          reason: afterRt.readiness?.reason || `等待就绪超时 (${timeoutBudgetMs}ms)`,
+        };
+      }
+      return {
+        serviceId,
+        ok: false,
+        waitOutcome: 'failed',
+        reason: afterRt.lastError || afterRt.readiness?.reason || '启动异常退出',
+      };
+    };
 
     // Deduplicate group items by serviceId while preserving declaration order
     const seenIds = new Set<string>();
@@ -1195,7 +1237,7 @@ export class ProcessManager {
     let depsMap = fullDepsMap;
     if (opts.targetServiceId) {
       const chainIds = collectUpstreamDependencyIds(fullDepsMap, allUniqueItems, opts.targetServiceId);
-      if (chainIds.size === 0) return;
+      if (chainIds.size === 0) return { members: memberOutcomes };
       uniqueItems = allUniqueItems.filter((it) => chainIds.has(it.serviceId));
       depsMap = new Map<string, string[]>();
       for (const it of uniqueItems) {
@@ -1247,12 +1289,22 @@ export class ProcessManager {
 
       await Promise.all(
         uniqueItems.map(async (item) => {
-          const finish = (res: UpstreamOutcome) => {
+          const finish = (
+            res: UpstreamOutcome,
+            waitOutcome: GroupMemberWaitStatus,
+            detailReason?: string
+          ) => {
+            memberOutcomes[item.serviceId] = {
+              serviceId: item.serviceId,
+              ok: res.ok,
+              waitOutcome,
+              reason: detailReason ?? res.reason,
+            };
             resolvers.get(item.serviceId)?.(res);
           };
           const svc = serviceMap.get(item.serviceId);
           if (!svc) {
-            finish({ ok: false, reason: '服务配置不存在' });
+            finish({ ok: false, reason: '服务配置不存在' }, 'missing');
             return;
           }
 
@@ -1288,7 +1340,7 @@ export class ProcessManager {
                 `\x1b[31m⛔ 编排阻塞：${reasonText}，已跳过启动当前服务\x1b[0m`
               );
               markBlockedRuntime(svc.id, reasonText);
-              finish({ ok: false, reason: '上游依赖未就绪' });
+              finish({ ok: false, reason: '上游依赖未就绪' }, 'blocked', reasonText);
               return;
             }
 
@@ -1296,6 +1348,7 @@ export class ProcessManager {
           }
 
           const curStatus = this.getRuntime(svc.id).status;
+          const wasAlreadyRunning = curStatus === 'running';
           if (curStatus !== 'running' && curStatus !== 'starting') {
             try {
               await this.startService(svc, config, {
@@ -1304,27 +1357,39 @@ export class ProcessManager {
               });
             } catch (err: unknown) {
               const msg = err instanceof Error ? err.message : String(err);
-              finish({ ok: false, reason: `启动失败: ${msg}` });
+              finish({ ok: false, reason: `启动失败: ${msg}` }, 'failed');
               return;
             }
           }
 
           const mustWaitReady =
             dependedBySomeone.has(svc.id) || Boolean(item.waitForReady) || waitForAllReady;
+          let waitOutcome: GroupMemberWaitStatus = wasAlreadyRunning ? 'already_running' : 'started';
           if (mustWaitReady) {
-            await this.waitForServiceReady(svc.id, waitTimeoutMs);
-            const afterStatus = this.getRuntime(svc.id).status;
-            if (afterStatus !== 'running') {
-              finish({
-                ok: false,
-                reason: afterStatus === 'starting' ? '等待就绪超时' : '启动异常退出',
-              });
-              return;
+            if (!wasAlreadyRunning) {
+              await this.waitForServiceReady(svc.id, waitTimeoutMs);
+              const evalRes = evaluateAfterWait(svc.id, waitTimeoutMs);
+              if (!evalRes.ok) {
+                finish(
+                  {
+                    ok: false,
+                    reason: evalRes.waitOutcome === 'timeout' ? '等待就绪超时' : '启动异常退出',
+                  },
+                  evalRes.waitOutcome,
+                  evalRes.reason
+                );
+                return;
+              }
+              waitOutcome = 'ready';
             }
           } else {
-            const afterStatus = this.getRuntime(svc.id).status;
-            if (afterStatus === 'error') {
-              finish({ ok: false, reason: '启动异常退出' });
+            const afterRt = this.getRuntime(svc.id);
+            if (afterRt.status === 'error') {
+              finish(
+                { ok: false, reason: '启动异常退出' },
+                'failed',
+                afterRt.lastError || '启动异常退出'
+              );
               return;
             }
           }
@@ -1332,42 +1397,90 @@ export class ProcessManager {
           if (item.delayMs && item.delayMs > 0) {
             await new Promise((r) => setTimeout(r, item.delayMs));
           }
-          finish({ ok: true });
+          finish({ ok: true }, waitOutcome);
         })
       );
-      return;
+      return { members: memberOutcomes };
     }
 
     if (group.launchMode === 'parallel') {
       await Promise.all(
         uniqueItems.map(async (item) => {
           const svc = serviceMap.get(item.serviceId);
-          if (!svc) return;
+          if (!svc) {
+            memberOutcomes[item.serviceId] = {
+              serviceId: item.serviceId,
+              ok: false,
+              waitOutcome: 'missing',
+              reason: '服务配置不存在',
+            };
+            return;
+          }
           const st = this.getRuntime(svc.id).status;
-          if (st !== 'running' && st !== 'starting') {
+          if (st === 'running') {
+            memberOutcomes[svc.id] = {
+              serviceId: svc.id,
+              ok: true,
+              waitOutcome: 'already_running',
+            };
+            return;
+          }
+          if (st !== 'starting') {
             try {
               await this.startService(svc, config, {
                 presetId: item.presetId,
                 presetName: item.presetId ? undefined : targetPresetName,
               });
-            } catch {
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : String(err);
+              memberOutcomes[svc.id] = {
+                serviceId: svc.id,
+                ok: false,
+                waitOutcome: 'failed',
+                reason: `启动失败: ${msg}`,
+              };
               // Do not abort launching other services in the group
               return;
             }
           }
           if (waitForAllReady || item.waitForReady) {
             await this.waitForServiceReady(svc.id, waitTimeoutMs);
+            memberOutcomes[svc.id] = evaluateAfterWait(svc.id, waitTimeoutMs);
+          } else {
+            const afterRt = this.getRuntime(svc.id);
+            memberOutcomes[svc.id] =
+              afterRt.status === 'error'
+                ? {
+                    serviceId: svc.id,
+                    ok: false,
+                    waitOutcome: 'failed',
+                    reason: afterRt.lastError || '启动异常退出',
+                  }
+                : { serviceId: svc.id, ok: true, waitOutcome: 'started' };
           }
         })
       );
-      return;
+      return { members: memberOutcomes };
     }
 
     for (const item of uniqueItems) {
       const svc = serviceMap.get(item.serviceId);
-      if (!svc) continue;
+      if (!svc) {
+        memberOutcomes[item.serviceId] = {
+          serviceId: item.serviceId,
+          ok: false,
+          waitOutcome: 'missing',
+          reason: '服务配置不存在',
+        };
+        continue;
+      }
       const st = this.getRuntime(svc.id).status;
       if (st === 'running') {
+        memberOutcomes[svc.id] = {
+          serviceId: svc.id,
+          ok: true,
+          waitOutcome: 'already_running',
+        };
         continue;
       }
       if (st !== 'starting') {
@@ -1376,18 +1489,39 @@ export class ProcessManager {
             presetId: item.presetId,
             presetName: item.presetId ? undefined : targetPresetName,
           });
-        } catch {
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          memberOutcomes[svc.id] = {
+            serviceId: svc.id,
+            ok: false,
+            waitOutcome: 'failed',
+            reason: `启动失败: ${msg}`,
+          };
           // Continue launching remaining services even if one fails
           continue;
         }
       }
       if (item.waitForReady || waitForAllReady) {
-        await this.waitForServiceReady(svc.id, waitForAllReady ? waitTimeoutMs : 15000);
+        const seqTimeout = waitForAllReady ? waitTimeoutMs : 15000;
+        await this.waitForServiceReady(svc.id, seqTimeout);
+        memberOutcomes[svc.id] = evaluateAfterWait(svc.id, seqTimeout);
+      } else {
+        const afterRt = this.getRuntime(svc.id);
+        memberOutcomes[svc.id] =
+          afterRt.status === 'error'
+            ? {
+                serviceId: svc.id,
+                ok: false,
+                waitOutcome: 'failed',
+                reason: afterRt.lastError || '启动异常退出',
+              }
+            : { serviceId: svc.id, ok: true, waitOutcome: 'started' };
       }
       if (item.delayMs && item.delayMs > 0) {
         await new Promise((r) => setTimeout(r, item.delayMs));
       }
     }
+    return { members: memberOutcomes };
   }
 
   public async stopGroup(group: ServiceGroup): Promise<void> {
@@ -1487,6 +1621,84 @@ function collectUpstreamDependencyIds(
   return result;
 }
 
+const PORTABLE_REGEX_LETTER_ESCAPES = new Set([
+  'd', 'D', 'w', 'W', 's', 'S', 'b', 'B', 'n', 'r', 't', 'f', 'v', 'x', 'u',
+]);
+
+function checkPortableReadyPatternSyntax(pattern: string): void {
+  let inCharClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      if (i + 1 >= pattern.length) break;
+      const next = pattern[i + 1];
+      if (!inCharClass) {
+        if (next >= '0' && next <= '9') {
+          throw new Error(
+            '就绪日志正则 (readyPattern) 不支持反向引用 (\\1-\\9)，请使用双端兼容的线性正则语法'
+          );
+        }
+        if (next === 'k') {
+          throw new Error(
+            '就绪日志正则 (readyPattern) 不支持命名反向引用 (\\k<...>)，请使用双端兼容的线性正则语法'
+          );
+        }
+        if (
+          ((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z')) &&
+          !PORTABLE_REGEX_LETTER_ESCAPES.has(next)
+        ) {
+          throw new Error(
+            `就绪日志正则 (readyPattern) 包含不兼容的转义序列 (\\${next})，请使用双端兼容的正则语法`
+          );
+        }
+      }
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') {
+        inCharClass = false;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      if (pattern[i + 1] === ']') {
+        throw new Error('就绪日志正则 (readyPattern) 包含空字符类 []，请使用双端兼容的正则语法');
+      }
+      if (pattern[i + 1] === '^' && pattern[i + 2] === ']') {
+        throw new Error('就绪日志正则 (readyPattern) 包含不兼容字符类 [^]，请使用 [\\s\\S] 或 .');
+      }
+      inCharClass = true;
+      continue;
+    }
+    if (ch === '(' && pattern[i + 1] === '?') {
+      const after = pattern[i + 2];
+      if (after === ':') {
+        i += 2;
+        continue;
+      }
+      if (after === '=' || after === '!') {
+        throw new Error(
+          '就绪日志正则 (readyPattern) 不支持前后瞻断言 (?= / (?! / (?<= / (?<!)，请使用双端兼容的线性正则语法'
+        );
+      }
+      if (after === '<') {
+        const afterLt = pattern[i + 3];
+        if (afterLt === '=' || afterLt === '!') {
+          throw new Error(
+            '就绪日志正则 (readyPattern) 不支持前后瞻断言 (?= / (?! / (?<= / (?<!)，请使用双端兼容的线性正则语法'
+          );
+        }
+        i += 2;
+        continue;
+      }
+      throw new Error(
+        '就绪日志正则 (readyPattern) 不支持内联标志或引擎专用分组语法 (?...)，请使用双端兼容的正则语法（匹配默认忽略大小写）'
+      );
+    }
+  }
+}
+
 export function validateReadyPattern(pattern?: string | null): string | undefined {
   if (pattern === undefined || pattern === null) return undefined;
   if (typeof pattern !== 'string') {
@@ -1494,6 +1706,7 @@ export function validateReadyPattern(pattern?: string | null): string | undefine
   }
   const trimmed = pattern.trim();
   if (!trimmed) return undefined;
+  checkPortableReadyPatternSyntax(trimmed);
   try {
     new RegExp(trimmed, 'i');
   } catch (err) {

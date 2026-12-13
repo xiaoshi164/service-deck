@@ -2702,6 +2702,261 @@ setInterval(() => {}, 10000);
       },
       results
     );
+
+    // 21. Edge-case parity: probe-triggered errors, blank targetServiceId rejection, serial timeout preservation, & readyPattern parity
+    await runTest(
+      'Edge-case parity: probe-triggered errors fail recovery check, blank/non-string targetServiceId returns 400, serial timeout stays fail, and readyPattern rejects non-string/lookaround',
+      async () => {
+        // 21a. readyPattern type & cross-engine parity on POST & PUT
+        for (const badPattern of [123, true, 'ready(?=!) ', '(?i)ready', '(ready)\\1']) {
+          const badRes = await apiJson(baseUrl, token, 'POST', '/api/services', {
+            name: 'harness-bad-pat-parity',
+            type: 'node',
+            cwd: fixturesDir,
+            command: `"${process.execPath}" -e "setInterval(()=>{},10000)"`,
+            readyPattern: badPattern,
+          });
+          assert.equal(
+            badRes.status,
+            400,
+            `POST /api/services with readyPattern=${JSON.stringify(badPattern)} must return 400, got ${badRes.status}: ${badRes.text}`
+          );
+        }
+
+        // 21b. verify_service must catch error logged during HTTP health probe
+        const probeErrPort = await getFreePort();
+        const probeErrScript = path.join(fixturesDir, 'probe-triggered-error.cjs');
+        fs.writeFileSync(
+          probeErrScript,
+          `const http = require('node:http');
+const port = Number(process.env.PORT);
+const srv = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    console.error('ERROR: TypeError: health probe handler failure');
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ok');
+    return;
+  }
+  res.writeHead(404);
+  res.end('not found');
+});
+srv.listen(port, '127.0.0.1', () => {
+  console.log('PROBE_ERR_SVC_READY :' + port);
+});
+process.on('SIGTERM', () => srv.close(() => process.exit(0)));
+`,
+          'utf-8'
+        );
+
+        const sProbeErr = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-probe-err-svc',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${probeErrScript}"`,
+          port: probeErrPort,
+          readyPattern: 'PROBE_ERR_SVC_READY',
+          vars: [{ key: 'PORT', value: String(probeErrPort), enabled: true }],
+        });
+        assert.ok(sProbeErr.status === 200 || sProbeErr.status === 201);
+        const probeErrId = sProbeErr.json.id;
+        createdServiceIds.push(probeErrId);
+
+        // Also check PUT with non-string & lookaround readyPattern
+        for (const badPattern of [123, 'ready(?=!)']) {
+          const badPut = await apiJson(baseUrl, token, 'PUT', `/api/services/${probeErrId}`, {
+            readyPattern: badPattern,
+          });
+          assert.equal(
+            badPut.status,
+            400,
+            `PUT /api/services/:id with readyPattern=${JSON.stringify(badPattern)} must return 400, got ${badPut.status}`
+          );
+        }
+
+        // First run generates an error during /health probe -> previousErrorCount becomes >= 1
+        const firstProbe = await mcpTool(baseUrl, token, 'verify_service', {
+          service: probeErrId,
+          action: 'start',
+          healthPath: '/health',
+          waitTimeoutMs: 10000,
+        });
+        assert.equal(firstProbe.isError, false, firstProbe.text);
+        assert.equal(firstProbe.parsed?.httpProbe?.ok, true, firstProbe.text);
+        assert.ok(
+          Number(firstProbe.parsed?.errorCount || 0) >= 1,
+          `First verify_service must observe probe-triggered errorCount >= 1: ${firstProbe.text}`
+        );
+
+        // Restart & probe again: still emits error during /health -> MUST NOT claim resolvedPreviousFailure=true
+        const secondProbe = await mcpTool(baseUrl, token, 'verify_service', {
+          service: probeErrId,
+          action: 'restart',
+          healthPath: '/health',
+          waitTimeoutMs: 10000,
+        });
+        assert.equal(secondProbe.isError, false, secondProbe.text);
+        assert.equal(secondProbe.parsed?.httpProbe?.ok, true, secondProbe.text);
+        assert.ok(
+          Number(secondProbe.parsed?.errorCount || 0) >= 1,
+          `Restart verify_service must observe probe-triggered errorCount >= 1: ${secondProbe.text}`
+        );
+        assert.equal(
+          secondProbe.parsed?.comparison?.resolvedPreviousFailure,
+          false,
+          `Probe-triggered error must keep resolvedPreviousFailure=false: ${secondProbe.text}`
+        );
+        await mcpTool(baseUrl, token, 'stop_service', { service: probeErrId });
+
+        // 21c. Blank / non-string targetServiceId returns 400 & does NOT start group services
+        const blankMarker = path.join(fixturesDir, 'blank-target-should-not-start.marker');
+        if (fs.existsSync(blankMarker)) fs.unlinkSync(blankMarker);
+        const blankSvcScript = path.join(fixturesDir, 'blank-target-marker.cjs');
+        fs.writeFileSync(
+          blankSvcScript,
+          `const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(blankMarker)}, 'started');
+setInterval(() => {}, 10000);
+`,
+          'utf-8'
+        );
+        const sBlankA = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-blank-target-a',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${blankSvcScript}"`,
+        });
+        const sBlankB = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-blank-target-b',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${blankSvcScript}"`,
+        });
+        const blankAId = sBlankA.json.id;
+        const blankBId = sBlankB.json.id;
+        createdServiceIds.push(blankAId, blankBId);
+
+        const blankGrpRes = await apiJson(baseUrl, token, 'POST', '/api/groups', {
+          name: '空白目标校验组',
+          launchMode: 'parallel',
+          items: [{ serviceId: blankAId }, { serviceId: blankBId }],
+        });
+        assert.equal(blankGrpRes.status, 200);
+        const blankGrpId = blankGrpRes.json.id;
+
+        // 21d. Sequential start_group preserves timeout when first member recovers during second member wait
+        const seqPortA = await getFreePort();
+        const seqPortB = await getFreePort();
+        const seqSlowScript = path.join(fixturesDir, 'seq-delayed-ready.cjs');
+        fs.writeFileSync(
+          seqSlowScript,
+          `const http = require('node:http');
+const port = Number(process.env.PORT);
+const delayMs = Number(process.env.DELAY_MS || '1000');
+const token = process.env.READY_TOKEN || 'SEQ_READY';
+setTimeout(() => {
+  const srv = http.createServer((req, res) => res.end('ok'));
+  srv.listen(port, '127.0.0.1', () => {
+    console.log(token + ' :' + port);
+  });
+}, delayMs);
+const keep = setInterval(() => {}, 10000);
+process.on('SIGTERM', () => { clearInterval(keep); process.exit(0); });
+`,
+          'utf-8'
+        );
+
+        const sSeqA = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-seq-slow-a',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${seqSlowScript}"`,
+          port: seqPortA,
+          readyPattern: 'SEQ_A_READY',
+          vars: [
+            { key: 'PORT', value: String(seqPortA), enabled: true },
+            { key: 'DELAY_MS', value: '2700', enabled: true },
+            { key: 'READY_TOKEN', value: 'SEQ_A_READY', enabled: true },
+          ],
+        });
+        const sSeqB = await apiJson(baseUrl, token, 'POST', '/api/services', {
+          name: 'harness-seq-fast-b',
+          type: 'node',
+          cwd: fixturesDir,
+          command: `"${process.execPath}" "${seqSlowScript}"`,
+          port: seqPortB,
+          readyPattern: 'SEQ_B_READY',
+          vars: [
+            { key: 'PORT', value: String(seqPortB), enabled: true },
+            { key: 'DELAY_MS', value: '1400', enabled: true },
+            { key: 'READY_TOKEN', value: 'SEQ_B_READY', enabled: true },
+          ],
+        });
+        const seqAId = sSeqA.json.id;
+        const seqBId = sSeqB.json.id;
+        createdServiceIds.push(seqAId, seqBId);
+
+        const seqGrpRes = await apiJson(baseUrl, token, 'POST', '/api/groups', {
+          name: '串行超时保留验证组',
+          launchMode: 'sequential',
+          items: [{ serviceId: seqAId }, { serviceId: seqBId }],
+        });
+        assert.equal(seqGrpRes.status, 200);
+        const seqGrpId = seqGrpRes.json.id;
+
+        try {
+          for (const badBody of [
+            { targetServiceId: '   ' },
+            { targetServiceId: '' },
+            { targetServiceId: null },
+            { targetServiceId: 123 },
+          ]) {
+            const resp = await apiJson(
+              baseUrl,
+              token,
+              'POST',
+              `/api/groups/${blankGrpId}/start`,
+              badBody
+            );
+            assert.equal(
+              resp.status,
+              400,
+              `POST /api/groups/:id/start with ${JSON.stringify(badBody)} must return 400, got ${resp.status}`
+            );
+          }
+          await new Promise((r) => setTimeout(r, 300));
+          assert.equal(
+            fs.existsSync(blankMarker),
+            false,
+            'Rejected blank/invalid targetServiceId must never launch any service in the group'
+          );
+
+          // Sequential group start with 2000ms per-member budget:
+          // seqA needs 2700ms (times out at 2000ms), seqB needs 1400ms (finishes around 3400ms after seqA is already running)
+          const seqStart = await mcpTool(baseUrl, token, 'start_group', {
+            group: seqGrpId,
+            waitForReady: true,
+            waitTimeoutMs: 2000,
+          });
+          assert.equal(seqStart.isError, false, seqStart.text);
+          assert.equal(
+            seqStart.parsed?.verdict,
+            'fail',
+            `Sequential start_group must remain fail when first member timed out even if it became ready later: ${seqStart.text}`
+          );
+          const memA = seqStart.parsed?.members?.find((m) => m.serviceId === seqAId);
+          const memB = seqStart.parsed?.members?.find((m) => m.serviceId === seqBId);
+          assert.equal(memA?.waitOutcome, 'timeout', `Member A waitOutcome must be timeout: ${seqStart.text}`);
+          assert.equal(memA?.timedOut, true, `Member A timedOut must be true: ${seqStart.text}`);
+          assert.equal(memB?.waitOutcome, 'ready', `Member B waitOutcome must be ready: ${seqStart.text}`);
+        } finally {
+          await apiJson(baseUrl, token, 'POST', `/api/groups/${blankGrpId}/stop`, {}).catch(() => {});
+          await apiJson(baseUrl, token, 'POST', `/api/groups/${seqGrpId}/stop`, {}).catch(() => {});
+          await apiJson(baseUrl, token, 'DELETE', `/api/groups/${blankGrpId}`).catch(() => {});
+          await apiJson(baseUrl, token, 'DELETE', `/api/groups/${seqGrpId}`).catch(() => {});
+        }
+      },
+      results
+    );
   } finally {
     // Cleanup temporary services & restore MCP mode when targeting external server
     if (baseUrl && token) {
