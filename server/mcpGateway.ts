@@ -9,13 +9,26 @@ import { decodeTextBytes } from './textDecoder.js';
 const QUERY_TOOL_GUIDANCE =
   'Use describe_table if column names are unknown.';
 
+/**
+ * Maximum length of a tool name exported by ServiceDeck MCP Hub.
+ * Common AI clients prepend `mcp_servicedeck_` (16 chars) and enforce a 64-char hard limit.
+ * Capping at 44 chars leaves 20 chars of safety margin (16 + 44 = 60 <= 64).
+ */
+export const MCP_EXPOSED_NAME_MAX_LEN = 44;
+export const MCP_CLIENT_PREFIX_RESERVE = 16;
+export const MCP_CLIENT_TOTAL_LIMIT = 64;
+
 function isToolExecutionRpcError(code?: number): boolean {
   return code === -32602 || code === -32603;
 }
 
 export function formatExposedToolDescription(serverName: string, tool: McpUpstreamToolInfo, hasDescribeTable: boolean): string {
   const base = (tool.description?.trim() || tool.name).trim();
-  const withPrefix = `[${serverName}] ${base}`;
+  const withOrigin =
+    tool.nameShortened && !base.includes(tool.name)
+      ? `${base} (original tool: ${tool.name})`
+      : base;
+  const withPrefix = `[${serverName}] ${withOrigin}`;
   if (
     tool.name.trim().toLowerCase() === 'query' &&
     hasDescribeTable && /\bsql\b/i.test(base) && !base.includes('describe_table')
@@ -32,6 +45,183 @@ export function sanitizeMcpPrefix(name: string): string {
     .replace(/[^a-z0-9_-]+/g, '_')
     .replace(/^_+|_+$/g, '');
   return cleaned || 'mcp';
+}
+
+function sanitizeToolSegment(name: string): string {
+  const cleaned = name
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '');
+  return cleaned || 'tool';
+}
+
+function trimSeps(s: string): string {
+  return s.replace(/^[_-]+|[_-]+$/g, '');
+}
+
+function shortServerPrefix(prefix: string): string {
+  if (prefix.length <= 8) return prefix;
+  const cut = trimSeps(prefix.slice(0, 8));
+  return cut.length >= 2 ? cut : prefix.slice(0, 4);
+}
+
+function fnv1a16Hex(input: string): string {
+  const bytes = Buffer.from(input, 'utf8');
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  const folded = ((h ^ (h >>> 16)) & 0xffff) >>> 0;
+  return folded.toString(16).padStart(4, '0');
+}
+
+function findKeySemanticToken(safeOrig: string): { start: number; end: number; text: string } | null {
+  const re = /[A-Za-z][A-Za-z0-9-]*(?:\d+[A-Za-z0-9-]*)+/g;
+  let best: { start: number; end: number; text: string } | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(safeOrig)) !== null) {
+    const raw = m[0];
+    const trimmed = raw.replace(/[-_]+$/, '');
+    if (trimmed.length < 3) continue;
+    const start = m.index;
+    const end = start + trimmed.length;
+    if (!best || trimmed.length > best.text.length) {
+      best = { start, end, text: trimmed };
+    }
+  }
+  return best;
+}
+
+function snapHead(source: string, maxLen: number, minProtectEnd = 0): string {
+  if (maxLen <= 0 || !source) return '';
+  if (source.length <= maxLen) return trimSeps(source);
+  let cut = maxLen;
+  const nextCh = source[cut];
+  if (nextCh && nextCh !== '_' && nextCh !== '-') {
+    const windowBack = Math.min(4, Math.floor(maxLen / 2));
+    for (let i = cut - 1; i >= Math.max(minProtectEnd, cut - windowBack); i--) {
+      if ((source[i] === '_' || source[i] === '-') && i >= Math.max(3, minProtectEnd)) {
+        cut = i;
+        break;
+      }
+    }
+  }
+  return trimSeps(source.slice(0, cut));
+}
+
+function snapTail(source: string, maxLen: number): string {
+  if (maxLen <= 0 || !source) return '';
+  if (source.length <= maxLen) return trimSeps(source);
+  let start = source.length - maxLen;
+  const prevCh = start > 0 ? source[start - 1] : '';
+  if (prevCh && prevCh !== '_' && prevCh !== '-') {
+    const windowFwd = Math.min(4, Math.floor(maxLen / 2));
+    for (let i = start; i < Math.min(source.length - 2, start + windowFwd); i++) {
+      if (source[i] === '_' || source[i] === '-') {
+        start = i + 1;
+        break;
+      }
+    }
+  }
+  return trimSeps(source.slice(start));
+}
+
+function shortenToolBody(safeOrig: string, budget: number): string {
+  if (budget <= 0) return 't';
+  if (safeOrig.length <= budget) return safeOrig;
+
+  const key = findKeySemanticToken(safeOrig);
+  if (key && key.text.length <= budget) {
+    // Key token near start (e.g. OneTeamPortal-API0037_query_...)
+    if (key.end <= budget - 4) {
+      const headLimit = Math.max(key.end, Math.floor(budget * 0.65));
+      const head = snapHead(safeOrig, headLimit, key.end) || key.text;
+      const rem = budget - head.length - 1;
+      if (rem >= 3) {
+        const tail = snapTail(safeOrig.slice(head.length), rem);
+        if (tail) return `${head}_${tail}`.slice(0, budget);
+      }
+      return head.slice(0, budget);
+    }
+    // Key token near end (e.g. query_user_detail_OneTeamPortal-API0037)
+    if (safeOrig.length - key.start <= budget - 4) {
+      const tail = trimSeps(safeOrig.slice(key.start));
+      const rem = budget - tail.length - 1;
+      if (rem >= 3) {
+        const head = snapHead(safeOrig.slice(0, key.start), rem);
+        if (head) return `${head}_${tail}`.slice(0, budget);
+      }
+      return tail.slice(0, budget);
+    }
+    // Key token in middle
+    const rem = budget - key.text.length;
+    if (rem >= 6) {
+      const headBudget = Math.floor((rem - 2) / 2);
+      const tailBudget = rem - 2 - headBudget;
+      const head = headBudget >= 2 ? snapHead(safeOrig.slice(0, key.start), headBudget) : '';
+      const tail = tailBudget >= 2 ? snapTail(safeOrig.slice(key.end), tailBudget) : '';
+      const parts = [head, key.text, tail].filter(Boolean);
+      return parts.join('_').slice(0, budget);
+    }
+    if (rem >= 4 && key.start > 0) {
+      const head = snapHead(safeOrig.slice(0, key.start), rem - 1);
+      if (head) return `${head}_${key.text}`.slice(0, budget);
+    }
+    return key.text.slice(0, budget);
+  }
+
+  // Generic head + tail preservation
+  const headBudget = Math.ceil((budget - 1) * 0.6);
+  const tailBudget = budget - 1 - headBudget;
+  const head = snapHead(safeOrig, headBudget);
+  const tail = snapTail(safeOrig.slice(head.length), tailBudget);
+  if (head && tail) return `${head}_${tail}`.slice(0, budget);
+  return trimSeps(safeOrig.slice(0, budget)) || 'tool';
+}
+
+export function buildExposedToolName(
+  prefix: string,
+  origName: string,
+  usedNames?: Set<string>
+): { exposedName: string; fullExposedName: string; nameShortened: boolean } {
+  const safeOrig = sanitizeToolSegment(origName);
+  const fullExposedName = `${prefix}__${safeOrig}`;
+  let candidate = fullExposedName;
+  let nameShortened = safeOrig !== origName.trim();
+
+  if (candidate.length > MCP_EXPOSED_NAME_MAX_LEN) {
+    nameShortened = true;
+    const h4 = fnv1a16Hex(`${prefix}\0${origName}`);
+    const sp = shortServerPrefix(prefix);
+    const toolBudget = Math.max(4, MCP_EXPOSED_NAME_MAX_LEN - sp.length - 2 - 5);
+    const body = shortenToolBody(safeOrig, toolBudget);
+    candidate = `${sp}__${body}_${h4}`;
+    if (candidate.length > MCP_EXPOSED_NAME_MAX_LEN) {
+      const keep = Math.max(1, MCP_EXPOSED_NAME_MAX_LEN - sp.length - 7);
+      candidate = `${sp}__${trimSeps(body.slice(0, keep)) || 't'}_${h4}`;
+    }
+  }
+
+  if (usedNames) {
+    if (!usedNames.has(candidate)) {
+      usedNames.add(candidate);
+    } else {
+      nameShortened = true;
+      for (let n = 2; n < 1000; n++) {
+        const suffix = `_${n}`;
+        const base = trimSeps(candidate.slice(0, MCP_EXPOSED_NAME_MAX_LEN - suffix.length)) || 't';
+        const alt = `${base}${suffix}`;
+        if (!usedNames.has(alt)) {
+          candidate = alt;
+          usedNames.add(alt);
+          break;
+        }
+      }
+    }
+  }
+
+  return { exposedName: candidate, fullExposedName, nameShortened };
 }
 
 function serverFingerprint(s: ManagedMcpServer): string {
@@ -790,13 +980,17 @@ export class McpGatewayManager {
         const toolsArr = Array.isArray((rawResult as Record<string, unknown>)?.tools)
           ? ((rawResult as Record<string, unknown>).tools as Array<Record<string, unknown>>)
           : [];
+        const usedNames = new Set<string>();
         const tools: McpUpstreamToolInfo[] = toolsArr
           .filter((t) => typeof t?.name === 'string' && t.name.trim().length > 0)
           .map((t) => {
             const origName = String(t.name).trim();
+            const built = buildExposedToolName(prefix, origName, usedNames);
             return {
               name: origName,
-              exposedName: `${prefix}__${origName}`,
+              exposedName: built.exposedName,
+              fullExposedName: built.nameShortened ? built.fullExposedName : undefined,
+              nameShortened: built.nameShortened ? true : undefined,
               description: typeof t.description === 'string' ? t.description : undefined,
               inputSchema:
                 t.inputSchema && typeof t.inputSchema === 'object'
@@ -877,12 +1071,22 @@ export class McpGatewayManager {
     }
 
     const out: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> = [];
+    const globalUsed = new Set<string>();
     for (const s of enabled) {
       const entry = this.pool.get(s.id);
       if (!entry || entry.status.state !== 'connected') continue;
-      const tools = entry.status.tools.filter(t => !s.enabledTools || s.enabledTools.includes(t.name));
-      const hasDescribeTable = tools.some(t => t.name === 'describe_table');
+      const prefix = sanitizeMcpPrefix(s.name);
+      const tools = entry.status.tools.filter((t) => !s.enabledTools || s.enabledTools.includes(t.name));
+      const hasDescribeTable = tools.some((t) => t.name === 'describe_table');
       for (const tool of tools) {
+        if (globalUsed.has(tool.exposedName)) {
+          const rebuilt = buildExposedToolName(prefix, tool.name, globalUsed);
+          tool.exposedName = rebuilt.exposedName;
+          tool.fullExposedName = rebuilt.nameShortened ? rebuilt.fullExposedName : undefined;
+          tool.nameShortened = rebuilt.nameShortened ? true : undefined;
+        } else {
+          globalUsed.add(tool.exposedName);
+        }
         out.push({
           name: tool.exposedName,
           description: formatExposedToolDescription(s.name, tool, hasDescribeTable),
@@ -897,6 +1101,25 @@ export class McpGatewayManager {
     servers: ManagedMcpServer[],
     exposedToolName: string
   ): { server: ManagedMcpServer; originalToolName: string } | null {
+    // 1. Exact reverse lookup from connected pool entries (handles shortened & disambiguated names)
+    for (const srv of servers) {
+      if (!srv.enabled) continue;
+      const entry = this.pool.get(srv.id);
+      if (!entry || entry.status.state !== 'connected') continue;
+      const prefix = sanitizeMcpPrefix(srv.name);
+      const hit = entry.status.tools.find(
+        (t) =>
+          (t.exposedName === exposedToolName ||
+            t.fullExposedName === exposedToolName ||
+            `${prefix}__${t.name}` === exposedToolName) &&
+          (!srv.enabledTools || srv.enabledTools.includes(t.name))
+      );
+      if (hit) {
+        return { server: srv, originalToolName: hit.name };
+      }
+    }
+
+    // 2. Direct legacy unshortened `${prefix}__${origName}` fallback (when upstream not yet probed)
     const sep = exposedToolName.indexOf('__');
     if (sep <= 0) return null;
     const prefix = exposedToolName.slice(0, sep);
@@ -905,11 +1128,52 @@ export class McpGatewayManager {
 
     for (const srv of servers) {
       if (!srv.enabled) continue;
-      if (sanitizeMcpPrefix(srv.name) === prefix && (!srv.enabledTools || srv.enabledTools.includes(originalToolName))) {
+      const entry = this.pool.get(srv.id);
+      // Skip if already connected and didn't match in pass 1
+      if (entry && entry.status.state === 'connected') continue;
+      if (
+        sanitizeMcpPrefix(srv.name) === prefix &&
+        (!srv.enabledTools || srv.enabledTools.includes(originalToolName))
+      ) {
         return { server: srv, originalToolName };
       }
     }
     return null;
+  }
+
+  async resolveUpstreamTarget(
+    servers: ManagedMcpServer[],
+    exposedToolName: string
+  ): Promise<{ server: ManagedMcpServer; originalToolName: string } | null> {
+    const direct = this.findUpstreamTarget(servers, exposedToolName);
+    if (direct) return direct;
+
+    // Cold-start recovery for shortened exposed names (e.g. client cached tool list before restart):
+    // probe idle enabled servers whose full or short prefix matches the requested tool prefix.
+    const sep = exposedToolName.indexOf('__');
+    if (sep <= 0) return null;
+    const reqPrefix = exposedToolName.slice(0, sep);
+    const candidates = servers.filter((srv) => {
+      if (!srv.enabled) return false;
+      const st = this.pool.get(srv.id)?.status.state;
+      if (st && st !== 'idle') return false;
+      const fullPrefix = sanitizeMcpPrefix(srv.name);
+      return fullPrefix === reqPrefix || shortServerPrefix(fullPrefix) === reqPrefix;
+    });
+    if (candidates.length === 0) return null;
+
+    const probes = Promise.allSettled(candidates.map((s) => this.refreshServer(s, false)));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      probes,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 5000);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+
+    return this.findUpstreamTarget(servers, exposedToolName);
   }
 
   async callUpstreamTool(
@@ -917,7 +1181,7 @@ export class McpGatewayManager {
     exposedToolName: string,
     args: Record<string, unknown>
   ): Promise<{ content: unknown[]; isError?: boolean }> {
-    const target = this.findUpstreamTarget(servers, exposedToolName);
+    const target = await this.resolveUpstreamTarget(servers, exposedToolName);
     if (!target) {
       throw new Error(`未找到已启用的上游 MCP 工具: ${exposedToolName}`);
     }

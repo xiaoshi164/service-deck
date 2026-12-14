@@ -99,7 +99,11 @@ import { builtinTools, createMcpController, resolveServiceProbeUrl } from '../..
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import {
+  MCP_CLIENT_PREFIX_RESERVE,
+  MCP_CLIENT_TOTAL_LIMIT,
+  MCP_EXPOSED_NAME_MAX_LEN,
   McpGatewayManager,
+  buildExposedToolName,
   formatExposedToolDescription,
   sanitizeMcpPrefix,
 } from '../../dist-server/server/mcpGateway.js';
@@ -3131,5 +3135,150 @@ test('Updater falls back to github.com web endpoints on HTTP 403 rate limit and 
     if (prevRepo === undefined) delete process.env.SERVICEDECK_UPDATE_REPO;
     else process.env.SERVICEDECK_UPDATE_REPO = prevRepo;
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('McpGatewayManager auto-shortens long tool names <= 44 chars while preserving semantic IDs and forwarding transparently', async () => {
+  // 1. Unit checks for buildExposedToolName
+  const shortOk = buildExposedToolName('mysql', 'query');
+  assert.equal(shortOk.exposedName, 'mysql__query');
+  assert.equal(shortOk.nameShortened, false);
+
+  const cases = [
+    ['enterprise_oneteam_portal_gateway', 'OneTeamPortal-API0037', 'OneTeamPortal-API0037'],
+    [
+      'enterprise_oneteam_portal_gateway',
+      'OneTeamPortal-API0037_query_organization_member_permission_list',
+      'OneTeamPortal-API0037',
+    ],
+    [
+      'enterprise_oneteam_portal_gateway',
+      'query_organization_member_permission_OneTeamPortal-API0037',
+      'OneTeamPortal-API0037',
+    ],
+    [
+      'company_enterprise_api_hub_server',
+      'get_department_OneTeamPortal-API0037_detail_info',
+      'OneTeamPortal-API0037',
+    ],
+    [
+      'very_long_enterprise_upstream_mcp_server_name',
+      'com_company_order_service_create_purchase_order_with_validation_and_audit',
+      null,
+    ],
+  ];
+  const seen = new Set();
+  for (const [pref, orig, mustKeep] of cases) {
+    const res = buildExposedToolName(pref, orig, seen);
+    assert.equal(res.nameShortened, true);
+    assert.ok(
+      res.exposedName.length <= MCP_EXPOSED_NAME_MAX_LEN,
+      `Expected <= ${MCP_EXPOSED_NAME_MAX_LEN}, got ${res.exposedName.length}: ${res.exposedName}`
+    );
+    assert.ok(
+      res.exposedName.length + MCP_CLIENT_PREFIX_RESERVE <= MCP_CLIENT_TOTAL_LIMIT,
+      `Expected +16 <= 64: ${res.exposedName}`
+    );
+    assert.match(res.exposedName, /^[A-Za-z0-9_-]+$/);
+    if (mustKeep) {
+      assert.ok(
+        res.exposedName.includes(mustKeep),
+        `Expected "${res.exposedName}" to retain semantic ID "${mustKeep}"`
+      );
+    }
+  }
+
+  // 2. End-to-end live transparent tools/call + cold-start recovery against mock HTTP upstream
+  const longOrigTool = 'OneTeamPortal-API0037_query_organization_member_permission_list';
+  const calledNames = [];
+  const mockUpstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (body.method === 'initialize') {
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: '2024-11-05',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'mock-long-mcp', version: '1.0.0' },
+            },
+          })
+        );
+        return;
+      }
+      if (body.method === 'tools/list') {
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: longOrigTool,
+                  description: 'Query member permissions from OneTeamPortal',
+                  inputSchema: { type: 'object', properties: { uid: { type: 'string' } } },
+                },
+              ],
+            },
+          })
+        );
+        return;
+      }
+      if (body.method === 'tools/call') {
+        calledNames.push(body.params?.name);
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [{ type: 'text', text: `called:${body.params?.name}:${body.params?.arguments?.uid || ''}` }],
+            },
+          })
+        );
+        return;
+      }
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }));
+    });
+  });
+
+  await new Promise((resolve) => mockUpstream.listen(0, '127.0.0.1', resolve));
+  const port = mockUpstream.address().port;
+  const servers = [
+    {
+      id: 'srv-long-oneteam',
+      name: 'enterprise_oneteam_portal_gateway',
+      transport: 'http',
+      enabled: true,
+      url: `http://127.0.0.1:${port}/mcp`,
+    },
+  ];
+
+  const gw1 = new McpGatewayManager(() => 19527);
+  const gw2 = new McpGatewayManager(() => 19527);
+  try {
+    const defs = await gw1.listAggregatedToolDefs(servers);
+    assert.equal(defs.length, 1);
+    const exported = defs[0];
+    assert.ok(exported.name.length <= MCP_EXPOSED_NAME_MAX_LEN);
+    assert.ok(exported.name.includes('OneTeamPortal-API0037'));
+    assert.ok(exported.description.includes(longOrigTool));
+
+    // Hot call via shortened exposedName transparently maps back to longOrigTool
+    const hotRes = await gw1.callUpstreamTool(servers, exported.name, { uid: 'u100' });
+    assert.equal(hotRes.content[0].text, `called:${longOrigTool}:u100`);
+
+    // Cold-start call on a fresh gateway (without prior tools/list) auto-probes and maps transparently
+    const coldRes = await gw2.callUpstreamTool(servers, exported.name, { uid: 'u200' });
+    assert.equal(coldRes.content[0].text, `called:${longOrigTool}:u200`);
+    assert.deepEqual(calledNames, [longOrigTool, longOrigTool]);
+  } finally {
+    gw1.shutdownAll();
+    gw2.shutdownAll();
+    await new Promise((resolve) => mockUpstream.close(resolve));
   }
 });

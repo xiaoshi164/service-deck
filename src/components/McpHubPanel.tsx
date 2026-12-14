@@ -75,6 +75,11 @@ function kvToRecord(rows: KvRow[]): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+const MCP_EXPOSED_NAME_MAX_LEN = 44;
+const MCP_CLIENT_PREFIX_RESERVE = 16;
+const MCP_CLIENT_TOTAL_LIMIT = 64;
+const MCP_PREFIX_WARN_LEN = 12;
+
 function sanitizePrefix(name: string): string {
   const cleaned = name
     .trim()
@@ -1293,6 +1298,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                 const state = !srv.enabled ? 'disabled' : st?.state || 'idle';
                 const tools = st?.tools || [];
                 const exposedCount = tools.filter(t => !srv.enabledTools || srv.enabledTools.includes(t.name)).length;
+                const shortenedToolsCount = tools.filter(t => t.nameShortened).length;
                 const isExpanded = expandedServerIds.has(srv.id);
                 const isTesting = testingId === srv.id;
                 const prefix = st?.prefix || sanitizePrefix(srv.name);
@@ -1378,9 +1384,41 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                               </span>
                             )}
 
-                            <span className="px-1.5 py-[1px] rounded bg-[#181a1f] border border-white/[0.06] text-[10px] font-mono text-[#7c8393]">
+                            <span
+                              title={
+                                prefix.length > MCP_PREFIX_WARN_LEN
+                                  ? tr(
+                                      `前缀长度 ${prefix.length} 字符（建议 ≤${MCP_PREFIX_WARN_LEN} 字符），若叠加工具名超过 ${MCP_EXPOSED_NAME_MAX_LEN} 字符，网关将自动缩略以防止客户端 64 字符超限`,
+                                      `Prefix is ${prefix.length} chars (recommended <= ${MCP_PREFIX_WARN_LEN}). Long combined names > ${MCP_EXPOSED_NAME_MAX_LEN} chars are auto-shortened to stay within the 64-char client limit.`
+                                    )
+                                  : undefined
+                              }
+                              className={`px-1.5 py-[1px] rounded text-[10px] font-mono inline-flex items-center gap-1 ${
+                                prefix.length > MCP_PREFIX_WARN_LEN
+                                  ? 'bg-[#e5c07b]/12 border border-[#e5c07b]/35 text-[#f0c674]'
+                                  : 'bg-[#181a1f] border border-white/[0.06] text-[#7c8393]'
+                              }`}
+                            >
                               {prefix}__*
+                              {prefix.length > MCP_PREFIX_WARN_LEN && (
+                                <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                              )}
                             </span>
+                            {shortenedToolsCount > 0 && (
+                              <span
+                                title={tr(
+                                  `该上游有 ${shortenedToolsCount} 个工具拼接前缀后超过 ${MCP_EXPOSED_NAME_MAX_LEN} 字符（叠加如 mcp_servicedeck_ 等 ${MCP_CLIENT_PREFIX_RESERVE} 字符客户端前缀会超 ${MCP_CLIENT_TOTAL_LIMIT} 字符上限）。已自动保留关键编号与语义并缩略至 ≤${MCP_EXPOSED_NAME_MAX_LEN} 字符，调用时无损转发至原工具名。`,
+                                  `${shortenedToolsCount} tool(s) exceeded ${MCP_EXPOSED_NAME_MAX_LEN} chars and were auto-shortened (keeping key IDs/semantics) so client-prefixed names stay <= ${MCP_CLIENT_TOTAL_LIMIT} chars. tools/call transparently maps back to the original upstream tool.`
+                                )}
+                                className="px-1.5 py-[1px] rounded bg-[#e5c07b]/14 border border-[#e5c07b]/35 text-[10.5px] text-[#f0c674] inline-flex items-center gap-1"
+                              >
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                {tr(
+                                  `已缩略 ${shortenedToolsCount} 个超长工具名 (≤${MCP_EXPOSED_NAME_MAX_LEN})`,
+                                  `${shortenedToolsCount} shortened (≤${MCP_EXPOSED_NAME_MAX_LEN})`
+                                )}
+                              </span>
+                            )}
                             {envCount > 0 && (
                               <span className="px-1.5 py-[1px] rounded bg-[#282c35] text-[10px] font-mono text-[#9aa0ae]">
                                 {envCount} env
@@ -1578,37 +1616,90 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
 
                     {/* Expanded Aggregated Tools List */}
                     {isExpanded && tools.length > 0 && (
-                      <div className="px-4 py-3 bg-[#181a1f] border-t border-white/[0.07] space-y-1.5">
+                      <div className="px-4 py-3 bg-[#181a1f] border-t border-white/[0.07] space-y-2">
                         <div className="text-[10.5px] font-medium text-[#7c8393] uppercase tracking-wider">
                           {tr('勾选要公开的工具，更改后请刷新客户端工具列表或重连', 'Select tools to expose, then refresh tools or reconnect the client')}
                         </div>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
-                          {tools.map((tool) => (
-                            <div
-                              key={tool.exposedName}
-                              className="px-2.5 py-1.5 rounded-lg bg-[#21242c] border border-white/[0.07] space-y-0.5"
-                            >
-                              <label className="flex items-center gap-2 cursor-pointer" title={tool.exposedName}>
-                                <input type="checkbox" disabled={saving}
-                                  checked={!srv.enabledTools || srv.enabledTools.includes(tool.name)}
-                                  onChange={e => {
-                                    const selected = new Set(srv.enabledTools ?? tools.map(t => t.name));
-                                    if (e.target.checked) selected.add(tool.name);
-                                    else selected.delete(tool.name);
-                                    const enabledTools = [...selected];
-                                    void persistHub({ ...hub, servers: hub.servers.map(s =>
-                                      s.id === srv.id ? { ...s, enabledTools } : s) });
-                                  }}
-                                />
-                                <span className="font-mono text-[11px] font-medium text-[#70b8ff] truncate">{tool.exposedName}</span>
-                              </label>
-                              {tool.description && (
-                                <div className="text-[11px] text-[#9aa0ae] line-clamp-2">
-                                  {tool.description}
-                                </div>
+                        {shortenedToolsCount > 0 && (
+                          <div className="px-2.5 py-1.5 rounded-lg bg-[#e5c07b]/10 border border-[#e5c07b]/30 text-[11px] text-[#f0c674] flex items-start gap-2">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span>
+                              {tr(
+                                `已自动缩略 ${shortenedToolsCount} 个超长工具名至 ≤${MCP_EXPOSED_NAME_MAX_LEN} 字符（为 mcp_servicedeck_ 等 ${MCP_CLIENT_PREFIX_RESERVE} 字符客户端前缀预留余量，总长稳定 ≤${MCP_CLIENT_TOTAL_LIMIT} 字符），并保留核心编号/语义；调用时网关自动无损还原为原始上游工具名。`,
+                                `Auto-shortened ${shortenedToolsCount} long tool name(s) to ≤${MCP_EXPOSED_NAME_MAX_LEN} chars (reserving headroom for client prefixes like mcp_servicedeck_ so total stays ≤${MCP_CLIENT_TOTAL_LIMIT} chars). Gateway transparently restores original tool names on tools/call.`
                               )}
-                            </div>
-                          ))}
+                            </span>
+                          </div>
+                        )}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                          {tools.map((tool) => {
+                            const expLen = tool.exposedName.length;
+                            const nearLimit = !tool.nameShortened && expLen >= MCP_EXPOSED_NAME_MAX_LEN - 4;
+                            return (
+                              <div
+                                key={tool.exposedName}
+                                className={`px-2.5 py-1.5 rounded-lg bg-[#21242c] border space-y-0.5 ${
+                                  tool.nameShortened
+                                    ? 'border-[#e5c07b]/35'
+                                    : 'border-white/[0.07]'
+                                }`}
+                              >
+                                <label className="flex items-center gap-2 cursor-pointer" title={tool.exposedName}>
+                                  <input type="checkbox" disabled={saving}
+                                    checked={!srv.enabledTools || srv.enabledTools.includes(tool.name)}
+                                    onChange={e => {
+                                      const selected = new Set(srv.enabledTools ?? tools.map(t => t.name));
+                                      if (e.target.checked) selected.add(tool.name);
+                                      else selected.delete(tool.name);
+                                      const enabledTools = [...selected];
+                                      void persistHub({ ...hub, servers: hub.servers.map(s =>
+                                        s.id === srv.id ? { ...s, enabledTools } : s) });
+                                    }}
+                                  />
+                                  <span className="font-mono text-[11px] font-medium text-[#70b8ff] truncate flex-1 min-w-0">
+                                    {tool.exposedName}
+                                  </span>
+                                  {tool.nameShortened && (
+                                    <span
+                                      title={tr(
+                                        `原导出全名 ${tool.fullExposedName || `${prefix}__${tool.name}`}（${(tool.fullExposedName || `${prefix}__${tool.name}`).length} 字符）已自动缩略为 ${expLen} 字符，调用时无损映射`,
+                                        `Original ${tool.fullExposedName || `${prefix}__${tool.name}`} (${(tool.fullExposedName || `${prefix}__${tool.name}`).length} chars) shortened to ${expLen} chars; transparently mapped on call`
+                                      )}
+                                      className="px-1.5 py-[0.5px] rounded bg-[#e5c07b]/15 border border-[#e5c07b]/35 text-[9.5px] font-medium text-[#f0c674] shrink-0"
+                                    >
+                                      {tr('已缩略', 'Shortened')}
+                                    </span>
+                                  )}
+                                  <span
+                                    title={tr(
+                                      `导出长度 ${expLen}/${MCP_EXPOSED_NAME_MAX_LEN} 字符（叠加 16 字符客户端前缀后共 ${expLen + MCP_CLIENT_PREFIX_RESERVE}/${MCP_CLIENT_TOTAL_LIMIT} 字符）`,
+                                      `Exported length ${expLen}/${MCP_EXPOSED_NAME_MAX_LEN} (${expLen + MCP_CLIENT_PREFIX_RESERVE}/${MCP_CLIENT_TOTAL_LIMIT} with 16-char client prefix)`
+                                    )}
+                                    className={`font-mono text-[9.5px] px-1 py-[0.5px] rounded shrink-0 tabular-nums ${
+                                      tool.nameShortened || nearLimit
+                                        ? 'bg-[#e5c07b]/12 text-[#f0c674]'
+                                        : 'bg-[#181a1f] text-[#7c8393]'
+                                    }`}
+                                  >
+                                    {expLen}/{MCP_EXPOSED_NAME_MAX_LEN}
+                                  </span>
+                                </label>
+                                {tool.nameShortened && (
+                                  <div
+                                    className="text-[10.5px] font-mono text-[#c8a96e] truncate pl-5"
+                                    title={tool.name}
+                                  >
+                                    {tr('原名:', 'Original:')} {tool.name}
+                                  </div>
+                                )}
+                                {tool.description && (
+                                  <div className="text-[11px] text-[#9aa0ae] line-clamp-2">
+                                    {tool.description}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -1747,6 +1838,20 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                     placeholder="context7 / postgres / github"
                     className="w-full px-2.5 h-8 rounded-lg bg-[#12141a] border border-white/[0.08] focus:border-[#3574f0] font-mono text-xs text-[#e6e8ee] placeholder-[#666c7a] outline-none"
                   />
+                  {draftName.trim() && (() => {
+                    const dp = sanitizePrefix(draftName);
+                    const tooLong = dp.length > MCP_PREFIX_WARN_LEN;
+                    return (
+                      <div className={`text-[10.5px] leading-snug ${tooLong ? 'text-[#f0c674]' : 'text-[#7c8393]'}`}>
+                        {tr(`前缀预览: ${dp}__*（${dp.length} 字符）`, `Prefix preview: ${dp}__* (${dp.length} chars)`)}
+                        {tooLong &&
+                          tr(
+                            ` · 较长，工具全名超过 ${MCP_EXPOSED_NAME_MAX_LEN} 字符时将自动缩略（叠加客户端前缀后稳定 ≤${MCP_CLIENT_TOTAL_LIMIT} 字符）`,
+                            ` · Long prefix: combined names > ${MCP_EXPOSED_NAME_MAX_LEN} chars will auto-shorten to stay ≤${MCP_CLIENT_TOTAL_LIMIT} chars in clients`
+                          )}
+                      </div>
+                    );
+                  })()}
                 </label>
 
                 <div className="space-y-1">

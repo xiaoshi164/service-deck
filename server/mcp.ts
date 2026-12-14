@@ -1000,7 +1000,7 @@ export function createMcpController(deps: {
         const summary = summarizeArgs(toolArgs, authToken);
         const upstreamServers = deps.getConfig().mcpHub?.servers || [];
         const isUpstream = Boolean(
-          deps.gateway && deps.gateway.findUpstreamTarget(upstreamServers, toolName)
+          deps.gateway && (await deps.gateway.resolveUpstreamTarget(upstreamServers, toolName))
         );
 
         try {

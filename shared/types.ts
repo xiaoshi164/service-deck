@@ -809,6 +809,10 @@ export interface WorkspaceSearchResponse {
 export interface McpUpstreamToolInfo {
   name: string;
   exposedName: string;
+  /** Unshortened `${prefix}__${name}` when exposedName was auto-shortened */
+  fullExposedName?: string;
+  /** True when exposedName was auto-shortened to stay within client 64-char limits */
+  nameShortened?: boolean;
   description?: string;
   inputSchema?: Record<string, unknown>;
 }

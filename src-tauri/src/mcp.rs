@@ -1504,11 +1504,14 @@ pub async fn mcp_post_handler(
                     .map(|h| h.servers.clone())
                     .unwrap_or_default()
             };
-            let is_upstream =
-                crate::mcp_gateway::McpGateway::find_upstream_target(&servers, tool_name).is_some();
+            let port = state.server_port.load(Ordering::Relaxed);
+            let is_upstream = state
+                .mcp_gateway
+                .resolve_upstream_target(&servers, tool_name, port)
+                .await
+                .is_some();
 
             if is_upstream {
-                let port = state.server_port.load(Ordering::Relaxed);
                 let up_res = state
                     .mcp_gateway
                     .call_upstream_tool(&servers, tool_name, &args, port)

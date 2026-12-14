@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -3299,6 +3300,128 @@ setInterval(() => {}, 10000);`);
             assert.equal(dirtyBlame.json.isGitRepo, true);
             assert.equal(dirtyBlame.json.available, true);
             assert.equal(dirtyBlame.json.uncommitted, true);
+          }
+        },
+        results
+      );
+
+      await runTest(
+        'MCP Hub shortens long upstream tool names to <= 44 chars (keeping semantic IDs) and forwards tools/call transparently',
+        async () => {
+          const longOrigTool = 'OneTeamPortal-API0037_query_organization_member_permission_list';
+          const upstreamCalls = [];
+          const mockMcp = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', (c) => chunks.push(c));
+            req.on('end', () => {
+              const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              if (body.method === 'initialize') {
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: body.id,
+                    result: {
+                      protocolVersion: '2024-11-05',
+                      capabilities: { tools: {} },
+                      serverInfo: { name: 'mock-long-upstream', version: '1.0.0' },
+                    },
+                  })
+                );
+                return;
+              }
+              if (body.method === 'tools/list') {
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: body.id,
+                    result: {
+                      tools: [
+                        {
+                          name: longOrigTool,
+                          description: 'Query member permission list',
+                          inputSchema: { type: 'object', properties: { uid: { type: 'string' } } },
+                        },
+                      ],
+                    },
+                  })
+                );
+                return;
+              }
+              if (body.method === 'tools/call') {
+                upstreamCalls.push(body.params?.name);
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: body.id,
+                    result: {
+                      content: [{ type: 'text', text: `ok:${body.params?.name}:${body.params?.arguments?.uid || ''}` }],
+                    },
+                  })
+                );
+                return;
+              }
+              res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }));
+            });
+          });
+
+          await new Promise((resolve) => mockMcp.listen(0, '127.0.0.1', resolve));
+          const mockPort = mockMcp.address().port;
+          const origHub = (await apiJson(baseUrl, token, 'GET', '/api/mcp-hub')).json.hub;
+          const testSrvId = 'harness-long-mcp-srv';
+          try {
+            const updatedHub = {
+              ...origHub,
+              servers: [
+                ...(origHub.servers || []).filter((s) => s.id !== testSrvId),
+                {
+                  id: testSrvId,
+                  name: 'enterprise_oneteam_portal_gateway',
+                  transport: 'http',
+                  enabled: true,
+                  url: `http://127.0.0.1:${mockPort}/mcp`,
+                },
+              ],
+            };
+            const putRes = await apiJson(baseUrl, token, 'PUT', '/api/mcp-hub', updatedHub);
+            assert.equal(putRes.status, 200);
+
+            const testRes = await apiJson(
+              baseUrl,
+              token,
+              'POST',
+              `/api/mcp-hub/servers/${encodeURIComponent(testSrvId)}/test`,
+              {}
+            );
+            assert.equal(testRes.status, 200);
+            assert.equal(testRes.json.ok, true);
+            const toolStatus = testRes.json.status?.tools?.[0];
+            assert.ok(toolStatus, 'Expected tool metadata in hub status');
+            assert.equal(toolStatus.name, longOrigTool);
+            assert.equal(toolStatus.nameShortened, true);
+            assert.ok(toolStatus.exposedName.length <= 44, `exposedName too long: ${toolStatus.exposedName}`);
+            assert.ok(
+              toolStatus.exposedName.includes('OneTeamPortal-API0037'),
+              `Expected OneTeamPortal-API0037 in ${toolStatus.exposedName}`
+            );
+
+            // Verify MCP tools/list exposes the shortened tool name & enriched description
+            const listRpc = await mcpCall(baseUrl, token, 'tools/list', {});
+            const listed = (listRpc.json?.result?.tools || []).find(
+              (t) => t.name === toolStatus.exposedName
+            );
+            assert.ok(listed, 'Shortened tool must be present in /mcp tools/list');
+            assert.ok(listed.name.length <= 44);
+            assert.ok(listed.description.includes(longOrigTool));
+
+            // Verify MCP tools/call with shortened name transparently calls upstream with longOrigTool
+            const callRes = await mcpTool(baseUrl, token, toolStatus.exposedName, { uid: 'u42' });
+            assert.equal(callRes.isError, false);
+            assert.equal(callRes.text, `ok:${longOrigTool}:u42`);
+            assert.deepEqual(upstreamCalls, [longOrigTool]);
+          } finally {
+            await apiJson(baseUrl, token, 'PUT', '/api/mcp-hub', origHub).catch(() => {});
+            await new Promise((resolve) => mockMcp.close(resolve));
           }
         },
         results

@@ -1,9 +1,10 @@
 use crate::models::{now_ms, ManagedMcpServer};
+use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -14,6 +15,10 @@ use tokio::sync::{Mutex, RwLock};
 pub struct McpUpstreamToolInfo {
     pub name: String,
     pub exposed_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_exposed_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_shortened: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,6 +48,11 @@ pub struct McpUpstreamServerStatus {
 const QUERY_TOOL_GUIDANCE: &str =
     "Use describe_table if column names are unknown.";
 
+/// Maximum length of a tool name exported by ServiceDeck MCP Hub.
+/// Common AI clients prepend `mcp_servicedeck_` (16 chars) and enforce a 64-char hard limit.
+/// Capping at 44 chars leaves 20 chars of safety margin (16 + 44 = 60 <= 64).
+pub const MCP_EXPOSED_NAME_MAX_LEN: usize = 44;
+
 fn is_tool_execution_rpc_error(code: Option<i64>) -> bool {
     matches!(code, Some(-32602 | -32603))
 }
@@ -54,7 +64,12 @@ fn format_exposed_tool_description(server_name: &str, tool: &McpUpstreamToolInfo
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(tool.name.trim());
-    let with_prefix = format!("[{}] {}", server_name, base);
+    let with_origin = if tool.name_shortened.unwrap_or(false) && !base.contains(&tool.name) {
+        format!("{} (original tool: {})", base, tool.name)
+    } else {
+        base.to_string()
+    };
+    let with_prefix = format!("[{}] {}", server_name, with_origin);
     if tool.name.trim().eq_ignore_ascii_case("query")
         && has_describe_table
         && base.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case("sql"))
@@ -64,6 +79,269 @@ fn format_exposed_tool_description(server_name: &str, tool: &McpUpstreamToolInfo
     } else {
         with_prefix
     }
+}
+
+fn trim_seps(s: &str) -> &str {
+    s.trim_matches(|c: char| c == '_' || c == '-')
+}
+
+fn sanitize_tool_segment(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_us = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            prev_us = false;
+        } else if !prev_us {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    let cleaned = trim_seps(&out);
+    if cleaned.is_empty() {
+        "tool".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn short_server_prefix(prefix: &str) -> String {
+    if prefix.len() <= 8 {
+        return prefix.to_string();
+    }
+    let cut = trim_seps(&prefix[..8]);
+    if cut.len() >= 2 {
+        cut.to_string()
+    } else {
+        prefix[..4.min(prefix.len())].to_string()
+    }
+}
+
+fn fnv1a_16_hex(input: &str) -> String {
+    let mut h: u32 = 0x811c9dc5;
+    for &b in input.as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    let folded = (h ^ (h >> 16)) & 0xffff;
+    format!("{:04x}", folded)
+}
+
+fn find_key_semantic_token(safe_orig: &str) -> Option<(usize, usize, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"[A-Za-z][A-Za-z0-9-]*(?:\d+[A-Za-z0-9-]*)+").unwrap());
+    let mut best: Option<(usize, usize, String)> = None;
+    for m in re.find_iter(safe_orig) {
+        let trimmed = m.as_str().trim_end_matches(|c: char| c == '-' || c == '_');
+        if trimmed.len() < 3 {
+            continue;
+        }
+        let start = m.start();
+        let end = start + trimmed.len();
+        let is_better = match &best {
+            None => true,
+            Some((_, _, prev)) => trimmed.len() > prev.len(),
+        };
+        if is_better {
+            best = Some((start, end, trimmed.to_string()));
+        }
+    }
+    best
+}
+
+fn snap_head(source: &str, max_len: usize, min_protect_end: usize) -> String {
+    if max_len == 0 || source.is_empty() {
+        return String::new();
+    }
+    if source.len() <= max_len {
+        return trim_seps(source).to_string();
+    }
+    let bytes = source.as_bytes();
+    let mut cut = max_len;
+    let next_ch = bytes.get(cut).copied();
+    if let Some(nc) = next_ch {
+        if nc != b'_' && nc != b'-' {
+            let window_back = 4usize.min(max_len / 2);
+            let floor = min_protect_end.max(cut.saturating_sub(window_back));
+            let min_allowed = 3usize.max(min_protect_end);
+            for i in (floor..cut).rev() {
+                if (bytes[i] == b'_' || bytes[i] == b'-') && i >= min_allowed {
+                    cut = i;
+                    break;
+                }
+            }
+        }
+    }
+    trim_seps(&source[..cut]).to_string()
+}
+
+fn snap_tail(source: &str, max_len: usize) -> String {
+    if max_len == 0 || source.is_empty() {
+        return String::new();
+    }
+    if source.len() <= max_len {
+        return trim_seps(source).to_string();
+    }
+    let bytes = source.as_bytes();
+    let mut start = source.len() - max_len;
+    let prev_ch = if start > 0 { Some(bytes[start - 1]) } else { None };
+    if let Some(pc) = prev_ch {
+        if pc != b'_' && pc != b'-' {
+            let window_fwd = 4usize.min(max_len / 2);
+            let limit = source.len().saturating_sub(2).min(start + window_fwd);
+            for i in start..limit {
+                if bytes[i] == b'_' || bytes[i] == b'-' {
+                    start = i + 1;
+                    break;
+                }
+            }
+        }
+    }
+    trim_seps(&source[start..]).to_string()
+}
+
+fn shorten_tool_body(safe_orig: &str, budget: usize) -> String {
+    if budget == 0 {
+        return "t".into();
+    }
+    if safe_orig.len() <= budget {
+        return safe_orig.to_string();
+    }
+
+    if let Some((start, end, text)) = find_key_semantic_token(safe_orig) {
+        if text.len() <= budget {
+            // Key token near start (e.g. OneTeamPortal-API0037_query_...)
+            if end + 4 <= budget {
+                let head_limit = end.max((budget * 65) / 100);
+                let head_cand = snap_head(safe_orig, head_limit, end);
+                let head = if head_cand.is_empty() { text.clone() } else { head_cand };
+                if head.len() + 1 < budget {
+                    let rem = budget - head.len() - 1;
+                    if rem >= 3 {
+                        let tail = snap_tail(&safe_orig[head.len()..], rem);
+                        if !tail.is_empty() {
+                            let joined = format!("{}_{}", head, tail);
+                            return joined[..joined.len().min(budget)].to_string();
+                        }
+                    }
+                }
+                return head[..head.len().min(budget)].to_string();
+            }
+            // Key token near end (e.g. query_user_detail_OneTeamPortal-API0037)
+            if safe_orig.len() - start + 4 <= budget {
+                let tail = trim_seps(&safe_orig[start..]);
+                if tail.len() + 1 < budget {
+                    let rem = budget - tail.len() - 1;
+                    if rem >= 3 {
+                        let head = snap_head(&safe_orig[..start], rem, 0);
+                        if !head.is_empty() {
+                            let joined = format!("{}_{}", head, tail);
+                            return joined[..joined.len().min(budget)].to_string();
+                        }
+                    }
+                }
+                return tail[..tail.len().min(budget)].to_string();
+            }
+            // Key token in middle
+            let rem = budget - text.len();
+            if rem >= 6 {
+                let head_budget = (rem - 2) / 2;
+                let tail_budget = (rem - 2) - head_budget;
+                let head = if head_budget >= 2 {
+                    snap_head(&safe_orig[..start], head_budget, 0)
+                } else {
+                    String::new()
+                };
+                let tail = if tail_budget >= 2 {
+                    snap_tail(&safe_orig[end..], tail_budget)
+                } else {
+                    String::new()
+                };
+                let mut parts: Vec<&str> = Vec::new();
+                if !head.is_empty() {
+                    parts.push(&head);
+                }
+                parts.push(&text);
+                if !tail.is_empty() {
+                    parts.push(&tail);
+                }
+                let joined = parts.join("_");
+                return joined[..joined.len().min(budget)].to_string();
+            }
+            if rem >= 4 && start > 0 {
+                let head = snap_head(&safe_orig[..start], rem - 1, 0);
+                if !head.is_empty() {
+                    let joined = format!("{}_{}", head, text);
+                    return joined[..joined.len().min(budget)].to_string();
+                }
+            }
+            return text[..text.len().min(budget)].to_string();
+        }
+    }
+
+    // Generic head + tail preservation
+    let head_budget = ((budget - 1) * 60 + 99) / 100;
+    let tail_budget = (budget - 1).saturating_sub(head_budget);
+    let head = snap_head(safe_orig, head_budget, 0);
+    let tail = snap_tail(&safe_orig[head.len().min(safe_orig.len())..], tail_budget);
+    if !head.is_empty() && !tail.is_empty() {
+        let joined = format!("{}_{}", head, tail);
+        return joined[..joined.len().min(budget)].to_string();
+    }
+    let fallback = trim_seps(&safe_orig[..safe_orig.len().min(budget)]);
+    if fallback.is_empty() {
+        "tool".into()
+    } else {
+        fallback.to_string()
+    }
+}
+
+pub fn build_exposed_tool_name(
+    prefix: &str,
+    orig_name: &str,
+    used_names: Option<&mut HashSet<String>>,
+) -> (String, String, bool) {
+    let safe_orig = sanitize_tool_segment(orig_name);
+    let full_exposed = format!("{}__{}", prefix, safe_orig);
+    let mut candidate = full_exposed.clone();
+    let mut shortened = safe_orig != orig_name.trim();
+
+    if candidate.len() > MCP_EXPOSED_NAME_MAX_LEN {
+        shortened = true;
+        let h4 = fnv1a_16_hex(&format!("{}\0{}", prefix, orig_name));
+        let sp = short_server_prefix(prefix);
+        let tool_budget = MCP_EXPOSED_NAME_MAX_LEN.saturating_sub(sp.len() + 7).max(4);
+        let body = shorten_tool_body(&safe_orig, tool_budget);
+        candidate = format!("{}__{}_{}", sp, body, h4);
+        if candidate.len() > MCP_EXPOSED_NAME_MAX_LEN {
+            let keep = MCP_EXPOSED_NAME_MAX_LEN.saturating_sub(sp.len() + 7).max(1);
+            let clamped = trim_seps(&body[..body.len().min(keep)]);
+            let clamped = if clamped.is_empty() { "t" } else { clamped };
+            candidate = format!("{}__{}_{}", sp, clamped, h4);
+        }
+    }
+
+    if let Some(used) = used_names {
+        if !used.contains(&candidate) {
+            used.insert(candidate.clone());
+        } else {
+            shortened = true;
+            for n in 2..1000usize {
+                let suffix = format!("_{}", n);
+                let max_base = MCP_EXPOSED_NAME_MAX_LEN.saturating_sub(suffix.len());
+                let base = trim_seps(&candidate[..candidate.len().min(max_base)]);
+                let base = if base.is_empty() { "t" } else { base };
+                let alt = format!("{}{}", base, suffix);
+                if !used.contains(&alt) {
+                    candidate = alt.clone();
+                    used.insert(alt);
+                    break;
+                }
+            }
+        }
+    }
+
+    (candidate, full_exposed, shortened)
 }
 
 struct GatewayErr {
@@ -1203,6 +1481,7 @@ impl McpGateway {
         let elapsed = now_ms().saturating_sub(started);
         match res {
             Ok(val) => {
+                let mut used_names: HashSet<String> = HashSet::new();
                 let tools: Vec<McpUpstreamToolInfo> = val
                     .get("tools")
                     .and_then(|v| v.as_array())
@@ -1213,9 +1492,13 @@ impl McpGateway {
                                 if name.is_empty() {
                                     return None;
                                 }
+                                let (exposed_name, full_exposed, shortened) =
+                                    build_exposed_tool_name(&prefix, name, Some(&mut used_names));
                                 Some(McpUpstreamToolInfo {
                                     name: name.to_string(),
-                                    exposed_name: format!("{}__{}", prefix, name),
+                                    exposed_name,
+                                    full_exposed_name: if shortened { Some(full_exposed) } else { None },
+                                    name_shortened: if shortened { Some(true) } else { None },
                                     description: t
                                         .get("description")
                                         .and_then(|v| v.as_str())
@@ -1324,15 +1607,26 @@ impl McpGateway {
 
         let map = self.pool.read().await;
         let mut out = Vec::new();
+        let mut global_used: HashSet<String> = HashSet::new();
         for srv in servers.iter().filter(|s| s.enabled) {
             if let Some(entry) = map.get(&srv.id) {
-                let g = entry.read().await;
+                let mut g = entry.write().await;
                 if g.status.state != "connected" {
                     continue;
                 }
+                let prefix = sanitize_mcp_prefix(&srv.name);
                 let has_describe_table = srv.exposes_tool("describe_table")
                     && g.status.tools.iter().any(|t| t.name == "describe_table");
-                for tool in g.status.tools.iter().filter(|t| srv.exposes_tool(&t.name)) {
+                for tool in g.status.tools.iter_mut().filter(|t| srv.exposes_tool(&t.name)) {
+                    if global_used.contains(&tool.exposed_name) {
+                        let (new_exposed, full_exposed, shortened) =
+                            build_exposed_tool_name(&prefix, &tool.name, Some(&mut global_used));
+                        tool.exposed_name = new_exposed;
+                        tool.full_exposed_name = if shortened { Some(full_exposed) } else { None };
+                        tool.name_shortened = if shortened { Some(true) } else { None };
+                    } else {
+                        global_used.insert(tool.exposed_name.clone());
+                    }
                     out.push(json!({
                         "name": tool.exposed_name,
                         "description": format_exposed_tool_description(&srv.name, tool, has_describe_table),
@@ -1344,10 +1638,35 @@ impl McpGateway {
         out
     }
 
-    pub fn find_upstream_target<'a>(
-        servers: &'a [ManagedMcpServer],
+    pub async fn find_upstream_target_in_pool(
+        &self,
+        servers: &[ManagedMcpServer],
         exposed_tool_name: &str,
-    ) -> Option<(&'a ManagedMcpServer, String)> {
+    ) -> Option<(ManagedMcpServer, String)> {
+        let map = self.pool.read().await;
+        // 1. Exact reverse lookup from connected pool entries
+        for srv in servers {
+            if !srv.enabled {
+                continue;
+            }
+            if let Some(entry) = map.get(&srv.id) {
+                let g = entry.read().await;
+                if g.status.state != "connected" {
+                    continue;
+                }
+                let prefix = sanitize_mcp_prefix(&srv.name);
+                if let Some(hit) = g.status.tools.iter().find(|t| {
+                    srv.exposes_tool(&t.name)
+                        && (t.exposed_name == exposed_tool_name
+                            || t.full_exposed_name.as_deref() == Some(exposed_tool_name)
+                            || format!("{}__{}", prefix, t.name) == exposed_tool_name)
+                }) {
+                    return Some((srv.clone(), hit.name.clone()));
+                }
+            }
+        }
+
+        // 2. Direct legacy unshortened `${prefix}__${orig_name}` fallback for not-yet-connected servers
         let (prefix, orig_name) = exposed_tool_name.split_once("__")?;
         if prefix.is_empty() || orig_name.is_empty() {
             return None;
@@ -1356,23 +1675,86 @@ impl McpGateway {
             if !srv.enabled {
                 continue;
             }
+            if let Some(entry) = map.get(&srv.id) {
+                if entry.read().await.status.state == "connected" {
+                    continue;
+                }
+            }
             if sanitize_mcp_prefix(&srv.name) == prefix && srv.exposes_tool(orig_name) {
-                return Some((srv, orig_name.to_string()));
+                return Some((srv.clone(), orig_name.to_string()));
             }
         }
         None
     }
 
+    pub async fn resolve_upstream_target(
+        self: &Arc<Self>,
+        servers: &[ManagedMcpServer],
+        exposed_tool_name: &str,
+        self_port: u16,
+    ) -> Option<(ManagedMcpServer, String)> {
+        if let Some(hit) = self.find_upstream_target_in_pool(servers, exposed_tool_name).await {
+            return Some(hit);
+        }
+
+        // Cold-start recovery for shortened exposed names
+        let (req_prefix, _) = exposed_tool_name.split_once("__")?;
+        if req_prefix.is_empty() {
+            return None;
+        }
+        let candidates: Vec<ManagedMcpServer> = {
+            let map = self.pool.read().await;
+            let mut list = Vec::new();
+            for srv in servers.iter().filter(|s| s.enabled) {
+                let is_idle = match map.get(&srv.id) {
+                    Some(e) => e.read().await.status.state == "idle",
+                    None => true,
+                };
+                if !is_idle {
+                    continue;
+                }
+                let full_prefix = sanitize_mcp_prefix(&srv.name);
+                if full_prefix == req_prefix || short_server_prefix(&full_prefix) == req_prefix {
+                    list.push(srv.clone());
+                }
+            }
+            list
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let mut handles = Vec::new();
+        for srv in candidates {
+            let gw = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                gw.refresh_server(&srv, self_port, false).await
+            }));
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+            for h in handles {
+                let _ = h.await;
+            }
+        })
+        .await;
+
+        self.find_upstream_target_in_pool(servers, exposed_tool_name).await
+    }
+
     pub async fn call_upstream_tool(
-        &self,
+        self: &Arc<Self>,
         servers: &[ManagedMcpServer],
         exposed_tool_name: &str,
         args: &Value,
         self_port: u16,
     ) -> Result<Value, String> {
-        let Some((srv, orig_name)) = Self::find_upstream_target(servers, exposed_tool_name) else {
+        let Some((srv_owned, orig_name)) = self
+            .resolve_upstream_target(servers, exposed_tool_name, self_port)
+            .await
+        else {
             return Err(format!("未找到已启用的上游 MCP 工具: {}", exposed_tool_name));
         };
+        let srv = &srv_owned;
         if srv.transport == "http" && is_self_gateway_url(srv.url.as_deref(), self_port) {
             return Err("检测到循环引用：不能把 ServiceDeck 自身网关地址添加为上游 MCP".into());
         }
@@ -1477,6 +1859,8 @@ mod tests {
         let query_tool = McpUpstreamToolInfo {
             name: "query".into(),
             exposed_name: "mysql__query".into(),
+            full_exposed_name: None,
+            name_shortened: None,
             description: Some("Execute a read-only SQL query.".into()),
             input_schema: None,
         };
@@ -1488,6 +1872,8 @@ mod tests {
         let pre_guided = McpUpstreamToolInfo {
             name: "query".into(),
             exposed_name: "mysql__query".into(),
+            full_exposed_name: None,
+            name_shortened: None,
             description: Some(format!("Run SQL. {}", QUERY_TOOL_GUIDANCE)),
             input_schema: None,
         };
@@ -1498,11 +1884,63 @@ mod tests {
         let other = McpUpstreamToolInfo {
             name: "describe_table".into(),
             exposed_name: "mysql__describe_table".into(),
+            full_exposed_name: None,
+            name_shortened: None,
             description: Some("Describe columns of a table.".into()),
             input_schema: None,
         };
         let other_desc = format_exposed_tool_description("mysql", &other, true);
         assert_eq!(other_desc, "[mysql] Describe columns of a table.");
+    }
+
+    #[test]
+    fn exposed_tool_name_enforces_44_char_cap_and_preserves_semantic_ids() {
+        // Short names remain untouched
+        let (short_name, _, shortened) = build_exposed_tool_name("mysql", "query", None);
+        assert_eq!(short_name, "mysql__query");
+        assert!(!shortened);
+
+        // Long prefix + semantic ID tool keeps ID intact & <= 44 chars
+        let (exp1, full1, is_short1) = build_exposed_tool_name(
+            "enterprise_oneteam_portal_gateway",
+            "OneTeamPortal-API0037",
+            None,
+        );
+        assert!(is_short1);
+        assert!(exp1.len() <= MCP_EXPOSED_NAME_MAX_LEN);
+        assert!(exp1.contains("OneTeamPortal-API0037"));
+        assert_eq!(full1, "enterprise_oneteam_portal_gateway__OneTeamPortal-API0037");
+
+        // Very long tool name with ID at start or end keeps ID & stays <= 44 chars
+        let (exp2, _, is_short2) = build_exposed_tool_name(
+            "enterprise_portal_mcp",
+            "OneTeamPortal-API0037_query_organization_member_permission_list",
+            None,
+        );
+        assert!(is_short2);
+        assert!(exp2.len() <= MCP_EXPOSED_NAME_MAX_LEN);
+        assert!(exp2.contains("OneTeamPortal-API0037"));
+
+        let (exp3, _, is_short3) = build_exposed_tool_name(
+            "enterprise_portal_mcp",
+            "query_organization_member_permission_OneTeamPortal-API0037",
+            None,
+        );
+        assert!(is_short3);
+        assert!(exp3.len() <= MCP_EXPOSED_NAME_MAX_LEN);
+        assert!(exp3.contains("OneTeamPortal-API0037"));
+
+        // Description appends original tool name when shortened
+        let shortened_info = McpUpstreamToolInfo {
+            name: "OneTeamPortal-API0037_query_organization_member_permission_list".into(),
+            exposed_name: exp2,
+            full_exposed_name: Some("enterprise_portal_mcp__OneTeamPortal-API0037_query_organization_member_permission_list".into()),
+            name_shortened: Some(true),
+            description: Some("Query permissions".into()),
+            input_schema: None,
+        };
+        let d = format_exposed_tool_description("enterprise_portal_mcp", &shortened_info, false);
+        assert!(d.contains("OneTeamPortal-API0037_query_organization_member_permission_list"));
     }
 
     #[test]
