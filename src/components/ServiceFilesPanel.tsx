@@ -16,12 +16,14 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  GitCommitHorizontal,
   Loader2,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
   Undo2,
+  User,
   WrapText,
   X,
   XCircle,
@@ -29,6 +31,7 @@ import {
 import type {
   ServiceConfig,
   WorkspaceFileEntry,
+  WorkspaceLineBlameResponse,
   WorkspaceSearchMatch,
 } from '../../shared/types';
 import { api } from '../lib/api';
@@ -128,6 +131,33 @@ function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatBlameDate(ms?: number): { relative: string; full: string } {
+  if (!ms) return { relative: '', full: '' };
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const full = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  let relative = full.slice(0, 10);
+  if (diffSec < 60) relative = '刚刚';
+  else if (diffSec < 3600) relative = `${Math.floor(diffSec / 60)} 分钟前`;
+  else if (diffSec < 86400) relative = `${Math.floor(diffSec / 3600)} 小时前`;
+  else if (diffSec < 86400 * 30) relative = `${Math.floor(diffSec / 86400)} 天前`;
+  else if (diffSec < 86400 * 365) relative = `${Math.floor(diffSec / (86400 * 30))} 个月前`;
+  else relative = `${Math.floor(diffSec / (86400 * 365))} 年前`;
+  return { relative, full };
+}
+
+function getLineFromOffset(text: string, offset: number): number {
+  const clamped = Math.max(0, Math.min(text.length, offset));
+  let line = 1;
+  for (let i = 0; i < clamped; i++) {
+    if (text.charCodeAt(i) === 10) line++;
+  }
+  return line;
 }
 
 function getFileIconColor(name: string): string {
@@ -235,6 +265,25 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   // Open file tab right-click context menu
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; path: string } | null>(null);
   const tabMenuRef = useRef<HTMLDivElement>(null);
+
+  // Active cursor line & Git Blame state for clicked / focused line
+  const [cursorLine, setCursorLine] = useState<number>(1);
+  const [blameVersion, setBlameVersion] = useState<number>(0);
+  const blameCacheRef = useRef<Map<string, WorkspaceLineBlameResponse>>(new Map());
+  const nonGitServiceRef = useRef<Set<string>>(new Set());
+  const [lineBlame, setLineBlame] = useState<{
+    line: number;
+    loading: boolean;
+    data: WorkspaceLineBlameResponse | null;
+  }>({ line: 1, loading: false, data: null });
+
+  const invalidateFileBlameCache = useCallback((serviceId: string, relPath: string) => {
+    const prefix = `${serviceId}::${relPath}::`;
+    for (const k of Array.from(blameCacheRef.current.keys())) {
+      if (k.startsWith(prefix)) blameCacheRef.current.delete(k);
+    }
+    setBlameVersion((v) => v + 1);
+  }, []);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const highlightRef = useRef<HTMLPreElement>(null);
@@ -552,6 +601,9 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
 
       try {
         const res = await api.getServiceFileContent(service.id, relPath);
+        if (forceReload) {
+          invalidateFileBlameCache(service.id, res.path);
+        }
         const text = res.content ?? '';
         setTabs((prev) =>
           prev.map((t) =>
@@ -604,6 +656,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
           )
         );
         setJustSavedPath(activeTab.path);
+        invalidateFileBlameCache(service.id, activeTab.path);
         setTimeout(() => {
           setJustSavedPath((cur) => (cur === activeTab.path ? null : cur));
         }, 1600);
@@ -781,6 +834,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       ta.setSelectionRange(start, end);
       // Scroll roughly to line of match
       const lineIdx = (activeTab?.content.slice(0, start).match(/\n/g) || []).length;
+      setCursorLine(lineIdx + 1);
       const lineH = Math.round(fontSize * 1.64);
       ta.scrollTop = Math.max(0, lineIdx * lineH - ta.clientHeight / 3);
       if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop;
@@ -835,11 +889,12 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
     return highlightCodeToHtml(activeTab.content, syntaxLang.id);
   }, [activeTab?.content, activeTab?.isBinary, activeTab?.loading, activeTab?.error, syntaxLang.id]);
 
-  // Reset scroll alignment when switching tabs (unless a jump-to-line request is pending for this tab)
+  // Reset scroll alignment & cursor line when switching tabs (unless a jump-to-line request is pending for this tab)
   useEffect(() => {
     if (pendingJumpRef.current && pendingJumpRef.current.path === activePath) {
       return;
     }
+    setCursorLine(1);
     if (textareaRef.current) {
       textareaRef.current.scrollTop = 0;
       textareaRef.current.scrollLeft = 0;
@@ -873,6 +928,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
     const targetLine = req.line;
     const lines = activeTab.content.split('\n');
     const clampedLine = Math.min(targetLine, Math.max(1, lines.length));
+    setCursorLine(clampedLine);
     let offset = 0;
     for (let i = 0; i < clampedLine - 1; i++) {
       offset += lines[i].length + 1;
@@ -917,6 +973,77 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   }, [activeTab?.path, activeTab?.loading, activeTab?.isBinary, activeTab?.error, activeTab?.content, fontSize, navigationRequest?.nonce]);
 
   const isDirty = activeTab ? dirtyPaths.has(activeTab.path) : false;
+
+  const syncCursorLineFromTextarea = useCallback(
+    (ta: HTMLTextAreaElement | null) => {
+      if (!ta || !activeTab) return;
+      const nextLine = getLineFromOffset(ta.value, ta.selectionStart);
+      setCursorLine((prev) => (prev === nextLine ? prev : nextLine));
+    },
+    [activeTab]
+  );
+
+  // Fetch Git Blame for the clicked / active cursor line in the editor
+  useEffect(() => {
+    if (
+      !activeTab ||
+      activeTab.isBinary ||
+      activeTab.loading ||
+      activeTab.error ||
+      cursorLine < 1
+    ) {
+      setLineBlame({ line: cursorLine, loading: false, data: null });
+      return;
+    }
+    if (nonGitServiceRef.current.has(service.id)) {
+      setLineBlame({ line: cursorLine, loading: false, data: { isGitRepo: false, available: false } });
+      return;
+    }
+    const cacheKey = `${service.id}::${activeTab.path}::${cursorLine}`;
+    const cached = blameCacheRef.current.get(cacheKey);
+    if (cached) {
+      setLineBlame({ line: cursorLine, loading: false, data: cached });
+      return;
+    }
+
+    const controller = new AbortController();
+    setLineBlame((prev) => ({ line: cursorLine, loading: true, data: prev.data }));
+    const timer = setTimeout(() => {
+      void api
+        .getServiceFileLineBlame(service.id, activeTab.path, cursorLine, controller.signal)
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          if (!res.isGitRepo) {
+            nonGitServiceRef.current.add(service.id);
+          } else {
+            if (blameCacheRef.current.size > 300) {
+              const firstKey = blameCacheRef.current.keys().next().value;
+              if (firstKey) blameCacheRef.current.delete(firstKey);
+            }
+            blameCacheRef.current.set(cacheKey, res);
+          }
+          setLineBlame({ line: cursorLine, loading: false, data: res });
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setLineBlame({ line: cursorLine, loading: false, data: null });
+          }
+        });
+    }, 150);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    service.id,
+    activeTab?.path,
+    activeTab?.isBinary,
+    activeTab?.loading,
+    activeTab?.error,
+    cursorLine,
+    blameVersion,
+  ]);
 
   const toggleDir = (dirPath: string) => {
     const willExpand = !expandedDirs.has(dirPath);
@@ -1401,6 +1528,102 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
               </div>
             </div>
 
+            {/* Active Line Git Blame Strip */}
+            {!activeTab.isBinary &&
+              !activeTab.loading &&
+              !activeTab.error &&
+              (lineBlame.data?.available ||
+                (lineBlame.loading && lineBlame.data?.isGitRepo !== false && !nonGitServiceRef.current.has(service.id))) && (
+                <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-1 bg-[var(--bg-sidebar)]/85 border-b border-[var(--border-subtle)] text-[11.5px] min-h-[28px]">
+                  {lineBlame.loading && !lineBlame.data?.available ? (
+                    <div className="flex items-center gap-1.5 text-[var(--text-muted)]">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>
+                        {tr(
+                          `正在查询第 ${cursorLine} 行 Git 作者...`,
+                          `Loading Git blame for line ${cursorLine}...`
+                        )}
+                      </span>
+                    </div>
+                  ) : lineBlame.data?.uncommitted ? (
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span className="px-1.5 py-[0.5px] rounded bg-[var(--bg-deep)] border border-[var(--border-subtle)] font-mono text-[10.5px] text-[var(--accent-text)] shrink-0">
+                        L{cursorLine}
+                      </span>
+                      <User className="w-3.5 h-3.5 text-[#f0c674] shrink-0" />
+                      <span className="px-1.5 py-[0.5px] rounded bg-[#f0c674]/18 text-[#f0c674] font-medium shrink-0">
+                        {tr('未提交修改', 'Uncommitted')}
+                      </span>
+                      <span className="text-[var(--text-muted)] truncate">
+                        {tr('当前行属于本地工作区修改，尚未 commit', 'Local working tree modification')}
+                      </span>
+                    </div>
+                  ) : lineBlame.data?.available ? (
+                    (() => {
+                      const { relative, full } = formatBlameDate(lineBlame.data.authorTimeMs);
+                      return (
+                        <div className="flex items-center justify-between gap-2 min-w-0 w-full">
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <span className="px-1.5 py-[0.5px] rounded bg-[var(--bg-deep)] border border-[var(--border-subtle)] font-mono text-[10.5px] text-[var(--accent-text)] shrink-0">
+                              L{cursorLine}
+                            </span>
+                            <span
+                              title={
+                                lineBlame.data.authorMail
+                                  ? `${lineBlame.data.author || ''} <${lineBlame.data.authorMail}>`
+                                  : lineBlame.data.author
+                              }
+                              className="inline-flex items-center gap-1 font-medium text-[var(--text-primary)] shrink-0"
+                            >
+                              <User className="w-3.5 h-3.5 text-[#70b8ff]" />
+                              <span>{lineBlame.data.author || tr('未知作者', 'Unknown')}</span>
+                            </span>
+                            {relative && (
+                              <span
+                                title={full}
+                                className="text-[var(--text-muted)] shrink-0 tabular-nums"
+                              >
+                                {relative}
+                              </span>
+                            )}
+                            {lineBlame.data.commit && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard.writeText(lineBlame.data!.commit!);
+                                  onShowToast?.(
+                                    tr(
+                                      `已复制 Commit: ${lineBlame.data!.commit}`,
+                                      `Copied commit: ${lineBlame.data!.commit}`
+                                    )
+                                  );
+                                }}
+                                title={tr('点击复制 Commit Hash', 'Click to copy commit hash')}
+                                className="inline-flex items-center gap-1 px-1.5 py-[0.5px] rounded bg-[var(--bg-deep)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-mono text-[10.5px] text-[var(--accent-text)] shrink-0 cursor-pointer"
+                              >
+                                <GitCommitHorizontal className="w-3 h-3" />
+                                <span>{lineBlame.data.commit}</span>
+                              </button>
+                            )}
+                            {lineBlame.data.summary && (
+                              <span
+                                title={lineBlame.data.summary}
+                                className="text-[var(--text-secondary)] truncate"
+                              >
+                                {lineBlame.data.summary}
+                              </span>
+                            )}
+                          </div>
+                          {lineBlame.loading && (
+                            <Loader2 className="w-3 h-3 animate-spin text-[var(--text-muted)] shrink-0" />
+                          )}
+                        </div>
+                      );
+                    })()
+                  ) : null}
+                </div>
+              )}
+
             {/* In-File Find Bar */}
             {findOpen && !activeTab.isBinary && !activeTab.error && (
               <div className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-[var(--bg-sidebar)] border-b border-[var(--border-subtle)] text-xs">
@@ -1506,9 +1729,21 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                       }}
                       className="shrink-0 w-12 pt-2.5 pb-16 pr-2.5 pl-1 text-right font-mono-log text-[var(--text-muted)] bg-[var(--bg-sidebar)]/50 border-r border-[var(--border-subtle)] select-none overflow-hidden"
                     >
-                      {Array.from({ length: lineCount }, (_, i) => (
-                        <div key={i}>{i + 1}</div>
-                      ))}
+                      {Array.from({ length: lineCount }, (_, i) => {
+                        const ln = i + 1;
+                        const isCur = ln === cursorLine;
+                        return (
+                          <div
+                            key={i}
+                            onClick={() => setCursorLine(ln)}
+                            className={`cursor-pointer ${
+                              isCur ? 'text-[#70b8ff] font-semibold' : ''
+                            }`}
+                          >
+                            {ln}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                   <div className="relative flex-1 min-w-0 h-full overflow-hidden">
@@ -1546,13 +1781,18 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                           highlightRef.current.scrollLeft = target.scrollLeft;
                         }
                       }}
+                      onClick={(e) => syncCursorLineFromTextarea(e.currentTarget)}
+                      onKeyUp={(e) => syncCursorLineFromTextarea(e.currentTarget)}
+                      onSelect={(e) => syncCursorLineFromTextarea(e.currentTarget)}
                       onChange={(e) => {
                         const nextVal = e.target.value;
+                        const nextSel = e.target.selectionStart;
                         setTabs((prev) =>
                           prev.map((t) =>
                             t.path === activeTab.path ? { ...t, content: nextVal } : t
                           )
                         );
+                        setCursorLine(getLineFromOffset(nextVal, nextSel));
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Tab') {
