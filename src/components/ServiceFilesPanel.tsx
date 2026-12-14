@@ -586,6 +586,15 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
     setCursorLine(getLineFromOffset(ta.value, ta.selectionStart));
   }, [tabs, activeTab]);
 
+  const openFolder = async (file?: string) => {
+    try {
+      await api.openServiceFolder(service.id, file);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      onShowToast?.(tr(`打开文件夹失败：${message}`, `Could not open folder: ${message}`));
+    }
+  };
+
   const openFile = useCallback(
     async (relPath: string, forceReload = false) => {
       const existing = tabs.find((t) => t.path === relPath);
@@ -1353,11 +1362,8 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  void navigator.clipboard.writeText(service.cwd);
-                  onShowToast?.(tr(`已复制目录路径: ${service.cwd}`, `Copied directory path: ${service.cwd}`));
-                }}
-                title={tr(`复制目录路径: ${service.cwd}`, `Copy folder path: ${service.cwd}`)}
+                onClick={() => void openFolder()}
+                title={tr(`打开文件夹：${service.cwd}`, `Open folder: ${service.cwd}`)}
                 className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
@@ -1796,14 +1802,11 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(service.cwd);
-                      onShowToast?.(tr(`已复制目录路径: ${service.cwd}`, `Copied directory path: ${service.cwd}`));
-                    }}
+                    onClick={() => void openFolder(activeTab.path)}
                     className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <FolderOpen className="w-3.5 h-3.5" />
-                    {tr('复制所在文件夹路径', 'Copy Containing Folder Path')}
+                    {tr('打开所在文件夹', 'Open Containing Folder')}
                   </button>
                 </div>
               ) : (

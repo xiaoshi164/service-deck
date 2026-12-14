@@ -41,7 +41,7 @@ use crate::server_ops::{
 use crate::updater::current_version;
 use crate::workspace_files::{
     get_service_file_blame, get_service_file_content, get_service_file_tree,
-    save_service_file_content,
+    open_service_folder, save_service_file_content,
 };
 use crate::workspace_search::search_workspace_handler;
 use crate::playwright_auth_vault::{
@@ -507,6 +507,7 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
         .route("/api/services/{id}/logs", get(get_logs))
         .route("/api/services/{id}/logs/clear", post(clear_logs))
         .route("/api/services/{id}/files/tree", get(get_service_file_tree))
+        .route("/api/services/{id}/files/open-folder", post(open_service_folder))
         .route("/api/services/{id}/files/content", get(get_service_file_content).put(save_service_file_content))
         .route("/api/services/{id}/files/blame", get(get_service_file_blame))
         .route("/api/workspace/search", post(search_workspace_handler))

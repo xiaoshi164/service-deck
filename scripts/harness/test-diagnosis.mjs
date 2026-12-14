@@ -42,6 +42,7 @@ import {
   buildWorkspaceFileTree,
   getWorkspaceLineBlame,
   readWorkspaceFile,
+  resolveWorkspaceFolder,
   writeWorkspaceFile,
 } from '../../dist-server/server/workspaceFiles.js';
 import {
@@ -842,6 +843,11 @@ test('workspaceFiles builds filtered file tree, reads/writes UTF-8 files, detect
 
     const readBack = readWorkspaceFile(root, 'config/app.yml');
     assert.equal(readBack.isBinary, false);
+    assert.equal(resolveWorkspaceFolder(root), fs.realpathSync(root));
+    assert.equal(resolveWorkspaceFolder(root, 'config/app.yml'), fs.realpathSync(path.join(root, 'config')));
+    assert.throws(() => resolveWorkspaceFolder(root, '../outside.txt'));
+    assert.throws(() => resolveWorkspaceFolder(root, 'config'));
+    assert.throws(() => resolveWorkspaceFolder(root, 'missing.txt'));
     assert.equal(readBack.content, 'title: 测试服务\nport: 8080\n');
 
     // Binary file detection

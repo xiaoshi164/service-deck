@@ -622,7 +622,7 @@ pub fn write_workspace_file(
     })
 }
 
-fn path_for_git_cli(p: &Path) -> String {
+fn path_for_external_tool(p: &Path) -> String {
     let s = p.to_string_lossy().to_string();
     #[cfg(windows)]
     {
@@ -724,7 +724,70 @@ fn parse_git_blame_porcelain(stdout: &str) -> WorkspaceLineBlameResponse {
     }
 }
 
+fn resolve_workspace_folder(root: &Path, file: Option<&str>) -> Result<PathBuf, (StatusCode, String)> {
+    if !root.is_dir() {
+        return Err((StatusCode::BAD_REQUEST, "服务工作目录不可访问".into()));
+    }
+    let Some(file) = file else {
+        return fs::canonicalize(root)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("服务工作目录不可访问: {}", e)));
+    };
+    let (target, _) = resolve_existing_file(root, file)?;
+    if !target.is_file() {
+        return Err((StatusCode::BAD_REQUEST, "目标不是文件".into()));
+    }
+    target.parent().map(Path::to_path_buf)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "无法确定文件所在目录".into()))
+}
+
+fn open_workspace_folder(folder: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        std::process::Command::new(PathBuf::from(windows).join("explorer.exe"))
+            .arg(path_for_external_tool(folder))
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        open::that(folder)
+    }
+}
+
 // --- Axum HTTP Handlers ---
+
+pub async fn open_service_folder(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<FileContentQuery>,
+) -> Response {
+    let service = {
+        let cfg = state.config.read().await;
+        cfg.services.iter().find(|s| s.id == id)
+            .map(|s| (s.cwd.clone(), s.wsl_distro.clone()))
+    };
+    let Some((cwd, distro)) = service else {
+        return err_resp(StatusCode::NOT_FOUND, "未找到服务");
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let root = if let Some(distro) = distro {
+            let [primary, legacy] = wsl::project_path_candidates(&distro, &cwd)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            if Path::new(&primary).is_dir() { PathBuf::from(primary) } else { PathBuf::from(legacy) }
+        } else {
+            PathBuf::from(cwd)
+        };
+        let folder = resolve_workspace_folder(&root, q.path.as_deref())?;
+        open_workspace_folder(&folder)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    }).await;
+    match res {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err((status, msg))) => err_resp(status, msg),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
 
 pub async fn get_service_file_tree(
     State(state): State<Arc<AppState>>,
@@ -802,7 +865,7 @@ pub async fn get_service_file_blame(
             .map(|n| n.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "无法确定文件名".into()))?;
-        Ok::<(String, String), (StatusCode, String)>((path_for_git_cli(parent_dir), file_name))
+        Ok::<(String, String), (StatusCode, String)>((path_for_external_tool(parent_dir), file_name))
     })
     .await;
 
@@ -925,6 +988,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sd-wf-test-{}-{}", label, nanos));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn folder_action_resolves_only_project_root_or_existing_file_parent() {
+        let root = make_temp_dir("folder");
+        let nested = root.join("子目录 with spaces");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("icon.bin"), [0u8]).unwrap();
+        assert_eq!(super::resolve_workspace_folder(&root, None).unwrap(), fs::canonicalize(&root).unwrap());
+        assert_eq!(
+            super::resolve_workspace_folder(&root, Some("子目录 with spaces/icon.bin")).unwrap(),
+            fs::canonicalize(&nested).unwrap()
+        );
+        for invalid in ["../outside", "子目录 with spaces", "missing.bin"] {
+            assert!(super::resolve_workspace_folder(&root, Some(invalid)).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

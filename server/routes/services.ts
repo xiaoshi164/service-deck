@@ -16,6 +16,7 @@ import {
   buildWorkspaceFileTree,
   getWorkspaceLineBlame,
   listWorkspaceDirectory,
+  openWorkspaceFolder,
   readWorkspaceFile,
   writeWorkspaceFile,
 } from '../workspaceFiles.js';
@@ -602,6 +603,28 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
   });
 
   // --- Service Workspace File Explorer & Editor ---
+  app.post('/api/services/:id/files/open-folder', async (req, res) => {
+    const svc = getConfig().services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    const file = req.query.path;
+    if (file !== undefined && typeof file !== 'string') {
+      res.status(400).json({ error: '文件路径无效' });
+      return;
+    }
+    try {
+      const root = svc.wslDistro ? await resolveExistingWslDir(svc.wslDistro, svc.cwd) : svc.cwd;
+      if (!root) throw new WorkspaceFileError(400, '服务工作目录不可访问');
+      await openWorkspaceFolder(root, file);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(err instanceof WorkspaceFileError ? err.statusCode : 500)
+        .json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.get('/api/services/:id/files/tree', (req, res) => {
     const svc = getConfig().services.find((s) => s.id === req.params.id);
     if (!svc) {

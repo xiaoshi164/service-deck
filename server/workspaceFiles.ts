@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { TextDecoder } from 'node:util';
@@ -126,6 +126,37 @@ function resolveExistingFile(root: string, rawRel: string): { target: string; re
     throw new WorkspaceFileError(403, '禁止访问服务工作目录之外的文件');
   }
   return { target: canonicalTarget, relPath: parts.join('/') };
+}
+
+export function resolveWorkspaceFolder(root: string, file?: string): string {
+  if (!root.trim() || !fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new WorkspaceFileError(400, '服务工作目录不可访问');
+  }
+  if (file === undefined) return fs.realpathSync(root);
+  const { target } = resolveExistingFile(root, file);
+  if (!fs.statSync(target).isFile()) throw new WorkspaceFileError(400, '目标不是文件');
+  return path.dirname(target);
+}
+
+export async function openWorkspaceFolder(root: string, file?: string): Promise<void> {
+  const folder = resolveWorkspaceFolder(root, file);
+  await new Promise<void>((resolve, reject) => {
+    if (process.platform === 'win32') {
+      // Explorer hands off to the desktop shell and may exit non-zero even on success.
+      const explorer = path.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe');
+      const child = spawn(explorer, [folder], { stdio: 'ignore' });
+      child.once('error', reject);
+      child.once('spawn', () => {
+        child.unref();
+        resolve();
+      });
+    } else {
+      execFile(process.platform === 'darwin' ? 'open' : 'xdg-open', [folder], (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    }
+  });
 }
 
 function resolveWritableFile(

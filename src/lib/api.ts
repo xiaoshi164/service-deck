@@ -671,6 +671,12 @@ export const api = {
     }),
 
   // Service Workspace Files
+  openServiceFolder: (serviceId: string, file?: string) =>
+    request<{ ok: boolean }>(
+      `/api/services/${encodeURIComponent(serviceId)}/files/open-folder${file ? '?path=' + encodeURIComponent(file) : ''}`,
+      { method: 'POST' }
+    ),
+
   getServiceFileTree: (
     serviceId: string,
     includeIgnored = false,

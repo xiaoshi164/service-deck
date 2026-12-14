@@ -4,12 +4,12 @@ import {
   Coffee,
   Cpu,
   Download,
-  ExternalLink,
   FileCode2,
   FolderOpen,
   HardDrive,
   Hexagon,
   Loader2,
+  Search,
   Terminal,
   Zap,
 } from 'lucide-react';
@@ -829,6 +829,9 @@ export function App() {
   const activeRuntime = activeService ? runtimes[activeService.id] : undefined;
   const activeServiceRunning =
     activeRuntime?.status === 'running' || activeRuntime?.status === 'starting';
+  const activePortUrl = activeRuntime?.detectedUrls?.find(
+    url => url === `http://127.0.0.1:${activeRuntime.detectedPort}`
+  );
   const activeServiceConflict = activeService ? conflictByServiceId.get(activeService.id) : undefined;
   const activeDepStatus = activeService ? depStatusByService[activeService.id] : undefined;
   const activeServiceIds = useMemo(
@@ -1433,28 +1436,18 @@ export function App() {
 
                   {/* Always-Visible Live Listening Port Chip */}
                   {activeServiceRunning && activeRuntime?.detectedPort && (
-                    <span
-                      title={`当前监听端口 :${activeRuntime.detectedPort}`}
-                      className="px-2 py-0.5 rounded-full bg-[var(--primary-container)] text-[var(--on-primary-container)] text-[11px] font-mono font-medium shrink-0 tabular-nums"
+                    <a
+                      href={activePortUrl}
+                      target={activePortUrl ? '_blank' : undefined}
+                      rel="noopener noreferrer"
+                      title={activePortUrl
+                        ? tr(`打开 ${activePortUrl}`, `Open ${activePortUrl}`)
+                        : tr(`当前监听端口 :${activeRuntime.detectedPort}`, `Listening on :${activeRuntime.detectedPort}`)}
+                      className="px-2 py-0.5 rounded-full bg-[var(--primary-container)] text-[var(--on-primary-container)] text-[11px] font-mono font-medium shrink-0 tabular-nums [&[href]]:hover:brightness-110"
                     >
                       :{activeRuntime.detectedPort}
-                    </span>
+                    </a>
                   )}
-
-                  {/* Clickable Detected URLs */}
-                  {activeServiceRunning &&
-                    activeRuntime?.detectedUrls?.slice(0, 2).map((url) => (
-                      <a
-                        key={url}
-                        href={url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="sd-press px-2.5 py-0.5 rounded-full bg-[var(--primary-container)] hover:brightness-110 text-[var(--on-primary-container)] text-[11px] font-mono inline-flex items-center gap-1"
-                      >
-                        {url}
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    ))}
 
                   {/* Runtime Environment Status Chip (Matched OR Missing Quick-Fix) */}
                   {activeServiceRuntimeState &&
@@ -1562,34 +1555,45 @@ export function App() {
                   )}
                 </div>
 
-                {/* Single Service View Switcher: Fluid Sliding Segmented Control */}
-                <SlidingSegmentedControl
-                  value={serviceTab}
-                  onChange={setServiceTab}
-                  ariaLabel="单服务视图切换"
-                  className="shrink-0"
-                  buttonClassName="px-3 py-1 text-xs"
-                  options={[
-                    {
-                      value: 'console',
-                      label: (
-                        <>
-                          <Terminal className="w-3.5 h-3.5" />
-                          <span>{tr('控制台', 'Console')}</span>
-                        </>
-                      ),
-                    },
-                    {
-                      value: 'files',
-                      label: (
-                        <>
-                          <FileCode2 className="w-3.5 h-3.5" />
-                          <span>{tr('文件编辑', 'Files')}</span>
-                        </>
-                      ),
-                    },
-                  ]}
-                />
+                <div className="ml-auto flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => openCodeSearch('text')}
+                    title={tr('搜索代码、接口和文件 (Ctrl+Shift+F)', 'Search code, endpoints and files (Ctrl+Shift+F)')}
+                    className="sd-press inline-flex h-7 items-center gap-1.5 px-3 rounded-full bg-[var(--primary-container)] text-[var(--on-primary-container)] hover:brightness-110 text-xs font-medium cursor-pointer"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    {tr('搜索', 'Search')}
+                  </button>
+                  <SlidingSegmentedControl
+                    value={serviceTab}
+                    onChange={setServiceTab}
+                    ariaLabel="单服务视图切换"
+                    className="shrink-0"
+                    buttonClassName="px-3 py-1 text-xs"
+                    options={[
+                      {
+                        value: 'console',
+                        label: (
+                          <>
+                            <Terminal className="w-3.5 h-3.5" />
+                            <span>{tr('控制台', 'Console')}</span>
+                          </>
+                        ),
+                      },
+                      {
+                        value: 'files',
+                        label: (
+                          <>
+                            <FileCode2 className="w-3.5 h-3.5" />
+                            <span>{tr('文件编辑', 'Files')}</span>
+                          </>
+                        ),
+                      },
+                    ]}
+                  />
+                </div>
               </div>
 
               {/* Body: Console OR Built-in Workspace File Editor */}

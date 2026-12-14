@@ -3227,6 +3227,13 @@ setInterval(() => {}, 10000);`);
           );
           assert.equal(lazyEscape.status, 400);
 
+          // Exercise the folder endpoint without opening a desktop window on the test host.
+          const folderApi = `/api/services/${encodeURIComponent(svcId)}/files/open-folder`;
+          for (const [file, status] of [['../outside', 400], ['frontend', 400], ['missing.bin', 404]]) {
+            const open = await apiJson(baseUrl, token, 'POST', folderApi + '?path=' + encodeURIComponent(file), {});
+            assert.equal(open.status, status, file);
+          }
+
           // 7. Git blame gracefully reports non-git repo, then resolves real author & uncommitted lines once initialized
           const nonGitBlame = await apiJson(
             baseUrl,

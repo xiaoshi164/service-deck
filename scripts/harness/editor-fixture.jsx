@@ -19,6 +19,8 @@ async function verify() {
   }));
   let resolveReload;
   let copied;
+  let openedService;
+  api.openServiceFolder = async id => { openedService = id; };
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { copied = text; } } });
   api.getServiceFileTree = async () => ({ entries: files });
   api.getServiceFileContent = async (_, path) => files.find(f => f.path === path);
@@ -33,6 +35,8 @@ async function verify() {
   );
   const tag = () => document.querySelector('span.pointer-events-auto');
   await until(tag, 'Missing Git annotation');
+  document.querySelector('button[title="打开文件夹：test"]').click();
+  if (openedService !== 'demo' || copied !== undefined) throw new Error('Folder action did not open the project');
   tag().dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
   const copy = () => [...document.querySelectorAll('button')].find(b => b.textContent.includes('复制 Commit'));
   await until(copy, 'Missing commit details');
