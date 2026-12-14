@@ -409,17 +409,15 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <RefreshCw className={`w-3.5 h-3.5 text-[#56a8f5] ${checking ? 'animate-spin' : ''}`} />
                 重新检查
               </button>
-              {checkResult?.releaseUrl && (
-                <a
-                  href={checkResult.releaseUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-2.5 h-[30px] rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[12px] text-[#9aa0ae] hover:text-white flex items-center gap-1"
-                >
-                  Release
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              )}
+              <a
+                href={checkResult?.releaseUrl || 'https://github.com/xiaoshi164/service-deck/releases'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 h-[30px] rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.08] text-[12px] text-[#9aa0ae] hover:text-white flex items-center gap-1"
+              >
+                Release
+                <ExternalLink className="w-3 h-3" />
+              </a>
             </div>
           </div>
 

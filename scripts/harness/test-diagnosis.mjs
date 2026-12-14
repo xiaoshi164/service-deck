@@ -84,7 +84,12 @@ import {
 import {
   buildSetupUpdatePsScript,
   computeFileSha256Sync,
+  createUpdaterController,
+  extractTagFromReleaseUrl,
+  htmlToSimpleMarkdown,
   normalizeSha256Digest,
+  parseContentRangeTotal,
+  parseReleaseAtomEntry,
   parseSha256SumsManifest,
   verifyUpdateExe,
 } from '../../dist-server/server/updater.js';
@@ -2952,5 +2957,151 @@ test('Incidental log URLs remain visible without becoming service probe targets'
       'http://127.0.0.1:9003/health');
   } finally {
     pm.dispose();
+  }
+});
+
+test('Updater falls back to github.com web endpoints on HTTP 403 rate limit and honors ETag 304', async () => {
+  const expectedSha = 'a'.repeat(64);
+  const expectedSize = 4102246;
+  let apiMode = 'rate_limit_403';
+  let ifNoneMatchSeen = null;
+
+  const server = http.createServer((req, res) => {
+    const url = req.url || '/';
+    if (url === '/api/releases/latest') {
+      if (apiMode === 'rate_limit_403') {
+        res.writeHead(403, {
+          'Content-Type': 'application/json',
+          'x-ratelimit-remaining': '0',
+        });
+        res.end(JSON.stringify({ message: 'API rate limit exceeded for 1.2.3.4' }));
+        return;
+      }
+      if (apiMode === 'etag_200') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          ETag: 'W/"sd-etag-999"',
+        });
+        res.end(JSON.stringify({
+          tag_name: 'v9.9.9',
+          name: 'v9.9.9',
+          body: '### API Notes\n- Cached via ETag',
+          published_at: '2026-12-14T00:00:00Z',
+          html_url: 'https://github.com/demo/repo/releases/tag/v9.9.9',
+          assets: [
+            {
+              name: 'ServiceDeck-Tauri-Setup-9.9.9.exe',
+              size: expectedSize,
+              digest: `sha256:${expectedSha}`,
+              browser_download_url: 'https://github.com/demo/repo/releases/download/v9.9.9/ServiceDeck-Tauri-Setup-9.9.9.exe',
+            },
+          ],
+        }));
+        return;
+      }
+      if (apiMode === 'etag_304') {
+        ifNoneMatchSeen = req.headers['if-none-match'] || null;
+        if (ifNoneMatchSeen === 'W/"sd-etag-999"') {
+          res.writeHead(304);
+          res.end();
+          return;
+        }
+        res.writeHead(500);
+        res.end('missing etag');
+        return;
+      }
+    }
+
+    if (url === '/demo/repo/releases/latest') {
+      res.writeHead(302, { Location: '/demo/repo/releases/tag/v9.8.7' });
+      res.end();
+      return;
+    }
+    if (url === '/demo/repo/releases/tag/v9.8.7') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 1, tag_name: 'v9.8.7' }));
+      return;
+    }
+    if (url === '/demo/repo/releases/download/v9.8.7/SHA256SUMS.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(`${expectedSha}  ServiceDeck-Tauri-Setup-9.8.7.exe\n`);
+      return;
+    }
+    if (url === '/demo/repo/releases/download/v9.8.7/ServiceDeck-Tauri-Setup-9.8.7.exe') {
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'Content-Length': String(expectedSize) });
+        res.end();
+        return;
+      }
+      res.writeHead(206, { 'Content-Range': `bytes 0-0/${expectedSize}` });
+      res.end('M');
+      return;
+    }
+    if (url === '/demo/repo/releases.atom') {
+      res.writeHead(200, { 'Content-Type': 'application/atom+xml' });
+      res.end(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v9.8.7</id>
+    <updated>2026-12-13T07:29:19Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/demo/repo/releases/tag/v9.8.7"/>
+    <title>v9.8.7</title>
+    <content type="html">&lt;h3&gt;问题修复&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;修复检查更新 403 限流&lt;/li&gt;&lt;/ul&gt;&lt;p&gt;&lt;strong&gt;Full Changelog&lt;/strong&gt;: &lt;a href=&quot;https://github.com/demo/repo/compare/v9.8.6...v9.8.7&quot;&gt;&lt;tt&gt;v9.8.6...v9.8.7&lt;/tt&gt;&lt;/a&gt;&lt;/p&gt;</content>
+  </entry>
+</feed>`);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const prevApi = process.env.SERVICEDECK_UPDATE_API_URL;
+  const prevWeb = process.env.SERVICEDECK_UPDATE_WEB_BASE_URL;
+  const prevRepo = process.env.SERVICEDECK_UPDATE_REPO;
+  process.env.SERVICEDECK_UPDATE_API_URL = `${baseUrl}/api/releases/latest`;
+  process.env.SERVICEDECK_UPDATE_WEB_BASE_URL = baseUrl;
+  process.env.SERVICEDECK_UPDATE_REPO = 'demo/repo';
+
+  try {
+    // Helper assertions
+    assert.equal(extractTagFromReleaseUrl('https://github.com/a/b/releases/tag/v2.24.3?foo=1'), 'v2.24.3');
+    assert.equal(parseContentRangeTotal('bytes 0-0/4102246'), 4102246);
+    assert.ok(htmlToSimpleMarkdown('&lt;h3&gt;Fix&lt;/h3&gt;&lt;li&gt;Done&lt;/li&gt;').includes('### Fix'));
+    assert.equal(parseReleaseAtomEntry('<feed></feed>', 'v1.0.0'), null);
+
+    const updater = createUpdaterController({ onTaskChange() {} });
+
+    // 1. Primary API returns 403 rate limit -> transparently succeeds via web fallback
+    const fallbackRes = await updater.checkForUpdates(true);
+    assert.equal(fallbackRes.latestVersion, '9.8.7');
+    assert.equal(fallbackRes.hasUpdate, true);
+    assert.equal(fallbackRes.publishedAt, '2026-12-13T07:29:19Z');
+    assert.ok(fallbackRes.releaseNotes.includes('修复检查更新 403 限流'));
+    assert.ok(fallbackRes.releaseNotes.includes('https://github.com/demo/repo/compare/v9.8.6...v9.8.7'));
+    assert.equal(fallbackRes.setupAsset?.name, 'ServiceDeck-Tauri-Setup-9.8.7.exe');
+    assert.equal(fallbackRes.setupAsset?.sha256, expectedSha);
+    assert.equal(fallbackRes.setupAsset?.size, expectedSize);
+
+    // 2. Primary API succeeds with ETag -> next force check sends If-None-Match and reuses cache on 304
+    apiMode = 'etag_200';
+    const apiRes = await updater.checkForUpdates(true);
+    assert.equal(apiRes.latestVersion, '9.9.9');
+
+    apiMode = 'etag_304';
+    const cachedRes = await updater.checkForUpdates(true);
+    assert.equal(ifNoneMatchSeen, 'W/"sd-etag-999"');
+    assert.equal(cachedRes.latestVersion, '9.9.9');
+  } finally {
+    if (prevApi === undefined) delete process.env.SERVICEDECK_UPDATE_API_URL;
+    else process.env.SERVICEDECK_UPDATE_API_URL = prevApi;
+    if (prevWeb === undefined) delete process.env.SERVICEDECK_UPDATE_WEB_BASE_URL;
+    else process.env.SERVICEDECK_UPDATE_WEB_BASE_URL = prevWeb;
+    if (prevRepo === undefined) delete process.env.SERVICEDECK_UPDATE_REPO;
+    else process.env.SERVICEDECK_UPDATE_REPO = prevRepo;
+    await new Promise((resolve) => server.close(resolve));
   }
 });

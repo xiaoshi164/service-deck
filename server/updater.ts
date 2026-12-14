@@ -206,11 +206,287 @@ export function buildSetupUpdatePsScript(params: {
   );
 }
 
+function getUpdateRepo(): string {
+  return process.env.SERVICEDECK_UPDATE_REPO?.trim() || DEFAULT_REPO;
+}
+
+function getWebBaseUrl(): string {
+  const custom = process.env.SERVICEDECK_UPDATE_WEB_BASE_URL?.trim();
+  return (custom || 'https://github.com').replace(/\/+$/, '');
+}
+
+function getOptionalGithubToken(): string | undefined {
+  for (const key of ['SERVICEDECK_GITHUB_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN']) {
+    const val = process.env[key]?.trim();
+    if (val) return val;
+  }
+  return undefined;
+}
+
+function isGithubApiUrl(rawUrl: string): boolean {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase() === 'api.github.com';
+  } catch {
+    return false;
+  }
+}
+
 function buildReleaseApiUrl(): string {
   const custom = process.env.SERVICEDECK_UPDATE_API_URL?.trim();
   if (custom) return custom;
-  const repo = process.env.SERVICEDECK_UPDATE_REPO?.trim() || DEFAULT_REPO;
+  const repo = getUpdateRepo();
   return `https://api.github.com/repos/${repo}/releases/latest`;
+}
+
+export function extractTagFromReleaseUrl(rawUrl: string): string | undefined {
+  const m = rawUrl.match(/\/releases\/tag\/([^/?#]+)/i);
+  if (!m?.[1]) return undefined;
+  try {
+    const decoded = decodeURIComponent(m[1]).trim();
+    return decoded || undefined;
+  } catch {
+    return m[1].trim() || undefined;
+  }
+}
+
+export function parseContentRangeTotal(header?: string | null): number {
+  if (!header) return 0;
+  const m = header.trim().match(/\/(\d+)$/);
+  if (!m?.[1]) return 0;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&');
+}
+
+export function htmlToSimpleMarkdown(html: string): string {
+  let text = decodeHtmlEntities(html);
+  text = text
+    .replace(/<h[1-4][^>]*>([\s\S]*?)<\/h[1-4]>/gi, (_m, inner: string) => `\n### ${inner.trim()}\n`)
+    .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, (_m, inner: string) => `\n- ${inner.trim()}`)
+    .replace(
+      /<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
+      (_m, href: string, label: string) => {
+        const cleanLabel = label.replace(/<[^>]+>/g, '').trim();
+        if (!cleanLabel || cleanLabel === href || href.includes('/compare/')) {
+          return href;
+        }
+        return `[${cleanLabel}](${href})`;
+      }
+    )
+    .replace(/<(?:strong|b)[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, '**$1**')
+    .replace(/<(?:code|tt)[^>]*>([\s\S]*?)<\/(?:code|tt)>/gi, '`$1`')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  text = decodeHtmlEntities(text);
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function parseReleaseAtomEntry(
+  xml: string,
+  targetTag: string
+): { releaseName?: string; publishedAt?: string; releaseNotes?: string } | null {
+  const entries = xml.match(/<entry\b[\s\S]*?<\/entry>/gi);
+  if (!entries || entries.length === 0) return null;
+
+  const targetLower = targetTag.trim().toLowerCase();
+  const targetEncoded = encodeURIComponent(targetTag.trim()).toLowerCase();
+
+  let matched: string | undefined;
+  for (const entry of entries) {
+    const linkMatch = entry.match(/<link\b[^>]*href=["']([^"']+)["'][^>]*\/?>/i);
+    const linkTag = linkMatch?.[1] ? extractTagFromReleaseUrl(linkMatch[1]) : undefined;
+    if (linkTag && linkTag.toLowerCase() === targetLower) {
+      matched = entry;
+      break;
+    }
+    const idMatch = entry.match(/<id>([\s\S]*?)<\/id>/i);
+    if (idMatch?.[1]) {
+      const idLower = idMatch[1].trim().toLowerCase();
+      if (idLower.endsWith(`/${targetLower}`) || idLower.endsWith(`/${targetEncoded}`)) {
+        matched = entry;
+        break;
+      }
+    }
+    const titleMatch = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    if (titleMatch?.[1] && decodeHtmlEntities(titleMatch[1]).trim().toLowerCase() === targetLower) {
+      matched = entry;
+      break;
+    }
+  }
+  if (!matched) return null;
+
+  const titleRaw = matched.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1];
+  const updatedRaw = matched.match(/<updated>([\s\S]*?)<\/updated>/i)?.[1];
+  const contentRaw = matched.match(/<content[^>]*>([\s\S]*?)<\/content>/i)?.[1];
+
+  return {
+    releaseName: titleRaw ? decodeHtmlEntities(titleRaw).trim() : undefined,
+    publishedAt: updatedRaw ? updatedRaw.trim() : undefined,
+    releaseNotes: contentRaw ? htmlToSimpleMarkdown(contentRaw) : undefined,
+  };
+}
+
+function selectSetupAssetFromManifest(
+  manifest: Map<string, string>,
+  downloadBaseUrl: string
+): UpdateAssetInfo | undefined {
+  let setupAsset: UpdateAssetInfo | undefined;
+  let fallbackExe: UpdateAssetInfo | undefined;
+  for (const [name, sha256] of manifest.entries()) {
+    const lower = name.toLowerCase();
+    if (!lower.endsWith('.exe')) continue;
+    const info: UpdateAssetInfo = {
+      name,
+      size: 0,
+      downloadUrl: `${downloadBaseUrl}/${encodeURIComponent(name)}`,
+      sha256,
+    };
+    if ((lower.includes('setup') || lower.includes('installer')) && !setupAsset) {
+      setupAsset = info;
+    } else if (!lower.includes('portable') && !fallbackExe) {
+      fallbackExe = info;
+    }
+  }
+  return setupAsset || fallbackExe;
+}
+
+async function fetchAssetContentLength(downloadUrl: string, signal: AbortSignal): Promise<number> {
+  const headers = { 'User-Agent': `ServiceDeck/${getAppVersion()}` };
+  try {
+    const headResp = await fetch(downloadUrl, { method: 'HEAD', signal, headers });
+    if (headResp.ok) {
+      const len = Number.parseInt(headResp.headers.get('content-length') || '', 10);
+      if (Number.isFinite(len) && len > 0) return len;
+    }
+  } catch {
+    // fallback to 1-byte Range request below
+  }
+  try {
+    const rangeResp = await fetch(downloadUrl, {
+      method: 'GET',
+      signal,
+      headers: { ...headers, Range: 'bytes=0-0' },
+    });
+    const rangeTotal = parseContentRangeTotal(rangeResp.headers.get('content-range'));
+    const len =
+      rangeTotal > 0
+        ? rangeTotal
+        : Number.parseInt(rangeResp.headers.get('content-length') || '', 10);
+    try {
+      await rangeResp.body?.cancel();
+    } catch {
+      // ignore
+    }
+    if (rangeResp.ok && Number.isFinite(len) && len > 0) return len;
+  } catch {
+    // ignore
+  }
+  return 0;
+}
+
+async function checkForUpdatesViaWeb(
+  repo: string,
+  currentVersion: string
+): Promise<UpdateCheckResult> {
+  const webBase = getWebBaseUrl();
+  const latestUrl = `${webBase}/${repo}/releases/latest`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  const ua = `ServiceDeck/${currentVersion}`;
+
+  try {
+    const resp = await fetch(latestUrl, {
+      signal: ctrl.signal,
+      headers: {
+        'User-Agent': ua,
+        Accept: 'application/json',
+      },
+    });
+    if (!resp.ok) {
+      throw new Error(`GitHub 网页接口返回 HTTP ${resp.status}`);
+    }
+
+    let tag = '';
+    const bodyText = await resp.text();
+    try {
+      const parsed = JSON.parse(bodyText) as { tag_name?: string };
+      if (typeof parsed.tag_name === 'string') {
+        tag = parsed.tag_name.trim();
+      }
+    } catch {
+      // non-JSON HTML response; fall back to final redirected URL
+    }
+    if (!tag && resp.url) {
+      tag = extractTagFromReleaseUrl(resp.url) || '';
+    }
+    if (!tag) {
+      throw new Error('未能从 GitHub Release 页面解析出最新版本号');
+    }
+
+    const latestVersion = tag.replace(/^[vV]/, '');
+    const encodedTag = encodeURIComponent(tag);
+    const releaseUrl = `${webBase}/${repo}/releases/tag/${encodedTag}`;
+    const downloadBase = `${webBase}/${repo}/releases/download/${encodedTag}`;
+
+    // Fetch official SHA256SUMS.txt and releases.atom in parallel (no GitHub API rate limit)
+    const [sumResult, atomResult] = await Promise.allSettled([
+      fetch(`${downloadBase}/SHA256SUMS.txt`, {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': ua },
+      }).then(async (r) => (r.ok ? r.text() : '')),
+      fetch(`${webBase}/${repo}/releases.atom`, {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': ua, Accept: 'application/atom+xml, application/xml, text/xml' },
+      }).then(async (r) => (r.ok ? r.text() : '')),
+    ]);
+
+    let setupAsset: UpdateAssetInfo | undefined;
+    if (sumResult.status === 'fulfilled' && sumResult.value) {
+      const manifest = parseSha256SumsManifest(sumResult.value);
+      setupAsset = selectSetupAssetFromManifest(manifest, downloadBase);
+      if (setupAsset) {
+        const exactSize = await fetchAssetContentLength(setupAsset.downloadUrl, ctrl.signal);
+        if (exactSize > 0) {
+          setupAsset.size = exactSize;
+        }
+      }
+    }
+
+    const atomInfo =
+      atomResult.status === 'fulfilled' && atomResult.value
+        ? parseReleaseAtomEntry(atomResult.value, tag)
+        : null;
+
+    return {
+      currentVersion,
+      latestVersion,
+      hasUpdate: isNewerVersion(latestVersion, currentVersion),
+      releaseName: atomInfo?.releaseName || tag,
+      releaseNotes: atomInfo?.releaseNotes || '',
+      publishedAt: atomInfo?.publishedAt,
+      releaseUrl,
+      installKind: 'dev',
+      canSelfUpdate: false,
+      setupAsset,
+      checkedAt: Date.now(),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function buildDownloadCandidates(
@@ -231,6 +507,7 @@ export function createUpdaterController(deps: {
   onTaskChange: (task: UpdateDownloadTask) => void;
 }) {
   let cachedCheck: UpdateCheckResult | null = null;
+  let cachedEtag: string | null = null;
   let currentTask: UpdateDownloadTask = {
     status: 'idle',
     downloadedBytes: 0,
@@ -249,103 +526,160 @@ export function createUpdaterController(deps: {
       return cachedCheck;
     }
 
+    const customApiUrl = process.env.SERVICEDECK_UPDATE_API_URL?.trim() || '';
+    const customWebBase = process.env.SERVICEDECK_UPDATE_WEB_BASE_URL?.trim() || '';
+    const allowWebFallback = !customApiUrl || Boolean(customWebBase);
+    const repo = getUpdateRepo();
     const apiUrl = buildReleaseApiUrl();
+    const currentVersion = getAppVersion();
+
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 12000);
+    let primaryErrorMsg = '';
+    let isRateLimited = false;
+
     try {
+      const headers: Record<string, string> = {
+        'User-Agent': `ServiceDeck/${currentVersion}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      };
+      if (isGithubApiUrl(apiUrl)) {
+        const token = getOptionalGithubToken();
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
+        }
+      }
+      if (cachedEtag && cachedCheck) {
+        headers['If-None-Match'] = cachedEtag;
+      }
+
       const resp = await fetch(apiUrl, {
         signal: ctrl.signal,
-        headers: {
-          'User-Agent': `ServiceDeck/${getAppVersion()}`,
-          Accept: 'application/vnd.github+json',
-        },
+        headers,
       });
+
+      if (resp.status === 304 && cachedCheck) {
+        cachedCheck = { ...cachedCheck, checkedAt: Date.now() };
+        return cachedCheck;
+      }
+
       if (!resp.ok) {
-        throw new Error(`检查更新接口返回异常状态: HTTP ${resp.status}`);
-      }
-      const data = (await resp.json()) as {
-        tag_name?: string;
-        name?: string;
-        body?: string;
-        published_at?: string;
-        html_url?: string;
-        assets?: Array<{
+        const remaining = resp.headers.get('x-ratelimit-remaining');
+        const bodyPreview = (await resp.text().catch(() => '')).slice(0, 300).toLowerCase();
+        isRateLimited =
+          resp.status === 429 ||
+          (resp.status === 403 &&
+            (remaining === '0' || bodyPreview.includes('rate limit')));
+        primaryErrorMsg = isRateLimited
+          ? `GitHub API 触发频率限制 (HTTP ${resp.status})`
+          : `检查更新接口返回异常状态: HTTP ${resp.status}`;
+      } else {
+        const etag = resp.headers.get('etag')?.trim();
+        const data = (await resp.json()) as {
+          tag_name?: string;
           name?: string;
-          size?: number;
-          digest?: string | null;
-          browser_download_url?: string;
-        }>;
-      };
-      const tag = (data.tag_name || '').trim();
-      if (!tag) throw new Error('未在 GitHub Release 中找到有效版本号');
-      const latestVersion = tag.replace(/^[vV]/, '');
-      const currentVersion = getAppVersion();
-
-      let setupAsset: UpdateAssetInfo | undefined;
-      let fallbackExe: UpdateAssetInfo | undefined;
-      let checksumManifestUrl: string | undefined;
-
-      for (const a of data.assets || []) {
-        if (!a.name || !a.browser_download_url) continue;
-        const lower = a.name.toLowerCase();
-        if (lower === 'sha256sums.txt' || lower === 'checksums.txt') {
-          checksumManifestUrl = a.browser_download_url;
-          continue;
-        }
-        if (!lower.endsWith('.exe')) continue;
-        const sha256 = normalizeSha256Digest(a.digest);
-        const info: UpdateAssetInfo = {
-          name: a.name,
-          size: Number(a.size || 0),
-          downloadUrl: a.browser_download_url,
-          ...(sha256 ? { sha256 } : {}),
+          body?: string;
+          published_at?: string;
+          html_url?: string;
+          assets?: Array<{
+            name?: string;
+            size?: number;
+            digest?: string | null;
+            browser_download_url?: string;
+          }>;
         };
-        if ((lower.includes('setup') || lower.includes('installer')) && !setupAsset) {
-          setupAsset = info;
-        } else if (!lower.includes('portable') && !fallbackExe) {
-          fallbackExe = info;
-        }
-      }
-      if (!setupAsset) setupAsset = fallbackExe;
+        const tag = (data.tag_name || '').trim();
+        if (!tag) throw new Error('未在 GitHub Release 中找到有效版本号');
+        const latestVersion = tag.replace(/^[vV]/, '');
 
-      if (checksumManifestUrl && setupAsset && !setupAsset.sha256) {
-        try {
-          const sumResp = await fetch(checksumManifestUrl, {
-            signal: ctrl.signal,
-            headers: { 'User-Agent': `ServiceDeck/${getAppVersion()}` },
-          });
-          if (sumResp.ok) {
-            const manifestMap = parseSha256SumsManifest(await sumResp.text());
-            const h = manifestMap.get(setupAsset.name);
-            if (h) setupAsset.sha256 = h;
+        let setupAsset: UpdateAssetInfo | undefined;
+        let fallbackExe: UpdateAssetInfo | undefined;
+        let checksumManifestUrl: string | undefined;
+
+        for (const a of data.assets || []) {
+          if (!a.name || !a.browser_download_url) continue;
+          const lower = a.name.toLowerCase();
+          if (lower === 'sha256sums.txt' || lower === 'checksums.txt') {
+            checksumManifestUrl = a.browser_download_url;
+            continue;
           }
-        } catch {
-          // fallback handled by strict verification on download
+          if (!lower.endsWith('.exe')) continue;
+          const sha256 = normalizeSha256Digest(a.digest);
+          const info: UpdateAssetInfo = {
+            name: a.name,
+            size: Number(a.size || 0),
+            downloadUrl: a.browser_download_url,
+            ...(sha256 ? { sha256 } : {}),
+          };
+          if ((lower.includes('setup') || lower.includes('installer')) && !setupAsset) {
+            setupAsset = info;
+          } else if (!lower.includes('portable') && !fallbackExe) {
+            fallbackExe = info;
+          }
         }
-      }
+        if (!setupAsset) setupAsset = fallbackExe;
 
-      cachedCheck = {
-        currentVersion,
-        latestVersion,
-        hasUpdate: isNewerVersion(latestVersion, currentVersion),
-        releaseName: (data.name || tag).trim(),
-        releaseNotes: data.body || '',
-        publishedAt: data.published_at,
-        releaseUrl:
-          data.html_url || 'https://github.com/xiaoshi164/service-deck/releases',
-        installKind: 'dev',
-        canSelfUpdate: false,
-        setupAsset,
-        checkedAt: Date.now(),
-      };
-      return cachedCheck;
+        if (checksumManifestUrl && setupAsset && !setupAsset.sha256) {
+          try {
+            const sumResp = await fetch(checksumManifestUrl, {
+              signal: ctrl.signal,
+              headers: { 'User-Agent': `ServiceDeck/${currentVersion}` },
+            });
+            if (sumResp.ok) {
+              const manifestMap = parseSha256SumsManifest(await sumResp.text());
+              const h = manifestMap.get(setupAsset.name);
+              if (h) setupAsset.sha256 = h;
+            }
+          } catch {
+            // fallback handled by strict verification on download
+          }
+        }
+
+        cachedEtag = etag || null;
+        cachedCheck = {
+          currentVersion,
+          latestVersion,
+          hasUpdate: isNewerVersion(latestVersion, currentVersion),
+          releaseName: (data.name || tag).trim(),
+          releaseNotes: data.body || '',
+          publishedAt: data.published_at,
+          releaseUrl:
+            data.html_url || `https://github.com/${repo}/releases`,
+          installKind: 'dev',
+          canSelfUpdate: false,
+          setupAsset,
+          checkedAt: Date.now(),
+        };
+        return cachedCheck;
+      }
     } catch (err: unknown) {
-      throw new Error(
-        `检查更新失败（请检查网络连接）: ${err instanceof Error ? err.message : String(err)}`
-      );
+      primaryErrorMsg = err instanceof Error ? err.message : String(err);
     } finally {
       clearTimeout(timer);
     }
+
+    // Fallback to rate-limit-free github.com official web endpoints (releases/latest + SHA256SUMS.txt + releases.atom)
+    if (allowWebFallback) {
+      try {
+        const webResult = await checkForUpdatesViaWeb(repo, currentVersion);
+        cachedEtag = null;
+        cachedCheck = webResult;
+        return webResult;
+      } catch (webErr: unknown) {
+        const webMsg = webErr instanceof Error ? webErr.message : String(webErr);
+        if (isRateLimited) {
+          throw new Error(
+            `${primaryErrorMsg}，且 GitHub 网页降级通道也失败（常见于共享代理出口 IP，请稍后重试或切换网络节点）: ${webMsg}`
+          );
+        }
+        throw new Error(
+          `检查更新失败（请检查网络连接）: ${primaryErrorMsg}；网页降级失败: ${webMsg}`
+        );
+      }
+    }
+
+    throw new Error(`检查更新失败（请检查网络连接）: ${primaryErrorMsg}`);
   }
 
   async function startDownload(useMirror = false): Promise<UpdateDownloadTask> {

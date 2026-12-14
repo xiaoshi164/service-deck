@@ -117,6 +117,7 @@ pub struct AppState {
     pub next_mcp_call_id: AtomicU64,
     pub server_port: AtomicU16,
     pub update_check: RwLock<Option<UpdateCheckResult>>,
+    pub update_etag: RwLock<Option<String>>,
     pub update_task: RwLock<UpdateDownloadTask>,
     pub app_handle: RwLock<Option<tauri::AppHandle>>,
 }
@@ -150,6 +151,7 @@ impl AppState {
             next_mcp_call_id: AtomicU64::new(1),
             server_port: AtomicU16::new(19527),
             update_check: RwLock::new(None),
+            update_etag: RwLock::new(None),
             update_task: RwLock::new(UpdateDownloadTask::default()),
             app_handle: RwLock::new(None),
         })

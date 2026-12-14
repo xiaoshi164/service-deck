@@ -312,6 +312,41 @@ pub(crate) fn verify_update_exe(
     Ok(actual_hash)
 }
 
+fn get_update_repo() -> String {
+    std::env::var("SERVICEDECK_UPDATE_REPO")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_REPO.to_string())
+}
+
+fn get_web_base_url() -> String {
+    std::env::var("SERVICEDECK_UPDATE_WEB_BASE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://github.com".to_string())
+}
+
+fn get_optional_github_token() -> Option<String> {
+    for key in ["SERVICEDECK_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_github_api_url(raw_url: &str) -> bool {
+    reqwest::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.github.com")))
+        .unwrap_or(false)
+}
+
 fn build_release_api_url() -> String {
     if let Ok(custom) = std::env::var("SERVICEDECK_UPDATE_API_URL") {
         let t = custom.trim();
@@ -319,166 +354,641 @@ fn build_release_api_url() -> String {
             return t.to_string();
         }
     }
-    let repo = std::env::var("SERVICEDECK_UPDATE_REPO")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_REPO.to_string());
-    format!("https://api.github.com/repos/{}/releases/latest", repo)
+    format!("https://api.github.com/repos/{}/releases/latest", get_update_repo())
 }
 
-pub async fn check_for_updates(
-    state: &Arc<AppState>,
-    force: bool,
-) -> Result<UpdateCheckResult, String> {
-    if !force {
-        if let Some(cached) = state.update_check.read().await.clone() {
-            if now_ms().saturating_sub(cached.checked_at) < CACHE_TTL_MS {
-                return Ok(cached);
-            }
+fn percent_encode_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{:02X}", b);
         }
     }
+    out
+}
 
-    let api_url = build_release_api_url();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent(format!("ServiceDeck/{}", current_version()))
-        .build()
-        .map_err(|e| format!("初始化网络客户端失败: {}", e))?;
-
-    let resp = client
-        .get(&api_url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| format!("检查更新失败（请检查网络连接）: {}", e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("检查更新接口返回异常状态: HTTP {}", resp.status()));
-    }
-
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取更新信息失败: {}", e))?;
-    let v: Value =
-        serde_json::from_str(&text).map_err(|e| format!("解析更新信息 JSON 失败: {}", e))?;
-
-    let tag = v
-        .get("tag_name")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .trim();
-    if tag.is_empty() {
-        return Err("未在 GitHub Release 中找到有效版本号".into());
-    }
-    let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
-    let cur = current_version().to_string();
-    let has_update = is_newer_version(&latest_version, &cur);
-
-    let release_name = v
-        .get("name")
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(tag)
-        .to_string();
-    let release_notes = v
-        .get("body")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let published_at = v
-        .get("published_at")
-        .and_then(|x| x.as_str())
-        .map(str::to_string);
-    let release_url = v
-        .get("html_url")
-        .and_then(|x| x.as_str())
-        .unwrap_or("https://github.com/xiaoshi164/service-deck/releases")
-        .to_string();
-
-    let mut setup_asset: Option<UpdateAssetInfo> = None;
-    let mut fallback_exe: Option<UpdateAssetInfo> = None;
-    let mut checksum_manifest_url: Option<String> = None;
-
-    if let Some(assets) = v.get("assets").and_then(|x| x.as_array()) {
-        for a in assets {
-            let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
-            let dl = a
-                .get("browser_download_url")
-                .and_then(|x| x.as_str())
-                .unwrap_or("");
-            let size = a.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
-            let sha256 = normalize_sha256_digest(a.get("digest").and_then(|x| x.as_str()));
-            if name.is_empty() || dl.is_empty() {
-                continue;
-            }
-            let lower = name.to_ascii_lowercase();
-            if lower == "sha256sums.txt" || lower == "checksums.txt" {
-                checksum_manifest_url = Some(dl.to_string());
-                continue;
-            }
-            if !lower.ends_with(".exe") {
-                continue;
-            }
-            let info = UpdateAssetInfo {
-                name: name.to_string(),
-                size,
-                download_url: dl.to_string(),
-                sha256,
-            };
-            if (lower.contains("setup") || lower.contains("installer")) && setup_asset.is_none() {
-                setup_asset = Some(info);
-            } else if !lower.contains("portable") && fallback_exe.is_none() {
-                fallback_exe = Some(info);
-            }
-        }
-    }
-    if setup_asset.is_none() {
-        setup_asset = fallback_exe;
-    }
-
-    // Fallback: populate SHA-256 from official SHA256SUMS.txt if release API lacked asset.digest
-    let needs_manifest = setup_asset
-        .as_ref()
-        .map(|a| a.sha256.is_none())
-        .unwrap_or(false);
-    if needs_manifest {
-        if let Some(ref sum_url) = checksum_manifest_url {
-            if let Ok(sum_resp) = client.get(sum_url).send().await {
-                if sum_resp.status().is_success() {
-                    if let Ok(sum_text) = sum_resp.text().await {
-                        let manifest = parse_sha256sums_manifest(&sum_text);
-                        if let Some(ref mut sa) = setup_asset {
-                            if sa.sha256.is_none() {
-                                sa.sha256 = manifest.get(&sa.name).cloned();
-                            }
-                        }
-                    }
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
                 }
             }
         }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub(crate) fn extract_tag_from_release_url(raw_url: &str) -> Option<String> {
+    let lower = raw_url.to_ascii_lowercase();
+    let marker = "/releases/tag/";
+    let idx = lower.find(marker)?;
+    let rest = &raw_url[idx + marker.len()..];
+    let end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let segment = rest[..end].trim();
+    if segment.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode_utf8(segment).trim().to_string();
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+pub(crate) fn parse_content_range_total(header: Option<&str>) -> u64 {
+    let Some(raw) = header else {
+        return 0;
+    };
+    let Some((_, total_str)) = raw.trim().rsplit_once('/') else {
+        return 0;
+    };
+    total_str.trim().parse::<u64>().unwrap_or(0)
+}
+
+fn decode_html_entities(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+}
+
+pub(crate) fn html_to_simple_markdown(html: &str) -> String {
+    let mut text = decode_html_entities(html);
+    if let Ok(re) = regex::Regex::new(r"(?is)<h[1-4][^>]*>(.*?)</h[1-4]>") {
+        text = re
+            .replace_all(&text, |caps: &regex::Captures| {
+                format!("\n### {}\n", caps[1].trim())
+            })
+            .into_owned();
+    }
+    if let Ok(re) = regex::Regex::new(r"(?is)<li[^>]*>(.*?)</li>") {
+        text = re
+            .replace_all(&text, |caps: &regex::Captures| {
+                format!("\n- {}", caps[1].trim())
+            })
+            .into_owned();
+    }
+    if let Ok(re_tag) = regex::Regex::new(r"(?is)<[^>]+>") {
+        if let Ok(re_a) = regex::Regex::new(r#"(?is)<a\s+[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>"#)
+        {
+            text = re_a
+                .replace_all(&text, |caps: &regex::Captures| {
+                    let href = &caps[1];
+                    let clean_label = re_tag.replace_all(&caps[2], "").trim().to_string();
+                    if clean_label.is_empty() || clean_label == href || href.contains("/compare/") {
+                        href.to_string()
+                    } else {
+                        format!("[{}]({})", clean_label, href)
+                    }
+                })
+                .into_owned();
+        }
+        if let Ok(re_b) = regex::Regex::new(r"(?is)<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>") {
+            text = re_b.replace_all(&text, "**$1**").into_owned();
+        }
+        if let Ok(re_code) = regex::Regex::new(r"(?is)<(?:code|tt)[^>]*>(.*?)</(?:code|tt)>") {
+            text = re_code.replace_all(&text, "`$1`").into_owned();
+        }
+        if let Ok(re_br) = regex::Regex::new(r"(?is)<br\s*/?>") {
+            text = re_br.replace_all(&text, "\n").into_owned();
+        }
+        if let Ok(re_p) = regex::Regex::new(r"(?is)</p>") {
+            text = re_p.replace_all(&text, "\n").into_owned();
+        }
+        text = re_tag.replace_all(&text, "").into_owned();
+    }
+    text = decode_html_entities(&text);
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) struct AtomReleaseInfo {
+    pub release_name: Option<String>,
+    pub published_at: Option<String>,
+    pub release_notes: Option<String>,
+}
+
+pub(crate) fn parse_release_atom_entry(xml: &str, target_tag: &str) -> Option<AtomReleaseInfo> {
+    let re_entry = regex::Regex::new(r"(?is)<entry\b.*?</entry>").ok()?;
+    let re_link = regex::Regex::new(r#"(?is)<link\b[^>]*href=["']([^"']+)["'][^>]*>"#).ok()?;
+    let re_id = regex::Regex::new(r"(?is)<id>(.*?)</id>").ok()?;
+    let re_title = regex::Regex::new(r"(?is)<title[^>]*>(.*?)</title>").ok()?;
+    let re_updated = regex::Regex::new(r"(?is)<updated>(.*?)</updated>").ok()?;
+    let re_content = regex::Regex::new(r"(?is)<content[^>]*>(.*?)</content>").ok()?;
+
+    let target_lower = target_tag.trim().to_ascii_lowercase();
+    let target_encoded = percent_encode_path_segment(target_tag.trim()).to_ascii_lowercase();
+
+    let mut matched_entry: Option<&str> = None;
+    for m in re_entry.find_iter(xml) {
+        let entry = m.as_str();
+        if let Some(caps) = re_link.captures(entry) {
+            if let Some(link_tag) = extract_tag_from_release_url(&caps[1]) {
+                if link_tag.eq_ignore_ascii_case(&target_lower) {
+                    matched_entry = Some(entry);
+                    break;
+                }
+            }
+        }
+        if let Some(caps) = re_id.captures(entry) {
+            let id_lower = caps[1].trim().to_ascii_lowercase();
+            if id_lower.ends_with(&format!("/{}", target_lower))
+                || id_lower.ends_with(&format!("/{}", target_encoded))
+            {
+                matched_entry = Some(entry);
+                break;
+            }
+        }
+        if let Some(caps) = re_title.captures(entry) {
+            let title_clean = decode_html_entities(&caps[1]).trim().to_ascii_lowercase();
+            if title_clean == target_lower {
+                matched_entry = Some(entry);
+                break;
+            }
+        }
     }
 
-    let (install_kind, current_exe_path) = detect_install_kind();
-    let result = UpdateCheckResult {
-        current_version: cur,
-        latest_version,
-        has_update,
+    let entry = matched_entry?;
+    let release_name = re_title
+        .captures(entry)
+        .map(|c| decode_html_entities(&c[1]).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let published_at = re_updated
+        .captures(entry)
+        .map(|c| c[1].trim().to_string())
+        .filter(|s| !s.is_empty());
+    let release_notes = re_content
+        .captures(entry)
+        .map(|c| html_to_simple_markdown(&c[1]))
+        .filter(|s| !s.is_empty());
+
+    Some(AtomReleaseInfo {
         release_name,
-        release_notes,
         published_at,
+        release_notes,
+    })
+}
+
+fn select_setup_asset_from_manifest(
+    manifest: &HashMap<String, String>,
+    download_base_url: &str,
+) -> Option<UpdateAssetInfo> {
+    let mut keys: Vec<&String> = manifest.keys().collect();
+    keys.sort();
+    let mut setup_asset: Option<UpdateAssetInfo> = None;
+    let mut fallback_exe: Option<UpdateAssetInfo> = None;
+    for name in keys {
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".exe") {
+            continue;
+        }
+        let sha256 = manifest.get(name).cloned();
+        let info = UpdateAssetInfo {
+            name: name.clone(),
+            size: 0,
+            download_url: format!(
+                "{}/{}",
+                download_base_url,
+                percent_encode_path_segment(name)
+            ),
+            sha256,
+        };
+        if (lower.contains("setup") || lower.contains("installer")) && setup_asset.is_none() {
+            setup_asset = Some(info);
+        } else if !lower.contains("portable") && fallback_exe.is_none() {
+            fallback_exe = Some(info);
+        }
+    }
+    setup_asset.or(fallback_exe)
+}
+
+async fn fetch_asset_content_length(client: &reqwest::Client, download_url: &str) -> u64 {
+    if let Ok(resp) = client.head(download_url).send().await {
+        if resp.status().is_success() {
+            if let Some(len) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|n| *n > 0)
+            {
+                return len;
+            }
+        }
+    }
+    if let Ok(resp) = client
+        .get(download_url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            let range_total = parse_content_range_total(
+                resp.headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok()),
+            );
+            if range_total > 0 {
+                return range_total;
+            }
+            if let Some(len) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|n| *n > 0)
+            {
+                return len;
+            }
+        }
+    }
+    0
+}
+
+async fn check_for_updates_via_web(
+    repo: &str,
+    cur: &str,
+) -> Result<UpdateCheckResult, String> {
+    let web_base = get_web_base_url();
+    let latest_url = format!("{}/{}/releases/latest", web_base, repo);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(format!("ServiceDeck/{}", cur))
+        .build()
+        .map_err(|e| format!("初始化网页降级客户端失败: {}", e))?;
+
+    let resp = client
+        .get(&latest_url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("请求 GitHub Release 网页失败: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub 网页接口返回 HTTP {}", resp.status()));
+    }
+
+    let final_url = resp.url().to_string();
+    let body_text = resp.text().await.unwrap_or_default();
+
+    let mut tag = serde_json::from_str::<Value>(&body_text)
+        .ok()
+        .and_then(|v| v.get("tag_name").and_then(|x| x.as_str()).map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+
+    if tag.is_empty() {
+        if let Some(from_url) = extract_tag_from_release_url(&final_url) {
+            tag = from_url;
+        }
+    }
+    if tag.is_empty() {
+        return Err("未能从 GitHub Release 页面解析出最新版本号".into());
+    }
+
+    let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
+    let encoded_tag = percent_encode_path_segment(&tag);
+    let release_url = format!("{}/{}/releases/tag/{}", web_base, repo, encoded_tag);
+    let download_base = format!("{}/{}/releases/download/{}", web_base, repo, encoded_tag);
+    let sum_url = format!("{}/SHA256SUMS.txt", download_base);
+    let atom_url = format!("{}/{}/releases.atom", web_base, repo);
+
+    let sum_fut = async {
+        let r = client.get(&sum_url).send().await.ok()?;
+        if r.status().is_success() {
+            r.text().await.ok()
+        } else {
+            None
+        }
+    };
+    let atom_fut = async {
+        let r = client
+            .get(&atom_url)
+            .header("Accept", "application/atom+xml, application/xml, text/xml")
+            .send()
+            .await
+            .ok()?;
+        if r.status().is_success() {
+            r.text().await.ok()
+        } else {
+            None
+        }
+    };
+
+    let (sum_text_opt, atom_text_opt) = tokio::join!(sum_fut, atom_fut);
+
+    let mut setup_asset = sum_text_opt.and_then(|txt| {
+        let manifest = parse_sha256sums_manifest(&txt);
+        select_setup_asset_from_manifest(&manifest, &download_base)
+    });
+    if let Some(ref mut sa) = setup_asset {
+        let exact_size = fetch_asset_content_length(&client, &sa.download_url).await;
+        if exact_size > 0 {
+            sa.size = exact_size;
+        }
+    }
+
+    let atom_info = atom_text_opt.and_then(|xml| parse_release_atom_entry(&xml, &tag));
+    let (install_kind, current_exe_path) = detect_install_kind();
+
+    Ok(UpdateCheckResult {
+        current_version: cur.to_string(),
+        latest_version: latest_version.clone(),
+        has_update: is_newer_version(&latest_version, cur),
+        release_name: atom_info
+            .as_ref()
+            .and_then(|a| a.release_name.clone())
+            .unwrap_or_else(|| tag.clone()),
+        release_notes: atom_info
+            .as_ref()
+            .and_then(|a| a.release_notes.clone())
+            .unwrap_or_default(),
+        published_at: atom_info.and_then(|a| a.published_at),
         release_url,
         install_kind,
         can_self_update: true,
         current_exe_path,
         setup_asset,
         checked_at: now_ms(),
+    })
+}
+
+pub async fn check_for_updates(
+    state: &Arc<AppState>,
+    force: bool,
+) -> Result<UpdateCheckResult, String> {
+    let cached_snapshot = state.update_check.read().await.clone();
+    if !force {
+        if let Some(ref cached) = cached_snapshot {
+            if now_ms().saturating_sub(cached.checked_at) < CACHE_TTL_MS {
+                return Ok(cached.clone());
+            }
+        }
+    }
+
+    let custom_api = std::env::var("SERVICEDECK_UPDATE_API_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let custom_web = std::env::var("SERVICEDECK_UPDATE_WEB_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let allow_web_fallback = custom_api.is_none() || custom_web.is_some();
+
+    let repo = get_update_repo();
+    let api_url = build_release_api_url();
+    let cur = current_version().to_string();
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent(format!("ServiceDeck/{}", cur))
+        .build()
+        .map_err(|e| format!("初始化网络客户端失败: {}", e))?;
+
+    let mut req = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+
+    if is_github_api_url(&api_url) {
+        if let Some(token) = get_optional_github_token() {
+            req = req.bearer_auth(token);
+        }
+    }
+    if cached_snapshot.is_some() {
+        if let Some(etag) = state.update_etag.read().await.clone() {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+    }
+
+    let mut is_rate_limited = false;
+    let primary_err: String = match req.send().await {
+        Ok(resp) => {
+            if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+                if let Some(mut cached) = cached_snapshot {
+                    cached.checked_at = now_ms();
+                    *state.update_check.write().await = Some(cached.clone());
+                    return Ok(cached);
+                }
+            }
+
+            if resp.status().is_success() {
+                let etag = resp
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+
+                match resp.text().await {
+                    Ok(text) => match serde_json::from_str::<Value>(&text) {
+                        Ok(v) => {
+                            let tag = v
+                                .get("tag_name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if tag.is_empty() {
+                                "未在 GitHub Release 中找到有效版本号".to_string()
+                            } else {
+                                let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
+                                let has_update = is_newer_version(&latest_version, &cur);
+
+                                let release_name = v
+                                    .get("name")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(tag)
+                                    .to_string();
+                                let release_notes = v
+                                    .get("body")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let published_at = v
+                                    .get("published_at")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::to_string);
+                                let release_url = v
+                                    .get("html_url")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| {
+                                        format!("https://github.com/{}/releases", repo)
+                                    });
+
+                                let mut setup_asset: Option<UpdateAssetInfo> = None;
+                                let mut fallback_exe: Option<UpdateAssetInfo> = None;
+                                let mut checksum_manifest_url: Option<String> = None;
+
+                                if let Some(assets) = v.get("assets").and_then(|x| x.as_array()) {
+                                    for a in assets {
+                                        let name =
+                                            a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                                        let dl = a
+                                            .get("browser_download_url")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("");
+                                        let size =
+                                            a.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+                                        let sha256 = normalize_sha256_digest(
+                                            a.get("digest").and_then(|x| x.as_str()),
+                                        );
+                                        if name.is_empty() || dl.is_empty() {
+                                            continue;
+                                        }
+                                        let lower = name.to_ascii_lowercase();
+                                        if lower == "sha256sums.txt" || lower == "checksums.txt" {
+                                            checksum_manifest_url = Some(dl.to_string());
+                                            continue;
+                                        }
+                                        if !lower.ends_with(".exe") {
+                                            continue;
+                                        }
+                                        let info = UpdateAssetInfo {
+                                            name: name.to_string(),
+                                            size,
+                                            download_url: dl.to_string(),
+                                            sha256,
+                                        };
+                                        if (lower.contains("setup") || lower.contains("installer"))
+                                            && setup_asset.is_none()
+                                        {
+                                            setup_asset = Some(info);
+                                        } else if !lower.contains("portable")
+                                            && fallback_exe.is_none()
+                                        {
+                                            fallback_exe = Some(info);
+                                        }
+                                    }
+                                }
+                                if setup_asset.is_none() {
+                                    setup_asset = fallback_exe;
+                                }
+
+                                // Fallback: populate SHA-256 from official SHA256SUMS.txt if release API lacked asset.digest
+                                let needs_manifest = setup_asset
+                                    .as_ref()
+                                    .map(|a| a.sha256.is_none())
+                                    .unwrap_or(false);
+                                if needs_manifest {
+                                    if let Some(ref sum_url) = checksum_manifest_url {
+                                        if let Ok(sum_resp) = client.get(sum_url).send().await {
+                                            if sum_resp.status().is_success() {
+                                                if let Ok(sum_text) = sum_resp.text().await {
+                                                    let manifest =
+                                                        parse_sha256sums_manifest(&sum_text);
+                                                    if let Some(ref mut sa) = setup_asset {
+                                                        if sa.sha256.is_none() {
+                                                            sa.sha256 =
+                                                                manifest.get(&sa.name).cloned();
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let (install_kind, current_exe_path) = detect_install_kind();
+                                let result = UpdateCheckResult {
+                                    current_version: cur.clone(),
+                                    latest_version,
+                                    has_update,
+                                    release_name,
+                                    release_notes,
+                                    published_at,
+                                    release_url,
+                                    install_kind,
+                                    can_self_update: true,
+                                    current_exe_path,
+                                    setup_asset,
+                                    checked_at: now_ms(),
+                                };
+
+                                *state.update_etag.write().await = etag;
+                                *state.update_check.write().await = Some(result.clone());
+                                return Ok(result);
+                            }
+                        }
+                        Err(e) => format!("解析更新信息 JSON 失败: {}", e),
+                    },
+                    Err(e) => format!("读取更新信息失败: {}", e),
+                }
+            } else {
+                let status = resp.status();
+                let remaining_zero = resp
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim() == "0")
+                    .unwrap_or(false);
+                let body_preview = resp
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                is_rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || (status == reqwest::StatusCode::FORBIDDEN
+                        && (remaining_zero || body_preview.contains("rate limit")));
+                if is_rate_limited {
+                    format!("GitHub API 触发频率限制 (HTTP {})", status.as_u16())
+                } else {
+                    format!("检查更新接口返回异常状态: HTTP {}", status)
+                }
+            }
+        }
+        Err(e) => format!("检查更新失败（请检查网络连接）: {}", e),
     };
 
-    *state.update_check.write().await = Some(result.clone());
-    Ok(result)
+    // Fallback to rate-limit-free github.com official web endpoints
+    if allow_web_fallback {
+        match check_for_updates_via_web(&repo, &cur).await {
+            Ok(web_result) => {
+                *state.update_etag.write().await = None;
+                *state.update_check.write().await = Some(web_result.clone());
+                return Ok(web_result);
+            }
+            Err(web_err) => {
+                if is_rate_limited {
+                    return Err(format!(
+                        "{}，且 GitHub 网页降级通道也失败（常见于共享代理出口 IP，请稍后重试或切换网络节点）: {}",
+                        primary_err, web_err
+                    ));
+                }
+                return Err(format!("{}；网页降级失败: {}", primary_err, web_err));
+            }
+        }
+    }
+
+    Err(primary_err)
 }
 
 async fn publish_task(state: &Arc<AppState>, task: UpdateDownloadTask) {
@@ -1090,5 +1600,36 @@ mod tests {
         let unverified_no_mirror =
             build_download_candidates("https://github.com/xiaoshi164/service-deck/a.exe", true, false);
         assert_eq!(unverified_no_mirror.len(), 1);
+    }
+
+    #[test]
+    fn web_fallback_parsers_extract_tag_range_and_atom_notes() {
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/xiaoshi164/service-deck/releases/tag/v2.24.3?tab=readme"
+            )
+            .as_deref(),
+            Some("v2.24.3")
+        );
+        assert_eq!(parse_content_range_total(Some("bytes 0-0/4102246")), 4_102_246);
+        assert_eq!(parse_content_range_total(Some("bytes */0")), 0);
+
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v2.24.3</id>
+    <updated>2026-12-13T07:29:19Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/xiaoshi164/service-deck/releases/tag/v2.24.3"/>
+    <title>v2.24.3</title>
+    <content type="html">&lt;h3&gt;问题修复&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;修复检查更新 403 限流&lt;/li&gt;&lt;/ul&gt;&lt;p&gt;&lt;strong&gt;Full Changelog&lt;/strong&gt;: &lt;a href=&quot;https://github.com/xiaoshi164/service-deck/compare/v2.24.2...v2.24.3&quot;&gt;&lt;tt&gt;v2.24.2...v2.24.3&lt;/tt&gt;&lt;/a&gt;&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+        let info = parse_release_atom_entry(atom, "v2.24.3").expect("atom entry matched");
+        assert_eq!(info.release_name.as_deref(), Some("v2.24.3"));
+        assert_eq!(info.published_at.as_deref(), Some("2026-12-13T07:29:19Z"));
+        let notes = info.release_notes.unwrap_or_default();
+        assert!(notes.contains("### 问题修复"));
+        assert!(notes.contains("- 修复检查更新 403 限流"));
+        assert!(notes.contains("https://github.com/xiaoshi164/service-deck/compare/v2.24.2...v2.24.3"));
     }
 }
