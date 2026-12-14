@@ -34,7 +34,13 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 import { useLiveLogs, type LiveLogStore } from '../lib/liveLogs';
-import { parseWslFolder, useWslDistros } from '../lib/wsl';
+import {
+  normalizeWslInputPath,
+  parseWslFolder,
+  useWslDistros,
+  windowsPathToWslPath,
+  wslPathToWindowsPath,
+} from '../lib/wsl';
 import type { AddServicePrefill } from './AddServiceQuickModal';
 import { EnvVarRow } from './EnvVarRow';
 import { WslDistroField } from './WslDistroField';
@@ -151,8 +157,11 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const {
     distro: wslDistro, setDistro: setWslDistro, distros, unavailable: distroListUnavailable,
   } = useWslDistros(effectiveUseWsl, initial?.wslDistro || prefill?.wslDistro);
+  const normalizedWsl = effectiveUseWsl ? normalizeWslInputPath(cwd) : undefined;
   const effectiveDistro = pastedWsl?.distro || (useWsl ? wslDistro.trim() : '');
-  const effectiveCwd = pastedWsl?.cwd ?? cwd.trim();
+  const effectiveCwd = effectiveUseWsl ? (normalizedWsl?.cwd ?? cwd.trim()) : cwd.trim();
+  const mappedWindowsDir =
+    effectiveUseWsl && effectiveCwd.startsWith('/') ? wslPathToWindowsPath(effectiveCwd) : undefined;
   const [envFilePath, setEnvFilePath] = useState('');
   const [command, setCommand] = useState(initialCommand);
   const [args, setArgs] = useState(initial?.args || '');
@@ -242,7 +251,8 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     const folder = parseWslFolder(dirPath);
     const scanUseWsl = useWsl || Boolean(folder);
     const scanDistro = folder?.distro || (useWsl ? wslDistro.trim() : undefined);
-    const trimmed = folder?.cwd ?? dirPath.trim();
+    const normalized = scanUseWsl ? normalizeWslInputPath(dirPath) : undefined;
+    const trimmed = scanUseWsl ? (normalized?.cwd ?? dirPath.trim()) : dirPath.trim();
     const scanId = ++launchScanId.current;
     setLaunchScanError('');
     if (!trimmed || (scanUseWsl && (!scanDistro || !trimmed.startsWith('/')))) {
@@ -378,20 +388,30 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 
   const applyWslFolder = (path: string): boolean => {
     const folder = parseWslFolder(path);
-    if (!folder) return false;
-    setUseWsl(true);
-    setWslDistro(folder.distro);
-    setCwd(folder.cwd);
-    return true;
+    if (folder) {
+      setUseWsl(true);
+      setWslDistro(folder.distro);
+      setCwd(folder.cwd);
+      return true;
+    }
+    if (effectiveUseWsl) {
+      const mapped = windowsPathToWslPath(path);
+      if (mapped) {
+        setUseWsl(true);
+        setCwd(mapped);
+        return true;
+      }
+    }
+    return false;
   };
 
-  const handlePickFolder = async () => {
+  const handlePickFolder = async (target: 'windows' | 'wsl' = 'windows') => {
     try {
-      const { path } = await api.pickFolder(effectiveUseWsl ? effectiveDistro : undefined);
+      const { path } = await api.pickFolder(target === 'wsl' ? effectiveDistro : undefined);
       if (!path) return;
       if (!applyWslFolder(path)) {
         if (effectiveUseWsl) {
-          setError('请选择 WSL 发行版内的目录，或输入该目录的 Linux 路径');
+          setError('请选择 Windows 本地盘符目录或 WSL 发行版内的目录');
           return;
         }
         setCwd(path);
@@ -550,7 +570,8 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     const wslFolder = parseWslFolder(cwd);
     const targetIsWsl = useWsl || Boolean(wslFolder);
     const targetDistro = wslFolder?.distro ?? wslDistro.trim();
-    const projectDir = wslFolder?.cwd ?? cwd.trim();
+    const normalized = targetIsWsl ? normalizeWslInputPath(cwd) : undefined;
+    const projectDir = targetIsWsl ? (normalized?.cwd ?? cwd.trim()) : cwd.trim();
     if (!name.trim() || !projectDir || !command.trim()) {
       setSectionTab('launch');
       setError('请填写服务名称、工作目录和启动命令');
@@ -558,7 +579,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     }
     if (targetIsWsl && (!targetDistro || !projectDir.startsWith('/'))) {
       setSectionTab('launch');
-      setError('请选择或填写 WSL 发行版，并输入 Linux 绝对路径');
+      setError('请选择或填写 WSL 发行版，并输入本地盘符路径（如 D:\\Projects\\app）或 Linux 绝对路径');
       return;
     }
     setSaving(true);
@@ -805,7 +826,14 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                       onChange={(e) => {
                         const nextWsl = e.target.value === 'wsl';
                         setUseWsl(nextWsl);
-                        if (!nextWsl && pastedWsl) setCwd('');
+                        if (nextWsl) {
+                          const mapped = windowsPathToWslPath(cwd);
+                          if (mapped) setCwd(mapped);
+                        } else {
+                          const mappedWin = wslPathToWindowsPath(effectiveCwd);
+                          if (mappedWin) setCwd(mappedWin);
+                          else if (pastedWsl) setCwd('');
+                        }
                         setSectionTab('launch');
                       }}
                       className="w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
@@ -828,26 +856,62 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                     />
                   )}
 
-                  <div>
+                  <div className="sm:col-span-2">
                     <label className="block text-[11px] text-[#9aa0ae] mb-1">项目工作目录 *</label>
                     <div className="flex gap-1.5">
                       <input
                         value={cwd}
                         onChange={(e) => setCwd(e.target.value)}
                         onBlur={() => applyWslFolder(cwd)}
-                        placeholder={effectiveUseWsl ? '/home/user/my-service' : 'D:\\Projects\\my-service'}
+                        placeholder={
+                          effectiveUseWsl
+                            ? 'D:\\Projects\\my-service 或 /mnt/d/... 或 /home/user/...'
+                            : 'D:\\Projects\\my-service'
+                        }
                         className="flex-1 h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
                       />
-                      <button
-                        type="button"
-                        disabled={effectiveUseWsl && !effectiveDistro}
-                        onClick={() => void handlePickFolder()}
-                        className="px-2.5 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.09] text-xs text-[#dfe1e5] flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50"
-                      >
-                        <FolderOpen className="w-3.5 h-3.5 text-[#f0c674]" />
-                        浏览
-                      </button>
+                      {effectiveUseWsl ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handlePickFolder('windows')}
+                            title="选择 Windows 本地项目目录，将自动映射为 /mnt/<盘符>/... 在 WSL 中运行"
+                            className="px-2.5 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.09] text-xs text-[#dfe1e5] flex items-center gap-1 cursor-pointer shrink-0"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 text-[#f0c674]" />
+                            本地目录
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!effectiveDistro}
+                            onClick={() => void handlePickFolder('wsl')}
+                            title="浏览 WSL 发行版内部文件系统（如 /home/...）"
+                            className="px-2.5 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.09] text-xs text-[#c8cdd8] flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50"
+                          >
+                            WSL 目录
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handlePickFolder('windows')}
+                          className="px-2.5 h-8 rounded-lg bg-[#282c35] hover:bg-[#323744] border border-white/[0.09] text-xs text-[#dfe1e5] flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 text-[#f0c674]" />
+                          浏览
+                        </button>
+                      )}
                     </div>
+                    {effectiveUseWsl && normalizedWsl?.mappedFromWindows && (
+                      <p className="mt-1 text-[11px] text-[#70b8ff] font-mono break-all">
+                        将自动映射为 WSL 路径：{normalizedWsl.cwd}
+                      </p>
+                    )}
+                    {effectiveUseWsl && !normalizedWsl?.mappedFromWindows && mappedWindowsDir && (
+                      <p className="mt-1 text-[11px] text-[#8d94a3] break-all">
+                        对应本地目录：<span className="font-mono text-[#c8cdd8]">{mappedWindowsDir}</span>（文件浏览、代码搜索和打开目录将直接访问本地）
+                      </p>
+                    )}
                   </div>
 
                   <div>

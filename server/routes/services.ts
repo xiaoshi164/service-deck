@@ -21,7 +21,7 @@ import {
   writeWorkspaceFile,
 } from '../workspaceFiles.js';
 import { searchConfiguredServices } from '../workspaceSearch.js';
-import { resolveExistingWslDir, validateWslTarget } from '../wsl.js';
+import { normalizeWslCwd, resolveExistingWslDir, validateWslTarget } from '../wsl.js';
 import { HttpCommitError, type ServerRouteContext } from './context.js';
 
 export function registerServiceRoutes(ctx: ServerRouteContext): void {
@@ -35,9 +35,11 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
       return;
     }
     const now = Date.now();
+    let cwd = body.cwd.trim();
     if (body.wslDistro != null) {
       try {
-        validateWslTarget(body.wslDistro, body.cwd.trim());
+        cwd = normalizeWslCwd(cwd);
+        validateWslTarget(body.wslDistro, cwd);
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
         return;
@@ -55,7 +57,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
       name: body.name.trim(),
       type: body.type || 'custom',
       category: body.category?.trim() || undefined,
-      cwd: body.cwd.trim(),
+      cwd,
       wslDistro: body.wslDistro ?? undefined,
       command: body.command.trim(),
       args: body.args?.trim() || undefined,
@@ -73,7 +75,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
         body.requiredRuntime ||
         (body.wslDistro
           ? undefined
-          : detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom')),
+          : detectProjectRuntimeRequirement(cwd, body.type || 'custom')),
       javaRuntimeId: body.javaRuntimeId,
       nodeRuntimeId: body.nodeRuntimeId,
       mavenRuntimeId: body.mavenRuntimeId,
@@ -102,9 +104,11 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
         const list: ServiceConfig[] = [];
         for (const body of items) {
           if (!body.name || !body.cwd || !body.command) continue;
+          let cwd = body.cwd.trim();
           if (body.wslDistro != null) {
             try {
-              validateWslTarget(body.wslDistro, body.cwd.trim());
+              cwd = normalizeWslCwd(cwd);
+              validateWslTarget(body.wslDistro, cwd);
             } catch {
               continue;
             }
@@ -120,7 +124,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
             name: body.name.trim(),
             type: body.type || 'custom',
             category: body.category?.trim() || undefined,
-            cwd: body.cwd.trim(),
+            cwd,
             wslDistro: body.wslDistro ?? undefined,
             command: body.command.trim(),
             args: body.args?.trim() || undefined,
@@ -138,7 +142,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
               body.requiredRuntime ||
               (body.wslDistro
                 ? undefined
-                : detectProjectRuntimeRequirement(body.cwd.trim(), body.type || 'custom')),
+                : detectProjectRuntimeRequirement(cwd, body.type || 'custom')),
             javaRuntimeId: body.javaRuntimeId,
             nodeRuntimeId: body.nodeRuntimeId,
             mavenRuntimeId: body.mavenRuntimeId,
@@ -195,6 +199,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
         }
         if (next.wslDistro !== undefined) {
           try {
+            next.cwd = normalizeWslCwd(next.cwd);
             validateWslTarget(next.wslDistro, next.cwd);
           } catch (err) {
             throw new HttpCommitError(400, (err as Error).message);
@@ -603,6 +608,18 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
   });
 
   // --- Service Workspace File Explorer & Editor ---
+  const resolveServiceWorkspaceRoot = async (svc: ServiceConfig): Promise<string> => {
+    if (!svc.wslDistro) return svc.cwd;
+    try {
+      const resolved = await resolveExistingWslDir(svc.wslDistro, svc.cwd);
+      if (!resolved) throw new WorkspaceFileError(400, '服务工作目录不可访问');
+      return resolved;
+    } catch (err) {
+      if (err instanceof WorkspaceFileError) throw err;
+      throw new WorkspaceFileError(400, err instanceof Error ? err.message : '服务工作目录不可访问');
+    }
+  };
+
   app.post('/api/services/:id/files/open-folder', async (req, res) => {
     const svc = getConfig().services.find((s) => s.id === req.params.id);
     if (!svc) {
@@ -615,8 +632,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
       return;
     }
     try {
-      const root = svc.wslDistro ? await resolveExistingWslDir(svc.wslDistro, svc.cwd) : svc.cwd;
-      if (!root) throw new WorkspaceFileError(400, '服务工作目录不可访问');
+      const root = await resolveServiceWorkspaceRoot(svc);
       await openWorkspaceFolder(root, file);
       res.json({ ok: true });
     } catch (err) {
@@ -625,20 +641,21 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
     }
   });
 
-  app.get('/api/services/:id/files/tree', (req, res) => {
+  app.get('/api/services/:id/files/tree', async (req, res) => {
     const svc = getConfig().services.find((s) => s.id === req.params.id);
     if (!svc) {
       res.status(404).json({ error: '未找到服务' });
       return;
     }
     try {
+      const root = await resolveServiceWorkspaceRoot(svc);
       const includeIgnored = req.query.includeIgnored === 'true' || req.query.includeIgnored === '1';
       const lazy = req.query.lazy === 'true' || req.query.lazy === '1';
       const dir = typeof req.query.dir === 'string' ? req.query.dir : undefined;
       if (lazy || dir !== undefined) {
-        res.json(listWorkspaceDirectory(svc.cwd, dir || '', includeIgnored));
+        res.json(listWorkspaceDirectory(root, dir || '', includeIgnored));
       } else {
-        res.json(buildWorkspaceFileTree(svc.cwd, includeIgnored));
+        res.json(buildWorkspaceFileTree(root, includeIgnored));
       }
     } catch (err: unknown) {
       if (err instanceof WorkspaceFileError) {
@@ -649,15 +666,16 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
     }
   });
 
-  app.get('/api/services/:id/files/content', (req, res) => {
+  app.get('/api/services/:id/files/content', async (req, res) => {
     const svc = getConfig().services.find((s) => s.id === req.params.id);
     if (!svc) {
       res.status(404).json({ error: '未找到服务' });
       return;
     }
     try {
+      const root = await resolveServiceWorkspaceRoot(svc);
       const relPath = typeof req.query.path === 'string' ? req.query.path : '';
-      res.json(readWorkspaceFile(svc.cwd, relPath));
+      res.json(readWorkspaceFile(root, relPath));
     } catch (err: unknown) {
       if (err instanceof WorkspaceFileError) {
         res.status(err.statusCode).json({ error: err.message });
@@ -676,11 +694,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
     try {
       const relPath = typeof req.query.path === 'string' ? req.query.path : '';
       const line = Number(req.query.line);
-      let root = svc.cwd;
-      if (svc.wslDistro) {
-        const resolved = await resolveExistingWslDir(svc.wslDistro, svc.cwd);
-        if (resolved) root = resolved;
-      }
+      const root = await resolveServiceWorkspaceRoot(svc);
       res.json(await getWorkspaceLineBlame(root, relPath, line));
     } catch (err: unknown) {
       if (err instanceof WorkspaceFileError) {
@@ -691,17 +705,18 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
     }
   });
 
-  app.put('/api/services/:id/files/content', (req, res) => {
+  app.put('/api/services/:id/files/content', async (req, res) => {
     const svc = getConfig().services.find((s) => s.id === req.params.id);
     if (!svc) {
       res.status(404).json({ error: '未找到服务' });
       return;
     }
     try {
+      const root = await resolveServiceWorkspaceRoot(svc);
       const relPath = typeof req.body?.path === 'string' ? req.body.path : '';
       const content = typeof req.body?.content === 'string' ? req.body.content : '';
       const createIfMissing = req.body?.createIfMissing === true;
-      res.json(writeWorkspaceFile(svc.cwd, relPath, content, createIfMissing));
+      res.json(writeWorkspaceFile(root, relPath, content, createIfMissing));
     } catch (err: unknown) {
       if (err instanceof WorkspaceFileError) {
         res.status(err.statusCode).json({ error: err.message });

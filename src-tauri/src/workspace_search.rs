@@ -1684,21 +1684,9 @@ pub async fn search_workspace_handler(
         let mut targets = Vec::new();
         for (id, name, cwd, wsl_distro) in services_snapshot {
             let root = if let Some(distro) = wsl_distro {
-                match wsl::project_path_candidates(&distro, &cwd) {
-                    Ok([primary, legacy]) => {
-                        let p = PathBuf::from(&primary);
-                        if p.is_dir() {
-                            p
-                        } else {
-                            let l = PathBuf::from(&legacy);
-                            if l.is_dir() {
-                                l
-                            } else {
-                                continue;
-                            }
-                        }
-                    }
-                    Err(_) => continue,
+                match wsl::resolve_existing_wsl_dir(&distro, &cwd) {
+                    Ok(Some(p)) => p,
+                    _ => continue,
                 }
             } else {
                 PathBuf::from(cwd)

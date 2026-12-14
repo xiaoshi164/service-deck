@@ -117,7 +117,7 @@
 
 ## Services running in WSL
 
-In **Add service**, select **WSL** as the execution environment, choose a distribution, and browse to a project folder. Pasting a WSL folder path from File Explorer also selects its distribution. ServiceDeck pre-fills launch commands for common Node, Maven, and Gradle projects. You can review or edit the command before saving. Install runtimes and dependencies inside the distribution. Environment presets can discover `.env` files or accept paths entered by hand.
+In **Add service**, select **WSL** as the execution environment, choose a distribution, and pick either a local Windows project folder (e.g. `D:\Projects\app`, automatically mapped to `/mnt/d/Projects/app`) or a folder inside the WSL distribution. Pasting a WSL folder path from File Explorer also selects its distribution. For `/mnt/<drive>/...` local projects, file browsing, editing, code search, and opening folders access the Windows host directory directly. ServiceDeck pre-fills launch commands for common Node, Maven, and Gradle projects. You can review or edit the command before saving. Install runtimes and dependencies inside the distribution. Environment presets can discover `.env` files or accept paths entered by hand.
 
 Start, stop, restart, logs, and group startup use the usual ServiceDeck controls. Configure a port to check whether the service's Linux process group owns the listening socket. The distribution needs Bash, `setsid`, `ps`, `awk`, and `ss` (from `iproute2`) for port checks. HTTP probes and browser URLs use the Windows host's access to the WSL service. Services that create a separate process group or daemonize should be configured to run in the foreground.
 

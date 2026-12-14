@@ -757,6 +757,19 @@ fn open_workspace_folder(folder: &Path) -> std::io::Result<()> {
 
 // --- Axum HTTP Handlers ---
 
+fn resolve_service_root(
+    cwd: &str,
+    wsl_distro: Option<&str>,
+) -> Result<PathBuf, (StatusCode, String)> {
+    if let Some(distro) = wsl_distro {
+        wsl::resolve_existing_wsl_dir(distro, cwd)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "服务工作目录不可访问".into()))
+    } else {
+        Ok(PathBuf::from(cwd))
+    }
+}
+
 pub async fn open_service_folder(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -771,13 +784,7 @@ pub async fn open_service_folder(
         return err_resp(StatusCode::NOT_FOUND, "未找到服务");
     };
     let res = tokio::task::spawn_blocking(move || {
-        let root = if let Some(distro) = distro {
-            let [primary, legacy] = wsl::project_path_candidates(&distro, &cwd)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-            if Path::new(&primary).is_dir() { PathBuf::from(primary) } else { PathBuf::from(legacy) }
-        } else {
-            PathBuf::from(cwd)
-        };
+        let root = resolve_service_root(&cwd, distro.as_deref())?;
         let folder = resolve_workspace_folder(&root, q.path.as_deref())?;
         open_workspace_folder(&folder)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -794,21 +801,25 @@ pub async fn get_service_file_tree(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<FileTreeQuery>,
 ) -> Response {
-    let cwd = {
+    let service = {
         let cfg = state.config.read().await;
-        cfg.services.iter().find(|s| s.id == id).map(|s| s.cwd.clone())
+        cfg.services
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.cwd.clone(), s.wsl_distro.clone()))
     };
-    let Some(cwd) = cwd else {
+    let Some((cwd, wsl_distro)) = service else {
         return err_resp(StatusCode::NOT_FOUND, "未找到服务");
     };
     let include_ignored = q.include_ignored.unwrap_or(false);
     let lazy = q.lazy.unwrap_or(false);
     let dir = q.dir;
     let res = tokio::task::spawn_blocking(move || {
+        let root = resolve_service_root(&cwd, wsl_distro.as_deref())?;
         if lazy || dir.is_some() {
-            list_workspace_directory(Path::new(&cwd), dir.as_deref().unwrap_or(""), include_ignored)
+            list_workspace_directory(&root, dir.as_deref().unwrap_or(""), include_ignored)
         } else {
-            build_file_tree(Path::new(&cwd), include_ignored)
+            build_file_tree(&root, include_ignored)
         }
     })
     .await;
@@ -841,21 +852,7 @@ pub async fn get_service_file_blame(
     let rel_raw = q.path.unwrap_or_default();
 
     let resolved = tokio::task::spawn_blocking(move || {
-        let root = if let Some(distro) = wsl_distro {
-            match wsl::project_path_candidates(&distro, &cwd) {
-                Ok([primary, legacy]) => {
-                    let p = PathBuf::from(&primary);
-                    if p.is_dir() {
-                        p
-                    } else {
-                        PathBuf::from(legacy)
-                    }
-                }
-                Err(_) => PathBuf::from(cwd),
-            }
-        } else {
-            PathBuf::from(cwd)
-        };
+        let root = resolve_service_root(&cwd, wsl_distro.as_deref())?;
         let (target, _rel_path) = resolve_existing_file(&root, &rel_raw)?;
         let parent_dir = target
             .parent()
@@ -933,16 +930,22 @@ pub async fn get_service_file_content(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<FileContentQuery>,
 ) -> Response {
-    let cwd = {
+    let service = {
         let cfg = state.config.read().await;
-        cfg.services.iter().find(|s| s.id == id).map(|s| s.cwd.clone())
+        cfg.services
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.cwd.clone(), s.wsl_distro.clone()))
     };
-    let Some(cwd) = cwd else {
+    let Some((cwd, wsl_distro)) = service else {
         return err_resp(StatusCode::NOT_FOUND, "未找到服务");
     };
     let rel_path = q.path.unwrap_or_default();
-    let res = tokio::task::spawn_blocking(move || read_workspace_file(Path::new(&cwd), &rel_path))
-        .await;
+    let res = tokio::task::spawn_blocking(move || {
+        let root = resolve_service_root(&cwd, wsl_distro.as_deref())?;
+        read_workspace_file(&root, &rel_path)
+    })
+    .await;
     match res {
         Ok(Ok(resp)) => Json(resp).into_response(),
         Ok(Err((st, msg))) => err_resp(st, msg),
@@ -955,16 +958,20 @@ pub async fn save_service_file_content(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<SaveFileBody>,
 ) -> Response {
-    let cwd = {
+    let service = {
         let cfg = state.config.read().await;
-        cfg.services.iter().find(|s| s.id == id).map(|s| s.cwd.clone())
+        cfg.services
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.cwd.clone(), s.wsl_distro.clone()))
     };
-    let Some(cwd) = cwd else {
+    let Some((cwd, wsl_distro)) = service else {
         return err_resp(StatusCode::NOT_FOUND, "未找到服务");
     };
     let create_if_missing = body.create_if_missing.unwrap_or(false);
     let res = tokio::task::spawn_blocking(move || {
-        write_workspace_file(Path::new(&cwd), &body.path, &body.content, create_if_missing)
+        let root = resolve_service_root(&cwd, wsl_distro.as_deref())?;
+        write_workspace_file(&root, &body.path, &body.content, create_if_missing)
     })
     .await;
     match res {

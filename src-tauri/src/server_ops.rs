@@ -114,34 +114,25 @@ pub async fn inspect_launch_options_handler(Json(body): Json<Value>) -> Response
         Some(_) => return err_json(StatusCode::BAD_REQUEST, "请输入有效的 WSL 发行版名称"),
     };
     let linux = distro.is_some();
-    let candidates = if let Some(distro) = distro {
-        match crate::wsl::project_path_candidates(distro, &dir) {
-            Ok(paths) => Some(paths),
-            Err(error) => return err_json(StatusCode::BAD_REQUEST, error),
-        }
-    } else {
-        None
-    };
+    let distro_owned = distro.map(str::to_owned);
     let result = tokio::task::spawn_blocking(move || {
-        let resolved_dir = if let Some([primary, legacy]) = candidates {
-            if std::path::Path::new(&primary).is_dir() {
-                primary
-            } else if std::path::Path::new(&legacy).is_dir() {
-                legacy
-            } else {
-                return None;
+        let resolved_dir = if let Some(distro) = distro_owned {
+            match crate::wsl::resolve_existing_wsl_dir(&distro, &dir) {
+                Ok(Some(resolved)) => resolved.to_string_lossy().to_string(),
+                Ok(None) => return Err("无法读取 WSL 项目目录，请确认发行版和路径".to_string()),
+                Err(error) => return Err(error),
             }
         } else {
             dir
         };
         let opts = inspect_project_launch_options(&resolved_dir, linux);
         let (sp, ef, p) = inspect_project_environments(&resolved_dir, command.as_deref());
-        Some((opts, sp, ef, p))
+        Ok((opts, sp, ef, p))
     })
     .await;
     let (options, spring_profiles, env_files, port) = match result {
-        Ok(Some(inspected)) => inspected,
-        Ok(None) => return err_json(StatusCode::BAD_REQUEST, "无法读取 WSL 项目目录，请确认发行版和路径"),
+        Ok(Ok(inspected)) => inspected,
+        Ok(Err(msg)) => return err_json(StatusCode::BAD_REQUEST, msg),
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "扫描项目目录失败"),
     };
     Json(json!({

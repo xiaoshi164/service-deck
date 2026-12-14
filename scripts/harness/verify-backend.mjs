@@ -3559,6 +3559,110 @@ setInterval(() => {}, 10000);`);
         },
         results
       );
+
+      if (process.platform === 'win32') {
+        await runTest(
+          'WSL local Windows directory auto-mapping & direct host file/search/env access',
+          async () => {
+            const wslLocalDir = path.join(tmpRoot, 'wsl-local-project');
+            fs.mkdirSync(path.join(wslLocalDir, 'src'), { recursive: true });
+            fs.writeFileSync(
+              path.join(wslLocalDir, 'package.json'),
+              JSON.stringify({ name: 'wsl-local-demo', scripts: { dev: 'vite --port 5188' } })
+            );
+            fs.writeFileSync(path.join(wslLocalDir, '.env'), 'PORT=5188\nWSL_LOCAL_FLAG=ok\n');
+            fs.writeFileSync(
+              path.join(wslLocalDir, 'src', 'index.ts'),
+              'export const wslLocalMarker = "WSL_LOCAL_HOST_DIRECT_READ";\n'
+            );
+
+            const driveMatch = /^([A-Za-z]):[\\/](.*)$/.exec(wslLocalDir);
+            assert.ok(driveMatch, `Expected local drive path, got ${wslLocalDir}`);
+            const expectedWslCwd = `/mnt/${driveMatch[1].toLowerCase()}/${driveMatch[2].replaceAll('\\', '/')}`;
+
+            // 1. Inspect launch options with Windows drive path while wslDistro is set
+            const inspectWin = await apiJson(baseUrl, token, 'POST', '/api/system/inspect-launch-options', {
+              path: wslLocalDir,
+              wslDistro: 'Ubuntu',
+            });
+            assert.equal(inspectWin.status, 200, JSON.stringify(inspectWin.json));
+            assert.ok(
+              inspectWin.json.options.some((o) => o.command === 'npm run dev'),
+              JSON.stringify(inspectWin.json)
+            );
+            assert.ok(inspectWin.json.envFiles.includes('.env'));
+            assert.equal(inspectWin.json.port, 5188);
+
+            // 2. Create WSL service using raw Windows drive path -> stored as /mnt/<drive>/...
+            const createRes = await apiJson(baseUrl, token, 'POST', '/api/services', {
+              name: 'wsl-local-demo',
+              type: 'node',
+              cwd: wslLocalDir,
+              wslDistro: 'Ubuntu',
+              command: 'npm run dev',
+              presets: [
+                {
+                  id: 'preset-wsl-local',
+                  name: 'default',
+                  envFiles: ['.env'],
+                  vars: [],
+                },
+              ],
+              activePresetId: 'preset-wsl-local',
+            });
+            assert.equal(createRes.status, 200, JSON.stringify(createRes.json));
+            assert.equal(createRes.json.cwd, expectedWslCwd);
+            const svcId = createRes.json.id;
+            createdServiceIds.push(svcId);
+
+            // 3. Env preview resolves .env directly on Windows host
+            const envRes = await apiJson(baseUrl, token, 'POST', `/api/services/${svcId}/preview-env`, {});
+            assert.equal(envRes.status, 200, JSON.stringify(envRes.json));
+            assert.ok(
+              envRes.json.envEntries.some((e) => e.key === 'WSL_LOCAL_FLAG' && e.value === 'ok'),
+              JSON.stringify(envRes.json)
+            );
+
+            // 4. Workspace file tree, read, and write work directly on Windows host
+            const treeRes = await apiJson(baseUrl, token, 'GET', `/api/services/${svcId}/files/tree`);
+            assert.equal(treeRes.status, 200, JSON.stringify(treeRes.json));
+            assert.ok(treeRes.json.entries.some((e) => e.name === 'package.json'));
+
+            const readRes = await apiJson(
+              baseUrl,
+              token,
+              'GET',
+              `/api/services/${svcId}/files/content?path=${encodeURIComponent('src/index.ts')}`
+            );
+            assert.equal(readRes.status, 200, JSON.stringify(readRes.json));
+            assert.ok(readRes.json.content.includes('WSL_LOCAL_HOST_DIRECT_READ'));
+
+            const saveRes = await apiJson(baseUrl, token, 'PUT', `/api/services/${svcId}/files/content`, {
+              path: 'src/index.ts',
+              content: 'export const wslLocalMarker = "WSL_LOCAL_HOST_DIRECT_WRITE";\n',
+            });
+            assert.equal(saveRes.status, 200, JSON.stringify(saveRes.json));
+            assert.ok(
+              fs.readFileSync(path.join(wslLocalDir, 'src', 'index.ts'), 'utf-8').includes(
+                'WSL_LOCAL_HOST_DIRECT_WRITE'
+              )
+            );
+
+            // 5. Workspace code search hits the local directory directly
+            const searchRes = await apiJson(baseUrl, token, 'POST', '/api/workspace/search', {
+              mode: 'text',
+              query: 'WSL_LOCAL_HOST_DIRECT_WRITE',
+              serviceIds: [svcId],
+            });
+            assert.equal(searchRes.status, 200, JSON.stringify(searchRes.json));
+            assert.ok(
+              searchRes.json.matches.some((m) => m.serviceId === svcId && m.path === 'src/index.ts'),
+              JSON.stringify(searchRes.json)
+            );
+          },
+          results
+        );
+      }
     }
   } finally {
     // Cleanup temporary services & restore MCP mode when targeting external server

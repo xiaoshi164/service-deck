@@ -4,7 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { inspectProjectAsync, inspectProjectLaunchOptions } from '../../dist-server/server/scanner.js';
-import { wslProjectPath, wslProjectPathCandidates } from '../../dist-server/server/wsl.js';
+import {
+  normalizeWslCwd,
+  resolveExistingWslDir,
+  resolveWslHostPathSync,
+  windowsPathToWslPath,
+  wslPathToWindowsPath,
+  wslProjectPath,
+  wslProjectPathCandidates,
+} from '../../dist-server/server/wsl.js';
 import {
   diagnoseLatestFailure,
   formatStartupDuration,
@@ -161,6 +169,48 @@ test('WSL project inspection suggests Linux wrappers and preserves Windows sugge
     assert.throws(() => wslProjectPath(' .. ', '/home/dev'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WSL Windows drive path mapping and direct host resolution', async () => {
+  assert.equal(windowsPathToWslPath('D:\\Projects\\my-app'), '/mnt/d/Projects/my-app');
+  assert.equal(windowsPathToWslPath('D:\\'), '/mnt/d');
+  assert.equal(windowsPathToWslPath('c:/Users/dev/../app/'), '/mnt/c/Users/app');
+  assert.equal(windowsPathToWslPath('\\\\?\\D:\\Projects\\my-app'), '/mnt/d/Projects/my-app');
+  assert.equal(windowsPathToWslPath('D:\\..\\..\\outside'), '/mnt/d/outside');
+  assert.equal(windowsPathToWslPath('D:relative'), undefined);
+  assert.equal(windowsPathToWslPath('D:\\bad:dir'), undefined);
+  assert.equal(windowsPathToWslPath('\\\\server\\share\\app'), undefined);
+
+  assert.equal(normalizeWslCwd('D:\\VibeCoding\\service-launcher'), '/mnt/d/VibeCoding/service-launcher');
+  assert.equal(normalizeWslCwd('/home/user/app'), '/home/user/app');
+  assert.throws(() => normalizeWslCwd('relative/path'));
+
+  assert.equal(wslPathToWindowsPath('/mnt/d/Projects/my-app'), 'D:\\Projects\\my-app');
+  assert.equal(wslPathToWindowsPath('/mnt/d'), 'D:\\');
+  assert.equal(wslPathToWindowsPath('/mnt/d/Projects/../App/'), 'D:\\App');
+  assert.equal(wslPathToWindowsPath('/mnt/d/Projects/../../etc/passwd'), undefined);
+  assert.equal(wslPathToWindowsPath('/mnt/data/app'), undefined);
+  assert.equal(wslPathToWindowsPath('/home/dev/app'), undefined);
+
+  if (process.platform === 'win32') {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'servicedeck-wsl-local-'));
+    try {
+      const envFile = path.join(dir, '.env');
+      fs.writeFileSync(envFile, 'PORT=4321\n');
+      const wslCwd = windowsPathToWslPath(dir);
+      assert.ok(wslCwd && wslCwd.startsWith('/mnt/'));
+
+      const resolvedFromWin = await resolveExistingWslDir('Ubuntu', dir);
+      const resolvedFromWsl = await resolveExistingWslDir('Ubuntu', wslCwd);
+      assert.equal(resolvedFromWin?.toLowerCase(), dir.toLowerCase());
+      assert.equal(resolvedFromWsl?.toLowerCase(), dir.toLowerCase());
+
+      const resolvedEnv = resolveWslHostPathSync('Ubuntu', wslCwd, '.env');
+      assert.equal(resolvedEnv.toLowerCase(), envFile.toLowerCase());
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 

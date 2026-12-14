@@ -806,7 +806,7 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
         .filter(|s| !s.is_empty())
         .ok_or("服务名称不能为空")?
         .to_string();
-    let cwd = v
+    let mut cwd = v
         .get("cwd")
         .and_then(|x| x.as_str())
         .map(str::trim)
@@ -842,6 +842,7 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
     let wsl_distro: Option<String> = serde_json::from_value(v.get("wslDistro").cloned().unwrap_or(Value::Null))
         .map_err(|_| "请输入有效的 WSL 发行版名称".to_string())?;
     if let Some(distro) = &wsl_distro {
+        cwd = crate::wsl::normalize_wsl_cwd(&cwd)?;
         crate::wsl::validate_target(distro, &cwd)?;
     }
     let raw_ready_pattern = match v.get("readyPattern") {
@@ -1031,6 +1032,7 @@ async fn update_service(
             let mut merged = serde_json::from_value::<ServiceConfig>(base_val)
                 .map_err(|_| CommitError::BadRequest("服务配置格式无效".into()))?;
             if let Some(distro) = &merged.wsl_distro {
+                merged.cwd = crate::wsl::normalize_wsl_cwd(&merged.cwd).map_err(CommitError::BadRequest)?;
                 crate::wsl::validate_target(distro, &merged.cwd).map_err(CommitError::BadRequest)?;
             }
             merged.ready_pattern = crate::process_manager::validate_ready_pattern(
@@ -1152,32 +1154,24 @@ async fn refresh_service_envs(
     let Some((cwd, command, distro)) = target else {
         return err_json(StatusCode::NOT_FOUND, "未找到服务");
     };
-    let candidates = if let Some(distro) = &distro {
-        match crate::wsl::project_path_candidates(distro, &cwd) {
-            Ok(paths) => Some(paths),
-            Err(error) => return err_json(StatusCode::BAD_REQUEST, error),
-        }
-    } else {
-        None
-    };
+    let distro_for_scan = distro.clone();
     let cwd_for_scan = cwd.clone();
     let scan = tokio::task::spawn_blocking(move || {
-        let dir = if let Some([primary, legacy]) = candidates {
-            if std::path::Path::new(&primary).is_dir() {
-                primary
-            } else if std::path::Path::new(&legacy).is_dir() {
-                legacy
-            } else {
-                return None;
+        let dir = if let Some(distro) = distro_for_scan {
+            match crate::wsl::resolve_existing_wsl_dir(&distro, &cwd_for_scan) {
+                Ok(Some(resolved)) => resolved.to_string_lossy().to_string(),
+                Ok(None) => return Err("无法读取 WSL 项目目录，请确认发行版和路径".to_string()),
+                Err(error) => return Err(error),
             }
         } else {
             cwd_for_scan
         };
-        Some(inspect_project_environments(&dir, Some(&command)))
-    }).await;
+        Ok(inspect_project_environments(&dir, Some(&command)))
+    })
+    .await;
     let (spring_profiles, env_files, detected_port) = match scan {
-        Ok(Some(result)) => result,
-        Ok(None) => return err_json(StatusCode::BAD_REQUEST, "无法读取 WSL 项目目录，请确认发行版和路径"),
+        Ok(Ok(result)) => result,
+        Ok(Err(msg)) => return err_json(StatusCode::BAD_REQUEST, msg),
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "扫描项目目录失败"),
     };
 

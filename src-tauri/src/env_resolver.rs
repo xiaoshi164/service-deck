@@ -122,29 +122,19 @@ pub fn parse_dot_env(content: &str) -> Vec<(String, String)> {
 fn read_env_file_safe(service: &ServiceConfig, file_path: &str) -> (LoadedEnvFileInfo, Vec<(String, String)>) {
     let p = Path::new(file_path);
     let resolved = if let Some(distro) = &service.wsl_distro {
-        if crate::wsl::validate_target(distro, &service.cwd).is_err()
-            || service.cwd.contains('\\') || file_path.contains('\\')
-        {
-            return (LoadedEnvFileInfo {
-                path: file_path.to_owned(), resolved_path: file_path.to_owned(), exists: false, count: 0,
-            }, Vec::new());
-        }
-        let absolute = if file_path.starts_with('/') { file_path.to_owned() } else { format!("{}/{}", service.cwd, file_path) };
-        let mut components = Vec::new();
-        for component in absolute.split('/') {
-            match component {
-                "" | "." => (),
-                ".." => { components.pop(); }
-                part => components.push(part),
+        match crate::wsl::resolve_wsl_host_path(distro, &service.cwd, Some(file_path)) {
+            Ok(path) => path,
+            Err(_) => {
+                return (
+                    LoadedEnvFileInfo {
+                        path: file_path.to_owned(),
+                        resolved_path: file_path.to_owned(),
+                        exists: false,
+                        count: 0,
+                    },
+                    Vec::new(),
+                );
             }
-        }
-        let normalized = format!("/{}", components.join("/"));
-        let primary: PathBuf = crate::wsl::host_path_with(distro, &normalized, "wsl.localhost").into();
-        if primary.exists() {
-            primary
-        } else {
-            let legacy: PathBuf = crate::wsl::host_path_with(distro, &normalized, "wsl$").into();
-            if legacy.exists() { legacy } else { primary }
         }
     } else if p.is_absolute() {
         p.to_path_buf()
