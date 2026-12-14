@@ -806,6 +806,12 @@ export interface WorkspaceSearchResponse {
   durationMs: number;
 }
 
+export interface McpToolSchemaIssue {
+  path: string;
+  severity: 'fixed' | 'error';
+  message: string;
+}
+
 export interface McpUpstreamToolInfo {
   name: string;
   exposedName: string;
@@ -815,6 +821,12 @@ export interface McpUpstreamToolInfo {
   nameShortened?: boolean;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  /** False when the tool's inputSchema is incompatible/invalid and isolated from exposure */
+  schemaValid?: boolean;
+  /** Schema normalization fixes or validation errors detected for this tool */
+  schemaIssues?: McpToolSchemaIssue[];
+  /** Concise reason why this tool was isolated from client exposure */
+  isolatedReason?: string;
 }
 
 export type McpUpstreamConnectionState = 'idle' | 'connecting' | 'connected' | 'error' | 'disabled';
@@ -825,6 +837,7 @@ export interface McpUpstreamServerStatus {
   prefix: string;
   state: McpUpstreamConnectionState;
   tools: McpUpstreamToolInfo[];
+  isolatedToolCount?: number;
   lastCheckedAt?: number;
   latencyMs?: number;
   error?: string;
@@ -836,6 +849,7 @@ export type McpGatewayClientConnectionState =
   | 'ready'
   | 'needs_update'
   | 'gateway_disabled'
+  | 'gateway_unreachable'
   | 'not_installed';
 
 export interface McpGatewayClientStatus {
@@ -865,6 +879,23 @@ export interface McpGatewayClientInjectBatchItem {
   error?: string;
 }
 
+export interface McpGatewayProbeStep {
+  id: string;
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail?: string;
+  durationMs?: number;
+}
+
+export interface McpGatewayIsolatedToolDiag {
+  serverId: string;
+  serverName: string;
+  toolName: string;
+  exposedName: string;
+  issuePath: string;
+  reason: string;
+}
+
 export interface McpGatewayProbeResult {
   ok: boolean;
   endpoint: string;
@@ -874,6 +905,8 @@ export interface McpGatewayProbeResult {
   totalTools?: number;
   error?: string;
   checkedAt: number;
+  steps?: McpGatewayProbeStep[];
+  isolatedTools?: McpGatewayIsolatedToolDiag[];
 }
 
 export interface McpGatewaySummary {

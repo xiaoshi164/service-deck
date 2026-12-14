@@ -4,6 +4,7 @@ import type {
   McpUpstreamServerStatus,
   McpUpstreamToolInfo,
 } from '../shared/types.js';
+import { validateAndSanitizeToolSchema } from './mcpSchema.js';
 import { decodeTextBytes } from './textDecoder.js';
 
 const QUERY_TOOL_GUIDANCE =
@@ -43,8 +44,9 @@ export function sanitizeMcpPrefix(name: string): string {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  return cleaned || 'mcp';
+    .replace(/^[_-]+|[_-]+$/g, '');
+  if (!cleaned) return 'mcp';
+  return /^[a-z_]/.test(cleaned) ? cleaned : `m_${cleaned}`;
 }
 
 function sanitizeToolSegment(name: string): string {
@@ -986,18 +988,24 @@ export class McpGatewayManager {
           .map((t) => {
             const origName = String(t.name).trim();
             const built = buildExposedToolName(prefix, origName, usedNames);
+            const validation = validateAndSanitizeToolSchema(t.inputSchema);
+            const firstErr = validation.issues.find((i) => i.severity === 'error');
             return {
               name: origName,
               exposedName: built.exposedName,
               fullExposedName: built.nameShortened ? built.fullExposedName : undefined,
               nameShortened: built.nameShortened ? true : undefined,
               description: typeof t.description === 'string' ? t.description : undefined,
-              inputSchema:
-                t.inputSchema && typeof t.inputSchema === 'object'
-                  ? (t.inputSchema as Record<string, unknown>)
-                  : { type: 'object', properties: {} },
+              inputSchema: validation.schema,
+              schemaValid: validation.valid,
+              schemaIssues: validation.issues.length > 0 ? validation.issues : undefined,
+              isolatedReason:
+                !validation.valid && firstErr
+                  ? `${firstErr.path}: ${firstErr.message}`
+                  : undefined,
             };
           });
+        const isolatedToolCount = tools.filter((t) => t.schemaValid === false).length;
 
         entry.status = {
           serverId: srv.id,
@@ -1005,6 +1013,7 @@ export class McpGatewayManager {
           prefix,
           state: 'connected',
           tools,
+          isolatedToolCount: isolatedToolCount > 0 ? isolatedToolCount : undefined,
           lastCheckedAt: Date.now(),
           latencyMs: Date.now() - started,
         };
@@ -1076,7 +1085,9 @@ export class McpGatewayManager {
       const entry = this.pool.get(s.id);
       if (!entry || entry.status.state !== 'connected') continue;
       const prefix = sanitizeMcpPrefix(s.name);
-      const tools = entry.status.tools.filter((t) => !s.enabledTools || s.enabledTools.includes(t.name));
+      const tools = entry.status.tools.filter(
+        (t) => t.schemaValid !== false && (!s.enabledTools || s.enabledTools.includes(t.name))
+      );
       const hasDescribeTable = tools.some((t) => t.name === 'describe_table');
       for (const tool of tools) {
         if (globalUsed.has(tool.exposedName)) {
@@ -1186,6 +1197,15 @@ export class McpGatewayManager {
       throw new Error(`未找到已启用的上游 MCP 工具: ${exposedToolName}`);
     }
     const { server, originalToolName } = target;
+    const connectedEntry = this.pool.get(server.id);
+    if (connectedEntry && connectedEntry.status.state === 'connected') {
+      const matchedTool = connectedEntry.status.tools.find((t) => t.name === originalToolName);
+      if (matchedTool && matchedTool.schemaValid === false) {
+        throw new Error(
+          `上游工具 "${originalToolName}" 因参数 Schema 不合法已被隔离，无法调用（${matchedTool.isolatedReason || 'Schema 校验失败'}）`
+        );
+      }
+    }
     if (server.transport === 'http' && isSelfGatewayUrl(server.url, this.getSelfPort())) {
       throw new Error('检测到循环引用：不能把 ServiceDeck 自身网关地址添加为上游 MCP');
     }

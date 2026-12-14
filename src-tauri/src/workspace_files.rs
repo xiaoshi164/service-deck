@@ -793,14 +793,20 @@ pub async fn get_service_file_blame(
         } else {
             PathBuf::from(cwd)
         };
-        let (_target, rel_path) = resolve_existing_file(&root, &rel_raw)?;
-        let canonical_root = fs::canonicalize(&root)
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("服务工作目录不可访问: {}", e)))?;
-        Ok::<(String, String), (StatusCode, String)>((path_for_git_cli(&canonical_root), rel_path))
+        let (target, _rel_path) = resolve_existing_file(&root, &rel_raw)?;
+        let parent_dir = target
+            .parent()
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "无法确定文件所在目录".into()))?;
+        let file_name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "无法确定文件名".into()))?;
+        Ok::<(String, String), (StatusCode, String)>((path_for_git_cli(parent_dir), file_name))
     })
     .await;
 
-    let (git_root, rel_path) = match resolved {
+    let (git_dir, file_name) = match resolved {
         Ok(Ok(pair)) => pair,
         Ok(Err((st, msg))) => return err_resp(st, msg),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("解析路径失败: {}", e)),
@@ -811,7 +817,7 @@ pub async fn get_service_file_blame(
     hide_window(&mut cmd);
     cmd.args([
         "-C",
-        &git_root,
+        &git_dir,
         "-c",
         "core.quotepath=false",
         "-c",
@@ -821,7 +827,7 @@ pub async fn get_service_file_blame(
         &range,
         "--porcelain",
         "--",
-        &rel_path,
+        &file_name,
     ]);
 
     let output = tokio::time::timeout(Duration::from_secs(4), cmd.output()).await;

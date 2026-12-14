@@ -45,6 +45,7 @@ import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { M3Switch } from './FluidControls';
 import { McpGatewayClientsSection } from './McpGatewayClientsSection';
+import { McpGatewayProbeCard } from './McpGatewayProbeCard';
 import { McpTemplatesGallery, type McpTemplateItem } from './McpTemplatesGallery';
 
 interface McpHubPanelProps {
@@ -216,7 +217,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
   const [showTemplates, setShowTemplates] = useState(false);
   const [installingTemplateName, setInstallingTemplateName] = useState<string | null>(null);
   const [showGatewayGuide, setShowGatewayGuide] = useState(false);
-  const [snippetTab, setSnippetTab] = useState<'json' | 'claude' | 'qoder' | 'codex'>('json');
+  const [snippetTab, setSnippetTab] = useState<'antigravity' | 'json' | 'claude' | 'qoder' | 'codex'>('antigravity');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [expandedServerIds, setExpandedServerIds] = useState<Set<string>>(new Set());
   const [expandedErrorIds, setExpandedErrorIds] = useState<Set<string>>(new Set());
@@ -792,6 +793,20 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
   const gatewaySnippets = useMemo(() => {
     const tok = gateway.authToken || '<YOUR_SERVICEDECK_TOKEN>';
     return {
+      antigravity: JSON.stringify(
+        {
+          mcpServers: {
+            servicedeck: {
+              serverUrl: gateway.endpoint,
+              headers: {
+                Authorization: `Bearer ${tok}`,
+              },
+            },
+          },
+        },
+        null,
+        2
+      ),
       json: JSON.stringify(
         {
           mcpServers: {
@@ -1131,6 +1146,14 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
 
       {/* Scrollable Active Tab Workspace */}
       <div className="flex-1 min-h-0 overflow-y-auto p-4">
+        {probeResult && (
+          <McpGatewayProbeCard
+            probeResult={probeResult}
+            probing={probingGateway}
+            onRerun={() => void handlePingGateway()}
+            onDismiss={() => setProbeResult(null)}
+          />
+        )}
         {activeSubTab === 'clients' ? (
           <McpGatewayClientsSection
             clients={clients}
@@ -1297,7 +1320,10 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                 const st = statuses[srv.id];
                 const state = !srv.enabled ? 'disabled' : st?.state || 'idle';
                 const tools = st?.tools || [];
-                const exposedCount = tools.filter(t => !srv.enabledTools || srv.enabledTools.includes(t.name)).length;
+                const isolatedCount = tools.filter(t => t.schemaValid === false).length;
+                const exposedCount = tools.filter(
+                  t => t.schemaValid !== false && (!srv.enabledTools || srv.enabledTools.includes(t.name))
+                ).length;
                 const shortenedToolsCount = tools.filter(t => t.nameShortened).length;
                 const isExpanded = expandedServerIds.has(srv.id);
                 const isTesting = testingId === srv.id;
@@ -1417,6 +1443,18 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                                   `已缩略 ${shortenedToolsCount} 个超长工具名 (≤${MCP_EXPOSED_NAME_MAX_LEN})`,
                                   `${shortenedToolsCount} shortened (≤${MCP_EXPOSED_NAME_MAX_LEN})`
                                 )}
+                              </span>
+                            )}
+                            {isolatedCount > 0 && (
+                              <span
+                                title={tr(
+                                  `有 ${isolatedCount} 个工具因 inputSchema 不符合 MCP/Antigravity 规范已被安全隔离，不影响其余 ${exposedCount} 个正常工具使用`,
+                                  `${isolatedCount} tool(s) isolated due to invalid inputSchema; remaining ${exposedCount} tool(s) are unaffected`
+                                )}
+                                className="px-1.5 py-[1px] rounded bg-[#472128] border border-[#f87171]/40 text-[10.5px] text-[#fca5a5] inline-flex items-center gap-1"
+                              >
+                                <AlertTriangle className="w-3 h-3 shrink-0 text-[#f87171]" />
+                                {tr(`已隔离 ${isolatedCount} 个异常工具`, `${isolatedCount} isolated`)}
                               </span>
                             )}
                             {envCount > 0 && (
@@ -1631,22 +1669,40 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                             </span>
                           </div>
                         )}
+                        {isolatedCount > 0 && (
+                          <div className="px-2.5 py-1.5 rounded-lg bg-[#472128]/80 border border-[#f87171]/35 text-[11px] text-[#fca5a5] flex items-start gap-2">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#f87171]" />
+                            <span>
+                              {tr(
+                                `检测到 ${isolatedCount} 个工具的 inputSchema 定义存在客户端不兼容异常，网关已将其单独隔离（不对外暴露），避免拖垮 Antigravity 等客户端的整组工具加载。`,
+                                `Isolated ${isolatedCount} tool(s) with invalid inputSchema so Antigravity and other clients can still load all healthy tools.`
+                              )}
+                            </span>
+                          </div>
+                        )}
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
                           {tools.map((tool) => {
                             const expLen = tool.exposedName.length;
+                            const isIsolated = tool.schemaValid === false;
+                            const fixedIssues = (tool.schemaIssues || []).filter(i => i.severity === 'fixed');
                             const nearLimit = !tool.nameShortened && expLen >= MCP_EXPOSED_NAME_MAX_LEN - 4;
                             return (
                               <div
                                 key={tool.exposedName}
                                 className={`px-2.5 py-1.5 rounded-lg bg-[#21242c] border space-y-0.5 ${
-                                  tool.nameShortened
-                                    ? 'border-[#e5c07b]/35'
-                                    : 'border-white/[0.07]'
+                                  isIsolated
+                                    ? 'border-[#f87171]/45 bg-[#2a1b20]/70'
+                                    : tool.nameShortened
+                                      ? 'border-[#e5c07b]/35'
+                                      : 'border-white/[0.07]'
                                 }`}
                               >
-                                <label className="flex items-center gap-2 cursor-pointer" title={tool.exposedName}>
-                                  <input type="checkbox" disabled={saving}
-                                    checked={!srv.enabledTools || srv.enabledTools.includes(tool.name)}
+                                <label
+                                  className={`flex items-center gap-2 ${isIsolated ? 'cursor-not-allowed opacity-85' : 'cursor-pointer'}`}
+                                  title={tool.exposedName}
+                                >
+                                  <input type="checkbox" disabled={saving || isIsolated}
+                                    checked={!isIsolated && (!srv.enabledTools || srv.enabledTools.includes(tool.name))}
                                     onChange={e => {
                                       const selected = new Set(srv.enabledTools ?? tools.map(t => t.name));
                                       if (e.target.checked) selected.add(tool.name);
@@ -1656,9 +1712,25 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                                         s.id === srv.id ? { ...s, enabledTools } : s) });
                                     }}
                                   />
-                                  <span className="font-mono text-[11px] font-medium text-[#70b8ff] truncate flex-1 min-w-0">
+                                  <span className={`font-mono text-[11px] font-medium truncate flex-1 min-w-0 ${isIsolated ? 'text-[#fca5a5] line-through' : 'text-[#70b8ff]'}`}>
                                     {tool.exposedName}
                                   </span>
+                                  {isIsolated && (
+                                    <span
+                                      title={tool.isolatedReason || tr('参数 Schema 校验未通过', 'Invalid inputSchema')}
+                                      className="px-1.5 py-[0.5px] rounded bg-[#f87171]/18 border border-[#f87171]/40 text-[9.5px] font-medium text-[#fca5a5] shrink-0"
+                                    >
+                                      {tr('已隔离', 'Isolated')}
+                                    </span>
+                                  )}
+                                  {!isIsolated && fixedIssues.length > 0 && (
+                                    <span
+                                      title={fixedIssues.map(i => `${i.path}: ${i.message}`).join('\n')}
+                                      className="px-1.5 py-[0.5px] rounded bg-[#3574f0]/15 border border-[#3574f0]/35 text-[9.5px] font-medium text-[#70b8ff] shrink-0"
+                                    >
+                                      {tr('Schema 已兼容', 'Normalized')}
+                                    </span>
+                                  )}
                                   {tool.nameShortened && (
                                     <span
                                       title={tr(
@@ -1690,6 +1762,14 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                                     title={tool.name}
                                   >
                                     {tr('原名:', 'Original:')} {tool.name}
+                                  </div>
+                                )}
+                                {isIsolated && tool.isolatedReason && (
+                                  <div
+                                    className="text-[10.5px] text-[#fca5a5] pl-5 break-words leading-snug"
+                                    title={tool.isolatedReason}
+                                  >
+                                    {tr('隔离原因:', 'Isolated:')} {tool.isolatedReason}
                                   </div>
                                 )}
                                 {tool.description && (
@@ -1740,6 +1820,7 @@ export const McpHubPanel: React.FC<McpHubPanelProps> = ({
                 <div className="flex flex-wrap items-center gap-1 bg-[#181a1f] p-0.5 rounded-lg border border-white/[0.07] text-[12px]">
                   {(
                     [
+                      ['antigravity', 'Antigravity (serverUrl)'],
                       ['json', tr('通用 JSON (Qoder/Cursor/Windsurf/Claude)', 'Standard JSON')],
                       ['claude', 'Claude CLI'],
                       ['qoder', 'Qoder CLI'],

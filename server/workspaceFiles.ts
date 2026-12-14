@@ -505,15 +505,16 @@ export async function getWorkspaceLineBlame(
   if (!Number.isInteger(line) || line < 1) {
     throw new WorkspaceFileError(400, '行号必须为正整数');
   }
-  const { relPath } = resolveExistingFile(root, rawRel);
-  const canonicalRoot = fs.realpathSync(root);
+  const { target } = resolveExistingFile(root, rawRel);
+  const targetDir = path.dirname(target);
+  const targetFileName = path.basename(target);
 
   return new Promise((resolve) => {
     execFile(
       'git',
       [
         '-C',
-        canonicalRoot,
+        targetDir,
         '-c',
         'core.quotepath=false',
         '-c',
@@ -523,7 +524,7 @@ export async function getWorkspaceLineBlame(
         `${line},${line}`,
         '--porcelain',
         '--',
-        relPath,
+        targetFileName,
       ],
       {
         windowsHide: true,

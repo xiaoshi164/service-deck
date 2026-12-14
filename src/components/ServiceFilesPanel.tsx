@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftToLine,
@@ -16,14 +16,12 @@ import {
   FileText,
   Folder,
   FolderOpen,
-  GitCommitHorizontal,
   Loader2,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
   Undo2,
-  User,
   WrapText,
   X,
   XCircle,
@@ -37,6 +35,7 @@ import type {
 import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { detectSyntaxLanguage, highlightCodeToHtml } from '../lib/syntaxHighlight';
+import { GitBlameInlineTag } from './GitBlameInline';
 
 interface OpenFileTab {
   path: string;
@@ -48,6 +47,7 @@ interface OpenFileTab {
   isBinary: boolean;
   encoding?: 'utf-8' | 'gb18030';
   loading?: boolean;
+  reloading?: boolean;
   error?: string;
 }
 
@@ -131,24 +131,6 @@ function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function formatBlameDate(ms?: number): { relative: string; full: string } {
-  if (!ms) return { relative: '', full: '' };
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const full = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
-    d.getHours()
-  )}:${pad(d.getMinutes())}`;
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  let relative = full.slice(0, 10);
-  if (diffSec < 60) relative = '刚刚';
-  else if (diffSec < 3600) relative = `${Math.floor(diffSec / 60)} 分钟前`;
-  else if (diffSec < 86400) relative = `${Math.floor(diffSec / 3600)} 小时前`;
-  else if (diffSec < 86400 * 30) relative = `${Math.floor(diffSec / 86400)} 天前`;
-  else if (diffSec < 86400 * 365) relative = `${Math.floor(diffSec / (86400 * 30))} 个月前`;
-  else relative = `${Math.floor(diffSec / (86400 * 365))} 年前`;
-  return { relative, full };
 }
 
 function getLineFromOffset(text: string, offset: number): number {
@@ -266,16 +248,14 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; path: string } | null>(null);
   const tabMenuRef = useRef<HTMLDivElement>(null);
 
-  // Active cursor line & Git Blame state for clicked / focused line
+  // Active cursor line & silent inline Git Blame state for clicked / focused line
   const [cursorLine, setCursorLine] = useState<number>(1);
   const [blameVersion, setBlameVersion] = useState<number>(0);
   const blameCacheRef = useRef<Map<string, WorkspaceLineBlameResponse>>(new Map());
-  const nonGitServiceRef = useRef<Set<string>>(new Set());
   const [lineBlame, setLineBlame] = useState<{
     line: number;
-    loading: boolean;
     data: WorkspaceLineBlameResponse | null;
-  }>({ line: 1, loading: false, data: null });
+  }>({ line: 1, data: null });
 
   const invalidateFileBlameCache = useCallback((serviceId: string, relPath: string) => {
     const prefix = `${serviceId}::${relPath}::`;
@@ -288,9 +268,18 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const highlightRef = useRef<HTMLPreElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
+  const editorContainerRef = useRef<HTMLDivElement>(null);
+  const measureSpanRef = useRef<HTMLSpanElement>(null);
+  const blameOverlayRef = useRef<HTMLDivElement>(null);
+  const blameDocPosRef = useRef<{ docLeft: number; docTop: number; visible: boolean }>({
+    docLeft: 0,
+    docTop: 0,
+    visible: false,
+  });
   const findInputRef = useRef<HTMLInputElement>(null);
   const pendingJumpRef = useRef<ServiceFileNavigationRequest | null>(null);
   const lastHandledNavNonceRef = useRef<number>(0);
+  const lineHeightPx = Math.round(fontSize * 1.64);
 
   const loadDirectory = useCallback(
     async (dirPath: string, withIgnored: boolean): Promise<WorkspaceFileEntry[]> => {
@@ -581,11 +570,26 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
         return;
       }
       const name = relPath.split('/').pop() || relPath;
+      const isSilentReload = Boolean(
+        existing && forceReload && !existing.loading && !existing.error && !existing.isBinary
+      );
+      const savedView =
+        isSilentReload && activePath === relPath && textareaRef.current
+          ? {
+              scrollTop: textareaRef.current.scrollTop,
+              scrollLeft: textareaRef.current.scrollLeft,
+              selStart: textareaRef.current.selectionStart,
+              selEnd: textareaRef.current.selectionEnd,
+            }
+          : null;
+
       setActivePath(relPath);
       setTabs((prev) => {
         const has = prev.some((t) => t.path === relPath);
         const placeholder: OpenFileTab = existing
-          ? { ...existing, loading: true, error: undefined }
+          ? isSilentReload
+            ? { ...existing, reloading: true }
+            : { ...existing, loading: true, reloading: false, error: undefined }
           : {
               path: relPath,
               name,
@@ -595,6 +599,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
               mtimeMs: 0,
               isBinary: false,
               loading: true,
+              reloading: false,
             };
         return has ? prev.map((t) => (t.path === relPath ? placeholder : t)) : [...prev, placeholder];
       });
@@ -619,19 +624,51 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                   isBinary: res.isBinary,
                   encoding: res.encoding,
                   loading: false,
+                  reloading: false,
                   error: undefined,
                 }
               : t
           )
         );
+        if (savedView && !res.isBinary) {
+          requestAnimationFrame(() => {
+            const ta = textareaRef.current;
+            if (!ta) return;
+            const maxOffset = text.length;
+            const nextStart = Math.min(savedView.selStart, maxOffset);
+            const nextEnd = Math.min(savedView.selEnd, maxOffset);
+            try {
+              ta.setSelectionRange(nextStart, nextEnd);
+            } catch {
+              // ignore if unfocused
+            }
+            ta.scrollTop = savedView.scrollTop;
+            ta.scrollLeft = savedView.scrollLeft;
+            if (gutterRef.current) gutterRef.current.scrollTop = savedView.scrollTop;
+            if (highlightRef.current) {
+              highlightRef.current.scrollTop = savedView.scrollTop;
+              highlightRef.current.scrollLeft = savedView.scrollLeft;
+            }
+            setCursorLine(getLineFromOffset(text, nextStart));
+          });
+        }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
-        setTabs((prev) =>
-          prev.map((t) => (t.path === relPath ? { ...t, loading: false, error: msg } : t))
-        );
+        if (isSilentReload) {
+          setTabs((prev) =>
+            prev.map((t) => (t.path === relPath ? { ...t, reloading: false } : t))
+          );
+          onShowToast?.(tr(`刷新文件失败: ${msg}`, `Failed to reload file: ${msg}`));
+        } else {
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.path === relPath ? { ...t, loading: false, reloading: false, error: msg } : t
+            )
+          );
+        }
       }
     },
-    [service.id, tabs]
+    [activePath, invalidateFileBlameCache, onShowToast, service.id, tabs, tr]
   );
 
   const saveActiveTab = useCallback(
@@ -983,7 +1020,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
     [activeTab]
   );
 
-  // Fetch Git Blame for the clicked / active cursor line in the editor
+  // Silently fetch Git Blame for the clicked / active cursor line in the editor (no layout shift)
   useEffect(() => {
     if (
       !activeTab ||
@@ -992,44 +1029,37 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       activeTab.error ||
       cursorLine < 1
     ) {
-      setLineBlame({ line: cursorLine, loading: false, data: null });
-      return;
-    }
-    if (nonGitServiceRef.current.has(service.id)) {
-      setLineBlame({ line: cursorLine, loading: false, data: { isGitRepo: false, available: false } });
+      setLineBlame({ line: cursorLine, data: null });
       return;
     }
     const cacheKey = `${service.id}::${activeTab.path}::${cursorLine}`;
     const cached = blameCacheRef.current.get(cacheKey);
     if (cached) {
-      setLineBlame({ line: cursorLine, loading: false, data: cached });
+      setLineBlame({ line: cursorLine, data: cached });
       return;
     }
 
     const controller = new AbortController();
-    setLineBlame((prev) => ({ line: cursorLine, loading: true, data: prev.data }));
+    // Clear stale previous-line blame immediately while silently querying the new line
+    setLineBlame({ line: cursorLine, data: null });
     const timer = setTimeout(() => {
       void api
         .getServiceFileLineBlame(service.id, activeTab.path, cursorLine, controller.signal)
         .then((res) => {
           if (controller.signal.aborted) return;
-          if (!res.isGitRepo) {
-            nonGitServiceRef.current.add(service.id);
-          } else {
-            if (blameCacheRef.current.size > 300) {
-              const firstKey = blameCacheRef.current.keys().next().value;
-              if (firstKey) blameCacheRef.current.delete(firstKey);
-            }
-            blameCacheRef.current.set(cacheKey, res);
+          if (blameCacheRef.current.size > 300) {
+            const firstKey = blameCacheRef.current.keys().next().value;
+            if (firstKey) blameCacheRef.current.delete(firstKey);
           }
-          setLineBlame({ line: cursorLine, loading: false, data: res });
+          blameCacheRef.current.set(cacheKey, res);
+          setLineBlame({ line: cursorLine, data: res });
         })
         .catch(() => {
           if (!controller.signal.aborted) {
-            setLineBlame({ line: cursorLine, loading: false, data: null });
+            setLineBlame({ line: cursorLine, data: null });
           }
         });
-    }, 150);
+    }, 120);
 
     return () => {
       clearTimeout(timer);
@@ -1044,6 +1074,175 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
     cursorLine,
     blameVersion,
   ]);
+
+  const showInlineBlame = Boolean(
+    activeTab &&
+      !activeTab.isBinary &&
+      !activeTab.loading &&
+      !activeTab.error &&
+      lineBlame.line === cursorLine &&
+      lineBlame.data?.available
+  );
+
+  const syncBlameOverlayTransform = useCallback(() => {
+    const overlay = blameOverlayRef.current;
+    const ta = textareaRef.current;
+    if (!overlay || !ta) return;
+    const { docLeft, docTop, visible } = blameDocPosRef.current;
+    if (!visible) {
+      overlay.style.opacity = '0';
+      overlay.style.visibility = 'hidden';
+      return;
+    }
+    const visLeft = docLeft - ta.scrollLeft;
+    const visTop = docTop - ta.scrollTop;
+    const viewW = ta.clientWidth;
+    const viewH = ta.clientHeight;
+    const availW = viewW - visLeft - 14;
+    const inView =
+      visTop >= -2 &&
+      visTop <= viewH - lineHeightPx + 4 &&
+      visLeft >= 12 &&
+      availW >= 48;
+    if (!inView) {
+      overlay.style.opacity = '0';
+      overlay.style.visibility = 'hidden';
+      return;
+    }
+    overlay.style.transform = `translate3d(${Math.round(visLeft)}px, ${Math.round(visTop)}px, 0)`;
+    overlay.style.maxWidth = `${Math.floor(availW)}px`;
+    overlay.style.opacity = '1';
+    overlay.style.visibility = 'visible';
+  }, [lineHeightPx]);
+
+  const recomputeBlameDocPos = useCallback(() => {
+    if (!showInlineBlame || !activeTab || !textareaRef.current) {
+      blameDocPosRef.current = { docLeft: 0, docTop: 0, visible: false };
+      syncBlameOverlayTransform();
+      return;
+    }
+    const content = activeTab.content || '';
+    const lines = content.split('\n');
+    if (cursorLine < 1 || cursorLine > lines.length) {
+      blameDocPosRef.current = { docLeft: 0, docTop: 0, visible: false };
+      syncBlameOverlayTransform();
+      return;
+    }
+    const rawLine = lines[cursorLine - 1] || '';
+    const cleanLine = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    const gap = cleanLine.length > 0 ? 28 : 20;
+
+    if (!softWrap) {
+      const span = measureSpanRef.current;
+      let textW = 0;
+      if (span) {
+        span.textContent = cleanLine;
+        textW = span.getBoundingClientRect().width;
+      }
+      blameDocPosRef.current = {
+        docLeft: 12 + textW + gap,
+        docTop: 10 + (cursorLine - 1) * lineHeightPx,
+        visible: true,
+      };
+      syncBlameOverlayTransform();
+      return;
+    }
+
+    // Soft-wrap mode: locate exact end of active line inside syntax-highlighted <pre> via Range
+    const pre = highlightRef.current;
+    if (!pre) {
+      blameDocPosRef.current = { docLeft: 0, docTop: 0, visible: false };
+      syncBlameOverlayTransform();
+      return;
+    }
+    let lineStartOffset = 0;
+    for (let i = 0; i < cursorLine - 1; i++) {
+      lineStartOffset += lines[i].length + 1;
+    }
+    const lineEndOffset = lineStartOffset + cleanLine.length;
+
+    const locateOffset = (targetOff: number): { node: Text; offset: number } | null => {
+      const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+      let acc = 0;
+      let current = walker.nextNode() as Text | null;
+      let lastText: Text | null = null;
+      while (current) {
+        const len = current.nodeValue?.length || 0;
+        if (targetOff <= acc + len) {
+          return { node: current, offset: Math.max(0, targetOff - acc) };
+        }
+        acc += len;
+        lastText = current;
+        current = walker.nextNode() as Text | null;
+      }
+      return lastText ? { node: lastText, offset: lastText.nodeValue?.length || 0 } : null;
+    };
+
+    try {
+      const preRect = pre.getBoundingClientRect();
+      const range = document.createRange();
+      if (lineEndOffset > lineStartOffset) {
+        const startPos = locateOffset(lineEndOffset - 1);
+        const endPos = locateOffset(lineEndOffset);
+        if (startPos && endPos) {
+          range.setStart(startPos.node, startPos.offset);
+          range.setEnd(endPos.node, endPos.offset);
+          const rects = range.getClientRects();
+          const lastRect = rects.length > 0 ? rects[rects.length - 1] : null;
+          if (lastRect && lastRect.height > 0) {
+            blameDocPosRef.current = {
+              docLeft: lastRect.right - preRect.left + pre.scrollLeft + gap,
+              docTop: lastRect.top - preRect.top + pre.scrollTop,
+              visible: true,
+            };
+            syncBlameOverlayTransform();
+            return;
+          }
+        }
+      } else {
+        const pos = locateOffset(lineStartOffset);
+        const nextPos = locateOffset(lineStartOffset + 1);
+        if (pos && nextPos) {
+          range.setStart(pos.node, pos.offset);
+          range.setEnd(nextPos.node, nextPos.offset);
+          const rects = range.getClientRects();
+          const r = rects.length > 0 ? rects[0] : null;
+          if (r && r.height > 0) {
+            blameDocPosRef.current = {
+              docLeft: r.left - preRect.left + pre.scrollLeft + gap,
+              docTop: r.top - preRect.top + pre.scrollTop,
+              visible: true,
+            };
+            syncBlameOverlayTransform();
+            return;
+          }
+        }
+      }
+    } catch {
+      // fallback below
+    }
+
+    blameDocPosRef.current = {
+      docLeft: 12 + gap,
+      docTop: 10 + (cursorLine - 1) * lineHeightPx,
+      visible: true,
+    };
+    syncBlameOverlayTransform();
+  }, [activeTab, cursorLine, lineHeightPx, showInlineBlame, softWrap, syncBlameOverlayTransform]);
+
+  useLayoutEffect(() => {
+    recomputeBlameDocPos();
+  }, [recomputeBlameDocPos, highlightedHtml]);
+
+  useEffect(() => {
+    const container = editorContainerRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      recomputeBlameDocPos();
+    });
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, [recomputeBlameDocPos]);
 
   const toggleDir = (dirPath: string) => {
     const willExpand = !expandedDirs.has(dirPath);
@@ -1121,8 +1320,6 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       );
     });
   };
-
-  const lineHeightPx = Math.round(fontSize * 1.64);
 
   return (
     <div className="flex h-full min-h-0 bg-[var(--bg-deep)] text-[var(--text-primary)]">
@@ -1495,7 +1692,11 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                       title={tr('从磁盘重新加载', 'Reload from Disk')}
                       className="p-1.5 h-7 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
                     >
-                      <RefreshCw className={`w-3.5 h-3.5 ${activeTab.loading ? 'animate-spin' : ''}`} />
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          activeTab.loading || activeTab.reloading ? 'animate-spin' : ''
+                        }`}
+                      />
                     </button>
                     <button
                       type="button"
@@ -1527,102 +1728,6 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                 )}
               </div>
             </div>
-
-            {/* Active Line Git Blame Strip */}
-            {!activeTab.isBinary &&
-              !activeTab.loading &&
-              !activeTab.error &&
-              (lineBlame.data?.available ||
-                (lineBlame.loading && lineBlame.data?.isGitRepo !== false && !nonGitServiceRef.current.has(service.id))) && (
-                <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-1 bg-[var(--bg-sidebar)]/85 border-b border-[var(--border-subtle)] text-[11.5px] min-h-[28px]">
-                  {lineBlame.loading && !lineBlame.data?.available ? (
-                    <div className="flex items-center gap-1.5 text-[var(--text-muted)]">
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                      <span>
-                        {tr(
-                          `正在查询第 ${cursorLine} 行 Git 作者...`,
-                          `Loading Git blame for line ${cursorLine}...`
-                        )}
-                      </span>
-                    </div>
-                  ) : lineBlame.data?.uncommitted ? (
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      <span className="px-1.5 py-[0.5px] rounded bg-[var(--bg-deep)] border border-[var(--border-subtle)] font-mono text-[10.5px] text-[var(--accent-text)] shrink-0">
-                        L{cursorLine}
-                      </span>
-                      <User className="w-3.5 h-3.5 text-[#f0c674] shrink-0" />
-                      <span className="px-1.5 py-[0.5px] rounded bg-[#f0c674]/18 text-[#f0c674] font-medium shrink-0">
-                        {tr('未提交修改', 'Uncommitted')}
-                      </span>
-                      <span className="text-[var(--text-muted)] truncate">
-                        {tr('当前行属于本地工作区修改，尚未 commit', 'Local working tree modification')}
-                      </span>
-                    </div>
-                  ) : lineBlame.data?.available ? (
-                    (() => {
-                      const { relative, full } = formatBlameDate(lineBlame.data.authorTimeMs);
-                      return (
-                        <div className="flex items-center justify-between gap-2 min-w-0 w-full">
-                          <div className="flex items-center gap-2 min-w-0 flex-1">
-                            <span className="px-1.5 py-[0.5px] rounded bg-[var(--bg-deep)] border border-[var(--border-subtle)] font-mono text-[10.5px] text-[var(--accent-text)] shrink-0">
-                              L{cursorLine}
-                            </span>
-                            <span
-                              title={
-                                lineBlame.data.authorMail
-                                  ? `${lineBlame.data.author || ''} <${lineBlame.data.authorMail}>`
-                                  : lineBlame.data.author
-                              }
-                              className="inline-flex items-center gap-1 font-medium text-[var(--text-primary)] shrink-0"
-                            >
-                              <User className="w-3.5 h-3.5 text-[#70b8ff]" />
-                              <span>{lineBlame.data.author || tr('未知作者', 'Unknown')}</span>
-                            </span>
-                            {relative && (
-                              <span
-                                title={full}
-                                className="text-[var(--text-muted)] shrink-0 tabular-nums"
-                              >
-                                {relative}
-                              </span>
-                            )}
-                            {lineBlame.data.commit && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void navigator.clipboard.writeText(lineBlame.data!.commit!);
-                                  onShowToast?.(
-                                    tr(
-                                      `已复制 Commit: ${lineBlame.data!.commit}`,
-                                      `Copied commit: ${lineBlame.data!.commit}`
-                                    )
-                                  );
-                                }}
-                                title={tr('点击复制 Commit Hash', 'Click to copy commit hash')}
-                                className="inline-flex items-center gap-1 px-1.5 py-[0.5px] rounded bg-[var(--bg-deep)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-mono text-[10.5px] text-[var(--accent-text)] shrink-0 cursor-pointer"
-                              >
-                                <GitCommitHorizontal className="w-3 h-3" />
-                                <span>{lineBlame.data.commit}</span>
-                              </button>
-                            )}
-                            {lineBlame.data.summary && (
-                              <span
-                                title={lineBlame.data.summary}
-                                className="text-[var(--text-secondary)] truncate"
-                              >
-                                {lineBlame.data.summary}
-                              </span>
-                            )}
-                          </div>
-                          {lineBlame.loading && (
-                            <Loader2 className="w-3 h-3 animate-spin text-[var(--text-muted)] shrink-0" />
-                          )}
-                        </div>
-                      );
-                    })()
-                  ) : null}
-                </div>
-              )}
 
             {/* In-File Find Bar */}
             {findOpen && !activeTab.isBinary && !activeTab.error && (
@@ -1746,7 +1851,21 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                       })}
                     </div>
                   )}
-                  <div className="relative flex-1 min-w-0 h-full overflow-hidden">
+                  <div
+                    ref={editorContainerRef}
+                    className="relative flex-1 min-w-0 h-full overflow-hidden"
+                  >
+                    {/* Hidden single-line text width probe for pixel-accurate inline blame positioning */}
+                    <span
+                      ref={measureSpanRef}
+                      aria-hidden="true"
+                      style={{
+                        fontSize: `${fontSize}px`,
+                        lineHeight: `${lineHeightPx}px`,
+                        tabSize: 2,
+                      }}
+                      className="pointer-events-none invisible fixed -top-[9999px] -left-[9999px] whitespace-pre font-mono-log"
+                    />
                     {/* Syntax Highlight Backdrop (pixel-aligned with textarea) */}
                     <pre
                       ref={highlightRef}
@@ -1763,6 +1882,25 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                       }`}
                       dangerouslySetInnerHTML={{ __html: `${highlightedHtml}\n` }}
                     />
+                    {/* IDEA / GitLens style inline Git Blame overlay (zero layout shift) */}
+                    {showInlineBlame && lineBlame.data && (
+                      <div
+                        ref={blameOverlayRef}
+                        style={{
+                          height: `${lineHeightPx}px`,
+                          lineHeight: `${lineHeightPx}px`,
+                          fontSize: `${Math.max(11, fontSize - 1)}px`,
+                          willChange: 'transform',
+                        }}
+                        className="pointer-events-none absolute top-0 left-0 z-20 flex items-center overflow-hidden"
+                      >
+                        <GitBlameInlineTag
+                          blame={lineBlame.data}
+                          line={cursorLine}
+                          onShowToast={onShowToast}
+                        />
+                      </div>
+                    )}
                     {/* Interactive Transparent Textarea Overlay */}
                     <textarea
                       ref={textareaRef}
@@ -1780,6 +1918,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                           highlightRef.current.scrollTop = target.scrollTop;
                           highlightRef.current.scrollLeft = target.scrollLeft;
                         }
+                        syncBlameOverlayTransform();
                       }}
                       onClick={(e) => syncCursorLineFromTextarea(e.currentTarget)}
                       onKeyUp={(e) => syncCursorLineFromTextarea(e.currentTarget)}

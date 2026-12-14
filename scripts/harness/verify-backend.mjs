@@ -3300,6 +3300,56 @@ setInterval(() => {}, 10000);`);
             assert.equal(dirtyBlame.json.isGitRepo, true);
             assert.equal(dirtyBlame.json.available, true);
             assert.equal(dirtyBlame.json.uncommitted, true);
+
+            // 8. Nested Git repository inside a non-git service root must still resolve git blame
+            const outerDir = path.join(tmpRoot, 'outer-non-git-workspace');
+            const nestedGitDir = path.join(outerDir, 'nested-repo');
+            fs.mkdirSync(path.join(nestedGitDir, 'src'), { recursive: true });
+            fs.writeFileSync(
+              path.join(nestedGitDir, 'src', 'Nested.java'),
+              'class Nested {\n  int ok() { return 1; }\n}\n',
+              'utf-8'
+            );
+            execFileSync('git', ['init'], { cwd: nestedGitDir, stdio: 'ignore', windowsHide: true });
+            execFileSync('git', ['config', 'user.name', 'Bob Nested'], {
+              cwd: nestedGitDir,
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+            execFileSync('git', ['config', 'user.email', 'bob@example.com'], {
+              cwd: nestedGitDir,
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+            execFileSync('git', ['add', '.'], { cwd: nestedGitDir, stdio: 'ignore', windowsHide: true });
+            execFileSync('git', ['commit', '-m', 'chore: init nested repo'], {
+              cwd: nestedGitDir,
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+
+            const outerSvcRes = await apiJson(baseUrl, token, 'POST', '/api/services', {
+              name: 'harness-outer-workspace-svc',
+              type: 'custom',
+              cwd: outerDir,
+              command: 'node -v',
+            });
+            assert.ok(outerSvcRes.status === 200 || outerSvcRes.status === 201);
+            createdServiceIds.push(outerSvcRes.json.id);
+
+            const nestedBlame = await apiJson(
+              baseUrl,
+              token,
+              'GET',
+              `/api/services/${encodeURIComponent(outerSvcRes.json.id)}/files/blame?path=${encodeURIComponent(
+                'nested-repo/src/Nested.java'
+              )}&line=2`
+            );
+            assert.equal(nestedBlame.status, 200);
+            assert.equal(nestedBlame.json.isGitRepo, true);
+            assert.equal(nestedBlame.json.available, true);
+            assert.equal(nestedBlame.json.author, 'Bob Nested');
+            assert.equal(nestedBlame.json.summary, 'chore: init nested repo');
           }
         },
         results
@@ -3340,7 +3390,22 @@ setInterval(() => {}, 10000);`);
                         {
                           name: longOrigTool,
                           description: 'Query member permission list',
-                          inputSchema: { type: 'object', properties: { uid: { type: 'string' } } },
+                          inputSchema: {
+                            type: 'object',
+                            properties: {
+                              uid: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+                            },
+                          },
+                        },
+                        {
+                          name: 'OneTeamPortal-API0099_broken_schema',
+                          description: 'Broken schema tool that must be isolated',
+                          inputSchema: {
+                            type: 'object',
+                            properties: {
+                              pageSize: { type: 'int' },
+                            },
+                          },
                         },
                       ],
                     },
@@ -3395,30 +3460,72 @@ setInterval(() => {}, 10000);`);
             );
             assert.equal(testRes.status, 200);
             assert.equal(testRes.json.ok, true);
-            const toolStatus = testRes.json.status?.tools?.[0];
+            const toolStatus = testRes.json.status?.tools?.find((t) => t.name === longOrigTool);
             assert.ok(toolStatus, 'Expected tool metadata in hub status');
             assert.equal(toolStatus.name, longOrigTool);
             assert.equal(toolStatus.nameShortened, true);
+            assert.equal(toolStatus.schemaValid, true);
+            assert.equal(toolStatus.inputSchema?.properties?.uid?.type, 'string');
             assert.ok(toolStatus.exposedName.length <= 44, `exposedName too long: ${toolStatus.exposedName}`);
             assert.ok(
               toolStatus.exposedName.includes('OneTeamPortal-API0037'),
               `Expected OneTeamPortal-API0037 in ${toolStatus.exposedName}`
             );
 
-            // Verify MCP tools/list exposes the shortened tool name & enriched description
-            const listRpc = await mcpCall(baseUrl, token, 'tools/list', {});
-            const listed = (listRpc.json?.result?.tools || []).find(
-              (t) => t.name === toolStatus.exposedName
+            // Broken schema tool must be marked isolated without blocking healthy tool
+            const brokenStatus = testRes.json.status?.tools?.find(
+              (t) => t.name === 'OneTeamPortal-API0099_broken_schema'
             );
+            assert.ok(brokenStatus, 'Expected broken tool in upstream status for diagnostics');
+            assert.equal(brokenStatus.schemaValid, false);
+            assert.equal(testRes.json.status?.isolatedToolCount, 1);
+
+            // Verify MCP tools/list exposes ONLY the healthy shortened tool (broken tool is isolated)
+            const listRpc = await mcpCall(baseUrl, token, 'tools/list', {});
+            const listedTools = listRpc.json?.result?.tools || [];
+            const listed = listedTools.find((t) => t.name === toolStatus.exposedName);
             assert.ok(listed, 'Shortened tool must be present in /mcp tools/list');
             assert.ok(listed.name.length <= 44);
             assert.ok(listed.description.includes(longOrigTool));
+            assert.equal(
+              listedTools.some((t) => t.name === brokenStatus.exposedName),
+              false,
+              'Isolated broken-schema tool must NOT be exposed in /mcp tools/list'
+            );
 
             // Verify MCP tools/call with shortened name transparently calls upstream with longOrigTool
             const callRes = await mcpTool(baseUrl, token, toolStatus.exposedName, { uid: 'u42' });
             assert.equal(callRes.isError, false);
             assert.equal(callRes.text, `ok:${longOrigTool}:u42`);
             assert.deepEqual(upstreamCalls, [longOrigTool]);
+
+            // Verify staged gateway self-check (/api/mcp-hub/gateway/ping)
+            const pingRes = await apiJson(baseUrl, token, 'POST', '/api/mcp-hub/gateway/ping', {});
+            assert.equal(pingRes.status, 200);
+            assert.equal(pingRes.json.ok, true, JSON.stringify(pingRes.json));
+            assert.ok(Array.isArray(pingRes.json.steps) && pingRes.json.steps.length >= 7);
+            for (const stepId of [
+              'connectivity_auth',
+              'initialized_notify',
+              'tools_list',
+              'tool_names',
+              'tool_schemas',
+              'builtin_tool_call',
+            ]) {
+              const st = pingRes.json.steps.find((s) => s.id === stepId);
+              assert.equal(st?.status, 'pass', `Expected probe step ${stepId} to pass: ${JSON.stringify(st)}`);
+            }
+            const isoStep = pingRes.json.steps.find((s) => s.id === 'upstream_isolation');
+            assert.equal(isoStep?.status, 'warn');
+            assert.ok(
+              Array.isArray(pingRes.json.isolatedTools) &&
+                pingRes.json.isolatedTools.some(
+                  (d) =>
+                    d.toolName === 'OneTeamPortal-API0099_broken_schema' &&
+                    d.issuePath === 'inputSchema.properties.pageSize'
+                ),
+              `Expected broken tool diagnostic in isolatedTools: ${JSON.stringify(pingRes.json.isolatedTools)}`
+            );
           } finally {
             await apiJson(baseUrl, token, 'PUT', '/api/mcp-hub', origHub).catch(() => {});
             await new Promise((resolve) => mockMcp.close(resolve));

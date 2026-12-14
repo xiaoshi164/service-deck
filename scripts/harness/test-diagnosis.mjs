@@ -40,6 +40,7 @@ import {
 import { StreamTextDecoder, decodeTextBytes } from '../../dist-server/server/textDecoder.js';
 import {
   buildWorkspaceFileTree,
+  getWorkspaceLineBlame,
   readWorkspaceFile,
   writeWorkspaceFile,
 } from '../../dist-server/server/workspaceFiles.js';
@@ -50,11 +51,16 @@ import {
   listHubClients,
   parseCodexTomlServers,
   parseJsonMcpServers,
+  probeGatewayEndpointReachable,
   removeGatewayFromClient,
   resolveHubClientPath,
   scanHubServersFromClients,
   syncToHubClientPath,
 } from '../../dist-server/server/mcpHub.js';
+import {
+  isValidExposedMcpToolName,
+  validateAndSanitizeToolSchema,
+} from '../../dist-server/server/mcpSchema.js';
 import {
   SECRET_MASK,
   commitConfigSecretsWithSave,
@@ -3281,4 +3287,157 @@ test('McpGatewayManager auto-shortens long tool names <= 44 chars while preservi
     gw2.shutdownAll();
     await new Promise((resolve) => mockUpstream.close(resolve));
   }
+});
+
+test('getWorkspaceLineBlame locates nested Git repository inside non-git parent service root', async () => {
+  let hasGit = true;
+  try {
+    execFileSync('git', ['--version'], { stdio: 'ignore', windowsHide: true });
+  } catch {
+    hasGit = false;
+  }
+  if (!hasGit) return;
+
+  const outerRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-nested-git-'));
+  try {
+    const nestedRepo = path.join(outerRoot, 'sub-service');
+    fs.mkdirSync(path.join(nestedRepo, 'src'), { recursive: true });
+    const javaFile = path.join(nestedRepo, 'src', 'OrderController.java');
+    fs.writeFileSync(javaFile, 'public class OrderController {\n  public String ok() { return "ok"; }\n}\n', 'utf-8');
+
+    execFileSync('git', ['init'], { cwd: nestedRepo, stdio: 'ignore', windowsHide: true });
+    execFileSync('git', ['config', 'user.name', 'Nested Author'], { cwd: nestedRepo, stdio: 'ignore', windowsHide: true });
+    execFileSync('git', ['config', 'user.email', 'nested@example.com'], { cwd: nestedRepo, stdio: 'ignore', windowsHide: true });
+    execFileSync('git', ['add', '.'], { cwd: nestedRepo, stdio: 'ignore', windowsHide: true });
+    execFileSync('git', ['commit', '-m', 'feat: nested repo commit'], { cwd: nestedRepo, stdio: 'ignore', windowsHide: true });
+
+    const blame = await getWorkspaceLineBlame(outerRoot, 'sub-service/src/OrderController.java', 2);
+    assert.equal(blame.isGitRepo, true);
+    assert.equal(blame.available, true);
+    assert.equal(blame.author, 'Nested Author');
+    assert.equal(blame.authorMail, 'nested@example.com');
+    assert.equal(blame.summary, 'feat: nested repo commit');
+
+    // Trailing out-of-range line returns available=false without false non-git classification
+    const outOfRange = await getWorkspaceLineBlame(outerRoot, 'sub-service/src/OrderController.java', 99);
+    assert.equal(outOfRange.isGitRepo, true);
+    assert.equal(outOfRange.available, false);
+  } finally {
+    fs.rmSync(outerRoot, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity exclusive serverUrl adapter, legacy upgrade detection, and unreachable gateway detection', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-ag-client-'));
+  try {
+    const endpoint = 'http://127.0.0.1:19527/mcp';
+    const token = 'tok-antigravity-001';
+    const agPath = path.join(tmpHome, '.gemini', 'config', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(agPath), { recursive: true });
+    // Simulate legacy url + type format previously written
+    fs.writeFileSync(
+      agPath,
+      JSON.stringify({
+        mcpServers: {
+          keep_other: { command: 'npx', args: ['-y', 'demo'] },
+          servicedeck: { type: 'http', url: endpoint, headers: { Authorization: `Bearer ${token}` } },
+        },
+      }),
+      'utf-8'
+    );
+
+    const before = listGatewayClients(endpoint, token, true, tmpHome, true);
+    const agBefore = before.find((c) => c.id === 'antigravity');
+    assert.equal(agBefore?.connectionState, 'needs_update');
+    assert.match(agBefore?.statusNote || '', /serverUrl/);
+
+    // Re-inject upgrades Antigravity to official serverUrl format without type/url while preserving keep_other
+    const inj = injectGatewayToClient('antigravity', endpoint, token, true, tmpHome, true);
+    assert.equal(inj.ok, true);
+    assert.equal(inj.client?.connectionState, 'ready');
+    const agJson = JSON.parse(fs.readFileSync(agPath, 'utf-8'));
+    assert.equal(agJson.mcpServers.servicedeck.serverUrl, endpoint);
+    assert.equal(agJson.mcpServers.servicedeck.url, undefined);
+    assert.equal(agJson.mcpServers.servicedeck.type, undefined);
+    assert.equal(agJson.mcpServers.servicedeck.headers.Authorization, `Bearer ${token}`);
+    assert.ok(agJson.mcpServers.keep_other);
+
+    // Cursor uses clean url + headers (no type)
+    const curInj = injectGatewayToClient('cursor', endpoint, token, true, tmpHome, true);
+    assert.equal(curInj.ok, true);
+    const cursorJson = JSON.parse(fs.readFileSync(path.join(tmpHome, '.cursor', 'mcp.json'), 'utf-8'));
+    assert.equal(cursorJson.mcpServers.servicedeck.url, endpoint);
+    assert.equal(cursorJson.mcpServers.servicedeck.type, undefined);
+
+    // Closed port must NOT report ready when real reachability is checked
+    const closedEndpoint = 'http://127.0.0.1:59997/mcp';
+    const reachable = await probeGatewayEndpointReachable(closedEndpoint, 400);
+    assert.equal(reachable, false);
+    injectGatewayToClient('antigravity', closedEndpoint, token, true, tmpHome, reachable);
+    const afterUnreachable = listGatewayClients(closedEndpoint, token, true, tmpHome, reachable);
+    assert.equal(
+      afterUnreachable.find((c) => c.id === 'antigravity')?.connectionState,
+      'gateway_unreachable'
+    );
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('validateAndSanitizeToolSchema normalizes compatible schemas and isolates broken upstream tools', async () => {
+  // 1. Missing schema -> normalized
+  const r0 = validateAndSanitizeToolSchema(undefined);
+  assert.equal(r0.valid, true);
+  assert.deepEqual(r0.schema, { type: 'object', properties: {} });
+
+  // 2. Nullable anyOf + nullable type array + local $ref -> semantically normalized
+  const r1 = validateAndSanitizeToolSchema({
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    type: 'object',
+    $defs: {
+      PageSize: { type: ['integer', 'null'], description: 'page size' },
+    },
+    properties: {
+      pageSize: { $ref: '#/$defs/PageSize' },
+      keyword: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'search keyword' },
+    },
+    required: ['keyword'],
+  });
+  assert.equal(r1.valid, true);
+  assert.equal(r1.schema.$schema, undefined);
+  assert.equal(r1.schema.$defs, undefined);
+  assert.equal(r1.schema.properties.pageSize.type, 'integer');
+  assert.equal(r1.schema.properties.pageSize.nullable, true);
+  assert.equal(r1.schema.properties.keyword.type, 'string');
+  assert.equal(r1.schema.properties.keyword.nullable, true);
+
+  // 3. Invalid primitive type -> rejected with exact path
+  const rBadType = validateAndSanitizeToolSchema({
+    type: 'object',
+    properties: { pageSize: { type: 'int' } },
+  });
+  assert.equal(rBadType.valid, false);
+  assert.ok(rBadType.issues.some((i) => i.path === 'inputSchema.properties.pageSize' && i.severity === 'error'));
+
+  // 4. Required references missing property -> rejected
+  const rBadReq = validateAndSanitizeToolSchema({
+    type: 'object',
+    properties: { id: { type: 'string' } },
+    required: ['id', 'ghost'],
+  });
+  assert.equal(rBadReq.valid, false);
+  assert.ok(rBadReq.issues.some((i) => i.path === 'inputSchema.required' && i.severity === 'error'));
+
+  // 5. Array missing items -> rejected
+  const rBadArr = validateAndSanitizeToolSchema({
+    type: 'object',
+    properties: { tags: { type: 'array' } },
+  });
+  assert.equal(rBadArr.valid, false);
+  assert.ok(rBadArr.issues.some((i) => i.path === 'inputSchema.properties.tags.items' && i.severity === 'error'));
+
+  // 6. Digit-leading server name gets m_ prefix so tool name satisfies Antigravity/Gemini rules
+  const numPrefix = sanitizeMcpPrefix('123-portal');
+  assert.ok(numPrefix.startsWith('m_'));
+  assert.equal(isValidExposedMcpToolName(`${numPrefix}__ping`), true);
 });

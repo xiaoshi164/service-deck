@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type {
@@ -513,9 +514,28 @@ function buildJsonEntry(
   }
 
   if (server.transport === 'http') {
+    const trimmedUrl = (server.url || '').trim();
+    if (clientId === 'antigravity') {
+      const obj: Record<string, unknown> = {
+        serverUrl: trimmedUrl,
+      };
+      if (server.headers && Object.keys(server.headers).length > 0) {
+        obj.headers = server.headers;
+      }
+      return obj;
+    }
     if (clientId === 'gemini') {
       const obj: Record<string, unknown> = {
-        httpUrl: (server.url || '').trim(),
+        httpUrl: trimmedUrl,
+      };
+      if (server.headers && Object.keys(server.headers).length > 0) {
+        obj.headers = server.headers;
+      }
+      return obj;
+    }
+    if (clientId === 'cursor') {
+      const obj: Record<string, unknown> = {
+        url: trimmedUrl,
       };
       if (server.headers && Object.keys(server.headers).length > 0) {
         obj.headers = server.headers;
@@ -524,7 +544,7 @@ function buildJsonEntry(
     }
     const obj: Record<string, unknown> = {
       type: 'http',
-      url: (server.url || '').trim(),
+      url: trimmedUrl,
     };
     if (server.headers && Object.keys(server.headers).length > 0) {
       obj.headers = server.headers;
@@ -710,12 +730,99 @@ function extractBearerFromHeaders(headers?: Record<string, string>): string | nu
   return null;
 }
 
+function hasAntigravityLegacyFormat(filePath: string): boolean {
+  if (!fs.existsSync(filePath)) return false;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf-8').trim();
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const servers = parsed?.mcpServers;
+    if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return false;
+    const entry = (servers as Record<string, unknown>).servicedeck;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const rec = entry as Record<string, unknown>;
+    const hasServerUrl = typeof rec.serverUrl === 'string' && rec.serverUrl.trim().length > 0;
+    const hasLegacyFields = typeof rec.url === 'string' || typeof rec.type === 'string';
+    return !hasServerUrl || hasLegacyFields;
+  } catch {
+    return false;
+  }
+}
+
+export function checkClientConfigParseErrors(homeDir = os.homedir()): Array<{
+  clientId: string;
+  clientName: string;
+  configPath: string;
+  error: string;
+}> {
+  const errs: Array<{ clientId: string; clientName: string; configPath: string; error: string }> = [];
+  for (const spec of HUB_CLIENT_SPECS) {
+    if (spec.format === 'codex_toml') continue;
+    const filePath = resolveHubClientPath(spec, homeDir);
+    if (!fs.existsSync(filePath)) continue;
+    try {
+      const raw = fs.readFileSync(filePath, 'utf-8').trim();
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        errs.push({
+          clientId: spec.id,
+          clientName: spec.name,
+          configPath: filePath,
+          error: '配置文件根节点不是 JSON 对象',
+        });
+      }
+    } catch (err: unknown) {
+      errs.push({
+        clientId: spec.id,
+        clientName: spec.name,
+        configPath: filePath,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return errs;
+}
+
+export async function probeGatewayEndpointReachable(
+  endpoint: string,
+  timeoutMs = 1200
+): Promise<boolean> {
+  try {
+    const u = new URL(endpoint);
+    const host =
+      u.hostname === 'localhost'
+        ? '127.0.0.1'
+        : u.hostname.replace(/^\[|\]$/g, '');
+    const port = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
+    if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return false;
+    return await new Promise<boolean>((resolve) => {
+      const sock = net.createConnection({ host, port });
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        sock.removeAllListeners();
+        sock.destroy();
+        resolve(ok);
+      };
+      sock.setTimeout(timeoutMs);
+      sock.once('connect', () => finish(true));
+      sock.once('timeout', () => finish(false));
+      sock.once('error', () => finish(false));
+    });
+  } catch {
+    return false;
+  }
+}
+
 export function inspectGatewayClient(
   spec: HubClientSpec,
   endpoint: string,
   authToken: string,
   gatewayEnabled: boolean,
-  homeDir = os.homedir()
+  homeDir = os.homedir(),
+  gatewayReachable?: boolean
 ): McpGatewayClientStatus {
   const configPath = resolveHubClientPath(spec, homeDir);
   const fileExists = fs.existsSync(configPath);
@@ -760,6 +867,8 @@ export function inspectGatewayClient(
     normalizeEndpointForCompare(configuredUrl) === normalizeEndpointForCompare(endpoint);
   const bearer = extractBearerFromHeaders(entry.headers);
   const tokenMatches = transport === 'http' && Boolean(authToken) && bearer === authToken;
+  const antigravityNeedsSchemaUpgrade =
+    spec.id === 'antigravity' && transport === 'http' && hasAntigravityLegacyFormat(configPath);
 
   let connectionState: McpGatewayClientConnectionState;
   let statusNote: string;
@@ -770,6 +879,9 @@ export function inspectGatewayClient(
   } else if (!enabledInClient) {
     connectionState = 'needs_update';
     statusNote = '该 CLI 中 servicedeck 已被禁用，点击更新注入以重新启用';
+  } else if (antigravityNeedsSchemaUpgrade) {
+    connectionState = 'needs_update';
+    statusNote = '当前 Antigravity 配置使用旧版 url/type 字段，建议更新为官方 serverUrl 格式';
   } else if (!urlMatches && !tokenMatches) {
     connectionState = 'needs_update';
     statusNote = '网关地址与鉴权 Token 均已变化，需点击更新注入';
@@ -782,9 +894,15 @@ export function inspectGatewayClient(
   } else if (!gatewayEnabled) {
     connectionState = 'gateway_disabled';
     statusNote = '配置已一致，但 ServiceDeck MCP 网关总开关已关闭';
+  } else if (gatewayReachable === false) {
+    connectionState = 'gateway_unreachable';
+    statusNote = '配置地址与 Token 一致，但当前 MCP 网关端口不可达（未监听或连接失败）';
+  } else if (gatewayReachable === true) {
+    connectionState = 'ready';
+    statusNote = 'URL、Token 与实时网关连通性均已就绪';
   } else {
     connectionState = 'ready';
-    statusNote = 'URL 与 Token 与当前网关一致，链路就绪';
+    statusNote = 'URL 与 Token 配置一致（尚未进行实时连通探测）';
   }
 
   return {
@@ -811,10 +929,11 @@ export function listGatewayClients(
   endpoint: string,
   authToken: string,
   gatewayEnabled: boolean,
-  homeDir = os.homedir()
+  homeDir = os.homedir(),
+  gatewayReachable?: boolean
 ): McpGatewayClientStatus[] {
   return HUB_CLIENT_SPECS.map((spec) =>
-    inspectGatewayClient(spec, endpoint, authToken, gatewayEnabled, homeDir)
+    inspectGatewayClient(spec, endpoint, authToken, gatewayEnabled, homeDir, gatewayReachable)
   );
 }
 
@@ -823,7 +942,8 @@ export function injectGatewayToClient(
   endpoint: string,
   authToken: string,
   gatewayEnabled: boolean,
-  homeDir = os.homedir()
+  homeDir = os.homedir(),
+  gatewayReachable?: boolean
 ): { ok: boolean; client?: McpGatewayClientStatus; message?: string; error?: string } {
   const spec = HUB_CLIENT_SPECS.find((s) => s.id === clientId);
   if (!spec) {
@@ -845,7 +965,14 @@ export function injectGatewayToClient(
   if (!syncRes.ok) {
     return { ok: false, error: syncRes.error || '写入配置文件失败' };
   }
-  const client = inspectGatewayClient(spec, endpoint, authToken, gatewayEnabled, homeDir);
+  const client = inspectGatewayClient(
+    spec,
+    endpoint,
+    authToken,
+    gatewayEnabled,
+    homeDir,
+    gatewayReachable
+  );
   return {
     ok: true,
     client,
@@ -858,7 +985,8 @@ export function removeGatewayFromClient(
   endpoint: string,
   authToken: string,
   gatewayEnabled: boolean,
-  homeDir = os.homedir()
+  homeDir = os.homedir(),
+  gatewayReachable?: boolean
 ): { ok: boolean; client?: McpGatewayClientStatus; message?: string; error?: string } {
   const spec = HUB_CLIENT_SPECS.find((s) => s.id === clientId);
   if (!spec) {
@@ -871,7 +999,14 @@ export function removeGatewayFromClient(
       return { ok: false, error: syncRes.error || '移除配置失败' };
     }
   }
-  const client = inspectGatewayClient(spec, endpoint, authToken, gatewayEnabled, homeDir);
+  const client = inspectGatewayClient(
+    spec,
+    endpoint,
+    authToken,
+    gatewayEnabled,
+    homeDir,
+    gatewayReachable
+  );
   return {
     ok: true,
     client,

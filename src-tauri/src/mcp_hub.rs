@@ -2,10 +2,10 @@
 
 use crate::mcp::builtin_tools;
 use crate::mcp_gateway::McpUpstreamServerStatus;
+pub use crate::mcp_probe::ping_mcp_hub_gateway;
 use crate::models::{now_ms, ManagedMcpServer, McpHubConfig};
 use crate::server::{err_json, AppState};
 use crate::storage::atomic_write_file;
-use crate::updater::current_version;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientFormat {
@@ -181,7 +181,7 @@ fn resolve_client_path_in(home: &Path, spec: &HubClientSpec) -> PathBuf {
     p
 }
 
-fn home_dir_path() -> Option<PathBuf> {
+pub(crate) fn home_dir_path() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
@@ -782,11 +782,16 @@ fn build_json_entry(server: &ManagedMcpServer, format: ClientFormat, client_id: 
     // Standard mcpServers JSON (Claude / Gemini / Cursor / Windsurf / Qoder / Antigravity)
     if server.transport == "http" {
         let mut m = Map::new();
-        if client_id == "gemini" {
-            m.insert("httpUrl".into(), json!(server.url.as_deref().unwrap_or("")));
+        let trimmed_url = server.url.as_deref().unwrap_or("").trim();
+        if client_id == "antigravity" {
+            m.insert("serverUrl".into(), json!(trimmed_url));
+        } else if client_id == "gemini" {
+            m.insert("httpUrl".into(), json!(trimmed_url));
+        } else if client_id == "cursor" {
+            m.insert("url".into(), json!(trimmed_url));
         } else {
             m.insert("type".into(), json!("http"));
-            m.insert("url".into(), json!(server.url.as_deref().unwrap_or("")));
+            m.insert("url".into(), json!(trimmed_url));
         }
         if let Some(headers) = server.headers.as_ref().filter(|h| !h.is_empty()) {
             m.insert("headers".into(), json!(headers));
@@ -1002,12 +1007,92 @@ fn extract_bearer_from_headers(headers: Option<&HashMap<String, String>>) -> Opt
     None
 }
 
-pub fn inspect_gateway_client_in(
+fn has_antigravity_legacy_format(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    let Some(entry) = parsed
+        .get("mcpServers")
+        .and_then(|v| v.get("servicedeck"))
+        .and_then(|v| v.as_object())
+    else {
+        return false;
+    };
+    let has_server_url = entry
+        .get("serverUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_legacy = entry.get("url").is_some() || entry.get("type").is_some();
+    !has_server_url || has_legacy
+}
+
+pub(crate) fn check_client_config_parse_errors_in(home: &Path) -> Vec<String> {
+    let mut errs = Vec::new();
+    for spec in HUB_CLIENT_SPECS {
+        if spec.format == ClientFormat::CodexToml {
+            continue;
+        }
+        let path = resolve_client_path_in(home, spec);
+        if !path.exists() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) if v.is_object() => {}
+            Ok(_) => errs.push(format!("{}: 配置文件根节点不是 JSON 对象", spec.name)),
+            Err(e) => errs.push(format!("{}: {}", spec.name, e)),
+        }
+    }
+    errs
+}
+
+async fn probe_gateway_endpoint_reachable(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    let connect_host = if host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1"
+    } else {
+        host.trim_matches(|c| c == '[' || c == ']')
+    };
+    let addr = format!("{}:{}", connect_host, port);
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(1200),
+            tokio::net::TcpStream::connect(&addr)
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+pub fn inspect_gateway_client_in_with_reachability(
     home: &Path,
     spec: &HubClientSpec,
     endpoint: &str,
     auth_token: &str,
     gateway_enabled: bool,
+    gateway_reachable: Option<bool>,
 ) -> McpGatewayClientStatus {
     let path = resolve_client_path_in(home, spec);
     let file_exists = path.exists();
@@ -1075,6 +1160,8 @@ pub fn inspect_gateway_client_in(
     let bearer = extract_bearer_from_headers(srv.headers.as_ref());
     let token_matches =
         transport_str == "http" && !auth_token.is_empty() && bearer.as_deref() == Some(auth_token);
+    let antigravity_legacy =
+        spec.id == "antigravity" && transport_str == "http" && has_antigravity_legacy_format(&path);
 
     let (connection_state, status_note) = if transport_str != "http" {
         (
@@ -1085,6 +1172,11 @@ pub fn inspect_gateway_client_in(
         (
             "needs_update".to_string(),
             "该 CLI 中 servicedeck 已被禁用，点击更新注入以重新启用".to_string(),
+        )
+    } else if antigravity_legacy {
+        (
+            "needs_update".to_string(),
+            "当前 Antigravity 配置使用旧版 url/type 字段，建议更新为官方 serverUrl 格式".to_string(),
         )
     } else if !url_matches && !token_matches {
         (
@@ -1109,10 +1201,20 @@ pub fn inspect_gateway_client_in(
             "gateway_disabled".to_string(),
             "配置已一致，但 ServiceDeck MCP 网关总开关已关闭".to_string(),
         )
+    } else if gateway_reachable == Some(false) {
+        (
+            "gateway_unreachable".to_string(),
+            "配置地址与 Token 一致，但当前 MCP 网关端口不可达（未监听或连接失败）".to_string(),
+        )
+    } else if gateway_reachable == Some(true) {
+        (
+            "ready".to_string(),
+            "URL、Token 与实时网关连通性均已就绪".to_string(),
+        )
     } else {
         (
             "ready".to_string(),
-            "URL 与 Token 与当前网关一致，链路就绪".to_string(),
+            "URL 与 Token 配置一致（尚未进行实时连通探测）".to_string(),
         )
     };
 
@@ -1136,16 +1238,52 @@ pub fn inspect_gateway_client_in(
     }
 }
 
+pub fn inspect_gateway_client_in(
+    home: &Path,
+    spec: &HubClientSpec,
+    endpoint: &str,
+    auth_token: &str,
+    gateway_enabled: bool,
+) -> McpGatewayClientStatus {
+    inspect_gateway_client_in_with_reachability(
+        home,
+        spec,
+        endpoint,
+        auth_token,
+        gateway_enabled,
+        None,
+    )
+}
+
+pub fn list_gateway_clients_in_with_reachability(
+    home: &Path,
+    endpoint: &str,
+    auth_token: &str,
+    gateway_enabled: bool,
+    gateway_reachable: Option<bool>,
+) -> Vec<McpGatewayClientStatus> {
+    HUB_CLIENT_SPECS
+        .iter()
+        .map(|s| {
+            inspect_gateway_client_in_with_reachability(
+                home,
+                s,
+                endpoint,
+                auth_token,
+                gateway_enabled,
+                gateway_reachable,
+            )
+        })
+        .collect()
+}
+
 pub fn list_gateway_clients_in(
     home: &Path,
     endpoint: &str,
     auth_token: &str,
     gateway_enabled: bool,
 ) -> Vec<McpGatewayClientStatus> {
-    HUB_CLIENT_SPECS
-        .iter()
-        .map(|s| inspect_gateway_client_in(home, s, endpoint, auth_token, gateway_enabled))
-        .collect()
+    list_gateway_clients_in_with_reachability(home, endpoint, auth_token, gateway_enabled, None)
 }
 
 pub fn inject_gateway_to_client_in(
@@ -1214,7 +1352,7 @@ pub fn remove_gateway_from_client_in(
 
 // --- Axum HTTP Handlers ---
 
-async fn current_gateway_meta(state: &Arc<AppState>) -> (bool, u16, String, String) {
+pub(crate) async fn current_gateway_meta(state: &Arc<AppState>) -> (bool, u16, String, String) {
     let enabled = {
         let cfg = state.config.read().await;
         cfg.mcp.as_ref().map(|m| m.enabled).unwrap_or(true)
@@ -1242,9 +1380,20 @@ async fn build_gateway_summary(
         .values()
         .filter(|s| s.state == "connected")
         .count();
-    let upstream_tool_count: usize = servers.iter().filter(|srv| srv.enabled)
-        .filter_map(|srv| statuses.get(&srv.id).filter(|s| s.state == "connected")
-            .map(|s| s.tools.iter().filter(|tool| srv.exposes_tool(&tool.name)).count()))
+    let upstream_tool_count: usize = servers
+        .iter()
+        .filter(|srv| srv.enabled)
+        .filter_map(|srv| {
+            statuses
+                .get(&srv.id)
+                .filter(|s| s.state == "connected")
+                .map(|s| {
+                    s.tools
+                        .iter()
+                        .filter(|tool| tool.schema_valid != Some(false) && srv.exposes_tool(&tool.name))
+                        .count()
+                })
+        })
         .sum();
     json!({
         "enabled": mcp_enabled,
@@ -1267,11 +1416,16 @@ pub async fn get_mcp_hub(State(state): State<Arc<AppState>>) -> Response {
     let statuses = state.mcp_gateway.get_statuses(&hub.servers).await;
     let gateway = build_gateway_summary(&state, &hub.servers, &statuses).await;
     let (enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
+    let reachable = if enabled {
+        probe_gateway_endpoint_reachable(&endpoint).await
+    } else {
+        false
+    };
     let clients = tokio::task::spawn_blocking(move || {
         let Some(home) = home_dir_path() else {
             return Vec::new();
         };
-        list_gateway_clients_in(&home, &endpoint, &token, enabled)
+        list_gateway_clients_in_with_reachability(&home, &endpoint, &token, enabled, Some(reachable))
     })
     .await
     .unwrap_or_default();
@@ -1293,11 +1447,16 @@ pub async fn get_mcp_hub_clients(State(state): State<Arc<AppState>>) -> Response
     let statuses = state.mcp_gateway.get_statuses(&hub.servers).await;
     let gateway = build_gateway_summary(&state, &hub.servers, &statuses).await;
     let (enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
+    let reachable = if enabled {
+        probe_gateway_endpoint_reachable(&endpoint).await
+    } else {
+        false
+    };
     let clients = tokio::task::spawn_blocking(move || {
         let Some(home) = home_dir_path() else {
             return Vec::new();
         };
-        list_gateway_clients_in(&home, &endpoint, &token, enabled)
+        list_gateway_clients_in_with_reachability(&home, &endpoint, &token, enabled, Some(reachable))
     })
     .await
     .unwrap_or_default();
@@ -1314,14 +1473,30 @@ pub async fn inject_mcp_hub_client(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let (enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
+    let reachable = if enabled {
+        probe_gateway_endpoint_reachable(&endpoint).await
+    } else {
+        false
+    };
     let cid = id.trim().to_string();
     let res = tokio::task::spawn_blocking(move || {
         let Some(home) = home_dir_path() else {
             return Err("无法定位用户主目录".to_string());
         };
-        let (client, message) =
+        let (_raw_client, message) =
             inject_gateway_to_client_in(&home, &cid, &endpoint, &token, enabled)?;
-        let clients = list_gateway_clients_in(&home, &endpoint, &token, enabled);
+        let clients = list_gateway_clients_in_with_reachability(
+            &home,
+            &endpoint,
+            &token,
+            enabled,
+            Some(reachable),
+        );
+        let client = clients
+            .iter()
+            .find(|c| c.id == cid)
+            .cloned()
+            .ok_or_else(|| "无法读取客户端状态".to_string())?;
         Ok((client, clients, message))
     })
     .await;
@@ -1344,14 +1519,30 @@ pub async fn remove_mcp_hub_client(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let (enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
+    let reachable = if enabled {
+        probe_gateway_endpoint_reachable(&endpoint).await
+    } else {
+        false
+    };
     let cid = id.trim().to_string();
     let res = tokio::task::spawn_blocking(move || {
         let Some(home) = home_dir_path() else {
             return Err("无法定位用户主目录".to_string());
         };
-        let (client, message) =
+        let (_raw_client, message) =
             remove_gateway_from_client_in(&home, &cid, &endpoint, &token, enabled)?;
-        let clients = list_gateway_clients_in(&home, &endpoint, &token, enabled);
+        let clients = list_gateway_clients_in_with_reachability(
+            &home,
+            &endpoint,
+            &token,
+            enabled,
+            Some(reachable),
+        );
+        let client = clients
+            .iter()
+            .find(|c| c.id == cid)
+            .cloned()
+            .ok_or_else(|| "无法读取客户端状态".to_string())?;
         Ok((client, clients, message))
     })
     .await;
@@ -1377,12 +1568,23 @@ pub async fn inject_mcp_hub_clients_batch(
     let only_detected = req.only_detected.unwrap_or(true);
     let requested_ids = req.client_ids.unwrap_or_default();
     let (enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
+    let reachable = if enabled {
+        probe_gateway_endpoint_reachable(&endpoint).await
+    } else {
+        false
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let Some(home) = home_dir_path() else {
             return Err("无法定位用户主目录".to_string());
         };
-        let current = list_gateway_clients_in(&home, &endpoint, &token, enabled);
+        let current = list_gateway_clients_in_with_reachability(
+            &home,
+            &endpoint,
+            &token,
+            enabled,
+            Some(reachable),
+        );
         let target_ids: Vec<String> = if !requested_ids.is_empty() {
             requested_ids
         } else {
@@ -1419,7 +1621,13 @@ pub async fn inject_mcp_hub_clients_batch(
                 }
             }
         }
-        let clients = list_gateway_clients_in(&home, &endpoint, &token, enabled);
+        let clients = list_gateway_clients_in_with_reachability(
+            &home,
+            &endpoint,
+            &token,
+            enabled,
+            Some(reachable),
+        );
         Ok((injected_count, failed_count, results, clients))
     })
     .await;
@@ -1436,151 +1644,6 @@ pub async fn inject_mcp_hub_clients_batch(
         Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("任务失败: {}", e)),
     }
-}
-
-pub async fn ping_mcp_hub_gateway(State(state): State<Arc<AppState>>) -> Response {
-    let (_enabled, _port, endpoint, token) = current_gateway_meta(&state).await;
-    let started = Instant::now();
-    let checked_at = now_ms();
-
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(12))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return Json(json!({
-                "ok": false,
-                "endpoint": endpoint,
-                "latencyMs": started.elapsed().as_millis() as u64,
-                "error": format!("初始化 HTTP 客户端失败: {}", e),
-                "checkedAt": checked_at,
-            }))
-            .into_response();
-        }
-    };
-
-    let init_body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": { "name": "servicedeck-self-probe", "version": current_version() }
-        }
-    });
-
-    let init_resp = match client
-        .post(&endpoint)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream")
-        .header("Authorization", format!("Bearer {}", token))
-        .body(init_body.to_string())
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return Json(json!({
-                "ok": false,
-                "endpoint": endpoint,
-                "latencyMs": started.elapsed().as_millis() as u64,
-                "error": format!("连接网关失败: {}", e),
-                "checkedAt": checked_at,
-            }))
-            .into_response();
-        }
-    };
-
-    let status_code = init_resp.status().as_u16();
-    let session_id = init_resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let init_text = init_resp.text().await.unwrap_or_default();
-
-    if status_code < 200 || status_code >= 300 {
-        let mut err_msg = format!("HTTP {}", status_code);
-        if let Ok(parsed) = serde_json::from_str::<Value>(&init_text) {
-            if let Some(m) = parsed
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|v| v.as_str())
-            {
-                err_msg = m.to_string();
-            }
-        } else if !init_text.trim().is_empty() {
-            err_msg = format!(
-                "HTTP {}: {}",
-                status_code,
-                init_text.chars().take(180).collect::<String>()
-            );
-        }
-        return Json(json!({
-            "ok": false,
-            "endpoint": endpoint,
-            "statusCode": status_code,
-            "latencyMs": started.elapsed().as_millis() as u64,
-            "error": err_msg,
-            "checkedAt": checked_at,
-        }))
-        .into_response();
-    }
-
-    let server_version = serde_json::from_str::<Value>(&init_text)
-        .ok()
-        .and_then(|v| {
-            v.get("result")
-                .and_then(|r| r.get("serverInfo"))
-                .and_then(|s| s.get("version"))
-                .and_then(|ver| ver.as_str())
-                .map(str::to_string)
-        });
-
-    let list_body = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/list",
-        "params": {}
-    });
-    let mut list_req = client
-        .post(&endpoint)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream")
-        .header("Authorization", format!("Bearer {}", token))
-        .body(list_body.to_string());
-    if let Some(sid) = session_id {
-        list_req = list_req.header("Mcp-Session-Id", sid);
-    }
-
-    let total_tools = match list_req.send().await {
-        Ok(resp) if resp.status().is_success() => resp
-            .text()
-            .await
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| {
-                v.get("result")
-                    .and_then(|r| r.get("tools"))
-                    .and_then(|arr| arr.as_array())
-                    .map(|arr| arr.len())
-            }),
-        _ => None,
-    };
-
-    Json(json!({
-        "ok": true,
-        "endpoint": endpoint,
-        "statusCode": status_code,
-        "latencyMs": started.elapsed().as_millis() as u64,
-        "serverVersion": server_version,
-        "totalTools": total_tools,
-        "checkedAt": checked_at,
-    }))
-    .into_response()
 }
 
 pub async fn update_mcp_hub(
@@ -1882,6 +1945,43 @@ mod tests {
         let gemini_json: Value =
             serde_json::from_str(&fs::read_to_string(&gemini_path).unwrap()).unwrap();
         assert_eq!(gemini_json["mcpServers"]["servicedeck"]["httpUrl"], endpoint);
+
+        // Antigravity exclusive serverUrl format & legacy upgrade detection
+        let ag_path = home.join(".gemini").join("config").join("mcp_config.json");
+        fs::create_dir_all(ag_path.parent().unwrap()).unwrap();
+        fs::write(
+            &ag_path,
+            format!(
+                r#"{{"mcpServers":{{"servicedeck":{{"type":"http","url":"{}","headers":{{"Authorization":"Bearer {}"}}}}}}}}"#,
+                endpoint, token
+            ),
+        )
+        .unwrap();
+        let ag_before = list_gateway_clients_in(&home, endpoint, token, true);
+        assert_eq!(
+            ag_before.iter().find(|c| c.id == "antigravity").unwrap().connection_state,
+            "needs_update"
+        );
+        let (ag_status, _) =
+            inject_gateway_to_client_in(&home, "antigravity", endpoint, token, true).unwrap();
+        assert_eq!(ag_status.connection_state, "ready");
+        let ag_json: Value =
+            serde_json::from_str(&fs::read_to_string(&ag_path).unwrap()).unwrap();
+        assert_eq!(ag_json["mcpServers"]["servicedeck"]["serverUrl"], endpoint);
+        assert!(ag_json["mcpServers"]["servicedeck"].get("url").is_none());
+        assert!(ag_json["mcpServers"]["servicedeck"].get("type").is_none());
+
+        // Unreachable gateway reports gateway_unreachable instead of ready
+        let unreachable_list =
+            list_gateway_clients_in_with_reachability(&home, endpoint, token, true, Some(false));
+        assert_eq!(
+            unreachable_list
+                .iter()
+                .find(|c| c.id == "antigravity")
+                .unwrap()
+                .connection_state,
+            "gateway_unreachable"
+        );
 
         let rotated = list_gateway_clients_in(&home, endpoint, "tok-rotated", true);
         let q_rot = rotated.iter().find(|c| c.id == "qoder").unwrap();

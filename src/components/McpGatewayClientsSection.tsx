@@ -326,6 +326,7 @@ export const McpGatewayClientsSection: React.FC<McpGatewayClientsSectionProps> =
             const isReady = client.connectionState === 'ready';
             const isOutdated = client.connectionState === 'needs_update';
             const isDisabled = client.connectionState === 'gateway_disabled';
+            const isUnreachable = client.connectionState === 'gateway_unreachable';
             const isExpanded = expandedIds.has(client.id);
             const willCreateFile = !client.installed && !client.detected;
 
@@ -347,11 +348,17 @@ export const McpGatewayClientsSection: React.FC<McpGatewayClientsSectionProps> =
                       cls: 'bg-[#f87171]/15 border-[#f87171]/35 text-[#f87171]',
                       dot: 'bg-[#f87171]',
                     }
-                  : {
-                      label: tr('未接入', 'Not Configured'),
-                      cls: 'bg-[#282c35] border-white/[0.08] text-[#9aa0ae]',
-                      dot: 'bg-[#7c8393]',
-                    };
+                  : isUnreachable
+                    ? {
+                        label: tr('配置一致 · 网关不可达', 'Configured · Unreachable'),
+                        cls: 'bg-[#f87171]/15 border-[#f87171]/35 text-[#f87171]',
+                        dot: 'bg-[#f87171]',
+                      }
+                    : {
+                        label: tr('未接入', 'Not Configured'),
+                        cls: 'bg-[#282c35] border-white/[0.08] text-[#9aa0ae]',
+                        dot: 'bg-[#7c8393]',
+                      };
 
             return (
               <div
@@ -518,7 +525,7 @@ export const McpGatewayClientsSection: React.FC<McpGatewayClientsSectionProps> =
                         className={
                           isOutdated
                             ? 'text-[#fbbf24]'
-                            : isDisabled
+                            : isDisabled || isUnreachable
                               ? 'text-[#fca5a5]'
                               : 'text-[#e6e8ee]'
                         }

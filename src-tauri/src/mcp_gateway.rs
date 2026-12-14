@@ -1,3 +1,4 @@
+use crate::mcp_schema::{validate_and_sanitize_tool_schema, McpToolSchemaIssue};
 use crate::models::{now_ms, ManagedMcpServer};
 use regex::Regex;
 use serde::Serialize;
@@ -23,6 +24,12 @@ pub struct McpUpstreamToolInfo {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_valid: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_issues: Option<Vec<McpToolSchemaIssue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolated_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,6 +40,8 @@ pub struct McpUpstreamServerStatus {
     pub prefix: String,
     pub state: String,
     pub tools: Vec<McpUpstreamToolInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolated_tool_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -595,11 +604,18 @@ pub fn sanitize_mcp_prefix(name: &str) -> String {
             prev_underscore = true;
         }
     }
-    let trimmed = out.trim_matches('_').to_string();
+    let trimmed = out.trim_matches(|c: char| c == '_' || c == '-').to_string();
     if trimmed.is_empty() {
         "mcp".to_string()
-    } else {
+    } else if trimmed
+        .as_bytes()
+        .first()
+        .map(|b| b.is_ascii_alphabetic() || *b == b'_')
+        .unwrap_or(false)
+    {
         trimmed
+    } else {
+        format!("m_{}", trimmed)
     }
 }
 
@@ -1241,6 +1257,7 @@ fn new_pool_entry(srv: &ManagedMcpServer) -> Arc<RwLock<PoolEntry>> {
             prefix,
             state: "idle".into(),
             tools: Vec::new(),
+            isolated_tool_count: None,
             last_checked_at: None,
             latency_ms: None,
             error: None,
@@ -1319,6 +1336,7 @@ impl McpGateway {
                         prefix,
                         state: "disabled".into(),
                         tools: Vec::new(),
+                        isolated_tool_count: None,
                         last_checked_at: None,
                         latency_ms: None,
                         error: None,
@@ -1339,6 +1357,7 @@ impl McpGateway {
                         prefix,
                         state: "idle".into(),
                         tools: Vec::new(),
+                        isolated_tool_count: None,
                         last_checked_at: None,
                         latency_ms: None,
                         error: None,
@@ -1396,6 +1415,7 @@ impl McpGateway {
                 prefix,
                 state: "disabled".into(),
                 tools: Vec::new(),
+                isolated_tool_count: None,
                 last_checked_at: None,
                 latency_ms: None,
                 error: None,
@@ -1406,12 +1426,30 @@ impl McpGateway {
 
         if srv.transport == "http" && is_self_gateway_url(srv.url.as_deref(), self_port) {
             let entry = self.get_or_create_entry(srv).await;
+        {
+            let g = entry.read().await;
+            if g.status.state == "connected" {
+                if let Some(matched) = g.status.tools.iter().find(|t| t.name == orig_name) {
+                    if matched.schema_valid == Some(false) {
+                        return Err(format!(
+                            "上游工具 \"{}\" 因参数 Schema 不合法已被隔离，无法调用（{}）",
+                            orig_name,
+                            matched
+                                .isolated_reason
+                                .as_deref()
+                                .unwrap_or("Schema 校验失败")
+                        ));
+                    }
+                }
+            }
+        }
             let err_status = McpUpstreamServerStatus {
                 server_id: srv.id.clone(),
                 server_name: srv.name.clone(),
                 prefix,
                 state: "error".into(),
                 tools: Vec::new(),
+                isolated_tool_count: None,
                 last_checked_at: Some(now_ms()),
                 latency_ms: Some(0),
                 error: Some("检测到循环引用：不能把 ServiceDeck 自身网关地址添加为上游 MCP".into()),
@@ -1434,6 +1472,23 @@ impl McpGateway {
         }
 
         let entry = self.get_or_create_entry(srv).await;
+        {
+            let g = entry.read().await;
+            if g.status.state == "connected" {
+                if let Some(matched) = g.status.tools.iter().find(|t| t.name == orig_name) {
+                    if matched.schema_valid == Some(false) {
+                        return Err(format!(
+                            "上游工具 \"{}\" 因参数 Schema 不合法已被隔离，无法调用（{}）",
+                            orig_name,
+                            matched
+                                .isolated_reason
+                                .as_deref()
+                                .unwrap_or("Schema 校验失败")
+                        ));
+                    }
+                }
+            }
+        }
         let started = now_ms();
         {
             let mut g = entry.write().await;
@@ -1460,6 +1515,7 @@ impl McpGateway {
                             prefix,
                             state: "error".into(),
                             tools: Vec::new(),
+                            isolated_tool_count: None,
                             last_checked_at: Some(now_ms()),
                             latency_ms: Some(now_ms().saturating_sub(started)),
                             error: Some(e.message),
@@ -1494,6 +1550,18 @@ impl McpGateway {
                                 }
                                 let (exposed_name, full_exposed, shortened) =
                                     build_exposed_tool_name(&prefix, name, Some(&mut used_names));
+                                let validation =
+                                    validate_and_sanitize_tool_schema(t.get("inputSchema"));
+                                let first_err = validation
+                                    .issues
+                                    .iter()
+                                    .find(|i| i.severity == "error")
+                                    .map(|i| format!("{}: {}", i.path, i.message));
+                                let schema_issues = if validation.issues.is_empty() {
+                                    None
+                                } else {
+                                    Some(validation.issues)
+                                };
                                 Some(McpUpstreamToolInfo {
                                     name: name.to_string(),
                                     exposed_name,
@@ -1503,15 +1571,19 @@ impl McpGateway {
                                         .get("description")
                                         .and_then(|v| v.as_str())
                                         .map(str::to_string),
-                                    input_schema: t
-                                        .get("inputSchema")
-                                        .cloned()
-                                        .or_else(|| Some(json!({ "type": "object", "properties": {} }))),
+                                    input_schema: Some(validation.schema),
+                                    schema_valid: Some(validation.valid),
+                                    schema_issues,
+                                    isolated_reason: if validation.valid { None } else { first_err },
                                 })
                             })
                             .collect()
                     })
                     .unwrap_or_default();
+                let isolated_count = tools
+                    .iter()
+                    .filter(|t| t.schema_valid == Some(false))
+                    .count();
 
                 let status = McpUpstreamServerStatus {
                     server_id: srv.id.clone(),
@@ -1519,6 +1591,11 @@ impl McpGateway {
                     prefix,
                     state: "connected".into(),
                     tools,
+                    isolated_tool_count: if isolated_count > 0 {
+                        Some(isolated_count)
+                    } else {
+                        None
+                    },
                     last_checked_at: Some(now_ms()),
                     latency_ms: Some(elapsed),
                     error: None,
@@ -1536,6 +1613,7 @@ impl McpGateway {
                     prefix,
                     state: "error".into(),
                     tools: Vec::new(),
+                    isolated_tool_count: None,
                     last_checked_at: Some(now_ms()),
                     latency_ms: Some(elapsed),
                     error: Some(err.message),
@@ -1617,7 +1695,12 @@ impl McpGateway {
                 let prefix = sanitize_mcp_prefix(&srv.name);
                 let has_describe_table = srv.exposes_tool("describe_table")
                     && g.status.tools.iter().any(|t| t.name == "describe_table");
-                for tool in g.status.tools.iter_mut().filter(|t| srv.exposes_tool(&t.name)) {
+                for tool in g
+                    .status
+                    .tools
+                    .iter_mut()
+                    .filter(|t| t.schema_valid != Some(false) && srv.exposes_tool(&t.name))
+                {
                     if global_used.contains(&tool.exposed_name) {
                         let (new_exposed, full_exposed, shortened) =
                             build_exposed_tool_name(&prefix, &tool.name, Some(&mut global_used));
@@ -1760,6 +1843,23 @@ impl McpGateway {
         }
 
         let entry = self.get_or_create_entry(srv).await;
+        {
+            let g = entry.read().await;
+            if g.status.state == "connected" {
+                if let Some(matched) = g.status.tools.iter().find(|t| t.name == orig_name) {
+                    if matched.schema_valid == Some(false) {
+                        return Err(format!(
+                            "上游工具 \"{}\" 因参数 Schema 不合法已被隔离，无法调用（{}）",
+                            orig_name,
+                            matched
+                                .isolated_reason
+                                .as_deref()
+                                .unwrap_or("Schema 校验失败")
+                        ));
+                    }
+                }
+            }
+        }
         let res = if srv.transport == "http" {
             let http_lock = { entry.read().await.http.clone() };
             let mut guard = http_lock.lock().await;
@@ -1863,6 +1963,9 @@ mod tests {
             name_shortened: None,
             description: Some("Execute a read-only SQL query.".into()),
             input_schema: None,
+            schema_valid: None,
+            schema_issues: None,
+            isolated_reason: None,
         };
         let desc = format_exposed_tool_description("mysql", &query_tool, true);
         assert!(desc.contains("[mysql] Execute a read-only SQL query."));
@@ -1876,6 +1979,9 @@ mod tests {
             name_shortened: None,
             description: Some(format!("Run SQL. {}", QUERY_TOOL_GUIDANCE)),
             input_schema: None,
+            schema_valid: None,
+            schema_issues: None,
+            isolated_reason: None,
         };
         let deduped = format_exposed_tool_description("mysql", &pre_guided, true);
         assert_eq!(deduped.matches(QUERY_TOOL_GUIDANCE).count(), 1);
@@ -1888,6 +1994,9 @@ mod tests {
             name_shortened: None,
             description: Some("Describe columns of a table.".into()),
             input_schema: None,
+            schema_valid: None,
+            schema_issues: None,
+            isolated_reason: None,
         };
         let other_desc = format_exposed_tool_description("mysql", &other, true);
         assert_eq!(other_desc, "[mysql] Describe columns of a table.");
@@ -1938,6 +2047,9 @@ mod tests {
             name_shortened: Some(true),
             description: Some("Query permissions".into()),
             input_schema: None,
+            schema_valid: None,
+            schema_issues: None,
+            isolated_reason: None,
         };
         let d = format_exposed_tool_description("enterprise_portal_mcp", &shortened_info, false);
         assert!(d.contains("OneTeamPortal-API0037_query_organization_member_permission_list"));
