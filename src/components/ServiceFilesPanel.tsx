@@ -26,7 +26,11 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { ServiceConfig, WorkspaceFileEntry } from '../../shared/types';
+import type {
+  ServiceConfig,
+  WorkspaceFileEntry,
+  WorkspaceSearchMatch,
+} from '../../shared/types';
 import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { detectSyntaxLanguage, highlightCodeToHtml } from '../lib/syntaxHighlight';
@@ -167,34 +171,20 @@ function renderFileIcon(name: string) {
   return <FileText className="w-3.5 h-3.5 shrink-0" style={{ color }} />;
 }
 
-function flattenFiles(entries: WorkspaceFileEntry[], out: WorkspaceFileEntry[] = []): WorkspaceFileEntry[] {
-  for (const e of entries) {
-    if (e.isDir) {
-      if (e.children) flattenFiles(e.children, out);
-    } else {
-      out.push(e);
+function collectLoadedFiles(
+  dirEntriesMap: Record<string, WorkspaceFileEntry[]>
+): WorkspaceFileEntry[] {
+  const out: WorkspaceFileEntry[] = [];
+  const seen = new Set<string>();
+  for (const entries of Object.values(dirEntriesMap)) {
+    for (const e of entries) {
+      if (!e.isDir && !seen.has(e.path)) {
+        seen.add(e.path);
+        out.push(e);
+      }
     }
   }
   return out;
-}
-
-function filterTree(entries: WorkspaceFileEntry[], queryLower: string): WorkspaceFileEntry[] {
-  if (!queryLower) return entries;
-  const result: WorkspaceFileEntry[] = [];
-  for (const entry of entries) {
-    if (entry.isDir) {
-      const children = filterTree(entry.children || [], queryLower);
-      if (children.length > 0 || entry.path.toLowerCase().includes(queryLower)) {
-        result.push({ ...entry, children });
-      }
-    } else if (
-      entry.name.toLowerCase().includes(queryLower) ||
-      entry.path.toLowerCase().includes(queryLower)
-    ) {
-      result.push(entry);
-    }
-  }
-  return result;
 }
 
 export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
@@ -206,12 +196,14 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   onShowToast,
 }) => {
   const { tr } = useI18n();
-  const [tree, setTree] = useState<WorkspaceFileEntry[]>([]);
+  const [dirEntriesMap, setDirEntriesMap] = useState<Record<string, WorkspaceFileEntry[]>>({});
+  const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
   const [treeLoading, setTreeLoading] = useState(false);
   const [treeError, setTreeError] = useState<string | null>(null);
-  const [truncated, setTruncated] = useState(false);
   const [includeIgnored, setIncludeIgnored] = useState(false);
   const [treeQuery, setTreeQuery] = useState('');
+  const [filteredFiles, setFilteredFiles] = useState<WorkspaceSearchMatch[]>([]);
+  const [filterLoading, setFilterLoading] = useState(false);
   const initialMemSession = memorySessions.get(service.id);
   const [ownerServiceId, setOwnerServiceId] = useState<string>(
     initialMemSession ? service.id : ''
@@ -219,6 +211,8 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(
     () => new Set(initialMemSession?.expandedDirs || [])
   );
+  const expandedDirsRef = useRef<Set<string>>(expandedDirs);
+  expandedDirsRef.current = expandedDirs;
 
   const [tabs, setTabs] = useState<OpenFileTab[]>(() => initialMemSession?.tabs || []);
   const [activePath, setActivePath] = useState<string | null>(
@@ -249,33 +243,87 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   const pendingJumpRef = useRef<ServiceFileNavigationRequest | null>(null);
   const lastHandledNavNonceRef = useRef<number>(0);
 
+  const loadDirectory = useCallback(
+    async (dirPath: string, withIgnored: boolean): Promise<WorkspaceFileEntry[]> => {
+      setLoadingDirs((prev) => {
+        const next = new Set(prev);
+        next.add(dirPath);
+        return next;
+      });
+      try {
+        const res = await api.getServiceFileTree(service.id, withIgnored, {
+          lazy: true,
+          dir: dirPath,
+        });
+        const entries = res.entries || [];
+        setDirEntriesMap((prev) => ({ ...prev, [dirPath]: entries }));
+        return entries;
+      } finally {
+        setLoadingDirs((prev) => {
+          const next = new Set(prev);
+          next.delete(dirPath);
+          return next;
+        });
+      }
+    },
+    [service.id]
+  );
+
   const loadTree = useCallback(
-    async (withIgnored: boolean) => {
+    async (withIgnored: boolean, extraExpandDirs: string[] = []) => {
       setTreeLoading(true);
       setTreeError(null);
       try {
-        const res = await api.getServiceFileTree(service.id, withIgnored);
-        setTree(res.entries || []);
-        setTruncated(Boolean(res.truncated));
-        // Auto-expand common top-level source/config folders on first load
-        setExpandedDirs((prev) => {
-          if (prev.size > 0) return prev;
-          const next = new Set<string>();
-          for (const item of res.entries || []) {
+        const rootRes = await api.getServiceFileTree(service.id, withIgnored, {
+          lazy: true,
+          dir: '',
+        });
+        const rootEntries = rootRes.entries || [];
+
+        const existingExpanded = Array.from(expandedDirsRef.current);
+        let dirsToLoad: string[] = [...existingExpanded, ...extraExpandDirs];
+        if (dirsToLoad.length === 0) {
+          for (const item of rootEntries) {
             if (
               item.isDir &&
               ['src', 'config', 'conf', 'resources', 'server', 'public'].includes(
                 item.name.toLowerCase()
               )
             ) {
-              next.add(item.path);
+              dirsToLoad.push(item.path);
             }
           }
-          return next;
-        });
+          if (dirsToLoad.length > 0) {
+            setExpandedDirs(new Set(dirsToLoad));
+          }
+        } else if (extraExpandDirs.length > 0) {
+          setExpandedDirs(new Set(dirsToLoad));
+        }
+
+        const uniqueDirs = Array.from(new Set(dirsToLoad.filter(Boolean)));
+        const nextMap: Record<string, WorkspaceFileEntry[]> = { '': rootEntries };
+        if (uniqueDirs.length > 0) {
+          const results = await Promise.all(
+            uniqueDirs.map(async (d) => {
+              try {
+                const sub = await api.getServiceFileTree(service.id, withIgnored, {
+                  lazy: true,
+                  dir: d,
+                });
+                return { dir: d, entries: sub.entries || [] };
+              } catch {
+                return null;
+              }
+            })
+          );
+          for (const item of results) {
+            if (item) nextMap[item.dir] = item.entries;
+          }
+        }
+        setDirEntriesMap(nextMap);
       } catch (err: unknown) {
         setTreeError(err instanceof Error ? err.message : String(err));
-        setTree([]);
+        setDirEntriesMap({});
       } finally {
         setTreeLoading(false);
       }
@@ -287,6 +335,48 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   useEffect(() => {
     void loadTree(includeIgnored);
   }, [service.id, includeIgnored, loadTree]);
+
+  // Full-project sidebar file filter (searches entire workspace, not limited to expanded folders)
+  useEffect(() => {
+    const q = treeQuery.trim();
+    if (!q) {
+      setFilteredFiles([]);
+      setFilterLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setFilterLoading(true);
+    const timer = setTimeout(() => {
+      void api
+        .searchWorkspace(
+          {
+            mode: 'files',
+            query: q,
+            serviceIds: [service.id],
+            includeIgnored,
+            maxResults: 300,
+          },
+          controller.signal
+        )
+        .then((res) => {
+          if (!controller.signal.aborted) {
+            setFilteredFiles(res.matches || []);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setFilteredFiles([]);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setFilterLoading(false);
+        });
+    }, 120);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [treeQuery, service.id, includeIgnored]);
 
   // Restore per-service open tabs & expanded directories when switching services (or after app restart)
   useEffect(() => {
@@ -551,7 +641,12 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       });
       setCreatingFile(false);
       setNewFilePath('');
-      await loadTree(includeIgnored);
+      const segments = res.path.split('/');
+      const parentDirs: string[] = [];
+      for (let i = 1; i < segments.length; i++) {
+        parentDirs.push(segments.slice(0, i).join('/'));
+      }
+      await loadTree(includeIgnored, parentDirs);
       await openFile(res.path, true);
       onShowToast?.(tr(`已新建文件 ${res.path}`, `Created ${res.path}`));
     } catch (err: unknown) {
@@ -697,13 +792,10 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
     [findMatches, findQuery.length, activeTab?.content, fontSize]
   );
 
-  const visibleTree = useMemo(
-    () => filterTree(tree, treeQuery.trim().toLowerCase()),
-    [tree, treeQuery]
-  );
+  const rootEntries = useMemo(() => dirEntriesMap[''] || [], [dirEntriesMap]);
 
   const quickAccessFiles = useMemo(() => {
-    const all = flattenFiles(tree);
+    const all = collectLoadedFiles(dirEntriesMap);
     const picked: WorkspaceFileEntry[] = [];
     const seen = new Set<string>();
     for (const targetName of QUICK_CONFIG_PRIORITY) {
@@ -726,7 +818,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       }
     }
     return picked;
-  }, [tree]);
+  }, [dirEntriesMap]);
 
   const lineCount = useMemo(() => {
     if (!activeTab?.content) return 1;
@@ -827,20 +919,25 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   const isDirty = activeTab ? dirtyPaths.has(activeTab.path) : false;
 
   const toggleDir = (dirPath: string) => {
+    const willExpand = !expandedDirs.has(dirPath);
     setExpandedDirs((prev) => {
       const next = new Set(prev);
       if (next.has(dirPath)) next.delete(dirPath);
       else next.add(dirPath);
       return next;
     });
+    if (willExpand && dirEntriesMap[dirPath] === undefined) {
+      void loadDirectory(dirPath, includeIgnored).catch(() => {});
+    }
   };
 
   const renderTreeNodes = (nodes: WorkspaceFileEntry[], depth: number): React.ReactNode => {
-    const forceExpand = treeQuery.trim().length > 0;
     return nodes.map((node) => {
       const padLeft = 10 + depth * 14;
       if (node.isDir) {
-        const expanded = forceExpand || expandedDirs.has(node.path);
+        const expanded = expandedDirs.has(node.path);
+        const isLoadingDir = loadingDirs.has(node.path);
+        const children = dirEntriesMap[node.path] ?? node.children;
         return (
           <div key={node.path}>
             <button
@@ -849,7 +946,9 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
               style={{ paddingLeft: `${padLeft}px` }}
               className="w-full pr-2 py-1 flex items-center gap-1.5 text-left text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
             >
-              {expanded ? (
+              {isLoadingDir ? (
+                <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin opacity-70" />
+              ) : expanded ? (
                 <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-70" />
               ) : (
                 <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-70" />
@@ -861,8 +960,8 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
               )}
               <span className="truncate">{node.name}</span>
             </button>
-            {expanded && node.children && node.children.length > 0 && (
-              <div>{renderTreeNodes(node.children, depth + 1)}</div>
+            {expanded && children && children.length > 0 && (
+              <div>{renderTreeNodes(children, depth + 1)}</div>
             )}
           </div>
         );
@@ -1009,7 +1108,59 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
 
         {/* File Tree Body */}
         <div className="flex-1 min-h-0 overflow-y-auto py-1">
-          {treeLoading && tree.length === 0 ? (
+          {treeQuery.trim() ? (
+            filterLoading && filteredFiles.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--text-muted)]">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>{tr('正在全项目检索文件...', 'Searching project files...')}</span>
+              </div>
+            ) : filteredFiles.length === 0 ? (
+              <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)]">
+                {tr('没有匹配的文件', 'No matching files')}
+              </div>
+            ) : (
+              <div>
+                {filteredFiles.map((item) => {
+                  const selected = activePath === item.path;
+                  const dirty = dirtyPaths.has(item.path);
+                  const dirPart = item.path.includes('/')
+                    ? item.path.slice(0, item.path.lastIndexOf('/'))
+                    : '';
+                  return (
+                    <button
+                      key={item.path}
+                      type="button"
+                      onClick={() => void openFile(item.path)}
+                      title={item.path}
+                      className={`w-full px-2.5 py-1.5 flex items-start gap-1.5 text-left text-xs cursor-pointer transition-colors ${
+                        selected
+                          ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-medium'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <span className="mt-0.5">{renderFileIcon(item.fileName)}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate flex-1">{item.fileName}</span>
+                          {dirty && (
+                            <span
+                              title={tr('有未保存修改', 'Unsaved changes')}
+                              className="w-1.5 h-1.5 rounded-full bg-[#f0c674] shrink-0"
+                            />
+                          )}
+                        </div>
+                        {dirPart && (
+                          <div className="text-[10.5px] font-mono text-[var(--text-muted)] truncate">
+                            {dirPart}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )
+          ) : treeLoading && rootEntries.length === 0 ? (
             <div className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--text-muted)]">
               <Loader2 className="w-4 h-4 animate-spin" />
               <span>{tr('正在加载文件列表...', 'Loading files...')}</span>
@@ -1028,19 +1179,12 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                 {tr('重试', 'Retry')}
               </button>
             </div>
-          ) : visibleTree.length === 0 ? (
+          ) : rootEntries.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)]">
-              {treeQuery
-                ? tr('没有匹配的文件', 'No matching files')
-                : tr('该目录为空', 'Directory is empty')}
+              {tr('该目录为空', 'Directory is empty')}
             </div>
           ) : (
-            renderTreeNodes(visibleTree, 0)
-          )}
-          {truncated && (
-            <div className="px-3 py-2 text-[10.5px] text-[var(--text-muted)] border-t border-[var(--border-subtle)] mt-1">
-              {tr('目录文件较多，仅展示前 2000 项', 'Showing first 2,000 entries')}
-            </div>
+            renderTreeNodes(rootEntries, 0)
           )}
         </div>
       </div>

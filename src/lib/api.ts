@@ -43,6 +43,7 @@ import type {
   WorkspaceFileContentResponse,
   WorkspaceFileSaveResponse,
   WorkspaceFileTreeResponse,
+  WorkspaceLineBlameResponse,
   WorkspaceSearchRequest,
   WorkspaceSearchResponse,
 } from '../../shared/types';
@@ -670,16 +671,37 @@ export const api = {
     }),
 
   // Service Workspace Files
-  getServiceFileTree: (serviceId: string, includeIgnored = false) =>
-    request<WorkspaceFileTreeResponse>(
-      `/api/services/${encodeURIComponent(serviceId)}/files/tree${
-        includeIgnored ? '?includeIgnored=true' : ''
-      }`
-    ),
+  getServiceFileTree: (
+    serviceId: string,
+    includeIgnored = false,
+    options?: { dir?: string; lazy?: boolean }
+  ) => {
+    const params = new URLSearchParams();
+    if (includeIgnored) params.set('includeIgnored', 'true');
+    if (options?.lazy) params.set('lazy', 'true');
+    if (options?.dir !== undefined) params.set('dir', options.dir);
+    const qs = params.toString();
+    return request<WorkspaceFileTreeResponse>(
+      `/api/services/${encodeURIComponent(serviceId)}/files/tree${qs ? `?${qs}` : ''}`
+    );
+  },
 
   getServiceFileContent: (serviceId: string, relPath: string) =>
     request<WorkspaceFileContentResponse>(
       `/api/services/${encodeURIComponent(serviceId)}/files/content?path=${encodeURIComponent(relPath)}`
+    ),
+
+  getServiceFileLineBlame: (
+    serviceId: string,
+    relPath: string,
+    line: number,
+    signal?: AbortSignal
+  ) =>
+    request<WorkspaceLineBlameResponse>(
+      `/api/services/${encodeURIComponent(serviceId)}/files/blame?path=${encodeURIComponent(
+        relPath
+      )}&line=${encodeURIComponent(String(line))}`,
+      { signal }
     ),
 
   saveServiceFileContent: (

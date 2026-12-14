@@ -1,4 +1,6 @@
+use crate::port_manager::hide_window;
 use crate::server::AppState;
+use crate::wsl;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -8,11 +10,12 @@ use serde_json::json;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::process::Command;
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_TREE_ENTRIES: usize = 2000;
-const MAX_TREE_DEPTH: usize = 6;
+const MAX_TREE_ENTRIES: usize = 20_000;
+const MAX_TREE_DEPTH: usize = 16;
 
 const IGNORED_DIRS: &[&str] = &[
     "node_modules",
@@ -48,12 +51,18 @@ pub struct WorkspaceFileEntry {
     pub mtime_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<WorkspaceFileEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_children: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceFileTreeResponse {
     pub root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lazy: Option<bool>,
     pub truncated: bool,
     pub entries: Vec<WorkspaceFileEntry>,
 }
@@ -80,10 +89,38 @@ pub struct WorkspaceFileSaveResponse {
     pub mtime_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLineBlameResponse {
+    pub is_git_repo: bool,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_mail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_time_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncommitted: Option<bool>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileTreeQuery {
     pub include_ignored: Option<bool>,
+    pub dir: Option<String>,
+    pub lazy: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileBlameQuery {
+    pub path: Option<String>,
+    pub line: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -348,6 +385,7 @@ fn scan_dir_recursive(
                 size: None,
                 mtime_ms: None,
                 children: Some(children),
+                has_children: None,
             });
         } else {
             out.push(WorkspaceFileEntry {
@@ -357,10 +395,124 @@ fn scan_dir_recursive(
                 size: Some(meta.len()),
                 mtime_ms: Some(mtime_to_ms(&meta)),
                 children: None,
+                has_children: None,
             });
         }
     }
     out
+}
+
+pub fn list_workspace_directory(
+    root: &Path,
+    raw_dir: &str,
+    include_ignored: bool,
+) -> Result<WorkspaceFileTreeResponse, (StatusCode, String)> {
+    if !root.exists() || !root.is_dir() {
+        return Err((StatusCode::BAD_REQUEST, "服务工作目录不存在或不是文件夹".into()));
+    }
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("无法访问服务工作目录: {}", e)))?;
+
+    let (target_dir, rel_prefix) = if raw_dir.trim().is_empty() {
+        (canonical_root.clone(), String::new())
+    } else {
+        let parts = normalize_and_validate_rel_path(raw_dir)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let mut candidate = canonical_root.clone();
+        for seg in &parts {
+            candidate.push(seg);
+        }
+        if !candidate.exists() {
+            return Err((StatusCode::NOT_FOUND, "目录不存在".into()));
+        }
+        let canonical_target = fs::canonicalize(&candidate)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("无法解析目录路径: {}", e)))?;
+        if !is_path_within(&canonical_root, &canonical_target) {
+            return Err((StatusCode::FORBIDDEN, "禁止访问服务工作目录之外的目录".into()));
+        }
+        if !canonical_target.is_dir() {
+            return Err((StatusCode::BAD_REQUEST, "目标路径不是目录".into()));
+        }
+        (canonical_target, parts.join("/"))
+    };
+
+    let read_dir = fs::read_dir(&target_dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("读取目录失败: {}", e)))?;
+
+    let mut raw_items: Vec<(String, fs::Metadata)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            let Ok(canon) = fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            if !is_path_within(&canonical_root, &canon) {
+                continue;
+            }
+        }
+        let Ok(meta) = fs::metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_dir() && !include_ignored && is_ignored_dir_name(&name) {
+            continue;
+        }
+        raw_items.push((name, meta));
+    }
+
+    raw_items.sort_by(|a, b| {
+        let dir_ord = b.1.is_dir().cmp(&a.1.is_dir());
+        if dir_ord != std::cmp::Ordering::Equal {
+            dir_ord
+        } else {
+            a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())
+        }
+    });
+
+    let entries: Vec<WorkspaceFileEntry> = raw_items
+        .into_iter()
+        .map(|(name, meta)| {
+            let rel_path = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{}", rel_prefix, name)
+            };
+            if meta.is_dir() {
+                WorkspaceFileEntry {
+                    name,
+                    path: rel_path,
+                    is_dir: true,
+                    size: None,
+                    mtime_ms: None,
+                    children: None,
+                    has_children: Some(true),
+                }
+            } else {
+                WorkspaceFileEntry {
+                    name,
+                    path: rel_path,
+                    is_dir: false,
+                    size: Some(meta.len()),
+                    mtime_ms: Some(mtime_to_ms(&meta)),
+                    children: None,
+                    has_children: None,
+                }
+            }
+        })
+        .collect();
+
+    Ok(WorkspaceFileTreeResponse {
+        root: root.to_string_lossy().to_string(),
+        dir: Some(rel_prefix),
+        lazy: Some(true),
+        truncated: false,
+        entries,
+    })
 }
 
 pub fn build_file_tree(
@@ -385,6 +537,8 @@ pub fn build_file_tree(
     );
     Ok(WorkspaceFileTreeResponse {
         root: root.to_string_lossy().to_string(),
+        dir: None,
+        lazy: None,
         truncated,
         entries,
     })
@@ -468,6 +622,108 @@ pub fn write_workspace_file(
     })
 }
 
+fn path_for_git_cli(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{}", unc);
+        }
+        if let Some(local) = s.strip_prefix(r"\\?\") {
+            return local.to_string();
+        }
+    }
+    s
+}
+
+fn parse_git_blame_porcelain(stdout: &str) -> WorkspaceLineBlameResponse {
+    let mut lines = stdout.lines();
+    let Some(first) = lines.next().map(str::trim) else {
+        return WorkspaceLineBlameResponse {
+            is_git_repo: true,
+            available: false,
+            commit: None,
+            author: None,
+            author_mail: None,
+            author_time_ms: None,
+            summary: None,
+            uncommitted: None,
+        };
+    };
+    let full_hash = first.split_whitespace().next().unwrap_or("");
+    let is_hex = full_hash.len() >= 7
+        && full_hash.len() <= 40
+        && full_hash.chars().all(|c| c.is_ascii_hexdigit());
+    if !is_hex {
+        return WorkspaceLineBlameResponse {
+            is_git_repo: true,
+            available: false,
+            commit: None,
+            author: None,
+            author_mail: None,
+            author_time_ms: None,
+            summary: None,
+            uncommitted: None,
+        };
+    }
+
+    let uncommitted = full_hash.chars().all(|c| c == '0');
+    let mut author = String::new();
+    let mut author_mail = String::new();
+    let mut author_time_sec: u64 = 0;
+    let mut summary = String::new();
+
+    for ln in lines {
+        if ln.starts_with('\t') {
+            break;
+        }
+        if let Some(v) = ln.strip_prefix("author ") {
+            author = v.trim().to_string();
+        } else if let Some(v) = ln.strip_prefix("author-mail ") {
+            author_mail = v.trim().trim_matches(|c| c == '<' || c == '>').to_string();
+        } else if let Some(v) = ln.strip_prefix("author-time ") {
+            if let Ok(parsed) = v.trim().parse::<u64>() {
+                author_time_sec = parsed;
+            }
+        } else if let Some(v) = ln.strip_prefix("summary ") {
+            summary = v.trim().to_string();
+        }
+    }
+
+    WorkspaceLineBlameResponse {
+        is_git_repo: true,
+        available: true,
+        commit: Some(if uncommitted {
+            "00000000".into()
+        } else {
+            full_hash.chars().take(8).collect()
+        }),
+        author: if uncommitted {
+            Some("Not Committed Yet".into())
+        } else if author.is_empty() {
+            None
+        } else {
+            Some(author)
+        },
+        author_mail: if uncommitted || author_mail.is_empty() {
+            None
+        } else {
+            Some(author_mail)
+        },
+        author_time_ms: if author_time_sec > 0 {
+            Some(author_time_sec.saturating_mul(1000))
+        } else {
+            None
+        },
+        summary: if uncommitted || summary.is_empty() {
+            None
+        } else {
+            Some(summary)
+        },
+        uncommitted: Some(uncommitted),
+    }
+}
+
 // --- Axum HTTP Handlers ---
 
 pub async fn get_service_file_tree(
@@ -483,12 +739,123 @@ pub async fn get_service_file_tree(
         return err_resp(StatusCode::NOT_FOUND, "未找到服务");
     };
     let include_ignored = q.include_ignored.unwrap_or(false);
-    let res = tokio::task::spawn_blocking(move || build_file_tree(Path::new(&cwd), include_ignored))
-        .await;
+    let lazy = q.lazy.unwrap_or(false);
+    let dir = q.dir;
+    let res = tokio::task::spawn_blocking(move || {
+        if lazy || dir.is_some() {
+            list_workspace_directory(Path::new(&cwd), dir.as_deref().unwrap_or(""), include_ignored)
+        } else {
+            build_file_tree(Path::new(&cwd), include_ignored)
+        }
+    })
+    .await;
     match res {
         Ok(Ok(tree)) => Json(tree).into_response(),
         Ok(Err((st, msg))) => err_resp(st, msg),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("扫描文件失败: {}", e)),
+    }
+}
+
+pub async fn get_service_file_blame(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<FileBlameQuery>,
+) -> Response {
+    let svc_info = {
+        let cfg = state.config.read().await;
+        cfg.services
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.cwd.clone(), s.wsl_distro.clone()))
+    };
+    let Some((cwd, wsl_distro)) = svc_info else {
+        return err_resp(StatusCode::NOT_FOUND, "未找到服务");
+    };
+    let line = q.line.unwrap_or(0);
+    if line < 1 {
+        return err_resp(StatusCode::BAD_REQUEST, "行号必须为正整数");
+    }
+    let rel_raw = q.path.unwrap_or_default();
+
+    let resolved = tokio::task::spawn_blocking(move || {
+        let root = if let Some(distro) = wsl_distro {
+            match wsl::project_path_candidates(&distro, &cwd) {
+                Ok([primary, legacy]) => {
+                    let p = PathBuf::from(&primary);
+                    if p.is_dir() {
+                        p
+                    } else {
+                        PathBuf::from(legacy)
+                    }
+                }
+                Err(_) => PathBuf::from(cwd),
+            }
+        } else {
+            PathBuf::from(cwd)
+        };
+        let (_target, rel_path) = resolve_existing_file(&root, &rel_raw)?;
+        let canonical_root = fs::canonicalize(&root)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("服务工作目录不可访问: {}", e)))?;
+        Ok::<(String, String), (StatusCode, String)>((path_for_git_cli(&canonical_root), rel_path))
+    })
+    .await;
+
+    let (git_root, rel_path) = match resolved {
+        Ok(Ok(pair)) => pair,
+        Ok(Err((st, msg))) => return err_resp(st, msg),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("解析路径失败: {}", e)),
+    };
+
+    let range = format!("{},{}", line, line);
+    let mut cmd = Command::new("git");
+    hide_window(&mut cmd);
+    cmd.args([
+        "-C",
+        &git_root,
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "i18n.logOutputEncoding=utf-8",
+        "blame",
+        "-L",
+        &range,
+        "--porcelain",
+        "--",
+        &rel_path,
+    ]);
+
+    let output = tokio::time::timeout(Duration::from_secs(4), cmd.output()).await;
+    match output {
+        Ok(Ok(out)) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            Json(parse_git_blame_porcelain(&stdout)).into_response()
+        }
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            let is_git_repo = !stderr.contains("not a git repository");
+            Json(WorkspaceLineBlameResponse {
+                is_git_repo,
+                available: false,
+                commit: None,
+                author: None,
+                author_mail: None,
+                author_time_ms: None,
+                summary: None,
+                uncommitted: None,
+            })
+            .into_response()
+        }
+        _ => Json(WorkspaceLineBlameResponse {
+            is_git_repo: false,
+            available: false,
+            commit: None,
+            author: None,
+            author_mail: None,
+            author_time_ms: None,
+            summary: None,
+            uncommitted: None,
+        })
+        .into_response(),
     }
 }
 

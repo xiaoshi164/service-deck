@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { TextDecoder } from 'node:util';
@@ -6,11 +7,12 @@ import type {
   WorkspaceFileEntry,
   WorkspaceFileSaveResponse,
   WorkspaceFileTreeResponse,
+  WorkspaceLineBlameResponse,
 } from '../shared/types.js';
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_TREE_ENTRIES = 2000;
-const MAX_TREE_DEPTH = 6;
+const MAX_TREE_ENTRIES = 20000;
+const MAX_TREE_DEPTH = 16;
 
 const IGNORED_DIRS = new Set([
   'node_modules',
@@ -281,6 +283,110 @@ function scanDirRecursive(
   return out;
 }
 
+export function listWorkspaceDirectory(
+  root: string,
+  rawDir = '',
+  includeIgnored = false
+): WorkspaceFileTreeResponse {
+  if (!root || !fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+    throw new WorkspaceFileError(400, '服务工作目录不存在或不是文件夹');
+  }
+  const canonicalRoot = fs.realpathSync(root);
+  let targetDir = canonicalRoot;
+  let relPrefix = '';
+  if (rawDir && rawDir.trim()) {
+    const parts = normalizeAndValidateRelPath(rawDir);
+    const candidate = path.join(canonicalRoot, ...parts);
+    if (!fs.existsSync(candidate)) {
+      throw new WorkspaceFileError(404, '目录不存在');
+    }
+    let canonicalTarget: string;
+    try {
+      canonicalTarget = fs.realpathSync(candidate);
+    } catch (err: unknown) {
+      throw new WorkspaceFileError(
+        400,
+        `无法解析目录路径: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (!isPathWithin(canonicalRoot, canonicalTarget)) {
+      throw new WorkspaceFileError(403, '禁止访问服务工作目录之外的目录');
+    }
+    if (!fs.statSync(canonicalTarget).isDirectory()) {
+      throw new WorkspaceFileError(400, '目标路径不是目录');
+    }
+    targetDir = canonicalTarget;
+    relPrefix = parts.join('/');
+  }
+
+  let dirents: fs.Dirent[];
+  try {
+    dirents = fs.readdirSync(targetDir, { withFileTypes: true });
+  } catch (err: unknown) {
+    throw new WorkspaceFileError(
+      500,
+      `读取目录失败: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  const items: Array<{ name: string; fullPath: string; stat: fs.Stats }> = [];
+  for (const d of dirents) {
+    if (!d.name) continue;
+    const fullPath = path.join(targetDir, d.name);
+    if (d.isSymbolicLink()) {
+      try {
+        const real = fs.realpathSync(fullPath);
+        if (!isPathWithin(canonicalRoot, real)) continue;
+      } catch {
+        continue;
+      }
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (stat.isDirectory() && !includeIgnored && isIgnoredDirName(d.name)) {
+      continue;
+    }
+    items.push({ name: d.name, fullPath, stat });
+  }
+
+  items.sort((a, b) => {
+    const dirDiff = Number(b.stat.isDirectory()) - Number(a.stat.isDirectory());
+    if (dirDiff !== 0) return dirDiff;
+    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  });
+
+  const entries: WorkspaceFileEntry[] = items.map((item) => {
+    const relPath = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+    if (item.stat.isDirectory()) {
+      return {
+        name: item.name,
+        path: relPath,
+        isDir: true,
+        hasChildren: true,
+      };
+    }
+    return {
+      name: item.name,
+      path: relPath,
+      isDir: false,
+      size: item.stat.size,
+      mtimeMs: Math.round(item.stat.mtimeMs),
+    };
+  });
+
+  return {
+    root,
+    dir: relPrefix,
+    lazy: true,
+    truncated: false,
+    entries,
+  };
+}
+
 export function buildWorkspaceFileTree(
   root: string,
   includeIgnored = false
@@ -347,4 +453,97 @@ export function writeWorkspaceFile(
     size: stat.size,
     mtimeMs: Math.round(stat.mtimeMs),
   };
+}
+
+function parseGitBlamePorcelain(stdout: string): WorkspaceLineBlameResponse {
+  const lines = stdout.split(/\r?\n/);
+  if (lines.length === 0 || !lines[0].trim()) {
+    return { isGitRepo: true, available: false };
+  }
+  const firstTokens = lines[0].trim().split(/\s+/);
+  const fullHash = firstTokens[0] || '';
+  if (!/^[0-9a-f]{7,40}$/i.test(fullHash)) {
+    return { isGitRepo: true, available: false };
+  }
+  const uncommitted = /^0+$/.test(fullHash);
+  let author = '';
+  let authorMail = '';
+  let authorTimeSec = 0;
+  let summary = '';
+
+  for (let i = 1; i < lines.length; i++) {
+    const ln = lines[i];
+    if (ln.startsWith('\t')) break;
+    if (ln.startsWith('author ')) author = ln.slice('author '.length).trim();
+    else if (ln.startsWith('author-mail ')) {
+      authorMail = ln.slice('author-mail '.length).trim().replace(/^<|>$/g, '');
+    } else if (ln.startsWith('author-time ')) {
+      const parsed = Number(ln.slice('author-time '.length).trim());
+      if (Number.isFinite(parsed) && parsed > 0) authorTimeSec = parsed;
+    } else if (ln.startsWith('summary ')) {
+      summary = ln.slice('summary '.length).trim();
+    }
+  }
+
+  return {
+    isGitRepo: true,
+    available: true,
+    commit: uncommitted ? '00000000' : fullHash.slice(0, 8),
+    author: uncommitted ? 'Not Committed Yet' : author || undefined,
+    authorMail: uncommitted ? undefined : authorMail || undefined,
+    authorTimeMs: authorTimeSec > 0 ? authorTimeSec * 1000 : undefined,
+    summary: uncommitted ? undefined : summary || undefined,
+    uncommitted,
+  };
+}
+
+export async function getWorkspaceLineBlame(
+  root: string,
+  rawRel: string,
+  line: number
+): Promise<WorkspaceLineBlameResponse> {
+  if (!Number.isInteger(line) || line < 1) {
+    throw new WorkspaceFileError(400, '行号必须为正整数');
+  }
+  const { relPath } = resolveExistingFile(root, rawRel);
+  const canonicalRoot = fs.realpathSync(root);
+
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      [
+        '-C',
+        canonicalRoot,
+        '-c',
+        'core.quotepath=false',
+        '-c',
+        'i18n.logOutputEncoding=utf-8',
+        'blame',
+        '-L',
+        `${line},${line}`,
+        '--porcelain',
+        '--',
+        relPath,
+      ],
+      {
+        windowsHide: true,
+        timeout: 4000,
+        maxBuffer: 256 * 1024,
+        encoding: 'utf8',
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const msg = `${stderr || ''} ${err.message || ''}`.toLowerCase();
+          if (msg.includes('not a git repository') || msg.includes('enoent')) {
+            resolve({ isGitRepo: false, available: false });
+          } else {
+            // Untracked file or line out of range in git repo
+            resolve({ isGitRepo: true, available: false });
+          }
+          return;
+        }
+        resolve(parseGitBlamePorcelain(stdout || ''));
+      }
+    );
+  });
 }

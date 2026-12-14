@@ -724,10 +724,14 @@ export interface WorkspaceFileEntry {
   size?: number;
   mtimeMs?: number;
   children?: WorkspaceFileEntry[];
+  /** Present in lazy directory mode when children are not yet loaded */
+  hasChildren?: boolean;
 }
 
 export interface WorkspaceFileTreeResponse {
   root: string;
+  dir?: string;
+  lazy?: boolean;
   truncated: boolean;
   entries: WorkspaceFileEntry[];
 }
@@ -746,6 +750,17 @@ export interface WorkspaceFileSaveResponse {
   path: string;
   size: number;
   mtimeMs: number;
+}
+
+export interface WorkspaceLineBlameResponse {
+  isGitRepo: boolean;
+  available: boolean;
+  commit?: string;
+  author?: string;
+  authorMail?: string;
+  authorTimeMs?: number;
+  summary?: string;
+  uncommitted?: boolean;
 }
 
 export type WorkspaceSearchMode = 'text' | 'endpoints' | 'files';

@@ -18,7 +18,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -3202,6 +3202,104 @@ setInterval(() => {}, 10000);`);
                 m.path === 'frontend/a/b/c/d/e/f/g/OrderApiClient.ts'
             )
           );
+
+          // 6. Lazy directory listing reaches arbitrary depth without 2000-entry truncation & blocks traversal
+          const lazyDeep = await apiJson(
+            baseUrl,
+            token,
+            'GET',
+            `/api/services/${encodeURIComponent(svcId)}/files/tree?lazy=true&dir=${encodeURIComponent(
+              'frontend/a/b/c/d/e/f/g'
+            )}`
+          );
+          assert.equal(lazyDeep.status, 200);
+          assert.equal(lazyDeep.json.lazy, true);
+          assert.equal(lazyDeep.json.truncated, false);
+          assert.equal(lazyDeep.json.entries.length, 1);
+          assert.equal(lazyDeep.json.entries[0].name, 'OrderApiClient.ts');
+
+          const lazyEscape = await apiJson(
+            baseUrl,
+            token,
+            'GET',
+            `/api/services/${encodeURIComponent(svcId)}/files/tree?lazy=true&dir=../../`
+          );
+          assert.equal(lazyEscape.status, 400);
+
+          // 7. Git blame gracefully reports non-git repo, then resolves real author & uncommitted lines once initialized
+          const nonGitBlame = await apiJson(
+            baseUrl,
+            token,
+            'GET',
+            `/api/services/${encodeURIComponent(svcId)}/files/blame?path=${encodeURIComponent(
+              'src/main/java/com/acme/order/web/OrderController.java'
+            )}&line=4`
+          );
+          assert.equal(nonGitBlame.status, 200);
+          assert.equal(nonGitBlame.json.isGitRepo, false);
+          assert.equal(nonGitBlame.json.available, false);
+
+          let hasGit = true;
+          try {
+            execFileSync('git', ['--version'], { stdio: 'ignore', windowsHide: true });
+          } catch {
+            hasGit = false;
+          }
+          if (hasGit) {
+            execFileSync('git', ['init'], { cwd: searchRepoDir, stdio: 'ignore', windowsHide: true });
+            execFileSync('git', ['config', 'user.name', 'Alice Tester'], {
+              cwd: searchRepoDir,
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+            execFileSync('git', ['config', 'user.email', 'alice@example.com'], {
+              cwd: searchRepoDir,
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+            execFileSync('git', ['add', '.'], { cwd: searchRepoDir, stdio: 'ignore', windowsHide: true });
+            execFileSync('git', ['commit', '-m', 'feat: add order controller'], {
+              cwd: searchRepoDir,
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+
+            const committedBlame = await apiJson(
+              baseUrl,
+              token,
+              'GET',
+              `/api/services/${encodeURIComponent(svcId)}/files/blame?path=${encodeURIComponent(
+                'src/main/java/com/acme/order/web/OrderController.java'
+              )}&line=4`
+            );
+            assert.equal(committedBlame.status, 200);
+            assert.equal(committedBlame.json.isGitRepo, true);
+            assert.equal(committedBlame.json.available, true);
+            assert.equal(committedBlame.json.uncommitted, false);
+            assert.equal(committedBlame.json.author, 'Alice Tester');
+            assert.equal(committedBlame.json.authorMail, 'alice@example.com');
+            assert.equal(committedBlame.json.summary, 'feat: add order controller');
+            assert.ok(committedBlame.json.commit && committedBlame.json.commit.length >= 7);
+
+            // Append an uncommitted line and verify uncommitted detection
+            fs.appendFileSync(
+              path.join(searchRepoDir, 'src/main/java/com/acme/order/web/OrderController.java'),
+              '// local uncommitted note\n',
+              'utf-8'
+            );
+            const dirtyBlame = await apiJson(
+              baseUrl,
+              token,
+              'GET',
+              `/api/services/${encodeURIComponent(svcId)}/files/blame?path=${encodeURIComponent(
+                'src/main/java/com/acme/order/web/OrderController.java'
+              )}&line=13`
+            );
+            assert.equal(dirtyBlame.status, 200);
+            assert.equal(dirtyBlame.json.isGitRepo, true);
+            assert.equal(dirtyBlame.json.available, true);
+            assert.equal(dirtyBlame.json.uncommitted, true);
+          }
         },
         results
       );

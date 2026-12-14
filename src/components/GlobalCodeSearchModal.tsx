@@ -10,16 +10,19 @@ import {
   FileSearch,
   FileText,
   Filter,
+  GitCommitHorizontal,
   Loader2,
   Regex,
   Route,
   Search,
+  User,
   WholeWord,
   X,
 } from 'lucide-react';
 import type {
   AppConfig,
   WorkspaceFileContentResponse,
+  WorkspaceLineBlameResponse,
   WorkspaceSearchMatch,
   WorkspaceSearchMode,
 } from '../../shared/types';
@@ -67,6 +70,24 @@ function formatSize(bytes?: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatBlameDate(ms?: number): { relative: string; full: string } {
+  if (!ms) return { relative: '', full: '' };
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const full = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  let relative = full.slice(0, 10);
+  if (diffSec < 60) relative = '刚刚';
+  else if (diffSec < 3600) relative = `${Math.floor(diffSec / 60)} 分钟前`;
+  else if (diffSec < 86400) relative = `${Math.floor(diffSec / 3600)} 小时前`;
+  else if (diffSec < 86400 * 30) relative = `${Math.floor(diffSec / 86400)} 天前`;
+  else if (diffSec < 86400 * 365) relative = `${Math.floor(diffSec / (86400 * 30))} 个月前`;
+  else relative = `${Math.floor(diffSec / (86400 * 365))} 年前`;
+  return { relative, full };
 }
 
 function renderFileIcon(name: string) {
@@ -168,6 +189,15 @@ export const GlobalCodeSearchModal: React.FC<GlobalCodeSearchModalProps> = ({
     data: WorkspaceFileContentResponse | null;
     error: string | null;
   }>({ key: '', loading: false, data: null, error: null });
+
+  // Single-line Git Blame state + cache (for inspected line in preview)
+  const [inspectedLine, setInspectedLine] = useState<number | null>(null);
+  const blameCacheRef = useRef<Map<string, WorkspaceLineBlameResponse>>(new Map());
+  const [blameState, setBlameState] = useState<{
+    line: number | null;
+    loading: boolean;
+    data: WorkspaceLineBlameResponse | null;
+  }>({ line: null, loading: false, data: null });
 
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -276,6 +306,53 @@ export const GlobalCodeSearchModal: React.FC<GlobalCodeSearchModalProps> = ({
   ]);
 
   const selectedMatch = matches[selectedIdx] || null;
+  const activePreviewLine = inspectedLine ?? selectedMatch?.line ?? null;
+
+  // Reset clicked preview line when changing search result
+  useEffect(() => {
+    setInspectedLine(null);
+  }, [selectedIdx, selectedMatch?.serviceId, selectedMatch?.path, selectedMatch?.line]);
+
+  // Fetch single-line Git Blame for active preview line
+  useEffect(() => {
+    if (!selectedMatch || !activePreviewLine || activePreviewLine < 1) {
+      setBlameState({ line: null, loading: false, data: null });
+      return;
+    }
+    const cacheKey = `${selectedMatch.serviceId}::${selectedMatch.path}::${activePreviewLine}`;
+    const cached = blameCacheRef.current.get(cacheKey);
+    if (cached) {
+      setBlameState({ line: activePreviewLine, loading: false, data: cached });
+      return;
+    }
+    const controller = new AbortController();
+    setBlameState({ line: activePreviewLine, loading: true, data: null });
+    void api
+      .getServiceFileLineBlame(
+        selectedMatch.serviceId,
+        selectedMatch.path,
+        activePreviewLine,
+        controller.signal
+      )
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        if (blameCacheRef.current.size > 120) {
+          const firstKey = blameCacheRef.current.keys().next().value;
+          if (firstKey) blameCacheRef.current.delete(firstKey);
+        }
+        blameCacheRef.current.set(cacheKey, res);
+        setBlameState({ line: activePreviewLine, loading: false, data: res });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setBlameState({ line: activePreviewLine, loading: false, data: null });
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [selectedMatch?.serviceId, selectedMatch?.path, activePreviewLine]);
 
   // Keep selected result row visible in left list
   useEffect(() => {
@@ -923,6 +1000,96 @@ export const GlobalCodeSearchModal: React.FC<GlobalCodeSearchModalProps> = ({
                   </div>
                 </div>
 
+                {/* Git Blame Strip for Active Preview Line */}
+                {activePreviewLine &&
+                  (blameState.loading || blameState.data?.available) && (
+                    <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 bg-[var(--bg-sidebar)]/85 border-b border-[var(--border-subtle)] text-[11.5px]">
+                      {blameState.loading ? (
+                        <div className="flex items-center gap-1.5 text-[var(--text-muted)]">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          <span>
+                            {tr(
+                              `正在查询第 ${activePreviewLine} 行 Git 作者...`,
+                              `Loading Git blame for line ${activePreviewLine}...`
+                            )}
+                          </span>
+                        </div>
+                      ) : blameState.data?.uncommitted ? (
+                        <div className="flex items-center gap-2 min-w-0">
+                          <User className="w-3.5 h-3.5 text-[#f0c674] shrink-0" />
+                          <span className="px-1.5 py-[0.5px] rounded bg-[#f0c674]/18 text-[#f0c674] font-medium shrink-0">
+                            {tr('未提交修改', 'Uncommitted')}
+                          </span>
+                          <span className="text-[var(--text-muted)] truncate">
+                            {tr(
+                              `第 ${activePreviewLine} 行属于工作区本地修改，尚未 commit`,
+                              `Line ${activePreviewLine} has local uncommitted changes`
+                            )}
+                          </span>
+                        </div>
+                      ) : blameState.data?.available ? (
+                        (() => {
+                          const { relative, full } = formatBlameDate(blameState.data.authorTimeMs);
+                          return (
+                            <>
+                              <div className="flex items-center gap-2 min-w-0 flex-1">
+                                <span
+                                  title={
+                                    blameState.data.authorMail
+                                      ? `${blameState.data.author || ''} <${blameState.data.authorMail}>`
+                                      : blameState.data.author
+                                  }
+                                  className="inline-flex items-center gap-1 font-medium text-[var(--text-primary)] shrink-0"
+                                >
+                                  <User className="w-3.5 h-3.5 text-[#70b8ff]" />
+                                  <span>{blameState.data.author || tr('未知作者', 'Unknown')}</span>
+                                </span>
+                                {relative && (
+                                  <span
+                                    title={full}
+                                    className="text-[var(--text-muted)] shrink-0 tabular-nums"
+                                  >
+                                    {relative}
+                                  </span>
+                                )}
+                                {blameState.data.commit && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void navigator.clipboard.writeText(blameState.data!.commit!);
+                                      onShowToast?.(
+                                        tr(
+                                          `已复制 Commit: ${blameState.data!.commit}`,
+                                          `Copied commit: ${blameState.data!.commit}`
+                                        )
+                                      );
+                                    }}
+                                    title={tr('点击复制 Commit Hash', 'Click to copy commit hash')}
+                                    className="inline-flex items-center gap-1 px-1.5 py-[0.5px] rounded bg-[var(--bg-deep)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-mono text-[10.5px] text-[var(--accent-text)] shrink-0 cursor-pointer"
+                                  >
+                                    <GitCommitHorizontal className="w-3 h-3" />
+                                    <span>{blameState.data.commit}</span>
+                                  </button>
+                                )}
+                                {blameState.data.summary && (
+                                  <span
+                                    title={blameState.data.summary}
+                                    className="text-[var(--text-secondary)] truncate"
+                                  >
+                                    {blameState.data.summary}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[10.5px] font-mono text-[var(--text-muted)] shrink-0">
+                                L{activePreviewLine}
+                              </span>
+                            </>
+                          );
+                        })()
+                      ) : null}
+                    </div>
+                  )}
+
                 {/* Preview Body */}
                 <div className="flex-1 min-h-0 overflow-auto">
                   {previewState.loading ? (
@@ -955,14 +1122,16 @@ export const GlobalCodeSearchModal: React.FC<GlobalCodeSearchModalProps> = ({
                       )}
                       {previewSlice.htmlLines.map((html, idx) => {
                         const lineNum = previewSlice.startLine + idx;
-                        const isTarget = previewSlice.targetLine === lineNum;
+                        const isTarget = activePreviewLine === lineNum;
                         return (
                           <div
                             key={lineNum}
-                            ref={isTarget ? previewLineRef : undefined}
+                            ref={previewSlice.targetLine === lineNum ? previewLineRef : undefined}
+                            onClick={() => setInspectedLine(lineNum)}
                             onDoubleClick={() =>
                               openSelected({ ...selectedMatch, line: lineNum })
                             }
+                            title={tr('单击查看该行 Git 作者，双击在编辑器打开', 'Click to inspect Git blame, double-click to open')}
                             className={`flex items-start px-2 cursor-pointer ${
                               isTarget
                                 ? 'bg-[#3574f0]/24 border-l-2 border-l-[#56a8f5]'

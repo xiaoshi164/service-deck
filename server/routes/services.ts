@@ -14,6 +14,8 @@ import { inspectProjectAsync } from '../scanner.js';
 import {
   WorkspaceFileError,
   buildWorkspaceFileTree,
+  getWorkspaceLineBlame,
+  listWorkspaceDirectory,
   readWorkspaceFile,
   writeWorkspaceFile,
 } from '../workspaceFiles.js';
@@ -608,7 +610,13 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
     }
     try {
       const includeIgnored = req.query.includeIgnored === 'true' || req.query.includeIgnored === '1';
-      res.json(buildWorkspaceFileTree(svc.cwd, includeIgnored));
+      const lazy = req.query.lazy === 'true' || req.query.lazy === '1';
+      const dir = typeof req.query.dir === 'string' ? req.query.dir : undefined;
+      if (lazy || dir !== undefined) {
+        res.json(listWorkspaceDirectory(svc.cwd, dir || '', includeIgnored));
+      } else {
+        res.json(buildWorkspaceFileTree(svc.cwd, includeIgnored));
+      }
     } catch (err: unknown) {
       if (err instanceof WorkspaceFileError) {
         res.status(err.statusCode).json({ error: err.message });
@@ -627,6 +635,30 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
     try {
       const relPath = typeof req.query.path === 'string' ? req.query.path : '';
       res.json(readWorkspaceFile(svc.cwd, relPath));
+    } catch (err: unknown) {
+      if (err instanceof WorkspaceFileError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/services/:id/files/blame', async (req, res) => {
+    const svc = getConfig().services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    try {
+      const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+      const line = Number(req.query.line);
+      let root = svc.cwd;
+      if (svc.wslDistro) {
+        const resolved = await resolveExistingWslDir(svc.wslDistro, svc.cwd);
+        if (resolved) root = resolved;
+      }
+      res.json(await getWorkspaceLineBlame(root, relPath, line));
     } catch (err: unknown) {
       if (err instanceof WorkspaceFileError) {
         res.status(err.statusCode).json({ error: err.message });
