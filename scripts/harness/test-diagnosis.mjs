@@ -91,6 +91,7 @@ import {
   parseContentRangeTotal,
   parseReleaseAtomEntry,
   parseSha256SumsManifest,
+  pickLatestJsDelivrVersion,
   verifyUpdateExe,
 } from '../../dist-server/server/updater.js';
 import { LiveLogStore, mergeGroupLogTail, mergeLogEntries } from '../../dist-server/shared/logSync.js';
@@ -2969,7 +2970,7 @@ test('Updater falls back to github.com web endpoints on HTTP 403 rate limit and 
   const server = http.createServer((req, res) => {
     const url = req.url || '/';
     if (url === '/api/releases/latest') {
-      if (apiMode === 'rate_limit_403') {
+      if (apiMode === 'rate_limit_403' || apiMode === 'web_fail_cdn_ok') {
         res.writeHead(403, {
           'Content-Type': 'application/json',
           'x-ratelimit-remaining': '0',
@@ -3013,8 +3014,22 @@ test('Updater falls back to github.com web endpoints on HTTP 403 rate limit and 
     }
 
     if (url === '/demo/repo/releases/latest') {
+      if (apiMode === 'web_fail_cdn_ok') {
+        res.writeHead(502);
+        res.end('web unreachable');
+        return;
+      }
       res.writeHead(302, { Location: '/demo/repo/releases/tag/v9.8.7' });
       res.end();
+      return;
+    }
+    if (url === '/cdn/jsdelivr/demo/repo') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        type: 'gh',
+        name: 'demo/repo',
+        versions: [{ version: '9.10.0-beta.1' }, { version: '9.9.1' }, { version: '9.8.7' }],
+      }));
       return;
     }
     if (url === '/demo/repo/releases/tag/v9.8.7') {
@@ -3061,9 +3076,11 @@ test('Updater falls back to github.com web endpoints on HTTP 403 rate limit and 
 
   const prevApi = process.env.SERVICEDECK_UPDATE_API_URL;
   const prevWeb = process.env.SERVICEDECK_UPDATE_WEB_BASE_URL;
+  const prevCdn = process.env.SERVICEDECK_UPDATE_JSDELIVR_URL;
   const prevRepo = process.env.SERVICEDECK_UPDATE_REPO;
   process.env.SERVICEDECK_UPDATE_API_URL = `${baseUrl}/api/releases/latest`;
   process.env.SERVICEDECK_UPDATE_WEB_BASE_URL = baseUrl;
+  process.env.SERVICEDECK_UPDATE_JSDELIVR_URL = `${baseUrl}/cdn/jsdelivr/demo/repo`;
   process.env.SERVICEDECK_UPDATE_REPO = 'demo/repo';
 
   try {
@@ -3072,6 +3089,7 @@ test('Updater falls back to github.com web endpoints on HTTP 403 rate limit and 
     assert.equal(parseContentRangeTotal('bytes 0-0/4102246'), 4102246);
     assert.ok(htmlToSimpleMarkdown('&lt;h3&gt;Fix&lt;/h3&gt;&lt;li&gt;Done&lt;/li&gt;').includes('### Fix'));
     assert.equal(parseReleaseAtomEntry('<feed></feed>', 'v1.0.0'), null);
+    assert.equal(pickLatestJsDelivrVersion(['2.24.3', '2.25.0-beta.1', '2.24.4']), '2.24.4');
 
     const updater = createUpdaterController({ onTaskChange() {} });
 
@@ -3095,11 +3113,21 @@ test('Updater falls back to github.com web endpoints on HTTP 403 rate limit and 
     const cachedRes = await updater.checkForUpdates(true);
     assert.equal(ifNoneMatchSeen, 'W/"sd-etag-999"');
     assert.equal(cachedRes.latestVersion, '9.9.9');
+
+    // 3. Both GitHub API (403) and github.com web fail -> falls back to jsDelivr CDN tags API
+    apiMode = 'web_fail_cdn_ok';
+    const cdnRes = await updater.checkForUpdates(true);
+    assert.equal(cdnRes.latestVersion, '9.9.1');
+    assert.equal(cdnRes.hasUpdate, true);
+    assert.equal(cdnRes.setupAsset, undefined);
+    assert.ok(cdnRes.releaseUrl.endsWith('/demo/repo/releases/tag/v9.9.1'));
   } finally {
     if (prevApi === undefined) delete process.env.SERVICEDECK_UPDATE_API_URL;
     else process.env.SERVICEDECK_UPDATE_API_URL = prevApi;
     if (prevWeb === undefined) delete process.env.SERVICEDECK_UPDATE_WEB_BASE_URL;
     else process.env.SERVICEDECK_UPDATE_WEB_BASE_URL = prevWeb;
+    if (prevCdn === undefined) delete process.env.SERVICEDECK_UPDATE_JSDELIVR_URL;
+    else process.env.SERVICEDECK_UPDATE_JSDELIVR_URL = prevCdn;
     if (prevRepo === undefined) delete process.env.SERVICEDECK_UPDATE_REPO;
     else process.env.SERVICEDECK_UPDATE_REPO = prevRepo;
     await new Promise((resolve) => server.close(resolve));

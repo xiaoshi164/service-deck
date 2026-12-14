@@ -215,6 +215,30 @@ function getWebBaseUrl(): string {
   return (custom || 'https://github.com').replace(/\/+$/, '');
 }
 
+function getJsDelivrApiUrl(repo: string): string {
+  const custom = process.env.SERVICEDECK_UPDATE_JSDELIVR_URL?.trim();
+  if (custom) return custom;
+  return `https://data.jsdelivr.com/v1/packages/gh/${repo}`;
+}
+
+export function pickLatestJsDelivrVersion(versions: string[]): string | undefined {
+  let bestStable: string | undefined;
+  let bestAny: string | undefined;
+  for (const raw of versions) {
+    const cleaned = raw.trim().replace(/^[vV]/, '');
+    if (!cleaned) continue;
+    const [maj, min, pat, isPre] = parseSemver(cleaned);
+    if (maj === 0 && min === 0 && pat === 0) continue;
+    if (!isPre && (!bestStable || isNewerVersion(cleaned, bestStable))) {
+      bestStable = cleaned;
+    }
+    if (!bestAny || isNewerVersion(cleaned, bestAny)) {
+      bestAny = cleaned;
+    }
+  }
+  return bestStable || bestAny;
+}
+
 function getOptionalGithubToken(): string | undefined {
   for (const key of ['SERVICEDECK_GITHUB_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN']) {
     const val = process.env[key]?.trim();
@@ -489,6 +513,58 @@ async function checkForUpdatesViaWeb(
   }
 }
 
+async function checkForUpdatesViaJsDelivr(
+  repo: string,
+  currentVersion: string
+): Promise<UpdateCheckResult> {
+  const apiUrl = getJsDelivrApiUrl(repo);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const resp = await fetch(apiUrl, {
+      signal: ctrl.signal,
+      headers: {
+        'User-Agent': `ServiceDeck/${currentVersion}`,
+        Accept: 'application/json',
+      },
+    });
+    if (!resp.ok) {
+      throw new Error(`jsDelivr 版本接口返回 HTTP ${resp.status}`);
+    }
+    const data = (await resp.json()) as {
+      versions?: Array<string | { version?: string }>;
+    };
+    const versions = (data.versions || [])
+      .map((item) => (typeof item === 'string' ? item : item?.version || ''))
+      .filter(Boolean);
+    const latestVersion = pickLatestJsDelivrVersion(versions);
+    if (!latestVersion) {
+      throw new Error('jsDelivr 返回的版本列表为空');
+    }
+    const tag = `v${latestVersion}`;
+    const webBase = getWebBaseUrl();
+    const releaseUrl = `${webBase}/${repo}/releases/tag/${encodeURIComponent(tag)}`;
+    const hasUpdate = isNewerVersion(latestVersion, currentVersion);
+    return {
+      currentVersion,
+      latestVersion,
+      hasUpdate,
+      releaseName: tag,
+      releaseNotes: hasUpdate
+        ? '当前网络无法直连 GitHub 官方校验服务，已通过 CDN 检测到新版本。\n- 可点击右上角「Release」手动下载安装包，或开启/切换代理后点击「重新检查」启用一键升级。'
+        : '',
+      publishedAt: undefined,
+      releaseUrl,
+      installKind: 'dev',
+      canSelfUpdate: false,
+      setupAsset: undefined,
+      checkedAt: Date.now(),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function buildDownloadCandidates(
   rawUrl: string,
   useMirror: boolean,
@@ -528,7 +604,9 @@ export function createUpdaterController(deps: {
 
     const customApiUrl = process.env.SERVICEDECK_UPDATE_API_URL?.trim() || '';
     const customWebBase = process.env.SERVICEDECK_UPDATE_WEB_BASE_URL?.trim() || '';
+    const customJsDelivr = process.env.SERVICEDECK_UPDATE_JSDELIVR_URL?.trim() || '';
     const allowWebFallback = !customApiUrl || Boolean(customWebBase);
+    const allowJsDelivrFallback = !customApiUrl || Boolean(customJsDelivr);
     const repo = getUpdateRepo();
     const apiUrl = buildReleaseApiUrl();
     const currentVersion = getAppVersion();
@@ -659,7 +737,8 @@ export function createUpdaterController(deps: {
       clearTimeout(timer);
     }
 
-    // Fallback to rate-limit-free github.com official web endpoints (releases/latest + SHA256SUMS.txt + releases.atom)
+    // Fallback #1: rate-limit-free github.com official web endpoints (releases/latest + SHA256SUMS.txt + releases.atom)
+    let webErrMsg = '';
     if (allowWebFallback) {
       try {
         const webResult = await checkForUpdatesViaWeb(repo, currentVersion);
@@ -667,16 +746,31 @@ export function createUpdaterController(deps: {
         cachedCheck = webResult;
         return webResult;
       } catch (webErr: unknown) {
-        const webMsg = webErr instanceof Error ? webErr.message : String(webErr);
-        if (isRateLimited) {
-          throw new Error(
-            `${primaryErrorMsg}，且 GitHub 网页降级通道也失败（常见于共享代理出口 IP，请稍后重试或切换网络节点）: ${webMsg}`
-          );
-        }
+        webErrMsg = webErr instanceof Error ? webErr.message : String(webErr);
+      }
+    }
+
+    // Fallback #2: jsDelivr global CDN GitHub tags API (no rate limit, reachable without proxy)
+    if (allowJsDelivrFallback) {
+      try {
+        const cdnResult = await checkForUpdatesViaJsDelivr(repo, currentVersion);
+        cachedEtag = null;
+        cachedCheck = cdnResult;
+        return cdnResult;
+      } catch {
+        // preserve primary + web error diagnostics below
+      }
+    }
+
+    if (webErrMsg) {
+      if (isRateLimited) {
         throw new Error(
-          `检查更新失败（请检查网络连接）: ${primaryErrorMsg}；网页降级失败: ${webMsg}`
+          `${primaryErrorMsg}，且 GitHub 网页降级通道也失败（常见于共享代理出口 IP，请稍后重试或切换网络节点）: ${webErrMsg}`
         );
       }
+      throw new Error(
+        `检查更新失败（请检查网络连接）: ${primaryErrorMsg}；网页降级失败: ${webErrMsg}`
+      );
     }
 
     throw new Error(`检查更新失败（请检查网络连接）: ${primaryErrorMsg}`);

@@ -328,6 +328,248 @@ fn get_web_base_url() -> String {
         .unwrap_or_else(|| "https://github.com".to_string())
 }
 
+fn get_jsdelivr_api_url(repo: &str) -> String {
+    if let Ok(custom) = std::env::var("SERVICEDECK_UPDATE_JSDELIVR_URL") {
+        let t = custom.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    format!("https://data.jsdelivr.com/v1/packages/gh/{}", repo)
+}
+
+pub(crate) fn normalize_http_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("socks") {
+        return None;
+    }
+    let candidate = if lower.contains("://") {
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return None;
+        }
+        trimmed.to_string()
+    } else {
+        format!("http://{}", trimmed)
+    };
+    let parsed = reqwest::Url::parse(&candidate).ok()?;
+    if parsed.host_str().is_none() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+pub(crate) fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        return normalize_http_proxy_url(trimmed);
+    }
+    let mut https_val: Option<&str> = None;
+    let mut http_val: Option<&str> = None;
+    for part in trimmed.split(';') {
+        let p = part.trim();
+        if let Some((k, v)) = p.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if key == "https" && https_val.is_none() {
+                https_val = Some(val);
+            } else if key == "http" && http_val.is_none() {
+                http_val = Some(val);
+            }
+        }
+    }
+    https_val
+        .and_then(normalize_http_proxy_url)
+        .or_else(|| http_val.and_then(normalize_http_proxy_url))
+}
+
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+fn is_proxy_reachable(proxy_url: &str) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Ok(parsed) = reqwest::Url::parse(proxy_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let Some(port) = parsed.port_or_known_default() else {
+        return false;
+    };
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs.take(2) {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn read_windows_registry_proxy() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    let enable_out = std::process::Command::new("reg.exe")
+        .args(["query", key, "/v", "ProxyEnable"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !enable_out.status.success() {
+        return None;
+    }
+    let enable_text = String::from_utf8_lossy(&enable_out.stdout).to_ascii_lowercase();
+    let enabled = enable_text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.contains("proxyenable")
+            && (trimmed.ends_with("0x1") || trimmed.ends_with(" 1"))
+    });
+    if !enabled {
+        return None;
+    }
+
+    let server_out = std::process::Command::new("reg.exe")
+        .args(["query", key, "/v", "ProxyServer"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !server_out.status.success() {
+        return None;
+    }
+    let server_text = String::from_utf8_lossy(&server_out.stdout);
+    for line in server_text.lines() {
+        if let Some((_, rest)) = line.split_once("REG_SZ") {
+            let val = rest.trim();
+            if let Some(proxy_url) = parse_windows_proxy_server(val) {
+                return Some(proxy_url);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn read_windows_registry_proxy() -> Option<String> {
+    None
+}
+
+fn detect_system_http_proxy() -> Option<String> {
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(proxy_url) = normalize_http_proxy_url(&val) {
+                return Some(proxy_url);
+            }
+        }
+    }
+    if let Some(win_proxy) = read_windows_registry_proxy() {
+        if is_proxy_reachable(&win_proxy) {
+            return Some(win_proxy);
+        }
+    }
+    None
+}
+
+fn build_http_client(
+    timeout_secs: u64,
+    connect_timeout_secs: Option<u64>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(format!("ServiceDeck/{}", current_version()));
+    if let Some(ct) = connect_timeout_secs {
+        builder = builder.connect_timeout(Duration::from_secs(ct));
+    }
+    if let Some(proxy_url) = detect_system_http_proxy() {
+        builder = builder.proxy(reqwest::Proxy::custom(move |url| {
+            if is_loopback_url(url) {
+                None
+            } else {
+                Some(proxy_url.clone())
+            }
+        }));
+    }
+    builder
+        .build()
+        .map_err(|e| format!("初始化网络客户端失败: {}", e))
+}
+
+fn format_reqwest_error(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut parts = vec![e.to_string()];
+    let mut src = e.source();
+    let mut depth = 0;
+    while let Some(cause) = src {
+        if depth >= 3 {
+            break;
+        }
+        let s = cause.to_string();
+        if !s.is_empty() && !parts.iter().any(|p| p.contains(&s)) {
+            parts.push(s);
+        }
+        src = cause.source();
+        depth += 1;
+    }
+    parts.join(" -> ")
+}
+
+pub(crate) fn pick_latest_jsdelivr_version(versions: &[String]) -> Option<String> {
+    let mut best_stable: Option<String> = None;
+    let mut best_any: Option<String> = None;
+    for raw in versions {
+        let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let (maj, min, pat, is_pre) = parse_semver(cleaned);
+        if (maj, min, pat) == (0, 0, 0) {
+            continue;
+        }
+        let candidate = cleaned.to_string();
+        if !is_pre {
+            let take = match &best_stable {
+                Some(cur) => is_newer_version(&candidate, cur),
+                None => true,
+            };
+            if take {
+                best_stable = Some(candidate.clone());
+            }
+        }
+        let take_any = match &best_any {
+            Some(cur) => is_newer_version(&candidate, cur),
+            None => true,
+        };
+        if take_any {
+            best_any = Some(candidate);
+        }
+    }
+    best_stable.or(best_any)
+}
+
 fn get_optional_github_token() -> Option<String> {
     for key in ["SERVICEDECK_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(val) = std::env::var(key) {
@@ -633,18 +875,14 @@ async fn check_for_updates_via_web(
 ) -> Result<UpdateCheckResult, String> {
     let web_base = get_web_base_url();
     let latest_url = format!("{}/{}/releases/latest", web_base, repo);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(format!("ServiceDeck/{}", cur))
-        .build()
-        .map_err(|e| format!("初始化网页降级客户端失败: {}", e))?;
+    let client = build_http_client(15, Some(8))?;
 
     let resp = client
         .get(&latest_url)
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|e| format!("请求 GitHub Release 网页失败: {}", e))?;
+        .map_err(|e| format!("请求 GitHub Release 网页失败: {}", format_reqwest_error(&e)))?;
 
     if !resp.status().is_success() {
         return Err(format!("GitHub 网页接口返回 HTTP {}", resp.status()));
@@ -735,6 +973,77 @@ async fn check_for_updates_via_web(
     })
 }
 
+async fn check_for_updates_via_jsdelivr(
+    repo: &str,
+    cur: &str,
+) -> Result<UpdateCheckResult, String> {
+    let api_url = get_jsdelivr_api_url(repo);
+    let client = build_http_client(12, Some(8))?;
+    let resp = client
+        .get(&api_url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("请求 jsDelivr 版本接口失败: {}", format_reqwest_error(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!("jsDelivr 版本接口返回 HTTP {}", resp.status()));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取 jsDelivr 响应失败: {}", format_reqwest_error(&e)))?;
+    let v: Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析 jsDelivr JSON 失败: {}", e))?;
+
+    let versions: Vec<String> = v
+        .get("versions")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("version").and_then(|vv| vv.as_str()))
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let latest_version = pick_latest_jsdelivr_version(&versions)
+        .ok_or_else(|| "jsDelivr 返回的版本列表为空".to_string())?;
+    let tag = format!("v{}", latest_version);
+    let web_base = get_web_base_url();
+    let release_url = format!(
+        "{}/{}/releases/tag/{}",
+        web_base,
+        repo,
+        percent_encode_path_segment(&tag)
+    );
+    let has_update = is_newer_version(&latest_version, cur);
+    let (install_kind, current_exe_path) = detect_install_kind();
+
+    let notes = if has_update {
+        "当前网络无法直连 GitHub 官方校验服务，已通过 CDN 检测到新版本。\n- 可点击右上角「Release」手动下载安装包，或开启/切换代理后点击「重新检查」启用一键升级。".to_string()
+    } else {
+        String::new()
+    };
+
+    Ok(UpdateCheckResult {
+        current_version: cur.to_string(),
+        latest_version,
+        has_update,
+        release_name: tag,
+        release_notes: notes,
+        published_at: None,
+        release_url,
+        install_kind,
+        can_self_update: true,
+        current_exe_path,
+        setup_asset: None,
+        checked_at: now_ms(),
+    })
+}
+
 pub async fn check_for_updates(
     state: &Arc<AppState>,
     force: bool,
@@ -756,17 +1065,18 @@ pub async fn check_for_updates(
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let custom_jsdelivr = std::env::var("SERVICEDECK_UPDATE_JSDELIVR_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let allow_web_fallback = custom_api.is_none() || custom_web.is_some();
+    let allow_jsdelivr_fallback = custom_api.is_none() || custom_jsdelivr.is_some();
 
     let repo = get_update_repo();
     let api_url = build_release_api_url();
     let cur = current_version().to_string();
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent(format!("ServiceDeck/{}", cur))
-        .build()
-        .map_err(|e| format!("初始化网络客户端失败: {}", e))?;
+    let client = build_http_client(12, Some(8))?;
 
     let mut req = client
         .get(&api_url)
@@ -965,10 +1275,11 @@ pub async fn check_for_updates(
                 }
             }
         }
-        Err(e) => format!("检查更新失败（请检查网络连接）: {}", e),
+        Err(e) => format!("检查更新失败（请检查网络连接）: {}", format_reqwest_error(&e)),
     };
 
-    // Fallback to rate-limit-free github.com official web endpoints
+    // Fallback #1: rate-limit-free github.com official web endpoints
+    let mut web_err_msg = String::new();
     if allow_web_fallback {
         match check_for_updates_via_web(&repo, &cur).await {
             Ok(web_result) => {
@@ -977,15 +1288,28 @@ pub async fn check_for_updates(
                 return Ok(web_result);
             }
             Err(web_err) => {
-                if is_rate_limited {
-                    return Err(format!(
-                        "{}，且 GitHub 网页降级通道也失败（常见于共享代理出口 IP，请稍后重试或切换网络节点）: {}",
-                        primary_err, web_err
-                    ));
-                }
-                return Err(format!("{}；网页降级失败: {}", primary_err, web_err));
+                web_err_msg = web_err;
             }
         }
+    }
+
+    // Fallback #2: jsDelivr global CDN GitHub tags API (no rate limit, reachable without proxy)
+    if allow_jsdelivr_fallback {
+        if let Ok(cdn_result) = check_for_updates_via_jsdelivr(&repo, &cur).await {
+            *state.update_etag.write().await = None;
+            *state.update_check.write().await = Some(cdn_result.clone());
+            return Ok(cdn_result);
+        }
+    }
+
+    if !web_err_msg.is_empty() {
+        if is_rate_limited {
+            return Err(format!(
+                "{}，且 GitHub 网页降级通道也失败（常见于共享代理出口 IP，请稍后重试或切换网络节点）: {}",
+                primary_err, web_err_msg
+            ));
+        }
+        return Err(format!("{}；网页降级失败: {}", primary_err, web_err_msg));
     }
 
     Err(primary_err)
@@ -1084,12 +1408,7 @@ pub async fn start_update_download(
     let version_str = check.latest_version.clone();
     tokio::spawn(async move {
         let candidates = build_download_candidates(&asset.download_url, use_mirror, true);
-        let client = match reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(12))
-            .timeout(Duration::from_secs(300))
-            .user_agent(format!("ServiceDeck/{}", current_version()))
-            .build()
-        {
+        let client = match build_http_client(300, Some(12)) {
             Ok(c) => c,
             Err(e) => {
                 publish_task(
@@ -1631,5 +1950,34 @@ mod tests {
         assert!(notes.contains("### 问题修复"));
         assert!(notes.contains("- 修复检查更新 403 限流"));
         assert!(notes.contains("https://github.com/xiaoshi164/service-deck/compare/v2.24.2...v2.24.3"));
+    }
+
+    #[test]
+    fn windows_proxy_and_jsdelivr_version_parsers_handle_common_formats() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890/")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891;ftp=127.0.0.1:7892")
+                .as_deref(),
+            Some("http://127.0.0.1:7891/")
+        );
+        assert_eq!(parse_windows_proxy_server("socks=127.0.0.1:7891"), None);
+        assert_eq!(normalize_http_proxy_url("socks5://127.0.0.1:7891"), None);
+        assert!(is_loopback_url(
+            &reqwest::Url::parse("http://127.0.0.1:19527/api/test").unwrap()
+        ));
+        assert!(!is_loopback_url(
+            &reqwest::Url::parse("https://github.com/xiaoshi164/service-deck").unwrap()
+        ));
+
+        let picked = pick_latest_jsdelivr_version(&[
+            "2.24.3".into(),
+            "2.25.0-beta.1".into(),
+            "2.24.4".into(),
+            "2.24.1".into(),
+        ]);
+        assert_eq!(picked.as_deref(), Some("2.24.4"));
     }
 }
