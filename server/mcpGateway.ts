@@ -1130,25 +1130,6 @@ export class McpGatewayManager {
       }
     }
 
-    // 2. Direct legacy unshortened `${prefix}__${origName}` fallback (when upstream not yet probed)
-    const sep = exposedToolName.indexOf('__');
-    if (sep <= 0) return null;
-    const prefix = exposedToolName.slice(0, sep);
-    const originalToolName = exposedToolName.slice(sep + 2);
-    if (!originalToolName) return null;
-
-    for (const srv of servers) {
-      if (!srv.enabled) continue;
-      const entry = this.pool.get(srv.id);
-      // Skip if already connected and didn't match in pass 1
-      if (entry && entry.status.state === 'connected') continue;
-      if (
-        sanitizeMcpPrefix(srv.name) === prefix &&
-        (!srv.enabledTools || srv.enabledTools.includes(originalToolName))
-      ) {
-        return { server: srv, originalToolName };
-      }
-    }
     return null;
   }
 
@@ -1159,7 +1140,7 @@ export class McpGatewayManager {
     const direct = this.findUpstreamTarget(servers, exposedToolName);
     if (direct) return direct;
 
-    // Cold-start recovery for shortened exposed names (e.g. client cached tool list before restart):
+    // Cached names (including legacy aliases) must pass discovery before forwarding:
     // probe idle enabled servers whose full or short prefix matches the requested tool prefix.
     const sep = exposedToolName.indexOf('__');
     if (sep <= 0) return null;
@@ -1197,20 +1178,20 @@ export class McpGatewayManager {
       throw new Error(`未找到已启用的上游 MCP 工具: ${exposedToolName}`);
     }
     const { server, originalToolName } = target;
-    const connectedEntry = this.pool.get(server.id);
-    if (connectedEntry && connectedEntry.status.state === 'connected') {
-      const matchedTool = connectedEntry.status.tools.find((t) => t.name === originalToolName);
-      if (matchedTool && matchedTool.schemaValid === false) {
-        throw new Error(
-          `上游工具 "${originalToolName}" 因参数 Schema 不合法已被隔离，无法调用（${matchedTool.isolatedReason || 'Schema 校验失败'}）`
-        );
-      }
-    }
     if (server.transport === 'http' && isSelfGatewayUrl(server.url, this.getSelfPort())) {
       throw new Error('检测到循环引用：不能把 ServiceDeck 自身网关地址添加为上游 MCP');
     }
 
     const entry = this.getOrCreateEntry(server);
+    const matched = entry.status.tools.find((t) => t.name === originalToolName);
+    if (entry.status.state !== 'connected' || !matched) {
+      throw new Error(`上游工具尚未完成发现: ${originalToolName}`);
+    }
+    if (matched.schemaValid !== true) {
+      throw new Error(
+        `上游工具 "${originalToolName}" 因参数 Schema 不合法已被隔离，无法调用（${matched.isolatedReason || 'Schema 校验失败'}）`
+      );
+    }
     let rawResult: unknown;
     try {
       if (entry.stdio) {

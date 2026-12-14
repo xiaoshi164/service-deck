@@ -3689,7 +3689,7 @@ dependencies = [
 
 [[package]]
 name = "service-deck"
-version = "2.27.1"
+version = "2.27.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3700,6 +3700,7 @@ dependencies = [
  "keyring",
  "mime_guess",
  "open",
+ "percent-encoding",
  "regex",
  "reqwest 0.12.28",
  "rfd",

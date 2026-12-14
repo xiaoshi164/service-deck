@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, Copy, GitCommitHorizontal, User } from 'lucide-react';
 import type { WorkspaceLineBlameResponse } from '../../shared/types';
 import { useI18n } from '../lib/i18n';
@@ -35,6 +36,7 @@ export const GitBlameInlineTag: React.FC<GitBlameInlineTagProps> = ({
   className = '',
 }) => {
   const { tr } = useI18n();
+  const cardRef = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<HTMLSpanElement>(null);
   const closeTimerRef = useRef<number | null>(null);
   const [popoverPos, setPopoverPos] = useState<{ left: number; top: number } | null>(null);
@@ -57,6 +59,33 @@ export const GitBlameInlineTag: React.FC<GitBlameInlineTagProps> = ({
     setCopied(false);
   }, [line, blame.commit, blame.uncommitted]);
 
+  useLayoutEffect(() => {
+    const card = cardRef.current;
+    const anchor = anchorRef.current;
+    if (!popoverPos || !card || !anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    const below = window.innerHeight - rect.bottom - 18;
+    const above = rect.top - 18;
+    const preferBelow = card.offsetHeight <= below || below >= above;
+    card.style.maxHeight = Math.max(0, preferBelow ? below : above) + 'px';
+    card.style.top = (preferBelow ? rect.bottom + 6 : rect.top - card.offsetHeight - 6) + 'px';
+  }, [popoverPos]);
+
+  useEffect(() => {
+    if (!popoverPos) return;
+    const close = () => setPopoverPos(null);
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Node && cardRef.current?.contains(e.target)) return;
+      close();
+    };
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [popoverPos]);
+
   if (!blame.available) return null;
 
   const { relative, full } = formatBlameDate(blame.authorTimeMs);
@@ -74,13 +103,8 @@ export const GitBlameInlineTag: React.FC<GitBlameInlineTagProps> = ({
     const el = anchorRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const cardW = 340;
-    const cardH = 152;
-    const left = Math.max(12, Math.min(rect.left, window.innerWidth - cardW - 12));
-    const preferBelow = rect.bottom + 8 + cardH <= window.innerHeight - 12;
-    const top = preferBelow
-      ? rect.bottom + 6
-      : Math.max(12, rect.top - cardH - 6);
+    const left = Math.max(12, Math.min(rect.left, window.innerWidth - 340 - 12));
+    const top = rect.bottom + 6;
     setPopoverPos({ left, top });
   };
 
@@ -91,10 +115,15 @@ export const GitBlameInlineTag: React.FC<GitBlameInlineTagProps> = ({
     }, 150);
   };
 
-  const handleCopyCommit = (e: React.MouseEvent) => {
+  const handleCopyCommit = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!blame.commit || blame.uncommitted) return;
-    void navigator.clipboard.writeText(blame.commit);
+    try {
+      await navigator.clipboard.writeText(blame.commit);
+    } catch {
+      onShowToast?.(tr('复制失败，请手动复制提交号', 'Copy failed. Select the commit ID manually.'));
+      return;
+    }
     setCopied(true);
     onShowToast?.(tr(`已复制 Commit: ${blame.commit}`, `Copied commit: ${blame.commit}`));
     window.setTimeout(() => setCopied(false), 1400);
@@ -117,14 +146,15 @@ export const GitBlameInlineTag: React.FC<GitBlameInlineTagProps> = ({
         <span className="truncate">{inlineText}</span>
       </span>
 
-      {popoverPos && (
+      {popoverPos && createPortal(
         <div
+          ref={cardRef}
           onMouseEnter={clearCloseTimer}
           onMouseLeave={scheduleClose}
           onClick={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
           style={{ left: `${popoverPos.left}px`, top: `${popoverPos.top}px` }}
-          className="fixed z-[80] w-[340px] max-w-[calc(100vw-24px)] rounded-xl bg-[#21242c] border border-white/[0.12] shadow-2xl shadow-black/55 p-3 text-[12px] text-[#e6e8ee] not-italic font-sans select-text space-y-2"
+          className="pointer-events-auto fixed z-[9999] max-h-[calc(100vh-24px)] overflow-auto w-[340px] max-w-[calc(100vw-24px)] rounded-xl bg-[#21242c] border border-white/[0.12] shadow-2xl shadow-black/55 p-3 text-[12px] text-[#e6e8ee] not-italic font-sans select-text space-y-2"
         >
           {blame.uncommitted ? (
             <>
@@ -191,7 +221,8 @@ export const GitBlameInlineTag: React.FC<GitBlameInlineTagProps> = ({
               )}
             </>
           )}
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );

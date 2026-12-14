@@ -1426,23 +1426,6 @@ impl McpGateway {
 
         if srv.transport == "http" && is_self_gateway_url(srv.url.as_deref(), self_port) {
             let entry = self.get_or_create_entry(srv).await;
-        {
-            let g = entry.read().await;
-            if g.status.state == "connected" {
-                if let Some(matched) = g.status.tools.iter().find(|t| t.name == orig_name) {
-                    if matched.schema_valid == Some(false) {
-                        return Err(format!(
-                            "上游工具 \"{}\" 因参数 Schema 不合法已被隔离，无法调用（{}）",
-                            orig_name,
-                            matched
-                                .isolated_reason
-                                .as_deref()
-                                .unwrap_or("Schema 校验失败")
-                        ));
-                    }
-                }
-            }
-        }
             let err_status = McpUpstreamServerStatus {
                 server_id: srv.id.clone(),
                 server_name: srv.name.clone(),
@@ -1472,23 +1455,6 @@ impl McpGateway {
         }
 
         let entry = self.get_or_create_entry(srv).await;
-        {
-            let g = entry.read().await;
-            if g.status.state == "connected" {
-                if let Some(matched) = g.status.tools.iter().find(|t| t.name == orig_name) {
-                    if matched.schema_valid == Some(false) {
-                        return Err(format!(
-                            "上游工具 \"{}\" 因参数 Schema 不合法已被隔离，无法调用（{}）",
-                            orig_name,
-                            matched
-                                .isolated_reason
-                                .as_deref()
-                                .unwrap_or("Schema 校验失败")
-                        ));
-                    }
-                }
-            }
-        }
         let started = now_ms();
         {
             let mut g = entry.write().await;
@@ -1749,24 +1715,6 @@ impl McpGateway {
             }
         }
 
-        // 2. Direct legacy unshortened `${prefix}__${orig_name}` fallback for not-yet-connected servers
-        let (prefix, orig_name) = exposed_tool_name.split_once("__")?;
-        if prefix.is_empty() || orig_name.is_empty() {
-            return None;
-        }
-        for srv in servers {
-            if !srv.enabled {
-                continue;
-            }
-            if let Some(entry) = map.get(&srv.id) {
-                if entry.read().await.status.state == "connected" {
-                    continue;
-                }
-            }
-            if sanitize_mcp_prefix(&srv.name) == prefix && srv.exposes_tool(orig_name) {
-                return Some((srv.clone(), orig_name.to_string()));
-            }
-        }
         None
     }
 
@@ -1780,7 +1728,7 @@ impl McpGateway {
             return Some(hit);
         }
 
-        // Cold-start recovery for shortened exposed names
+        // Cached names (including legacy aliases) must pass discovery before forwarding.
         let (req_prefix, _) = exposed_tool_name.split_once("__")?;
         if req_prefix.is_empty() {
             return None;
@@ -1845,19 +1793,17 @@ impl McpGateway {
         let entry = self.get_or_create_entry(srv).await;
         {
             let g = entry.read().await;
-            if g.status.state == "connected" {
-                if let Some(matched) = g.status.tools.iter().find(|t| t.name == orig_name) {
-                    if matched.schema_valid == Some(false) {
-                        return Err(format!(
-                            "上游工具 \"{}\" 因参数 Schema 不合法已被隔离，无法调用（{}）",
-                            orig_name,
-                            matched
-                                .isolated_reason
-                                .as_deref()
-                                .unwrap_or("Schema 校验失败")
-                        ));
-                    }
-                }
+            let Some(tool) = g.status.tools.iter().find(|t| t.name == orig_name)
+                .filter(|_| g.status.state == "connected")
+            else {
+                return Err(format!("上游工具尚未完成发现: {}", orig_name));
+            };
+            if tool.schema_valid != Some(true) {
+                return Err(format!(
+                    "上游工具 \"{}\" 因参数 Schema 不合法已被隔离，无法调用（{}）",
+                    orig_name,
+                    tool.isolated_reason.as_deref().unwrap_or("Schema 校验失败")
+                ));
             }
         }
         let res = if srv.transport == "http" {

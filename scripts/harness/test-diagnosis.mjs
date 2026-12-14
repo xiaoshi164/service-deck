@@ -3384,6 +3384,33 @@ test('Antigravity exclusive serverUrl adapter, legacy upgrade detection, and unr
   }
 });
 
+test('MCP allOf preserves parent constraints and isolates unsafe merges and malformed refs', () => {
+  const input = {
+    type: 'object',
+    properties: { id: { type: 'integer', minimum: 1 } },
+    required: ['id'],
+    maxProperties: 2,
+    allOf: [{ type: 'object', properties: { q: { type: 'string' } }, required: ['q'] }],
+  };
+  const merged = validateAndSanitizeToolSchema(input);
+  assert.equal(merged.valid, true);
+  assert.deepEqual(merged.schema.required, ['id', 'q']);
+  assert.equal(merged.schema.properties.id.minimum, 1);
+  assert.equal(merged.schema.properties.q.type, 'string');
+  assert.equal(merged.schema.maxProperties, 2);
+  assert.equal(validateAndSanitizeToolSchema({ ...input, additionalProperties: false }).valid, false);
+  assert.equal(validateAndSanitizeToolSchema({
+    ...input, allOf: [{ properties: { id: { type: 'string' } } }],
+  }).valid, false);
+  for (const [ref, expected] of [['100%', false], ['%FF', false], ['100%25', true]]) {
+    const result = validateAndSanitizeToolSchema({
+      type: 'object', $defs: { '100%': { type: 'string' } },
+      properties: { q: { $ref: '#/$defs/' + ref } },
+    });
+    assert.equal(result.valid, expected);
+  }
+});
+
 test('validateAndSanitizeToolSchema normalizes compatible schemas and isolates broken upstream tools', async () => {
   // 1. Missing schema -> normalized
   const r0 = validateAndSanitizeToolSchema(undefined);

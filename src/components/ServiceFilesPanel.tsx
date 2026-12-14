@@ -429,7 +429,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
 
     const cached = memorySessions.get(service.id);
     if (cached) {
-      setTabs(cached.tabs);
+      setTabs(cached.tabs.map(t => t.reloading ? { ...t, reloading: false } : t));
       setActivePath(cached.activePath);
       setExpandedDirs(new Set(cached.expandedDirs));
       setOwnerServiceId(service.id);
@@ -562,6 +562,30 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
     return s;
   }, [tabs]);
 
+  const pendingView = useRef<{
+    tab: OpenFileTab;
+    scrollTop: number;
+    scrollLeft: number;
+    selStart: number;
+    selEnd: number;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    const view = pendingView.current;
+    pendingView.current = null;
+    const ta = textareaRef.current;
+    if (!view || !ta || activeTab !== view.tab) return;
+    ta.setSelectionRange(view.selStart, view.selEnd);
+    ta.scrollTop = view.scrollTop;
+    ta.scrollLeft = view.scrollLeft;
+    if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop;
+    if (highlightRef.current) {
+      highlightRef.current.scrollTop = ta.scrollTop;
+      highlightRef.current.scrollLeft = ta.scrollLeft;
+    }
+    setCursorLine(getLineFromOffset(ta.value, ta.selectionStart));
+  }, [tabs, activeTab]);
+
   const openFile = useCallback(
     async (relPath: string, forceReload = false) => {
       const existing = tabs.find((t) => t.path === relPath);
@@ -573,6 +597,11 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       const isSilentReload = Boolean(
         existing && forceReload && !existing.loading && !existing.error && !existing.isBinary
       );
+      if (existing?.reloading) return;
+      if (isSilentReload && existing && existing.content !== existing.savedContent &&
+          !window.confirm(tr('重新加载将放弃未保存的修改，确定继续吗？', 'Discard unsaved changes and reload?'))) {
+        return;
+      }
       const savedView =
         isSilentReload && activePath === relPath && textareaRef.current
           ? {
@@ -583,88 +612,42 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
             }
           : null;
 
+      // Each read owns one immutable tab snapshot. Edits, closes and newer reads
+      // replace it, so an older response can no longer overwrite the current buffer.
+      const pending: OpenFileTab = existing
+        ? { ...existing, loading: !isSilentReload, reloading: isSilentReload, error: undefined }
+        : {
+            path: relPath, name, content: '', savedContent: '',
+            size: 0, mtimeMs: 0, isBinary: false, loading: true,
+          };
       setActivePath(relPath);
-      setTabs((prev) => {
-        const has = prev.some((t) => t.path === relPath);
-        const placeholder: OpenFileTab = existing
-          ? isSilentReload
-            ? { ...existing, reloading: true }
-            : { ...existing, loading: true, reloading: false, error: undefined }
-          : {
-              path: relPath,
-              name,
-              content: '',
-              savedContent: '',
-              size: 0,
-              mtimeMs: 0,
-              isBinary: false,
-              loading: true,
-              reloading: false,
-            };
-        return has ? prev.map((t) => (t.path === relPath ? placeholder : t)) : [...prev, placeholder];
-      });
+      setTabs(prev => existing
+        ? prev.map(t => t === existing ? pending : t)
+        : prev.some(t => t.path === relPath) ? prev : [...prev, pending]
+      );
 
       try {
         const res = await api.getServiceFileContent(service.id, relPath);
-        if (forceReload) {
-          invalidateFileBlameCache(service.id, res.path);
-        }
+        if (forceReload) invalidateFileBlameCache(service.id, res.path);
         const text = res.content ?? '';
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.path === relPath
-              ? {
-                  ...t,
-                  path: res.path,
-                  name: res.path.split('/').pop() || res.path,
-                  content: text,
-                  savedContent: text,
-                  size: res.size,
-                  mtimeMs: res.mtimeMs,
-                  isBinary: res.isBinary,
-                  encoding: res.encoding,
-                  loading: false,
-                  reloading: false,
-                  error: undefined,
-                }
-              : t
-          )
-        );
-        if (savedView && !res.isBinary) {
-          requestAnimationFrame(() => {
-            const ta = textareaRef.current;
-            if (!ta) return;
-            const maxOffset = text.length;
-            const nextStart = Math.min(savedView.selStart, maxOffset);
-            const nextEnd = Math.min(savedView.selEnd, maxOffset);
-            try {
-              ta.setSelectionRange(nextStart, nextEnd);
-            } catch {
-              // ignore if unfocused
-            }
-            ta.scrollTop = savedView.scrollTop;
-            ta.scrollLeft = savedView.scrollLeft;
-            if (gutterRef.current) gutterRef.current.scrollTop = savedView.scrollTop;
-            if (highlightRef.current) {
-              highlightRef.current.scrollTop = savedView.scrollTop;
-              highlightRef.current.scrollLeft = savedView.scrollLeft;
-            }
-            setCursorLine(getLineFromOffset(text, nextStart));
-          });
-        }
+        const loaded: OpenFileTab = {
+          path: res.path,
+          name: res.path.split('/').pop() || res.path,
+          content: text,
+          savedContent: text,
+          size: res.size,
+          mtimeMs: res.mtimeMs,
+          isBinary: res.isBinary,
+          encoding: res.encoding,
+        };
+        if (savedView && !res.isBinary) pendingView.current = { ...savedView, tab: loaded };
+        setTabs(prev => prev.map(t => t === pending ? loaded : t));
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
+        const failed = isSilentReload && existing ? existing : { ...pending, loading: false, error: msg };
+        setTabs(prev => prev.map(t => t === pending ? failed : t));
         if (isSilentReload) {
-          setTabs((prev) =>
-            prev.map((t) => (t.path === relPath ? { ...t, reloading: false } : t))
-          );
           onShowToast?.(tr(`刷新文件失败: ${msg}`, `Failed to reload file: ${msg}`));
-        } else {
-          setTabs((prev) =>
-            prev.map((t) =>
-              t.path === relPath ? { ...t, loading: false, reloading: false, error: msg } : t
-            )
-          );
         }
       }
     },
@@ -685,7 +668,8 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
             t.path === activeTab.path
               ? {
                   ...t,
-                  savedContent: t.content,
+                  savedContent: activeTab.content,
+                  reloading: false,
                   size: res.size,
                   mtimeMs: res.mtimeMs,
                 }
@@ -1675,7 +1659,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                         onClick={() =>
                           setTabs((prev) =>
                             prev.map((t) =>
-                              t.path === activeTab.path ? { ...t, content: t.savedContent } : t
+                              t.path === activeTab.path ? { ...t, content: t.savedContent, reloading: false } : t
                             )
                           )
                         }
@@ -1688,6 +1672,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                     )}
                     <button
                       type="button"
+                      disabled={saving || activeTab.loading || activeTab.reloading}
                       onClick={() => void openFile(activeTab.path, true)}
                       title={tr('从磁盘重新加载', 'Reload from Disk')}
                       className="p-1.5 h-7 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
@@ -1928,7 +1913,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                         const nextSel = e.target.selectionStart;
                         setTabs((prev) =>
                           prev.map((t) =>
-                            t.path === activeTab.path ? { ...t, content: nextVal } : t
+                            t.path === activeTab.path ? { ...t, content: nextVal, reloading: false } : t
                           )
                         );
                         setCursorLine(getLineFromOffset(nextVal, nextSel));
@@ -1943,7 +1928,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                           const nextVal = `${val.slice(0, start)}  ${val.slice(end)}`;
                           setTabs((prev) =>
                             prev.map((t) =>
-                              t.path === activeTab.path ? { ...t, content: nextVal } : t
+                              t.path === activeTab.path ? { ...t, content: nextVal, reloading: false } : t
                             )
                           );
                           requestAnimationFrame(() => {

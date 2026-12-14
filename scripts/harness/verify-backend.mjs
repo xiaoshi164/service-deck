@@ -3398,6 +3398,13 @@ setInterval(() => {}, 10000);`);
                           },
                         },
                         {
+                          name: 'bad_ref',
+                          inputSchema: {
+                            type: 'object',
+                            properties: { q: { $ref: '#/$defs/100%' } },
+                          },
+                        },
+                        {
                           name: 'OneTeamPortal-API0099_broken_schema',
                           description: 'Broken schema tool that must be isolated',
                           inputSchema: {
@@ -3451,6 +3458,13 @@ setInterval(() => {}, 10000);`);
             const putRes = await apiJson(baseUrl, token, 'PUT', '/api/mcp-hub', updatedHub);
             assert.equal(putRes.status, 200);
 
+            // A cached legacy name must go through tools/list even before the first refresh.
+            const cachedName = 'enterprise_oneteam_portal_gateway__bad_ref';
+            const coldCall = await mcpTool(baseUrl, token, cachedName);
+            assert.equal(coldCall.isError, true);
+            assert.match(coldCall.text, /隔离/);
+            assert.deepEqual(upstreamCalls, []);
+
             const testRes = await apiJson(
               baseUrl,
               token,
@@ -3478,7 +3492,12 @@ setInterval(() => {}, 10000);`);
             );
             assert.ok(brokenStatus, 'Expected broken tool in upstream status for diagnostics');
             assert.equal(brokenStatus.schemaValid, false);
-            assert.equal(testRes.json.status?.isolatedToolCount, 1);
+            assert.equal(testRes.json.status?.isolatedToolCount, 2);
+            assert.equal(testRes.json.status.tools.find(t => t.name === 'bad_ref')?.schemaValid, false);
+            const warmCall = await mcpTool(baseUrl, token, brokenStatus.exposedName);
+            assert.equal(warmCall.isError, true);
+            assert.match(warmCall.text, /隔离/);
+            assert.deepEqual(upstreamCalls, []);
 
             // Verify MCP tools/list exposes ONLY the healthy shortened tool (broken tool is isolated)
             const listRpc = await mcpCall(baseUrl, token, 'tools/list', {});

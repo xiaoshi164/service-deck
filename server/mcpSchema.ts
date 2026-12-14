@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { McpToolSchemaIssue } from '../shared/types.js';
 
 export interface ToolSchemaValidationResult {
@@ -51,8 +52,16 @@ function resolveLocalRef(
     key = ref.slice('#/definitions/'.length);
   }
   if (!key || key.includes('/')) return null;
-  const decoded = decodeURIComponent(key);
-  const target = defs[decoded] ?? defs[key];
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(key);
+  } catch {
+    // A malformed fragment belongs to this tool, not the whole upstream.
+    return null;
+  }
+  if (decoded.includes('/')) return null;
+  decoded = decoded.replaceAll('~1', '/').replaceAll('~0', '~');
+  const target = defs[decoded];
   if (!target || !isPlainObject(target)) return null;
   return { key: decoded, target };
 }
@@ -80,6 +89,11 @@ function sanitizeSchemaNode(
       severity: 'error',
       message: 'Schema 节点必须是 JSON 对象',
     });
+    return { ok: false, node: {} };
+  }
+
+  if (raw.allOf !== undefined && (raw.$ref !== undefined || raw.anyOf !== undefined || raw.oneOf !== undefined)) {
+    issues.push({ path: pathStr, severity: 'error', message: '无法安全合并 allOf 与其他组合约束' });
     return { ok: false, node: {} };
   }
 
@@ -200,63 +214,6 @@ function sanitizeSchemaNode(
     }
   }
 
-  // 3. Handle allOf (semantically merge compatible object schemas)
-  if (raw.allOf !== undefined) {
-    if (!Array.isArray(raw.allOf) || raw.allOf.length === 0) {
-      issues.push({
-        path: `${pathStr}.allOf`,
-        severity: 'error',
-        message: 'allOf 必须是非空数组',
-      });
-      return { ok: false, node: {} };
-    }
-    const mergedProps: Record<string, unknown> = {};
-    const mergedReq = new Set<string>();
-    let allObjectLike = true;
-    for (let i = 0; i < raw.allOf.length; i++) {
-      const sub = sanitizeSchemaNode(
-        raw.allOf[i],
-        `${pathStr}.allOf[${i}]`,
-        defs,
-        activeRefs,
-        depth + 1,
-        issues
-      );
-      if (!sub.ok) return { ok: false, node: {} };
-      if (sub.node.type && sub.node.type !== 'object') {
-        allObjectLike = false;
-      }
-      if (isPlainObject(sub.node.properties)) {
-        Object.assign(mergedProps, sub.node.properties);
-      }
-      if (Array.isArray(sub.node.required)) {
-        for (const r of sub.node.required) {
-          if (typeof r === 'string') mergedReq.add(r);
-        }
-      }
-    }
-    if (!allObjectLike) {
-      issues.push({
-        path: `${pathStr}.allOf`,
-        severity: 'error',
-        message: 'allOf 包含非对象分支，无法安全合并为兼容结构',
-      });
-      return { ok: false, node: {} };
-    }
-    const out: Record<string, unknown> = {
-      type: 'object',
-      properties: mergedProps,
-    };
-    if (mergedReq.size > 0) out.required = Array.from(mergedReq);
-    if (typeof raw.description === 'string') out.description = raw.description;
-    issues.push({
-      path: pathStr,
-      severity: 'fixed',
-      message: '已将 allOf 对象分支合并为标准 object 结构',
-    });
-    return { ok: true, node: out };
-  }
-
   // 4. Copy safe base fields (stripping meta keywords that strict clients reject)
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(raw)) {
@@ -369,7 +326,7 @@ function sanitizeSchemaNode(
       });
       return { ok: false, node: {} };
     }
-    const sanitizedProps: Record<string, unknown> = {};
+    const sanitizedProps: Record<string, unknown> = Object.create(null);
     let propsOk = true;
     for (const [propKey, propSchema] of Object.entries(out.properties)) {
       const childRes = sanitizeSchemaNode(
@@ -385,6 +342,44 @@ function sanitizeSchemaNode(
     }
     if (!propsOk) return { ok: false, node: {} };
     out.properties = sanitizedProps;
+  }
+
+  // Merge before checking required, since it may refer to a property from another branch.
+  if (out.allOf !== undefined) {
+    const fail = (message: string) => {
+      issues.push({ path: pathStr + '.allOf', severity: 'error', message });
+      return { ok: false, node: {} };
+    };
+    if (!Array.isArray(out.allOf) || !out.allOf.length) return fail('allOf 必须是非空数组');
+    if (out.type !== undefined && out.type !== 'object') return fail('allOf 只支持对象合并');
+    if (out.required !== undefined && !Array.isArray(out.required)) return fail('required 必须是数组');
+    const props = (out.properties ?? Object.create(null)) as Record<string, unknown>;
+    const required = new Set<unknown>(out.required as unknown[] | undefined);
+    const closed = out.additionalProperties !== undefined && out.additionalProperties !== true;
+    for (const [i, branch] of out.allOf.entries()) {
+      const sub = sanitizeSchemaNode(branch, pathStr + '.allOf[' + i + ']', defs, activeRefs, depth + 1, issues);
+      if (!sub.ok) return sub;
+      if ((sub.node.type !== undefined && sub.node.type !== 'object') ||
+          Object.keys(sub.node).some(k => !['type', 'properties', 'required', 'description', 'title'].includes(k))) {
+        return fail('allOf 分支包含无法安全合并的约束');
+      }
+      if (isPlainObject(sub.node.properties)) {
+        for (const [key, value] of Object.entries(sub.node.properties)) {
+          if (Object.hasOwn(props, key)) {
+            if (!isDeepStrictEqual(props[key], value)) return fail('allOf 属性定义冲突: ' + key);
+          } else {
+            if (closed) return fail('allOf 属性与根节点 additionalProperties 冲突: ' + key);
+            props[key] = value;
+          }
+        }
+      }
+      if (Array.isArray(sub.node.required)) sub.node.required.forEach(key => required.add(key));
+    }
+    delete out.allOf;
+    out.type = 'object';
+    out.properties = props;
+    if (required.size) out.required = [...required];
+    issues.push({ path: pathStr, severity: 'fixed', message: '已合并 allOf 对象分支并保留根节点约束' });
   }
 
   if (out.required !== undefined) {

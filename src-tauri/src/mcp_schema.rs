@@ -66,11 +66,22 @@ fn resolve_local_ref<'a>(
     if key.is_empty() || key.contains('/') {
         return None;
     }
-    let target = defs.get(key)?;
+    // percent_decode_str tolerates stray '%' characters. Reject those like decodeURIComponent.
+    if key.split('%').skip(1).any(|part| {
+        part.len() < 2 || !part.as_bytes()[..2].iter().all(u8::is_ascii_hexdigit)
+    }) {
+        return None;
+    }
+    let decoded = percent_encoding::percent_decode_str(key).decode_utf8().ok()?;
+    if decoded.contains('/') {
+        return None;
+    }
+    let key = decoded.replace("~1", "/").replace("~0", "~");
+    let target = defs.get(&key)?;
     if !target.is_object() {
         return None;
     }
-    Some((key.to_string(), target))
+    Some((key, target))
 }
 
 fn sanitize_schema_node(
@@ -98,6 +109,15 @@ fn sanitize_schema_node(
         });
         return None;
     };
+
+    if obj.contains_key("allOf") && ["$ref", "anyOf", "oneOf"].iter().any(|k| obj.contains_key(*k)) {
+        issues.push(McpToolSchemaIssue {
+            path: path_str.to_string(),
+            severity: "error".into(),
+            message: "无法安全合并 allOf 与其他组合约束".into(),
+        });
+        return None;
+    }
 
     // 1. Resolve internal $ref
     if let Some(ref_val) = obj.get("$ref") {
@@ -237,82 +257,6 @@ fn sanitize_schema_node(
             }
             return Some(out);
         }
-    }
-
-    // 3. Handle allOf
-    if let Some(all_val) = obj.get("allOf") {
-        let Some(branches) = all_val.as_array() else {
-            issues.push(McpToolSchemaIssue {
-                path: format!("{}.allOf", path_str),
-                severity: "error".into(),
-                message: "allOf 必须是非空数组".into(),
-            });
-            return None;
-        };
-        if branches.is_empty() {
-            issues.push(McpToolSchemaIssue {
-                path: format!("{}.allOf", path_str),
-                severity: "error".into(),
-                message: "allOf 必须是非空数组".into(),
-            });
-            return None;
-        }
-        let mut merged_props = Map::new();
-        let mut merged_req: Vec<String> = Vec::new();
-        let mut req_seen: HashSet<String> = HashSet::new();
-        let mut all_object_like = true;
-        for (i, br) in branches.iter().enumerate() {
-            let sub = sanitize_schema_node(
-                br,
-                &format!("{}.allOf[{}]", path_str, i),
-                defs,
-                active_refs,
-                depth + 1,
-                issues,
-            )?;
-            if let Some(t) = sub.get("type").and_then(|v| v.as_str()) {
-                if t != "object" {
-                    all_object_like = false;
-                }
-            }
-            if let Some(props) = sub.get("properties").and_then(|v| v.as_object()) {
-                for (pk, pv) in props {
-                    merged_props.insert(pk.clone(), pv.clone());
-                }
-            }
-            if let Some(req) = sub.get("required").and_then(|v| v.as_array()) {
-                for r in req {
-                    if let Some(rs) = r.as_str() {
-                        if req_seen.insert(rs.to_string()) {
-                            merged_req.push(rs.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        if !all_object_like {
-            issues.push(McpToolSchemaIssue {
-                path: format!("{}.allOf", path_str),
-                severity: "error".into(),
-                message: "allOf 包含非对象分支，无法安全合并为兼容结构".into(),
-            });
-            return None;
-        }
-        let mut out = Map::new();
-        out.insert("type".into(), json!("object"));
-        out.insert("properties".into(), Value::Object(merged_props));
-        if !merged_req.is_empty() {
-            out.insert("required".into(), json!(merged_req));
-        }
-        if let Some(desc) = obj.get("description").and_then(|v| v.as_str()) {
-            out.insert("description".into(), json!(desc));
-        }
-        issues.push(McpToolSchemaIssue {
-            path: path_str.to_string(),
-            severity: "fixed".into(),
-            message: "已将 allOf 对象分支合并为标准 object 结构".into(),
-        });
-        return Some(out);
     }
 
     // 4. Copy safe fields
@@ -492,6 +436,75 @@ fn sanitize_schema_node(
             return None;
         }
         out.insert("properties".into(), Value::Object(sanitized_props));
+    }
+
+    // Merge into the sanitized parent before validating required across branches.
+    if let Some(all_of) = out.remove("allOf") {
+        let fail = |issues: &mut Vec<McpToolSchemaIssue>, message: String| {
+            issues.push(McpToolSchemaIssue {
+                path: format!("{}.allOf", path_str),
+                severity: "error".into(),
+                message,
+            });
+            None
+        };
+        let Some(branches) = all_of.as_array().filter(|v| !v.is_empty()) else {
+            return fail(issues, "allOf 必须是非空数组".into());
+        };
+        if out.get("type").is_some_and(|t| t.as_str() != Some("object")) {
+            return fail(issues, "allOf 只支持对象合并".into());
+        }
+        let mut required = match out.remove("required") {
+            Some(Value::Array(values)) => values,
+            None => Vec::new(),
+            _ => return fail(issues, "required 必须是数组".into()),
+        };
+        let mut props = match out.remove("properties") {
+            Some(Value::Object(props)) => props,
+            _ => Map::new(),
+        };
+        let closed = out.get("additionalProperties").is_some_and(|v| v.as_bool() != Some(true));
+        for (i, branch) in branches.iter().enumerate() {
+            let mut sub = sanitize_schema_node(
+                branch, &format!("{}.allOf[{}]", path_str, i), defs, active_refs, depth + 1, issues,
+            )?;
+            if sub.get("type").is_some_and(|t| t.as_str() != Some("object"))
+                || sub.keys().any(|k| !matches!(k.as_str(), "type" | "properties" | "required" | "description" | "title"))
+            {
+                return fail(issues, "allOf 分支包含无法安全合并的约束".into());
+            }
+            if let Some(Value::Object(fields)) = sub.remove("properties") {
+                for (key, value) in fields {
+                    if let Some(old) = props.get(&key) {
+                        if old != &value {
+                            return fail(issues, format!("allOf 属性定义冲突: {}", key));
+                        }
+                    } else {
+                        if closed {
+                            return fail(issues, format!("allOf 属性与根节点 additionalProperties 冲突: {}", key));
+                        }
+                        props.insert(key, value);
+                    }
+                }
+            }
+            if let Some(Value::Array(keys)) = sub.remove("required") {
+                for key in keys {
+                    if !required.contains(&key) {
+                        required.push(key);
+                    }
+                }
+            }
+        }
+        out.insert("type".into(), json!("object"));
+        out.insert("properties".into(), Value::Object(props));
+        if !required.is_empty() {
+            out.insert("required".into(), Value::Array(required));
+        }
+        issues.push(McpToolSchemaIssue {
+            path: path_str.to_string(),
+            severity: "fixed".into(),
+            message: "已合并 allOf 对象分支并保留根节点约束".into(),
+        });
     }
 
     if let Some(req_val) = out.get("required") {
@@ -678,6 +691,35 @@ pub fn validate_and_sanitize_tool_schema(raw_schema: Option<&Value>) -> ToolSche
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merges_parent_constraints_and_rejects_lossy_schemas() {
+        let mut input = json!({
+            "type": "object",
+            "properties": {"id": {"type": "integer", "minimum": 1}},
+            "required": ["id"], "maxProperties": 2,
+            "allOf": [{"properties": {"q": {"type": "string"}}, "required": ["q"]}]
+        });
+        let merged = validate_and_sanitize_tool_schema(Some(&input));
+        assert!(merged.valid);
+        assert_eq!(merged.schema["required"], json!(["id", "q"]));
+        assert_eq!(merged.schema["properties"]["id"]["minimum"], 1);
+        assert_eq!(merged.schema["properties"]["q"]["type"], "string");
+        assert_eq!(merged.schema["maxProperties"], 2);
+        input["additionalProperties"] = json!(false);
+        assert!(!validate_and_sanitize_tool_schema(Some(&input)).valid);
+        input["additionalProperties"] = json!(true);
+        input["allOf"] = json!([{"properties": {"id": {"type": "string"}}}]);
+        assert!(!validate_and_sanitize_tool_schema(Some(&input)).valid);
+
+        for (key, valid) in [("100%", false), ("%FF", false), ("100%25", true)] {
+            let schema = json!({
+                "type": "object", "$defs": {"100%": {"type": "string"}},
+                "properties": {"q": {"$ref": format!("#/$defs/{}", key)}}
+            });
+            assert_eq!(validate_and_sanitize_tool_schema(Some(&schema)).valid, valid);
+        }
+    }
 
     #[test]
     fn normalizes_nullable_and_ref_schemas_and_isolates_invalid_ones() {

@@ -1,6 +1,6 @@
 {
   "name": "service-deck",
-  "version": "2.27.1",
+  "version": "2.27.2",
   "private": true,
   "license": "MIT",
   "author": "ServiceDeck",
@@ -16,7 +16,7 @@
     "start": "node dist-server/server/index.js",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
     "harness:invariants": "node scripts/harness/check-invariants.mjs",
-    "harness:unit": "node --test scripts/harness/test-diagnosis.mjs",
+    "harness:unit": "node --test scripts/harness/test-diagnosis.mjs scripts/harness/test-editor.mjs",
     "harness:verify": "node scripts/harness/verify-backend.mjs",
     "harness:check": "npm run typecheck && npm run harness:invariants",
     "harness:all": "npm run typecheck && npm run build && npm run harness:invariants && npm run harness:unit && npm run harness:verify"
