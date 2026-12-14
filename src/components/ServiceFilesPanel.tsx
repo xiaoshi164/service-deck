@@ -83,10 +83,19 @@ function writePersistedSession(serviceId: string, openPaths: string[], activePat
   }
 }
 
+export interface ServiceFileNavigationRequest {
+  path: string;
+  line?: number;
+  column?: number;
+  matchLength?: number;
+  nonce: number;
+}
+
 interface ServiceFilesPanelProps {
   service: ServiceConfig;
   isRunning: boolean;
   fontSize?: number;
+  navigationRequest?: ServiceFileNavigationRequest | null;
   onRestartService?: () => Promise<void> | void;
   onShowToast?: (msg: string) => void;
 }
@@ -192,6 +201,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   service,
   isRunning,
   fontSize = 13,
+  navigationRequest = null,
   onRestartService,
   onShowToast,
 }) => {
@@ -236,6 +246,8 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   const highlightRef = useRef<HTMLPreElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
+  const pendingJumpRef = useRef<ServiceFileNavigationRequest | null>(null);
+  const lastHandledNavNonceRef = useRef<number>(0);
 
   const loadTree = useCallback(
     async (withIgnored: boolean) => {
@@ -626,7 +638,13 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
           e.preventDefault();
           void saveActiveTab(false);
         }
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && activeTab && !activeTab.isBinary) {
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'f' &&
+        activeTab &&
+        !activeTab.isBinary
+      ) {
         e.preventDefault();
         setFindOpen(true);
         requestAnimationFrame(() => {
@@ -725,8 +743,11 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
     return highlightCodeToHtml(activeTab.content, syntaxLang.id);
   }, [activeTab?.content, activeTab?.isBinary, activeTab?.loading, activeTab?.error, syntaxLang.id]);
 
-  // Reset scroll alignment when switching tabs
+  // Reset scroll alignment when switching tabs (unless a jump-to-line request is pending for this tab)
   useEffect(() => {
+    if (pendingJumpRef.current && pendingJumpRef.current.path === activePath) {
+      return;
+    }
     if (textareaRef.current) {
       textareaRef.current.scrollTop = 0;
       textareaRef.current.scrollLeft = 0;
@@ -739,6 +760,69 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       gutterRef.current.scrollTop = 0;
     }
   }, [activePath]);
+
+  // Trigger opening target file when external navigation request arrives (e.g. from Global Search)
+  useEffect(() => {
+    if (!navigationRequest || !navigationRequest.path) return;
+    if (navigationRequest.nonce === lastHandledNavNonceRef.current) return;
+    lastHandledNavNonceRef.current = navigationRequest.nonce;
+    pendingJumpRef.current = navigationRequest;
+    void openFile(navigationRequest.path);
+  }, [navigationRequest, openFile]);
+
+  // Apply jump-to-line & selection once target tab is active and loaded
+  useEffect(() => {
+    const req = pendingJumpRef.current;
+    if (!req) return;
+    if (!activeTab || activeTab.path !== req.path || activeTab.loading) return;
+    pendingJumpRef.current = null;
+    if (activeTab.isBinary || activeTab.error || !req.line || req.line < 1) return;
+
+    const targetLine = req.line;
+    const lines = activeTab.content.split('\n');
+    const clampedLine = Math.min(targetLine, Math.max(1, lines.length));
+    let offset = 0;
+    for (let i = 0; i < clampedLine - 1; i++) {
+      offset += lines[i].length + 1;
+    }
+    const lineRaw = lines[clampedLine - 1] || '';
+    const lineClean = lineRaw.endsWith('\r') ? lineRaw.slice(0, -1) : lineRaw;
+    let selStart = offset;
+    let selEnd = offset + lineClean.length;
+
+    if (req.column && req.matchLength && req.column >= 1 && req.matchLength >= 1) {
+      // Skip leading indent if column was computed from trimmed line preview
+      let leading = 0;
+      while (leading < lineClean.length && (lineClean[leading] === ' ' || lineClean[leading] === '\t')) {
+        leading++;
+      }
+      const approxStart = offset + Math.min(lineClean.length, leading + req.column - 1);
+      selStart = approxStart;
+      selEnd = Math.min(offset + lineClean.length, approxStart + req.matchLength);
+    } else {
+      let leading = 0;
+      while (leading < lineClean.length && (lineClean[leading] === ' ' || lineClean[leading] === '\t')) {
+        leading++;
+      }
+      selStart = offset + leading;
+      selEnd = offset + lineClean.length;
+    }
+
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      ta.focus();
+      ta.setSelectionRange(selStart, selEnd);
+      const lineH = Math.round(fontSize * 1.64);
+      const targetScroll = Math.max(0, (clampedLine - 1) * lineH - ta.clientHeight / 3);
+      ta.scrollTop = targetScroll;
+      if (gutterRef.current) gutterRef.current.scrollTop = targetScroll;
+      if (highlightRef.current) {
+        highlightRef.current.scrollTop = targetScroll;
+        highlightRef.current.scrollLeft = ta.scrollLeft;
+      }
+    });
+  }, [activeTab?.path, activeTab?.loading, activeTab?.isBinary, activeTab?.error, activeTab?.content, fontSize, navigationRequest?.nonce]);
 
   const isDirty = activeTab ? dirtyPaths.has(activeTab.path) : false;
 

@@ -31,6 +31,7 @@ import type {
   ServiceRuntime,
   UpdateCheckResult,
   UpdateDownloadTask,
+  WorkspaceSearchMode,
   WsServerMessage,
 } from '../shared/types';
 import { api } from './lib/api';
@@ -60,6 +61,8 @@ import { TopRunBar, type ActiveTarget } from './components/TopRunBar';
 import { ServicesSidebar } from './components/ServicesSidebar';
 import { LogConsole } from './components/LogConsole';
 import type { AddServicePrefill } from './components/AddServiceQuickModal';
+import type { CodeNavigationTarget } from './components/GlobalCodeSearchModal';
+import type { ServiceFileNavigationRequest } from './components/ServiceFilesPanel';
 import type { SettingsTab } from './components/SettingsModal';
 
 const ServiceFilesPanel = lazy(() =>
@@ -85,6 +88,9 @@ const GroupEditorModal = lazy(() =>
 );
 const CommandPalette = lazy(() =>
   import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
+const GlobalCodeSearchModal = lazy(() =>
+  import('./components/GlobalCodeSearchModal').then((m) => ({ default: m.GlobalCodeSearchModal }))
 );
 const SettingsModal = lazy(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
@@ -185,6 +191,14 @@ export function App() {
     filterPort?: number;
   }>({ open: false, tab: 'appearance' });
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [codeSearchModal, setCodeSearchModal] = useState<{
+    open: boolean;
+    mode: WorkspaceSearchMode;
+    initialQuery: string;
+  }>({ open: false, mode: 'text', initialQuery: '' });
+  const [fileNavRequest, setFileNavRequest] = useState<
+    (ServiceFileNavigationRequest & { serviceId: string }) | null
+  >(null);
   const [appVersion, setAppVersion] = useState('2.3.0');
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
   const [depStatusByService, setDepStatusByService] = useState<
@@ -206,17 +220,56 @@ export function App() {
     );
   }, []);
 
-  // Global Ctrl+K Command Palette shortcut
+  const openCodeSearch = useCallback((mode: WorkspaceSearchMode = 'text', explicitQuery?: string) => {
+    let initialQuery = explicitQuery ?? '';
+    if (explicitQuery === undefined && mode !== 'files') {
+      const sel = window.getSelection?.()?.toString().trim() || '';
+      if (sel && sel.length <= 140 && !sel.includes('\n')) {
+        initialQuery = sel;
+      }
+    }
+    setPaletteOpen(false);
+    setCodeSearchModal({ open: true, mode, initialQuery });
+  }, []);
+
+  const handleOpenCodeLocation = useCallback((loc: CodeNavigationTarget) => {
+    setActiveTab('console');
+    setTarget({ kind: 'service', id: loc.serviceId });
+    setServiceTab('files');
+    setFileNavRequest({
+      serviceId: loc.serviceId,
+      path: loc.path,
+      line: loc.line,
+      column: loc.column,
+      matchLength: loc.matchLength,
+      nonce: Date.now() + Math.random(),
+    });
+  }, []);
+
+  // Global keyboard shortcuts: Ctrl+K (Palette), Ctrl+Shift+F (Find in Files), Ctrl+Shift+E (Endpoints), Ctrl+P (Go to File)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === 'k' && !e.shiftKey) {
         e.preventDefault();
+        setCodeSearchModal((prev) => (prev.open ? { ...prev, open: false } : prev));
         setPaletteOpen((v) => !v);
+      } else if (e.shiftKey && key === 'f') {
+        e.preventDefault();
+        openCodeSearch('text');
+      } else if (e.shiftKey && key === 'e') {
+        e.preventDefault();
+        openCodeSearch('endpoints');
+      } else if (!e.shiftKey && key === 'p') {
+        e.preventDefault();
+        openCodeSearch('files');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [openCodeSearch]);
 
   // Load initial state
   const loadBootstrap = useCallback(async () => {
@@ -948,6 +1001,7 @@ export function App() {
         onStopTarget={handleStopTarget}
         onOpenNewService={() => setAddQuickModal({ open: true, defaultGroupId: null })}
         onOpenPalette={() => setPaletteOpen(true)}
+        onOpenCodeSearch={(mode) => openCodeSearch(mode || 'text')}
         onInstallDemo={() => void handleInstallDemo()}
         onMinimizeWindow={() => void api.minimizeWindow()}
         onToggleMaximizeWindow={() =>
@@ -1553,6 +1607,11 @@ export function App() {
                       service={activeService}
                       isRunning={activeServiceRunning}
                       fontSize={typography.logFontSize}
+                      navigationRequest={
+                        fileNavRequest && fileNavRequest.serviceId === activeService.id
+                          ? fileNavRequest
+                          : null
+                      }
                       onRestartService={() => handleRestartService(activeService.id)}
                       onShowToast={showToast}
                     />
@@ -1684,6 +1743,21 @@ export function App() {
           onOpenPortManager={() => setSettingsModal({ open: true, tab: 'ports' })}
           onOpenNewService={() => setAddQuickModal({ open: true, defaultGroupId: null })}
           onOpenNewGroup={() => setGroupModal({ open: true, editing: null })}
+          onOpenCodeSearch={(mode) => openCodeSearch(mode)}
+        />
+      )}
+
+      {/* Global IDEA-Style Code / Endpoint / File Search Modal */}
+      {codeSearchModal.open && (
+        <GlobalCodeSearchModal
+          config={config}
+          activeTarget={target}
+          initialMode={codeSearchModal.mode}
+          initialQuery={codeSearchModal.initialQuery}
+          fontSize={typography.logFontSize}
+          onClose={() => setCodeSearchModal((prev) => ({ ...prev, open: false }))}
+          onOpenLocation={handleOpenCodeLocation}
+          onShowToast={showToast}
         />
       )}
 

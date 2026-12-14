@@ -13,6 +13,7 @@ import {
   Play,
   Plus,
   RotateCw,
+  Route,
   Search,
   Sparkles,
   Square,
@@ -23,6 +24,7 @@ import type {
   ServiceConfig,
   ServiceGroup,
   ServiceRuntime,
+  WorkspaceSearchMode,
 } from '../../shared/types';
 import { useI18n } from '../lib/i18n';
 
@@ -47,6 +49,7 @@ interface TopRunBarProps {
   onStopTarget: () => void;
   onOpenNewService: () => void;
   onOpenPalette: () => void;
+  onOpenCodeSearch: (mode?: WorkspaceSearchMode) => void;
   onInstallDemo: () => void;
   onMinimizeWindow?: () => void;
   onToggleMaximizeWindow?: () => void;
@@ -85,6 +88,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   onStopTarget,
   onOpenNewService,
   onOpenPalette,
+  onOpenCodeSearch,
   onInstallDemo,
   onMinimizeWindow,
   onToggleMaximizeWindow,
@@ -650,8 +654,24 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
         </button>
       </div>
 
-      {/* Right: Command Palette & Utility Actions */}
+      {/* Right: Global Code Search, Command Palette & Utility Actions */}
       <div className="flex items-center gap-1.5 shrink-0">
+        {config.services.length > 0 && (
+          <button
+            type="button"
+            onClick={() => onOpenCodeSearch('text')}
+            title={tr(
+              '全局搜索代码、接口路径与文件 (Ctrl+Shift+F / 接口 Ctrl+Shift+E / 文件 Ctrl+P)',
+              'Global Search: Find in Files (Ctrl+Shift+F), Endpoints (Ctrl+Shift+E), Files (Ctrl+P)'
+            )}
+            className="sd-press flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <Route className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+            <span className="hidden xl:inline">{tr('搜代码/接口', 'Search Code')}</span>
+            <span className="kbd-cap hidden 2xl:inline">Ctrl+Shift+F</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onOpenPalette}

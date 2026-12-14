@@ -17,6 +17,7 @@ import {
   readWorkspaceFile,
   writeWorkspaceFile,
 } from '../workspaceFiles.js';
+import { searchConfiguredServices } from '../workspaceSearch.js';
 import { resolveExistingWslDir, validateWslTarget } from '../wsl.js';
 import { HttpCommitError, type ServerRouteContext } from './context.js';
 
@@ -646,6 +647,39 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
       const content = typeof req.body?.content === 'string' ? req.body.content : '';
       const createIfMissing = req.body?.createIfMissing === true;
       res.json(writeWorkspaceFile(svc.cwd, relPath, content, createIfMissing));
+    } catch (err: unknown) {
+      if (err instanceof WorkspaceFileError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/workspace/search', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const mode =
+        body.mode === 'endpoints' || body.mode === 'files' ? body.mode : 'text';
+      const serviceIds = Array.isArray(body.serviceIds)
+        ? body.serviceIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        : undefined;
+      const result = await searchConfiguredServices(getConfig().services, {
+        mode,
+        query: typeof body.query === 'string' ? body.query : '',
+        serviceIds,
+        caseSensitive: body.caseSensitive === true,
+        wholeWord: body.wholeWord === true,
+        regex: body.regex === true,
+        fileMask: typeof body.fileMask === 'string' ? body.fileMask : undefined,
+        includeIgnored: body.includeIgnored === true,
+        httpMethod: typeof body.httpMethod === 'string' ? body.httpMethod : undefined,
+        maxResults:
+          typeof body.maxResults === 'number' && Number.isFinite(body.maxResults)
+            ? body.maxResults
+            : undefined,
+      });
+      res.json(result);
     } catch (err: unknown) {
       if (err instanceof WorkspaceFileError) {
         res.status(err.statusCode).json({ error: err.message });

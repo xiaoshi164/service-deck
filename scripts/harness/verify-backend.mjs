@@ -3079,6 +3079,132 @@ setInterval(() => {}, 10000);`);
           }
         }
       }, results);
+
+      await runTest(
+        'Workspace global search API supports text, smart API endpoints, and deep fuzzy file lookup',
+        async () => {
+          const searchRepoDir = path.join(tmpRoot, 'search-repo');
+          fs.mkdirSync(path.join(searchRepoDir, 'src/main/java/com/acme/order/web'), {
+            recursive: true,
+          });
+          fs.mkdirSync(path.join(searchRepoDir, 'frontend/a/b/c/d/e/f/g'), { recursive: true });
+          fs.mkdirSync(path.join(searchRepoDir, 'node_modules/hidden-pkg'), { recursive: true });
+
+          fs.writeFileSync(
+            path.join(searchRepoDir, 'src/main/java/com/acme/order/web/OrderController.java'),
+            [
+              '@RestController',
+              '@RequestMapping("/api/v1/orders")',
+              'public class OrderController {',
+              '  @PostMapping("/create")',
+              '  public String createOrder() {',
+              '    return "ORDER_CONFIRM_TOKEN_991";',
+              '  }',
+              '  @GetMapping("/{orderId}/detail")',
+              '  public String getDetail() {',
+              '    return "detail";',
+              '  }',
+              '}',
+              '',
+            ].join('\n'),
+            'utf-8'
+          );
+          fs.writeFileSync(
+            path.join(searchRepoDir, 'frontend/a/b/c/d/e/f/g/OrderApiClient.ts'),
+            [
+              'import axios from "axios";',
+              'export function fetchOrderDetail(id: string) {',
+              '  return axios.get(`/api/v1/orders/${id}/detail`);',
+              '}',
+              '',
+            ].join('\n'),
+            'utf-8'
+          );
+          fs.writeFileSync(
+            path.join(searchRepoDir, 'node_modules/hidden-pkg/index.js'),
+            'const secret = "ORDER_CONFIRM_TOKEN_991";\n',
+            'utf-8'
+          );
+
+          const created = await apiJson(baseUrl, token, 'POST', '/api/services', {
+            name: 'harness-search-svc',
+            type: 'spring',
+            cwd: searchRepoDir,
+            command: 'echo noop',
+          });
+          assert.equal(created.status, 200);
+          const svcId = created.json.id;
+          createdServiceIds.push(svcId);
+
+          // 1. Full-text search skips node_modules by default & honors fileMask
+          const textRes = await apiJson(baseUrl, token, 'POST', '/api/workspace/search', {
+            mode: 'text',
+            query: 'ORDER_CONFIRM_TOKEN_991',
+            serviceIds: [svcId],
+            caseSensitive: true,
+            wholeWord: true,
+            fileMask: '*.java',
+          });
+          assert.equal(textRes.status, 200);
+          assert.equal(textRes.json.matches.length, 1);
+          assert.equal(textRes.json.matches[0].line, 6);
+          assert.equal(textRes.json.matches[0].fileName, 'OrderController.java');
+
+          // 2. Invalid regex returns 400
+          const badRegex = await apiJson(baseUrl, token, 'POST', '/api/workspace/search', {
+            mode: 'text',
+            query: '[unclosed',
+            regex: true,
+            serviceIds: [svcId],
+          });
+          assert.equal(badRegex.status, 400);
+
+          // 3. Smart Endpoint search resolves split @RequestMapping + @PostMapping
+          const epPost = await apiJson(baseUrl, token, 'POST', '/api/workspace/search', {
+            mode: 'endpoints',
+            query: 'POST /api/v1/orders/create',
+            serviceIds: [svcId],
+          });
+          assert.equal(epPost.status, 200);
+          assert.ok(epPost.json.matches.length >= 1);
+          assert.equal(epPost.json.matches[0].httpMethod, 'POST');
+          assert.equal(epPost.json.matches[0].endpointPath, '/api/v1/orders/create');
+          assert.equal(epPost.json.matches[0].line, 4);
+
+          // 4. Smart Endpoint search matches full URL with concrete ID against {orderId} AND frontend template literal
+          const epParam = await apiJson(baseUrl, token, 'POST', '/api/workspace/search', {
+            mode: 'endpoints',
+            query: 'http://localhost:8080/api/v1/orders/88231/detail?expand=true',
+            httpMethod: 'GET',
+            serviceIds: [svcId],
+          });
+          assert.equal(epParam.status, 200);
+          assert.ok(epParam.json.matches.length >= 2);
+          assert.equal(epParam.json.matches[0].endpointKind, 'definition');
+          assert.equal(epParam.json.matches[0].endpointPath, '/api/v1/orders/{orderId}/detail');
+          assert.ok(
+            epParam.json.matches.some(
+              (m) => m.endpointKind === 'client' && m.fileName === 'OrderApiClient.ts'
+            )
+          );
+
+          // 5. Deep fuzzy file lookup finds files deeper than 6 levels via camelCase query
+          const fileRes = await apiJson(baseUrl, token, 'POST', '/api/workspace/search', {
+            mode: 'files',
+            query: 'OAC',
+            serviceIds: [svcId],
+          });
+          assert.equal(fileRes.status, 200);
+          assert.ok(
+            fileRes.json.matches.some(
+              (m) =>
+                m.fileName === 'OrderApiClient.ts' &&
+                m.path === 'frontend/a/b/c/d/e/f/g/OrderApiClient.ts'
+            )
+          );
+        },
+        results
+      );
     }
   } finally {
     // Cleanup temporary services & restore MCP mode when targeting external server

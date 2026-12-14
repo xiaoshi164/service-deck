@@ -43,6 +43,8 @@ import type {
   WorkspaceFileContentResponse,
   WorkspaceFileSaveResponse,
   WorkspaceFileTreeResponse,
+  WorkspaceSearchRequest,
+  WorkspaceSearchResponse,
 } from '../../shared/types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -691,6 +693,13 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+
+  searchWorkspace: (payload: WorkspaceSearchRequest, signal?: AbortSignal) =>
+    request<WorkspaceSearchResponse>('/api/workspace/search', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
 
   // Unified MCP Gateway Hub
   getMcpHub: () =>

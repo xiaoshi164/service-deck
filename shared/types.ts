@@ -748,6 +748,49 @@ export interface WorkspaceFileSaveResponse {
   mtimeMs: number;
 }
 
+export type WorkspaceSearchMode = 'text' | 'endpoints' | 'files';
+
+export interface WorkspaceSearchRequest {
+  mode: WorkspaceSearchMode;
+  query: string;
+  serviceIds?: string[];
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  regex?: boolean;
+  fileMask?: string;
+  includeIgnored?: boolean;
+  httpMethod?: string;
+  maxResults?: number;
+}
+
+export interface WorkspaceSearchMatch {
+  serviceId: string;
+  serviceName: string;
+  path: string;
+  fileName: string;
+  line?: number;
+  column?: number;
+  matchLength?: number;
+  lineText?: string;
+  httpMethod?: string;
+  endpointPath?: string;
+  endpointKind?: 'definition' | 'client';
+  framework?: string;
+  size?: number;
+  mtimeMs?: number;
+  score?: number;
+}
+
+export interface WorkspaceSearchResponse {
+  mode: WorkspaceSearchMode;
+  query: string;
+  matches: WorkspaceSearchMatch[];
+  truncated: boolean;
+  scannedFiles: number;
+  scannedServices: number;
+  durationMs: number;
+}
+
 export interface McpUpstreamToolInfo {
   name: string;
   exposedName: string;

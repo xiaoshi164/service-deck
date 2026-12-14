@@ -2,16 +2,23 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Coffee,
   Cpu,
+  FileSearch,
   Hexagon,
   Layers,
   Network,
   Pencil,
   Play,
   Plus,
+  Route,
   Search,
   Square,
 } from 'lucide-react';
-import type { AppConfig, ServiceConfig, ServiceRuntime } from '../../shared/types';
+import type {
+  AppConfig,
+  ServiceConfig,
+  ServiceRuntime,
+  WorkspaceSearchMode,
+} from '../../shared/types';
 import type { ActiveTarget } from './TopRunBar';
 
 interface CommandPaletteProps {
@@ -26,6 +33,7 @@ interface CommandPaletteProps {
   onOpenPortManager: () => void;
   onOpenNewService: () => void;
   onOpenNewGroup: () => void;
+  onOpenCodeSearch: (mode: WorkspaceSearchMode) => void;
 }
 
 interface PaletteItem {
@@ -55,6 +63,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenPortManager,
   onOpenNewService,
   onOpenNewGroup,
+  onOpenCodeSearch,
 }) => {
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
@@ -145,6 +154,42 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     list.push(
       {
+        id: 'act:search-text',
+        label: '全局全文搜索 (Find in Files)',
+        sublabel: '按关键字或正则搜索项目源码并实时预览 (Ctrl+Shift+F)',
+        group: '代码检索',
+        icon: <Search className="w-4 h-4 text-[#56a8f5]" />,
+        badge: 'Ctrl+Shift+F',
+        action: () => {
+          onClose();
+          onOpenCodeSearch('text');
+        },
+      },
+      {
+        id: 'act:search-endpoints',
+        label: '搜索接口路径 (Endpoints)',
+        sublabel: '按接口 URL 智能匹配 Spring / Express / NestJS / FastAPI / Gin 路由 (Ctrl+Shift+E)',
+        group: '代码检索',
+        icon: <Route className="w-4 h-4 text-[#4ade80]" />,
+        badge: 'Ctrl+Shift+E',
+        action: () => {
+          onClose();
+          onOpenCodeSearch('endpoints');
+        },
+      },
+      {
+        id: 'act:search-files',
+        label: '快速定位文件 (Go to File)',
+        sublabel: '跨服务按文件名或驼峰缩写快速打开文件 (Ctrl+P)',
+        group: '代码检索',
+        icon: <FileSearch className="w-4 h-4 text-[#f0c674]" />,
+        badge: 'Ctrl+P',
+        action: () => {
+          onClose();
+          onOpenCodeSearch('files');
+        },
+      },
+      {
         id: 'act:new',
         label: '添加新服务',
         sublabel: '选择项目目录与所属分组后打开编辑服务',
@@ -200,6 +245,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onOpenPortManager,
     onOpenNewService,
     onOpenNewGroup,
+    onOpenCodeSearch,
   ]);
 
   useEffect(() => {

@@ -27,6 +27,7 @@ mod server_ops;
 pub mod storage;
 mod updater;
 mod workspace_files;
+mod workspace_search;
 
 use server::{start_axum_server, AppState};
 use std::sync::Arc;
