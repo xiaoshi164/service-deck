@@ -42,6 +42,7 @@ interface OpenFileTab {
   name: string;
   content: string;
   savedContent: string;
+  eol?: '\r\n' | '\n';
   size: number;
   mtimeMs: number;
   isBinary: boolean;
@@ -49,6 +50,23 @@ interface OpenFileTab {
   loading?: boolean;
   reloading?: boolean;
   error?: string;
+}
+
+const EDITOR_PAD_TOP = 10;
+const EDITOR_PAD_X = 12;
+const EDITOR_PAD_BOTTOM = 48;
+const EDITOR_BACKDROP_EXTRA = 24;
+
+function detectLineEnding(text: string): '\r\n' | '\n' {
+  return text.includes('\r\n') ? '\r\n' : '\n';
+}
+
+function normalizeLineEndings(text: string): string {
+  return text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text;
+}
+
+function restoreLineEndings(text: string, eol?: '\r\n' | '\n'): string {
+  return eol === '\r\n' ? text.replace(/\n/g, '\r\n') : text;
 }
 
 interface ServiceEditorSession {
@@ -472,7 +490,9 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       savedPaths.map(async (relPath) => {
         try {
           const res = await api.getServiceFileContent(service.id, relPath);
-          const text = res.content ?? '';
+          const rawText = res.content ?? '';
+          const eol = detectLineEnding(rawText);
+          const text = normalizeLineEndings(rawText);
           return {
             ok: true as const,
             tab: {
@@ -480,6 +500,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
               name: res.path.split('/').pop() || res.path,
               content: text,
               savedContent: text,
+              eol,
               size: res.size,
               mtimeMs: res.mtimeMs,
               isBinary: res.isBinary,
@@ -638,12 +659,15 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       try {
         const res = await api.getServiceFileContent(service.id, relPath);
         if (forceReload) invalidateFileBlameCache(service.id, res.path);
-        const text = res.content ?? '';
+        const rawText = res.content ?? '';
+        const eol = detectLineEnding(rawText);
+        const text = normalizeLineEndings(rawText);
         const loaded: OpenFileTab = {
           path: res.path,
           name: res.path.split('/').pop() || res.path,
           content: text,
           savedContent: text,
+          eol,
           size: res.size,
           mtimeMs: res.mtimeMs,
           isBinary: res.isBinary,
@@ -670,7 +694,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
       try {
         const res = await api.saveServiceFileContent(service.id, {
           path: activeTab.path,
-          content: activeTab.content,
+          content: restoreLineEndings(activeTab.content, activeTab.eol),
         });
         setTabs((prev) =>
           prev.map((t) =>
@@ -1133,8 +1157,8 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
         textW = span.getBoundingClientRect().width;
       }
       blameDocPosRef.current = {
-        docLeft: 12 + textW + gap,
-        docTop: 10 + (cursorLine - 1) * lineHeightPx,
+        docLeft: EDITOR_PAD_X + textW + gap,
+        docTop: EDITOR_PAD_TOP + (cursorLine - 1) * lineHeightPx,
         visible: true,
       };
       syncBlameOverlayTransform();
@@ -1216,26 +1240,41 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
     }
 
     blameDocPosRef.current = {
-      docLeft: 12 + gap,
-      docTop: 10 + (cursorLine - 1) * lineHeightPx,
+      docLeft: EDITOR_PAD_X + gap,
+      docTop: EDITOR_PAD_TOP + (cursorLine - 1) * lineHeightPx,
       visible: true,
     };
     syncBlameOverlayTransform();
   }, [activeTab, cursorLine, lineHeightPx, showInlineBlame, softWrap, syncBlameOverlayTransform]);
 
+  const syncEditorScroll = useCallback(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    if (gutterRef.current) {
+      gutterRef.current.scrollTop = ta.scrollTop;
+    }
+    if (highlightRef.current) {
+      highlightRef.current.scrollTop = ta.scrollTop;
+      highlightRef.current.scrollLeft = ta.scrollLeft;
+    }
+    syncBlameOverlayTransform();
+  }, [syncBlameOverlayTransform]);
+
   useLayoutEffect(() => {
+    syncEditorScroll();
     recomputeBlameDocPos();
-  }, [recomputeBlameDocPos, highlightedHtml]);
+  }, [syncEditorScroll, recomputeBlameDocPos, highlightedHtml, softWrap, fontSize, activePath]);
 
   useEffect(() => {
     const container = editorContainerRef.current;
     if (!container || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
+      syncEditorScroll();
       recomputeBlameDocPos();
     });
     ro.observe(container);
     return () => ro.disconnect();
-  }, [recomputeBlameDocPos]);
+  }, [syncEditorScroll, recomputeBlameDocPos]);
 
   const toggleDir = (dirPath: string) => {
     const willExpand = !expandedDirs.has(dirPath);
@@ -1819,8 +1858,10 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                       style={{
                         fontSize: `${fontSize}px`,
                         lineHeight: `${lineHeightPx}px`,
+                        paddingTop: `${EDITOR_PAD_TOP}px`,
+                        paddingBottom: `${EDITOR_PAD_BOTTOM + EDITOR_BACKDROP_EXTRA}px`,
                       }}
-                      className="shrink-0 w-12 pt-2.5 pb-16 pr-2.5 pl-1 text-right font-mono-log text-[var(--text-muted)] bg-[var(--bg-sidebar)]/50 border-r border-[var(--border-subtle)] select-none overflow-hidden"
+                      className="shrink-0 w-12 pr-2.5 pl-1 text-right font-mono-log text-[var(--text-muted)] bg-[var(--bg-sidebar)]/50 border-r border-[var(--border-subtle)] select-none overflow-hidden"
                     >
                       {Array.from({ length: lineCount }, (_, i) => {
                         const ln = i + 1;
@@ -1852,7 +1893,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                         lineHeight: `${lineHeightPx}px`,
                         tabSize: 2,
                       }}
-                      className="pointer-events-none invisible fixed -top-[9999px] -left-[9999px] whitespace-pre font-mono-log"
+                      className="code-editor-layer pointer-events-none invisible fixed -top-[9999px] -left-[9999px] whitespace-pre font-mono-log"
                     />
                     {/* Syntax Highlight Backdrop (pixel-aligned with textarea) */}
                     <pre
@@ -1862,8 +1903,12 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                         fontSize: `${fontSize}px`,
                         lineHeight: `${lineHeightPx}px`,
                         tabSize: 2,
+                        paddingTop: `${EDITOR_PAD_TOP}px`,
+                        paddingRight: `${softWrap ? EDITOR_PAD_X : EDITOR_PAD_X + EDITOR_BACKDROP_EXTRA}px`,
+                        paddingBottom: `${EDITOR_PAD_BOTTOM + EDITOR_BACKDROP_EXTRA}px`,
+                        paddingLeft: `${EDITOR_PAD_X}px`,
                       }}
-                      className={`pointer-events-none absolute inset-0 m-0 border-0 px-3 pt-2.5 pb-16 font-mono-log text-[var(--text-primary)] ${
+                      className={`code-editor-layer pointer-events-none absolute inset-0 m-0 border-0 font-mono-log text-[var(--text-primary)] ${
                         softWrap
                           ? 'whitespace-pre-wrap break-words overflow-y-scroll overflow-x-hidden'
                           : 'whitespace-pre overflow-hidden'
@@ -1897,17 +1942,7 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                       autoCorrect="off"
                       autoCapitalize="off"
                       wrap={softWrap ? 'soft' : 'off'}
-                      onScroll={(e) => {
-                        const target = e.currentTarget;
-                        if (gutterRef.current) {
-                          gutterRef.current.scrollTop = target.scrollTop;
-                        }
-                        if (highlightRef.current) {
-                          highlightRef.current.scrollTop = target.scrollTop;
-                          highlightRef.current.scrollLeft = target.scrollLeft;
-                        }
-                        syncBlameOverlayTransform();
-                      }}
+                      onScroll={syncEditorScroll}
                       onClick={(e) => syncCursorLineFromTextarea(e.currentTarget)}
                       onKeyUp={(e) => syncCursorLineFromTextarea(e.currentTarget)}
                       onSelect={(e) => syncCursorLineFromTextarea(e.currentTarget)}
@@ -1943,8 +1978,12 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                         fontSize: `${fontSize}px`,
                         lineHeight: `${lineHeightPx}px`,
                         tabSize: 2,
+                        paddingTop: `${EDITOR_PAD_TOP}px`,
+                        paddingRight: `${EDITOR_PAD_X}px`,
+                        paddingBottom: `${EDITOR_PAD_BOTTOM}px`,
+                        paddingLeft: `${EDITOR_PAD_X}px`,
                       }}
-                      className={`code-editor-textarea relative z-10 w-full h-full resize-none border-0 bg-transparent px-3 pt-2.5 pb-10 font-mono-log text-transparent caret-[var(--text-primary)] selection:bg-[#3574f0]/35 outline-none ${
+                      className={`code-editor-layer code-editor-textarea relative z-10 w-full h-full resize-none border-0 bg-transparent font-mono-log text-transparent caret-[var(--text-primary)] selection:bg-[#3574f0]/35 outline-none ${
                         softWrap
                           ? 'whitespace-pre-wrap break-words overflow-y-scroll overflow-x-hidden'
                           : 'whitespace-pre overflow-auto'

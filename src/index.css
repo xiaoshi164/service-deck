@@ -1117,6 +1117,14 @@ select optgroup {
    Built-in File Editor Syntax Highlighting (6-Theme Adaptive, Zero Width Drift)
    Uses theme-native --ansi-* & --text-muted tokens without changing font metrics
    ============================================================================ */
+.code-editor-layer {
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+  font-kerning: none;
+  text-rendering: auto !important;
+  word-spacing: 0;
+  -webkit-text-size-adjust: none;
+}
 textarea.code-editor-textarea {
   background-color: transparent !important;
   color: transparent !important;

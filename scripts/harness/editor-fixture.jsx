@@ -81,6 +81,76 @@ async function verify() {
   const previousRead = resolveReload;
   reload();
   if (!prompted || previousRead !== resolveReload) throw new Error('Dirty reload ignored cancellation');
+
+  // Verify CRLF files stay pixel-aligned between <textarea> and <pre> highlight backdrop
+  const crlfTs = [
+    '// 顶部注释 line 1',
+    'export function greet(name: string) {',
+    '  const url = "/api/v1/hello"; // 行尾注释',
+    '  return url + name;',
+    '}',
+    'const longLine = "' + 'abcdefghij'.repeat(24) + '";',
+    ...Array.from({ length: 30 }, (_, i) => 'const item' + i + ' = ' + i + '; // 行 ' + i),
+  ].join('\r\n');
+  const crlfYml = ['server:', '  port: 8080 # 端口', '  name: "demo"'].join('\r\n');
+  const crlfFiles = [
+    { path: 'crlf.ts', name: 'crlf.ts', content: crlfTs, size: crlfTs.length, mtimeMs: 2, isBinary: false },
+    { path: 'crlf.yml', name: 'crlf.yml', content: crlfYml, size: crlfYml.length, mtimeMs: 2, isBinary: false },
+  ];
+  let savedPayload = null;
+  api.getServiceFileTree = async () => ({ entries: crlfFiles });
+  api.getServiceFileContent = async (_, p) => crlfFiles.find(f => f.path === p);
+  api.saveServiceFileContent = async (_, body) => {
+    savedPayload = body;
+    return { ok: true, path: body.path, size: body.content.length, mtimeMs: 3 };
+  };
+  document.querySelector('button[title="刷新文件树"]').click();
+  await until(() => document.querySelector('button[title="crlf.ts"]'), 'Missing crlf.ts in tree');
+  document.querySelector('button[title="crlf.ts"]').click();
+  await until(() => editor()?.value.includes('顶部注释 line 1'), 'Failed to open crlf.ts');
+
+  const ta = editor();
+  const pre = document.querySelector('pre');
+  if (!pre) throw new Error('Missing highlight <pre> backdrop');
+  if (pre.textContent !== ta.value + '\n') {
+    throw new Error('CRLF backdrop text diverged from textarea value');
+  }
+  const taLineCount = ta.value.split('\n').length;
+  const preLineCount = pre.innerText.split('\n').length;
+  if (preLineCount !== taLineCount + 1) {
+    throw new Error(`CRLF line mismatch: textarea=${taLineCount}, pre=${preLineCount}`);
+  }
+  document.documentElement.setAttribute('data-crisp-text', 'true');
+  if (getComputedStyle(pre).textRendering !== getComputedStyle(ta).textRendering) {
+    throw new Error('text-rendering mismatch under data-crisp-text');
+  }
+  ta.scrollTop = ta.scrollHeight;
+  ta.scrollLeft = ta.scrollWidth;
+  ta.dispatchEvent(new Event('scroll'));
+  if (pre.scrollTop !== ta.scrollTop || pre.scrollLeft !== ta.scrollLeft) {
+    throw new Error(`Scroll sync drift: ta=(${ta.scrollLeft},${ta.scrollTop}) pre=(${pre.scrollLeft},${pre.scrollTop})`);
+  }
+
+  // Edit & save CRLF file and verify original CRLF line endings are preserved on disk
+  setter.call(ta, ta.value + '\n// end');
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+  await until(() => !document.querySelector('button[title="保存文件 (Ctrl+S)"]').disabled, 'Save button stayed disabled');
+  document.querySelector('button[title="保存文件 (Ctrl+S)"]').click();
+  await until(() => savedPayload !== null, 'Save did not complete');
+  if (!savedPayload.content.includes('\r\n// end')) {
+    throw new Error('CRLF line endings were not preserved on save');
+  }
+
+  // Verify CRLF YAML still syntax-highlights keys without adding ghost lines
+  document.querySelector('button[title="crlf.yml"]').click();
+  await until(() => editor()?.value.includes('port: 8080'), 'Failed to open crlf.yml');
+  const ymlPre = document.querySelector('pre');
+  if (!ymlPre.querySelector('.syn-key')) {
+    throw new Error('CRLF YAML failed to syntax-highlight keys');
+  }
+  if (ymlPre.textContent !== editor().value + '\n') {
+    throw new Error('CRLF YAML backdrop text diverged from textarea');
+  }
 }
 
 verify().then(() => { result.textContent = 'pass'; }, err => { result.textContent = String(err); });

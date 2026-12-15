@@ -490,35 +490,38 @@ const MAX_HIGHLIGHT_CHARS = 220_000;
 
 export function highlightCodeToHtml(code: string, lang: SyntaxLang): string {
   if (!code) return '';
-  if (lang === 'plain' || code.length > MAX_HIGHLIGHT_CHARS) {
-    return escapeHtml(code);
+  // Normalize CRLF / standalone CR to LF so regexes never wrap a trailing '\r'
+  // inside a <span> before '\n' (which HTML parsers convert into an extra blank line).
+  const normalized = code.includes('\r') ? code.replace(/\r\n?/g, '\n') : code;
+  if (lang === 'plain' || normalized.length > MAX_HIGHLIGHT_CHARS) {
+    return escapeHtml(normalized);
   }
   switch (lang) {
     case 'sql':
-      return highlightSql(code);
+      return highlightSql(normalized);
     case 'js':
     case 'ts':
     case 'java':
     case 'rust':
     case 'go':
-      return highlightCLike(code, lang);
+      return highlightCLike(normalized, lang);
     case 'python':
-      return highlightPython(code);
+      return highlightPython(normalized);
     case 'json':
-      return highlightJson(code);
+      return highlightJson(normalized);
     case 'css':
-      return highlightCss(code);
+      return highlightCss(normalized);
     case 'html':
-      return highlightHtml(code);
+      return highlightHtml(normalized);
     case 'yaml':
-      return highlightYamlOrEnv(code, true);
+      return highlightYamlOrEnv(normalized, true);
     case 'env':
-      return highlightYamlOrEnv(code, false);
+      return highlightYamlOrEnv(normalized, false);
     case 'shell':
-      return highlightShell(code);
+      return highlightShell(normalized);
     case 'markdown':
-      return highlightMarkdown(code);
+      return highlightMarkdown(normalized);
     default:
-      return escapeHtml(code);
+      return escapeHtml(normalized);
   }
 }
