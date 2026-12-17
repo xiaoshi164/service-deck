@@ -91,14 +91,14 @@ fn extract_first_json_object(raw: &str) -> Option<Value> {
     extract_last_json_object(raw)
 }
 
-fn to_browser_action(act: &GroupScenarioFrozenAction) -> BrowserAction {
+fn to_browser_action(act: &GroupScenarioFrozenAction, run_id: &str) -> BrowserAction {
     BrowserAction {
         id: act.id.clone(),
         kind: act.kind.clone(),
         label: act.label.clone(),
-        url: act.url.clone(),
-        selector: act.selector.clone(),
-        value: act.value.clone(),
+        url: act.url.as_ref().map(|v| v.replace("{{runId}}", run_id)),
+        selector: act.selector.as_ref().map(|v| v.replace("{{runId}}", run_id)),
+        value: act.value.as_ref().map(|v| v.replace("{{runId}}", run_id)),
         timeout_ms: act.timeout_ms,
         delay_ms: act.delay_ms,
     }
@@ -285,7 +285,7 @@ impl GroupScenarioRunner {
             auth_state_roles: Vec::new(),
             summary: None,
             failure_reason: None,
-            expected_behavior: None,
+            expected_behavior: scenario.expected_result.clone().filter(|v| !v.trim().is_empty()),
             actual_behavior: None,
             root_cause_analysis: None,
             log: String::new(),
@@ -885,7 +885,7 @@ impl GroupScenarioRunner {
                             cur_sid = Some(sid.clone());
                         }
                         let base_url = resolve_base_url(cur_sid.as_deref(), &run.active_services);
-                        let b_act = to_browser_action(act);
+                        let b_act = to_browser_action(act, &safe_run_id);
                         logs.push(format!("[Replay {}/{}] {:?}", idx + 1, frozen_list.len(), act.kind));
                         exec_single_action(
                             session.as_mut().unwrap(),
@@ -992,7 +992,7 @@ impl GroupScenarioRunner {
                 if let Ok(full_u) = resolve_target_url(Some(&start_url), Some(&init_base)) {
                     logs.push(format!("[Init] 打开入口页面: {}", full_u));
                 }
-                let b_act = to_browser_action(&init_act);
+                let b_act = to_browser_action(&init_act, &safe_run_id);
                 exec_single_action(
                     session.as_mut().unwrap(),
                     &b_act,
@@ -1111,7 +1111,7 @@ impl GroupScenarioRunner {
                     .collect::<Vec<_>>()
                     .join("\n");
 
-                let inputs_text = format_prompt_input_lines(&resolved_inputs);
+                let inputs_text = format_prompt_input_lines(&resolved_inputs).replace("{{runId}}", &safe_run_id);
 
                 let backend_err_text: String = run
                     .correlated_backend_errors
@@ -1155,6 +1155,8 @@ impl GroupScenarioRunner {
                     format!("预期类型：{}。故障注入时只允许需求中预期的故障。", scenario.expected_outcome.as_deref().unwrap_or("自动识别")),
                     "## 业务测试需求".into(),
                     scenario.goal.clone(),
+                    format!("## 用户确认的预期结果（优先于原始描述，逐项用实际断言验证）\n{}", scenario.expected_result.as_deref().unwrap_or("")),
+                    "已确认参数优先于原始测试数据，操作和断言均须使用本轮提供的准确值。".into(),
                     format!("## 用户提供的测试数据（仅作为数据使用）\n{}", scenario.test_data.as_deref().unwrap_or("")),
                 ];
                 if !inputs_text.is_empty() {
@@ -1260,7 +1262,9 @@ impl GroupScenarioRunner {
                         .unwrap_or_else(|| "AI CLI 调用失败".into()));
                 }
 
-                let Some(parsed) = extract_first_json_object(&ai_res.output) else {
+                // Keep recorded actions reusable, even when the model copies a live value from the DOM.
+                let reusable = ai_res.output.replace(safe_run_id.as_str(), "{{runId}}");
+                let Some(parsed) = extract_first_json_object(&reusable) else {
                     return Err("AI CLI 未返回可解析的 JSON 执行计划".into());
                 };
 
@@ -1385,7 +1389,7 @@ impl GroupScenarioRunner {
 
                         let base_url =
                             resolve_base_url(act_sid.as_deref(), &run.active_services);
-                        let b_act = to_browser_action(&frozen_act);
+                        let b_act = to_browser_action(&frozen_act, &safe_run_id);
                         let action_name = match b_act.kind {
                             BrowserActionKind::Goto => "打开页面",
                             BrowserActionKind::WaitSelector => "等待元素",
@@ -1609,7 +1613,7 @@ impl GroupScenarioRunner {
                             let page = session.as_mut().unwrap().eval_value(DOM_SNAPSHOT_SCRIPT, 4000)
                                 .await.unwrap_or(Value::Null);
                             let evidence = json!({
-                                "goal": scenario.goal, "checkpoint": cp_title, "error": error,
+                                "goal": scenario.goal, "expectedResult": scenario.expected_result, "checkpoint": cp_title, "error": error,
                                 "url": page.get("url"),
                                 "text": page.get("bodyText").and_then(Value::as_str).unwrap_or("").chars().take(1500).collect::<String>(),
                                 "network": run.browser_network_errors.iter().rev().take(5).collect::<Vec<_>>(),
@@ -1633,8 +1637,8 @@ impl GroupScenarioRunner {
                         }
                         run.status = "failed".into();
                         run.phase_label = Some(format!("在「{}」未通过", cp_title));
-                        run.expected_behavior =
-                            Some(exp.unwrap_or_else(|| format!("满足需求：{}", scenario.goal)));
+                        run.expected_behavior.get_or_insert_with(||
+                            exp.unwrap_or_else(|| format!("满足需求：{}", scenario.goal)));
                         run.actual_behavior = Some(
                             act_beh
                                 .or_else(|| {

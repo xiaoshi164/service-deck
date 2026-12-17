@@ -9,7 +9,9 @@
  *     and src/components/McpModal.tsx
  *  3. Diagnosis category parity between shared/errorDiagnosis.ts and src-tauri/src/diagnosis.rs
  *  4. HTTP API route parity between server/index.ts and src-tauri/src/server.rs
- *  5. File size hotspot audit (advisory warning > 1000 LOC, hard fail > 2200 LOC)
+ *  5. File size hotspot audit (advisory warning > 1000 LOC, hard fail > 2400 LOC)
+ *  6. Shared Playwright runtime modules
+ *  7. Scenario UI theme tokens
  */
 
 import fs from 'node:fs';
@@ -221,6 +223,21 @@ function walkSourceFiles(relDir, out = []) {
   return out;
 }
 
+// Limit this check to presentation utilities. Saved group swatches are user data.
+function checkScenarioThemeTokens() {
+  const files = walkSourceFiles('src/components').filter(rel => /Scenario.*\.tsx$/.test(path.basename(rel)));
+  const fixedColor = /\b(?:bg|text|border|ring|accent|placeholder|from|via|to|fill|stroke)-(?:\[(?:#|rgba?\(|hsla?\()|white\b|black\b|[a-z]+-\d{2,3}\b)/;
+  for (const file of files) {
+    const lines = readText(file).split(/\r?\n/);
+    const index = lines.findIndex(line => fixedColor.test(line));
+    if (index >= 0) {
+      fail(`Use theme tokens for scenario UI colors at ${file}:${index + 1}`);
+      return;
+    }
+  }
+  ok(`Scenario UI uses theme colors (${files.length} components)`);
+}
+
 function checkFileHotspots() {
   const SOFT_LIMIT = 1000;
   const HARD_LIMIT = 2400;
@@ -291,6 +308,7 @@ checkDiagnosisParity();
 checkRouteParity();
 checkFileHotspots();
 checkPlaywrightHelperParity();
+checkScenarioThemeTokens();
 
 console.log('\n=== ServiceDeck Harness: Static Invariants ===');
 for (const p of passed) console.log(`  [PASS] ${p}`);

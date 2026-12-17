@@ -342,7 +342,10 @@ export function createSdHelper() {
     services: ctx.servicesByName || {},
     servicesById: ctx.servicesById || {},
     startUrl: ctx.startUrl,
-    inputs: ctx.inputs || {},
+    // Keep templates in the workspace. Only the current test process sees expanded inputs.
+    inputs: Object.fromEntries(Object.entries(ctx.inputs || {}).map(([key, value]) => [
+      key, typeof value === 'string' ? value.replaceAll('{{runId}}', ctx.runId) : value,
+    ])),
     urlOf,
     attachMonitors,
     inspectLoginGate,

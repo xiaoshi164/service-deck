@@ -510,6 +510,7 @@ export function renderGroupScenarioReportHtml(
       </div>
       <h1>${escapeHtml(run.scenarioName)}</h1>
       <div class="goal-box"><strong>测试需求：</strong>${escapeHtml(run.goal)}</div>
+      ${run.expectedBehavior && run.status === 'passed' ? `<div class="goal-box"><strong>预期结果：</strong>${escapeHtml(run.expectedBehavior)}</div>` : ''}
       ${verdictBodyHtml}
       <div class="kpi-grid">
         <div class="kpi"><div class="kpi-label">所属服务分组</div><div class="kpi-val">${escapeHtml(run.groupName)}</div></div>

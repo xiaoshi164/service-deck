@@ -122,6 +122,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   const [draftExpectedOutcome, setDraftExpectedOutcome] = useState<
     '' | GroupScenarioExpectedOutcome
   >('');
+  const [expectedResult, setExpectedResult] = useState('');
   const [draftStartServiceId, setDraftStartServiceId] = useState('');
   const [draftStartUrl, setDraftStartUrl] = useState('/');
   const [draftPlaywrightSpec, setDraftPlaywrightSpec] = useState('');
@@ -184,6 +185,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     setTestData('');
     setDraftGoal(sel.goal);
     setDraftExpectedOutcome('');
+    setExpectedResult('');
     setDraftStartServiceId('');
     setDraftStartUrl('/');
     setDraftPlaywrightSpec('');
@@ -225,6 +227,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     setTestData(scn.testData || '');
     setDraftGoal(scn.goal);
     setDraftExpectedOutcome(scn.expectedOutcome || '');
+    setExpectedResult(scn.expectedResult || '');
     setDraftStartServiceId(scn.startServiceId || scn.preflight?.suggestedStartServiceId || '');
     setDraftStartUrl(scn.startUrl || scn.preflight?.suggestedStartUrl || '/');
     setDraftPlaywrightSpec(scn.playwrightSpec || '');
@@ -319,6 +322,40 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     }
   }, [isRunningNow, latestRun?.runId]);
 
+  const applySuggestions = (plan: GroupScenarioPreflight, reset = false) => {
+    // Compare with the previous suggestions, not with the last saved user values.
+    const previous = draftPreflight;
+    const keepEntry = !reset && draftStartServiceId !== (previous?.suggestedStartServiceId ?? '');
+    const entry = keepEntry ? draftStartServiceId : plan.suggestedStartServiceId || '';
+    setDraftStartServiceId(entry);
+    if (reset || draftStartUrl === (previous?.suggestedStartUrl ?? '/')) {
+      setDraftStartUrl(plan.suggestedStartUrl || '/');
+    }
+    if (reset || draftExpectedOutcome === (previous?.suggestedExpectedOutcome ?? '')) {
+      setDraftExpectedOutcome(plan.suggestedExpectedOutcome || '');
+    }
+    if (reset || expectedResult === (previous?.suggestedExpectedResult ?? '')) {
+      setExpectedResult(plan.suggestedExpectedResult || '');
+    }
+    const ids = new Set(plan.services.filter(s => s.needed).map(s => s.serviceId));
+    if (entry) ids.add(entry);
+    setSelectedServiceIds(ids);
+
+    const inputs = [...plan.inputs];
+    const values: Record<string, string> = {};
+    for (const field of inputs) values[field.key] = field.defaultValue ?? '';
+    if (!reset) {
+      for (const old of previous?.inputs || []) {
+        const value = inputValues[old.key];
+        if (value === undefined || value === (old.defaultValue ?? '')) continue;
+        if (!inputs.some(f => f.key === old.key)) inputs.push({ ...old, required: false });
+        values[old.key] = value;
+      }
+    }
+    setInputValues(values);
+    setDraftPreflight({ ...plan, inputs });
+  };
+
   const handlePreflight = async () => {
     if (!selectedGroup) return;
     if (!draftGoal.trim()) {
@@ -339,16 +376,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       if (!draftName.trim() && res.suggestedName) {
         setDraftName(res.suggestedName);
       }
-      setDraftPreflight(res.preflight);
-      if (res.preflight.suggestedStartServiceId) {
-        setDraftStartServiceId(res.preflight.suggestedStartServiceId);
-      }
-      if (res.preflight.suggestedStartUrl) {
-        setDraftStartUrl(res.preflight.suggestedStartUrl);
-      }
-      setSelectedServiceIds(
-        new Set(res.preflight.services.filter((s) => s.needed).map((s) => s.serviceId))
-      );
+      applySuggestions(res.preflight);
       const ovMap: Record<string, boolean> = {};
       for (const c of res.preflight.connectivityChecks) {
         if (c.suggestedEnvOverride) {
@@ -356,12 +384,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
         }
       }
       setOverrideToggleMap(ovMap);
-      const nextInputs: Record<string, string> = {};
-      for (const f of res.preflight.inputs) {
-        nextInputs[f.key] = inputValues[f.key] ?? f.value ?? f.defaultValue ?? '';
-      }
-      setInputValues(nextInputs);
-      onShowToast('检查完成，请确认测试范围、所选服务和参数');
+      onShowToast('已生成测试建议，请确认参数、入口和预期结果');
     } catch (err: unknown) {
       onShowToast(
         `检查服务与参数失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -404,19 +427,13 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       name: (draftName.trim() || goal.slice(0, 22)).trim(),
       goal,
       expectedOutcome: draftExpectedOutcome || undefined,
+      expectedResult: expectedResult.trim() || undefined,
       testData: testData.trim() || undefined,
       presetName: activeScenario?.presetName,
       requiredServiceIds: Array.from(selectedServiceIds),
-      startServiceId: draftStartServiceId || syncedPreflight?.suggestedStartServiceId || undefined,
+      startServiceId: draftStartServiceId || undefined,
       startUrl: draftStartUrl.trim() || '/',
-      preflight: syncedPreflight
-        ? {
-            ...syncedPreflight,
-            suggestedStartServiceId:
-              draftStartServiceId || syncedPreflight.suggestedStartServiceId,
-            suggestedStartUrl: draftStartUrl.trim() || syncedPreflight.suggestedStartUrl || '/',
-          }
-        : undefined,
+      preflight: syncedPreflight,
       inputValues,
       customParams: customParams
         .map((p) => ({
@@ -621,17 +638,17 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   // Empty state if user has no groups yet
   if (groups.length === 0 || !selectedGroup) {
     return (
-      <div className="flex-1 flex flex-col bg-[#141518] min-h-0">
+      <div className="flex-1 flex flex-col bg-[var(--surface-0)] min-h-0">
         {onToggleGlobalSidebar && (
-          <div className="shrink-0 px-4 py-2 bg-[#1b1e26] border-b border-white/[0.07] flex items-center">
+          <div className="shrink-0 px-4 py-2 bg-[var(--surface-2)] border-b border-[var(--border-subtle)] flex items-center">
             <button
               type="button"
               onClick={onToggleGlobalSidebar}
-              className="h-[30px] px-2.5 rounded-lg bg-[#252832] hover:bg-[#2f3340] border border-white/[0.08] text-[#c8cdd8] text-[12px] inline-flex items-center gap-1.5 cursor-pointer"
+              className="h-[30px] px-2.5 rounded-lg bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-[12px] inline-flex items-center gap-1.5 cursor-pointer"
             >
               {globalSidebarCollapsed ? (
                 <>
-                  <PanelLeftOpen className="w-3.5 h-3.5 text-[#70b8ff]" />
+                  <PanelLeftOpen className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                   <span>展开服务树</span>
                 </>
               ) : (
@@ -644,13 +661,13 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
           </div>
         )}
         <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-          <div className="w-14 h-14 rounded-2xl bg-[#3574f0]/15 border border-[#3574f0]/35 flex items-center justify-center mb-4">
-            <FlaskConical className="w-7 h-7 text-[#70b8ff]" />
+          <div className="w-14 h-14 rounded-2xl bg-[var(--primary-container)] border border-[var(--accent-ring)] flex items-center justify-center mb-4">
+            <FlaskConical className="w-7 h-7 text-[var(--accent-text)]" />
           </div>
-          <h2 className="text-base font-semibold text-white mb-2">
+          <h2 className="text-base font-semibold text-[var(--text-primary)] mb-2">
             分组级 AI 全链路场景测试
           </h2>
-          <p className="text-xs text-[#9aa0ae] max-w-md mb-6 leading-relaxed">
+          <p className="text-xs text-[var(--text-secondary)] max-w-md mb-6 leading-relaxed">
             将同一业务下的后端 API、管理端、H5 端等服务归入同一个分组，直接用自然语言描述测试需求（例如「测试用户报名及权限范围控制」），AI 将自动分析依赖、检查连通性、拉起缺失服务并驱动真实浏览器完成跨端验收与截图留证。
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -658,7 +675,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               <button
                 type="button"
                 onClick={handleStartCreateNew}
-                className="sd-press sd-solid-cta px-4 h-9 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                className="sd-press px-4 h-9 rounded-full bg-[var(--accent-text)] hover:opacity-90 text-[var(--surface-2)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
               >
                 <Plus className="w-4 h-4" />
                 新建业务需求场景（选择服务）
@@ -670,7 +687,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               className={`sd-press px-4 h-9 rounded-full text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
                 services.length > 0
                   ? 'bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)]'
-                  : 'sd-solid-cta bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white shadow-sm'
+                  : 'bg-[var(--accent-text)] hover:opacity-90 text-[var(--surface-2)] shadow-sm'
               }`}
             >
               <FolderPlus className="w-4 h-4" />
@@ -697,22 +714,22 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   }
 
   return (
-    <div ref={panelRootRef} className="flex-1 flex min-h-0 overflow-hidden bg-[#141518]">
+    <div ref={panelRootRef} className="flex-1 flex min-h-0 overflow-hidden bg-[var(--surface-0)]">
       {/* Left Scenario List Sub-Sidebar (Collapsible on Tight Viewports) */}
       {!scenarioListCollapsed && (
-        <div className="w-[238px] shrink-0 bg-[#191b22] border-r border-white/[0.07] flex flex-col min-h-0">
-          <div className="p-3 border-b border-white/[0.07] space-y-2.5">
+        <div className="w-[238px] shrink-0 bg-[var(--surface-1)] border-r border-[var(--border-subtle)] flex flex-col min-h-0">
+          <div className="p-3 border-b border-[var(--border-subtle)] space-y-2.5">
             {/* Group Selector + Collapse Scenario List */}
             <div>
               <div className="flex items-center justify-between gap-1 mb-1">
-                <span className="text-[10.5px] uppercase tracking-wider text-[#7c8393] font-semibold">
+                <span className="text-[10.5px] uppercase tracking-wider text-[var(--text-secondary)] font-semibold">
                   当前测试服务分组
                 </span>
                 <button
                   type="button"
                   onClick={() => setScenarioListOverride(true)}
                   title="收起场景列表，为编辑区腾出更多空间"
-                  className="p-1 rounded hover:bg-white/[0.06] text-[#8d94a3] hover:text-white cursor-pointer"
+                  className="p-1 rounded hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <PanelLeftClose className="w-3.5 h-3.5" />
                 </button>
@@ -721,7 +738,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 <select
                   value={selectedGroup.id}
                   onChange={(e) => onSelectGroup(e.target.value)}
-                  className="w-full h-[30px] pl-2.5 pr-7 rounded-lg bg-[#12141a] border border-white/[0.1] text-[12px] font-medium text-white outline-none focus:border-[#3574f0] appearance-none cursor-pointer"
+                  className="w-full h-[30px] pl-2.5 pr-7 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] outline-none focus:border-[var(--accent)] appearance-none cursor-pointer"
                 >
                   {groups.map((g) => (
                     <option key={g.id} value={g.id}>
@@ -729,7 +746,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     </option>
                   ))}
                 </select>
-                <ChevronDown className="w-3.5 h-3.5 text-[#8d94a3] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <ChevronDown className="w-3.5 h-3.5 text-[var(--text-secondary)] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               </div>
             </div>
 
@@ -739,8 +756,8 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               onClick={onOpenAiCliSettings}
               className={`w-full px-2.5 py-1.5 rounded-lg border text-[11.5px] flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
                 aiCliLabel
-                  ? 'bg-[#4ade80]/10 border-[#4ade80]/28 text-[#86efac] hover:bg-[#4ade80]/16'
-                  : 'bg-[#f0c674]/12 border-[#f0c674]/35 text-[#f0c674] hover:bg-[#f0c674]/20'
+                  ? 'bg-[var(--ok-container)] border-[var(--ok-text)]/35 text-[var(--ok-text)] hover:bg-[var(--ok-text)]/20'
+                  : 'bg-[var(--warn-container)] border-[var(--warn-text)]/35 text-[var(--warn-text)] hover:bg-[var(--warn-text)]/20'
               }`}
             >
               <span className="truncate flex items-center gap-1.5">
@@ -757,7 +774,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             <button
               type="button"
               onClick={handleStartCreateNew}
-              className="w-full h-[30px] rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-[12px] font-medium flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+              className="w-full h-[30px] rounded-lg bg-[var(--accent-text)] hover:opacity-90 text-[var(--surface-2)] text-[12px] font-medium flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
             >
               <Plus className="w-3.5 h-3.5" />
               新建业务需求场景
@@ -767,12 +784,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
           {/* Scenario Items */}
           <div className="flex-1 overflow-y-auto p-2 space-y-1">
             {isCreatingNew && (
-              <div className="p-2.5 rounded-lg bg-[#3574f0]/20 border border-[#3574f0]/45 text-white">
+              <div className="p-2.5 rounded-lg bg-[var(--primary-container)] border border-[var(--accent-ring)] text-[var(--text-primary)]">
                 <div className="flex items-center gap-1.5 text-[12px] font-semibold">
-                  <Sparkles className="w-3.5 h-3.5 text-[#70b8ff]" />
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                   <span className="truncate">{draftName.trim() || '新建需求测试场景...'}</span>
                 </div>
-                <div className="text-[11px] text-[#b4bfd6] mt-1 line-clamp-2">
+                <div className="text-[11px] text-[var(--text-secondary)] mt-1 line-clamp-2">
                   {draftGoal.trim() || '描述要操作的页面和预期结果，直接启动浏览器测试'}
                 </div>
               </div>
@@ -790,8 +807,8 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   onClick={() => loadScenarioIntoDraft(scn)}
                   className={`group p-2.5 rounded-lg border cursor-pointer transition-colors ${
                     isSelected
-                      ? 'bg-[#3574f0]/20 border-[#3574f0]/45 text-white'
-                      : 'bg-white/[0.02] border-white/[0.05] text-[#d5d8e0] hover:bg-white/[0.05]'
+                      ? 'bg-[var(--primary-container)] border-[var(--accent-ring)] text-[var(--text-primary)]'
+                      : 'bg-[var(--surface-3)] border-[var(--border-subtle)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-1.5">
@@ -805,38 +822,38 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                         void handleDeleteScenario(scn);
                       }}
                       title="删除该场景"
-                      className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[#5e2a34] text-[#9aa0ae] hover:text-[#ff8b96] cursor-pointer shrink-0"
+                      className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[var(--err-container)] text-[var(--text-secondary)] hover:text-[var(--err-text)] cursor-pointer shrink-0"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
                   </div>
-                  <div className="text-[11px] text-[#8d94a3] mt-1 line-clamp-2 leading-relaxed">
+                  <div className="text-[11px] text-[var(--text-secondary)] mt-1 line-clamp-2 leading-relaxed">
                     {scn.goal}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 mt-2">
                     {scnRun?.status === 'running' && (
-                      <span className="px-1.5 py-[1px] rounded bg-[#3574f0]/25 text-[#70b8ff] text-[10px] inline-flex items-center gap-1">
+                      <span className="px-1.5 py-[1px] rounded bg-[var(--primary-container)] text-[var(--accent-text)] text-[10px] inline-flex items-center gap-1">
                         <Loader2 className="w-2.5 h-2.5 animate-spin" />
                         执行中
                       </span>
                     )}
                     {scnRun?.status === 'passed' && (
-                      <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/15 text-[#4ade80] text-[10px] font-medium">
+                      <span className="px-1.5 py-[1px] rounded bg-[var(--ok-container)] text-[var(--ok-text)] text-[10px] font-medium">
                         ✓ 通过
                       </span>
                     )}
                     {scnRun?.status === 'failed' && (
-                      <span className="px-1.5 py-[1px] rounded bg-[#f75464]/20 text-[#ff8b96] text-[10px] font-medium">
+                      <span className="px-1.5 py-[1px] rounded bg-[var(--err-container)] text-[var(--err-text)] text-[10px] font-medium">
                         ✕ 未通过
                       </span>
                     )}
                     {hasPwSpec && (
-                      <span className="px-1.5 py-[1px] rounded bg-[#38bdf8]/18 text-[#7dd3fc] text-[10px]">
+                      <span className="px-1.5 py-[1px] rounded bg-[var(--primary-container)] text-[var(--accent-text)] text-[10px]">
                         Playwright 脚本
                       </span>
                     )}
                     {hasFrozen && (
-                      <span className="px-1.5 py-[1px] rounded bg-[#a855f7]/18 text-[#d8b4fe] text-[10px]">
+                      <span className="px-1.5 py-[1px] rounded bg-[var(--primary-container)] text-[var(--accent-text)] text-[10px]">
                         💾 已固化({scn.frozenActions!.length}步)
                       </span>
                     )}
@@ -851,18 +868,18 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       {/* Right Main Area */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         {/* Top Sub-Header */}
-        <div className="shrink-0 px-4 py-2 bg-[#1b1e26] border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-2">
+        <div className="shrink-0 px-4 py-2 bg-[var(--surface-2)] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             {onToggleGlobalSidebar && (
               <button
                 type="button"
                 onClick={onToggleGlobalSidebar}
                 title={globalSidebarCollapsed ? '展开左侧全局服务树' : '收起左侧全局服务树'}
-                className="h-[30px] px-2.5 rounded-lg bg-[#252832] hover:bg-[#2f3340] border border-white/[0.08] text-[#c8cdd8] hover:text-white text-[12px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                className="h-[30px] px-2.5 rounded-lg bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-[12px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
               >
                 {globalSidebarCollapsed ? (
                   <>
-                    <PanelLeftOpen className="w-3.5 h-3.5 text-[#70b8ff]" />
+                    <PanelLeftOpen className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                     <span>展开服务树</span>
                   </>
                 ) : (
@@ -878,9 +895,9 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               type="button"
               onClick={() => setScenarioListOverride(!scenarioListCollapsed)}
               title={scenarioListCollapsed ? '展开场景列表面板' : '收起场景列表面板'}
-              className="h-[30px] px-2.5 rounded-lg bg-[#252832] hover:bg-[#2f3340] border border-white/[0.08] text-[#c8cdd8] hover:text-white text-[12px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+              className="h-[30px] px-2.5 rounded-lg bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-[12px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
             >
-              <List className="w-3.5 h-3.5 text-[#70b8ff]" />
+              <List className="w-3.5 h-3.5 text-[var(--accent-text)]" />
               <span>{scenarioListCollapsed ? `场景列表 (${scenarios.length})` : '收起列表'}</span>
             </button>
 
@@ -891,7 +908,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     aria-label="当前测试服务分组"
                     value={selectedGroup.id}
                     onChange={(e) => onSelectGroup(e.target.value)}
-                    className="h-[30px] pl-2.5 pr-7 rounded-lg bg-[#12141a] border border-white/[0.1] text-[12px] font-medium text-white outline-none focus:border-[#3574f0] appearance-none cursor-pointer max-w-[180px]"
+                    className="h-[30px] pl-2.5 pr-7 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] outline-none focus:border-[var(--accent)] appearance-none cursor-pointer max-w-[180px]"
                   >
                     {groups.map((g) => (
                       <option key={g.id} value={g.id}>
@@ -899,12 +916,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       </option>
                     ))}
                   </select>
-                  <ChevronDown className="w-3.5 h-3.5 text-[#8d94a3] absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <ChevronDown className="w-3.5 h-3.5 text-[var(--text-secondary)] absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
                 </div>
                 <button
                   type="button"
                   onClick={handleStartCreateNew}
-                  className="h-[30px] px-2.5 rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  className="h-[30px] px-2.5 rounded-lg bg-[var(--accent-text)] hover:opacity-90 text-[var(--surface-2)] text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>新建</span>
@@ -912,12 +929,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               </div>
             ) : (
               <div className="flex items-center gap-2 min-w-0">
-                <Layers className="w-4 h-4 text-[#c77dbb] shrink-0" />
-                <span className="text-[12.5px] font-semibold text-white truncate">
+                <Layers className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                <span className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
                   {selectedGroup.name}
                 </span>
-                <span className="text-white/15">/</span>
-                <span className="text-[12.5px] text-[#b4bfd6] truncate">
+                <span className="text-[var(--text-muted)]">/</span>
+                <span className="text-[12.5px] text-[var(--text-secondary)] truncate">
                   {isCreatingNew ? '新建业务需求测试' : activeScenario?.name || '场景详情'}
                 </span>
               </div>
@@ -926,14 +943,14 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
           <div className="flex items-center gap-2 shrink-0">
             {latestRun && !isCreatingNew && (
-              <div className="flex items-center bg-[#12141a] p-0.5 rounded-lg border border-white/[0.08]">
+              <div className="flex items-center bg-[var(--bg-input)] p-0.5 rounded-lg border border-[var(--border-subtle)]">
                 <button
                   type="button"
                   onClick={() => setViewMode('setup')}
                   className={`px-2.5 h-[26px] rounded-md text-[12px] cursor-pointer transition-colors whitespace-nowrap ${
                     viewMode === 'setup'
-                      ? 'bg-[#3574f0]/30 text-white font-medium'
-                      : 'text-[#8d94a3] hover:text-white'
+                      ? 'bg-[var(--primary-container)] text-[var(--text-primary)] font-medium'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   需求与参数
@@ -943,13 +960,13 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   onClick={() => setViewMode('report')}
                   className={`px-2.5 h-[26px] rounded-md text-[12px] inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
                     viewMode === 'report'
-                      ? 'bg-[#3574f0]/30 text-white font-medium'
-                      : 'text-[#8d94a3] hover:text-white'
+                      ? 'bg-[var(--primary-container)] text-[var(--text-primary)] font-medium'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   <span>{isRunningNow ? '正在执行' : '测试过程与报告'}</span>
                   {latestRun.screenshots.length > 0 && (
-                    <span className="px-1 rounded bg-white/10 text-[10px] font-mono">
+                    <span className="px-1 rounded bg-[var(--surface-3)] text-[10px] font-mono">
                       📸{latestRun.screenshots.length}
                     </span>
                   )}
@@ -960,7 +977,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             <button
               type="button"
               onClick={() => onJumpToConsole(selectedGroup.id)}
-              className="h-[30px] px-2.5 rounded-lg bg-[#252832] hover:bg-[#2f3340] border border-white/[0.08] text-[#c8cdd8] hover:text-white text-[12px] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              className="h-[30px] px-2.5 rounded-lg bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-[12px] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Terminal className="w-3.5 h-3.5" />
               <span>分组控制台</span>
@@ -971,17 +988,17 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
         {/* Warning if group has 0 services */}
         {groupMemberServices.length === 0 ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-            <AlertTriangle className="w-8 h-8 text-[#f0c674] mb-3" />
-            <div className="text-sm font-semibold text-white mb-1">
+            <AlertTriangle className="w-8 h-8 text-[var(--warn-text)] mb-3" />
+            <div className="text-sm font-semibold text-[var(--text-primary)] mb-1">
               分组「{selectedGroup.name}」内还没有添加服务
             </div>
-            <p className="text-xs text-[#8d94a3] max-w-md mb-4">
+            <p className="text-xs text-[var(--text-secondary)] max-w-md mb-4">
               请先把后端 API、管理端或 H5 前端等服务添加到当前分组，AI 才能自动读取组内服务目录与端口配置。
             </p>
             <button
               type="button"
               onClick={() => onAddServiceToGroup(selectedGroup.id)}
-              className="px-4 h-8 rounded-lg bg-[#3574f0] hover:bg-[#4582f7] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              className="px-4 h-8 rounded-lg bg-[var(--accent-text)] hover:opacity-90 text-[var(--surface-2)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               添加服务到此分组
@@ -993,10 +1010,10 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
              ================================================================ */
           <div className="flex-1 overflow-y-auto p-5 space-y-4">
             {/* Goal & Name Card */}
-            <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
+            <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-white flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-[#70b8ff]" />
+                <div className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[var(--accent-text)]" />
                   <span>让 AI 操作浏览器 · 已选 {selectedServiceIds.size} 个服务</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1008,15 +1025,15 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                         key={svc.id}
                         className={`cursor-pointer px-2 py-0.5 rounded-full text-[10.5px] border inline-flex items-center gap-1 ${
                           running
-                            ? 'bg-[#4ade80]/10 border-[#4ade80]/30 text-[#86efac]'
-                            : 'bg-white/[0.04] border-white/[0.08] text-[#9aa0ae]'
+                            ? 'bg-[var(--ok-container)] border-[var(--ok-text)]/35 text-[var(--ok-text)]'
+                            : 'bg-[var(--surface-3)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
                         }`}
                       >
                         <input type="checkbox" checked={selectedServiceIds.has(svc.id)}
-                          onChange={() => toggleService(svc.id)} className="accent-[#3574f0]" />
+                          onChange={() => toggleService(svc.id)} className="accent-[var(--accent)]" />
                         <span
                           className={`w-1.5 h-1.5 rounded-full ${
-                            running ? 'bg-[#4ade80]' : 'bg-[#666c7a]'
+                            running ? 'bg-[var(--ok-text)]' : 'bg-[var(--text-muted)]'
                           }`}
                         />
                         {svc.name}
@@ -1038,7 +1055,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
               <div className="flex flex-wrap items-end justify-between gap-2.5">
                 <div className="flex-1 min-w-[200px]">
-                  <label className="block text-[11.5px] text-[#8d94a3] mb-1">
+                  <label className="block text-[11.5px] text-[var(--text-secondary)] mb-1">
                     场景名称（留空可由 AI 自动提炼）
                   </label>
                   <input
@@ -1046,7 +1063,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     value={draftName}
                     onChange={(e) => setDraftName(e.target.value)}
                     placeholder="例如：用户报名及权限范围控制"
-                    className="w-full h-[32px] px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-[12.5px] text-white outline-none"
+                    className="w-full h-[32px] px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] text-[12.5px] text-[var(--text-primary)] outline-none"
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1058,7 +1075,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                         if (s) onShowToast('场景已保存到当前分组');
                       })
                     }
-                    className="h-[32px] px-3 rounded-lg bg-[#252832] hover:bg-[#2f3340] disabled:opacity-40 border border-white/[0.09] text-[12px] text-[#dfe1e5] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    className="h-[32px] px-3 rounded-lg bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] disabled:opacity-40 border border-[var(--border-subtle)] text-[12px] text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                   >
                     <Save className="w-3.5 h-3.5 shrink-0" />
                     <span>保存草稿</span>
@@ -1074,11 +1091,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   value={draftGoal}
                   onChange={(e) => setDraftGoal(e.target.value)}
                   placeholder="直接用自然语言描述你想验证的跨端业务场景。例如：我想测试用户报名及权限范围控制的场景——先在管理端创建一个仅限内部员工报名的活动，再到 H5 端分别验证外部访客被拦截、内部员工报名成功，并在管理端核对报名名单。"
-                  className="w-full min-h-[92px] p-3 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-[12.5px] text-white leading-relaxed outline-none resize-y"
+                  className="w-full min-h-[92px] p-3 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] text-[12.5px] text-[var(--text-primary)] leading-relaxed outline-none resize-y"
                 />
                 {!draftGoal.trim() && (
                   <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                    <span className="text-[11px] text-[#7c8393]">快捷示例：</span>
+                    <span className="text-[11px] text-[var(--text-secondary)]">快捷示例：</span>
                     {[
                       '测试用户报名及权限范围控制：管理端建内部活动 → H5 校验访客拦截与员工报名成功',
                       '检查组内各前端页面能否正常打开、核心列表接口无 500 报错并留存首屏截图',
@@ -1087,7 +1104,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                         key={sample}
                         type="button"
                         onClick={() => setDraftGoal(sample)}
-                        className="px-2 py-0.5 rounded-md bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.07] text-[11px] text-[#9aa0ae] hover:text-white cursor-pointer"
+                        className="px-2 py-0.5 rounded-md bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                       >
                         {sample.slice(0, 28)}...
                       </button>
@@ -1095,8 +1112,8 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   </div>
                 )}
               </div>
-              <label className="block space-y-1.5 text-xs text-[#d5d8e0]">
-                <span>我的测试数据 <span className="text-[#9aa0ae]">· 会交给 AI 并随场景保存，请勿粘贴密码或令牌</span></span>
+              <label className="block space-y-1.5 text-xs text-[var(--text-primary)]">
+                <span>我的测试数据 <span className="text-[var(--text-secondary)]">· 会交给 AI 并随场景保存，请勿粘贴密码或令牌</span></span>
                 <textarea
                   rows={3}
                   aria-label="我的测试数据"
@@ -1104,18 +1121,18 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   value={testData}
                   onChange={e => setTestData(e.target.value)}
                   placeholder="粘贴文本或 JSON，例如订单号 A1024、测试用户 test01、商品 SKU-88、购买数量 2"
-                  className="block w-full px-3 py-2 rounded-lg bg-[#12141a] border border-white/10 focus:border-[#3574f0] text-[12.5px] text-white leading-relaxed outline-none resize-y"
+                  className="block w-full px-3 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] text-[12.5px] text-[var(--text-primary)] leading-relaxed outline-none resize-y"
                 />
               </label>
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <label className="inline-flex items-center gap-2 text-xs text-[#d5d8e0] cursor-pointer">
-                  <input type="checkbox" checked={headed} onChange={(e) => setHeaded(e.target.checked)} className="accent-[#3574f0]" />
-                  <Eye className="w-4 h-4 text-[#70b8ff]" />
+                <label className="inline-flex items-center gap-2 text-xs text-[var(--text-primary)] cursor-pointer">
+                  <input type="checkbox" checked={headed} onChange={(e) => setHeaded(e.target.checked)} className="accent-[var(--accent)]" />
+                  <Eye className="w-4 h-4 text-[var(--accent-text)]" />
                   显示浏览器窗口
                 </label>
                 <div className="flex flex-wrap items-center gap-2">
                   {!aiCliLabel && (
-                    <button type="button" onClick={onOpenAiCliSettings} className="text-xs text-[#f0c674] cursor-pointer">
+                    <button type="button" onClick={onOpenAiCliSettings} className="text-xs text-[var(--warn-text)] cursor-pointer">
                       检查 AI CLI 配置
                     </button>
                   )}
@@ -1123,16 +1140,16 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     type="button"
                     disabled={launchDisabled}
                     onClick={() => void handlePreflight()}
-                    className="h-9 px-4 rounded-lg bg-[#285fbd] hover:bg-[#3574f0] disabled:opacity-50 text-white text-xs inline-flex items-center gap-2 cursor-pointer"
+                    className="h-9 px-4 rounded-lg border border-[var(--accent-ring)] bg-[var(--primary-container)] hover:bg-[var(--accent-soft)] disabled:opacity-50 text-[var(--on-primary-container)] text-xs inline-flex items-center gap-2 cursor-pointer"
                   >
                     <Sparkles className="w-4 h-4" />
-                    {analyzing ? '分析中…' : draftPreflight ? '重新分析测试数据' : '分析测试内容与参数'}
+                    {analyzing ? '分析中…' : draftPreflight ? '重新生成测试建议' : 'AI 生成参数、入口与预期'}
                   </button>
                   <button
                     type="button"
                     disabled={launchDisabled}
                     onClick={() => void handleLaunchRun('ai')}
-                    className="h-9 px-4 rounded-lg bg-[#267849] hover:bg-[#31925c] disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
+                    className="h-9 px-4 rounded-lg bg-[var(--accent-text)] hover:opacity-90 disabled:opacity-45 text-[var(--surface-2)] text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
                   >
                     {startingRun ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
                     AI 直接操作浏览器
@@ -1142,8 +1159,8 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               {analysis.progress && (
                 <ScenarioAnalysisProgress progress={analysis.progress} onCancel={analysis.cancel} />
               )}
-              <p className="text-[11.5px] leading-relaxed text-[#9aa0ae]">
-                分析会结合你提供的数据，列出要测的内容、所需服务和缺少的参数。也可以直接运行。
+              <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                AI 会根据需求和测试数据填写下方建议。你可以修改后再运行，也可以直接运行。
                 <br />
                 运行时会启动所选服务并提交真实请求。请使用测试账号，页面和错误信息会交给 AI CLI 分析。录制的登录态仅用于 Playwright。
               </p>
@@ -1153,23 +1170,23 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             {draftPreflight && (
               <div className="space-y-4">
                 {/* Summary Strip */}
-                <div className="px-4 py-2.5 rounded-xl bg-[#3574f0]/12 border border-[#3574f0]/30 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="text-[#dbe7ff] leading-relaxed">
-                    <strong className="text-white font-semibold mr-1.5">本次要验证的内容</strong>
+                <div className="px-4 py-2.5 rounded-xl bg-[var(--primary-container)] border border-[var(--accent-ring)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="text-[var(--text-primary)] leading-relaxed">
+                    <strong className="text-[var(--text-primary)] font-semibold mr-1.5">本次要验证的内容</strong>
                     {draftPreflight.summary}
                   </div>
                   {draftPreflight.cliUsed && (
-                    <span className="px-2 py-0.5 rounded bg-white/10 text-[10.5px] font-mono text-[#b4bfd6]">
+                    <span className="px-2 py-0.5 rounded bg-[var(--surface-3)] text-[10.5px] font-mono text-[var(--text-secondary)]">
                       {draftPreflight.cliUsed}
                     </span>
                   )}
                 </div>
 
                 {/* Card ①: Needed Services & Live Status */}
-                <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
-                  <div className="text-xs font-semibold text-white flex items-center justify-between">
+                <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] p-4 space-y-3">
+                  <div className="text-xs font-semibold text-[var(--text-primary)] flex items-center justify-between">
                     <span>建议参与测试的服务</span>
-                    <span className="text-[11px] font-normal text-[#8d94a3]">
+                    <span className="text-[11px] font-normal text-[var(--text-secondary)]">
                       已勾选 {selectedServiceIds.size} / {draftPreflight.services.length} 个服务
                     </span>
                   </div>
@@ -1185,41 +1202,41 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                           key={sp.serviceId}
                           className={`p-3 rounded-lg border flex items-start gap-2.5 cursor-pointer transition-colors ${
                             checked
-                              ? 'bg-[#13161d] border-[#3574f0]/40'
-                              : 'bg-[#13161d]/50 border-white/[0.06] opacity-65'
+                              ? 'bg-[var(--surface-1)] border-[var(--accent-ring)]'
+                              : 'bg-[var(--surface-1)] border-[var(--border-subtle)] opacity-65'
                           }`}
                         >
                           <input
                             type="checkbox"
                             checked={checked}
                             onChange={() => toggleService(sp.serviceId)}
-                            className="mt-0.5 accent-[#3574f0] cursor-pointer"
+                            className="mt-0.5 accent-[var(--accent)] cursor-pointer"
                           />
                           <div className="flex-1 min-w-0">
                             <div className="flex flex-wrap items-center justify-between gap-1.5">
-                              <span className="text-xs font-semibold text-white truncate">
+                              <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
                                 {sp.serviceName}
                                 {port ? (
-                                  <span className="ml-1 font-mono text-[11px] text-[#70b8ff]">
+                                  <span className="ml-1 font-mono text-[11px] text-[var(--accent-text)]">
                                     :{port}
                                   </span>
                                 ) : null}
                               </span>
                               {isLive ? (
-                                <span className="px-1.5 py-[1px] rounded bg-[#4ade80]/15 text-[#4ade80] text-[10px] font-medium">
+                                <span className="px-1.5 py-[1px] rounded bg-[var(--ok-container)] text-[var(--ok-text)] text-[10px] font-medium">
                                   ✓ 已在运行（直接复用）
                                 </span>
                               ) : checked ? (
-                                <span className="px-1.5 py-[1px] rounded bg-[#f0c674]/15 text-[#f0c674] text-[10px] font-medium">
+                                <span className="px-1.5 py-[1px] rounded bg-[var(--warn-container)] text-[var(--warn-text)] text-[10px] font-medium">
                                   ⚡ 待按序拉起 (#{sp.startOrder || 1})
                                 </span>
                               ) : (
-                                <span className="px-1.5 py-[1px] rounded bg-white/[0.06] text-[#8d94a3] text-[10px]">
+                                <span className="px-1.5 py-[1px] rounded bg-[var(--surface-3)] text-[var(--text-secondary)] text-[10px]">
                                   — 本次跳过
                                 </span>
                               )}
                             </div>
-                            <div className="text-[11px] text-[#9aa0ae] mt-1 leading-relaxed">
+                            <div className="text-[11px] text-[var(--text-secondary)] mt-1 leading-relaxed">
                               {sp.reason}
                             </div>
                           </div>
@@ -1231,8 +1248,8 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
                 {/* Card ②: Service Connectivity & Env Self-Check */}
                 {draftPreflight.connectivityChecks.length > 0 && (
-                  <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-2.5">
-                    <div className="text-xs font-semibold text-white">
+                  <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] p-4 space-y-2.5">
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
                       端口与代理配置检查
                     </div>
                     <div className="space-y-2">
@@ -1241,26 +1258,26 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                           key={chk.id}
                           className={`p-3 rounded-lg border text-xs flex flex-wrap items-start justify-between gap-3 ${
                             chk.status === 'warn'
-                              ? 'bg-[#f0c674]/10 border-[#f0c674]/35'
+                              ? 'bg-[var(--warn-container)] border-[var(--warn-text)]/35'
                               : chk.status === 'error'
-                                ? 'bg-[#f75464]/12 border-[#f75464]/35'
-                                : 'bg-[#4ade80]/08 border-[#4ade80]/25'
+                                ? 'bg-[var(--err-container)] border-[var(--err-text)]/35'
+                                : 'bg-[var(--ok-container)] border-[var(--ok-text)]/35'
                           }`}
                         >
                           <div className="space-y-0.5 min-w-0 flex-1">
-                            <div className="font-medium text-white flex items-center gap-1.5">
+                            <div className="font-medium text-[var(--text-primary)] flex items-center gap-1.5">
                               {chk.status === 'ok' ? (
-                                <CheckCircle2 className="w-3.5 h-3.5 text-[#4ade80] shrink-0" />
+                                <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ok-text)] shrink-0" />
                               ) : (
-                                <AlertTriangle className="w-3.5 h-3.5 text-[#f0c674] shrink-0" />
+                                <AlertTriangle className="w-3.5 h-3.5 text-[var(--warn-text)] shrink-0" />
                               )}
                               <span>{chk.title}</span>
                             </div>
-                            <div className="text-[11px] text-[#b4bfd6] pl-5">{chk.detail}</div>
+                            <div className="text-[11px] text-[var(--text-secondary)] pl-5">{chk.detail}</div>
                           </div>
 
                           {chk.suggestedEnvOverride && (
-                            <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#12141a] border border-white/[0.12] text-[11px] text-[#f0c674] cursor-pointer shrink-0">
+                            <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[var(--bg-input)] border border-[var(--border-strong)] text-[11px] text-[var(--warn-text)] cursor-pointer shrink-0">
                               <input
                                 type="checkbox"
                                 checked={overrideToggleMap[chk.id] !== false}
@@ -1270,7 +1287,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                                     [chk.id]: e.target.checked,
                                   }))
                                 }
-                                className="accent-[#3574f0]"
+                                className="accent-[var(--accent)]"
                               />
                               <span className="font-mono">
                                 临时覆盖 {chk.suggestedEnvOverride.key}={chk.suggestedEnvOverride.value}
@@ -1286,25 +1303,44 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             )}
 
             {/* Execution Entry, Expected Outcome & Runtime Options Card (Always Accessible) */}
-            <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
-              <div className="text-xs font-semibold text-white">
-                {draftPreflight ? '所需参数、入口与预期结果' : '测试入口与预期结果'}
+            <fieldset disabled={analyzing} className="min-w-0 rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-primary)]">
+                <strong>所需参数、入口与预期结果</strong>
+                {draftPreflight && (
+                  <button type="button" className="cursor-pointer text-[var(--accent-text)] hover:underline"
+                    onClick={() => applySuggestions(draftPreflight, true)}>
+                    恢复 AI 建议
+                  </button>
+                )}
               </div>
               {draftPreflight && (
-                <p className="text-[11.5px] text-[#b4bfd6]">
+                <p className="text-[11.5px] text-[var(--text-secondary)]">
                   {draftPreflight.inputs.length
-                    ? '带 * 的参数必填。参数会随场景保存，请勿在这里输入生产密码或令牌。'
-                    : '本次检查没有列出需要补充的参数。'}
+                    ? '带 * 的参数必填。固定值随场景保存。临时参数只保存模板，每次运行生成新编号，结束后释放。请勿输入密码或令牌。'
+                    : '本次分析没有建议额外参数。'}
                 </p>
               )}
               {draftPreflight && draftPreflight.inputs.length > 0 && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pb-2 border-b border-white/[0.06]">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pb-2 border-b border-[var(--border-subtle)]">
                   {draftPreflight.inputs.map((inp) => (
                     <div key={inp.key} className="space-y-1">
-                      <label className="block text-[11px] font-medium text-[#d5d8e0]">
-                        {inp.label}
-                        {inp.required && <span className="text-[#ff8b96] ml-1">*</span>}
-                      </label>
+                      <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-[var(--text-primary)]">
+                        <span>{inp.label}{inp.required && <span className="text-[var(--err-text)] ml-1">*</span>}</span>
+                        <label className="flex items-center gap-1 text-[var(--accent-text)] cursor-pointer">
+                          <input type="checkbox" className="accent-[var(--accent)]"
+                            checked={(inputValues[inp.key] ?? '').includes('{{runId}}')}
+                            onChange={e => {
+                              const enabled = e.target.checked;
+                              setInputValues(prev => {
+                                const value = prev[inp.key] || '';
+                                return { ...prev, [inp.key]: enabled
+                                  ? value + '{{runId}}'
+                                  : value.replaceAll('{{runId}}', '') };
+                              });
+                            }} />
+                          每轮生成
+                        </label>
+                      </div>
                       <input
                         aria-label={inp.label}
                         aria-required={inp.required}
@@ -1313,10 +1349,10 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                           setInputValues((prev) => ({ ...prev, [inp.key]: e.target.value }))
                         }
                         placeholder={inp.defaultValue || inp.description || '请输入...'}
-                        className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white outline-none"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] text-xs text-[var(--text-primary)] outline-none"
                       />
                       {inp.description && (
-                        <div className="text-[10.5px] text-[#7c8393]">{inp.description}</div>
+                        <div className="text-[10.5px] text-[var(--text-secondary)]">{inp.description}</div>
                       )}
                     </div>
                   ))}
@@ -1325,15 +1361,20 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[#d5d8e0]">
+                  <label className="block text-[11px] font-medium text-[var(--text-primary)]">
                     测试入口服务（可手动指定）
                   </label>
                   <select
+                    aria-label="测试入口服务"
                     value={draftStartServiceId}
-                    onChange={(e) => setDraftStartServiceId(e.target.value)}
-                    className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white outline-none cursor-pointer"
+                    onChange={(e) => {
+                      const id = e.target.value;
+                      setDraftStartServiceId(id);
+                      if (id) setSelectedServiceIds(prev => new Set(prev).add(id));
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] text-xs text-[var(--text-primary)] outline-none cursor-pointer"
                   >
-                    <option value="">自动根据业务需求识别前端入口</option>
+                    <option value="">自动选择入口</option>
                     {groupMemberServices.map((svc) => (
                       <option key={svc.id} value={svc.id}>
                         {svc.name}
@@ -1345,28 +1386,30 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   </select>
                 </div>
                 <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[#d5d8e0]">
+                  <label className="block text-[11px] font-medium text-[var(--text-primary)]">
                     入口路径
                   </label>
                   <input
+                    aria-label="入口路径"
                     value={draftStartUrl}
                     onChange={(e) => setDraftStartUrl(e.target.value)}
                     placeholder="/"
-                    className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white font-mono outline-none"
+                    className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] text-xs text-[var(--text-primary)] font-mono outline-none"
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[#d5d8e0]">
-                    预期结果
+                  <label className="block text-[11px] font-medium text-[var(--text-primary)]">
+                    验证类型
                   </label>
                   <select
+                    aria-label="验证类型"
                     value={draftExpectedOutcome}
                     onChange={(e) =>
                       setDraftExpectedOutcome(
                         (e.target.value || '') as '' | GroupScenarioExpectedOutcome
                       )
                     }
-                    className="w-full h-8 px-2.5 rounded-lg bg-[#12141a] border border-white/[0.1] focus:border-[#3574f0] text-xs text-white outline-none cursor-pointer"
+                    className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] text-xs text-[var(--text-primary)] outline-none cursor-pointer"
                   >
                     <option value="">自动识别（默认要求正向跑通且离开登录页）</option>
                     <option value="positive">正向业务闭环（终态禁留登录墙 + 禁 5xx/异常）</option>
@@ -1376,18 +1419,29 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-5 text-xs text-[#b4bfd6]">
+              <label className="block space-y-1 text-[11px] font-medium text-[var(--text-primary)]">
+                <span>预期结果 · 可手动修改，运行时按此验证</span>
+                <textarea
+                  aria-label="预期结果"
+                  rows={3}
+                  value={expectedResult}
+                  onChange={e => setExpectedResult(e.target.value)}
+                  placeholder="例如：提交后页面显示支付成功，订单列表中该订单状态变为已支付。"
+                  className="block w-full px-3 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] text-xs leading-relaxed outline-none resize-y"
+                />
+              </label>
+              <div className="pt-2 border-t border-[var(--border-subtle)] flex flex-wrap items-center gap-5 text-xs text-[var(--text-secondary)]">
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={stopAfterRun}
                     onChange={(e) => setStopAfterRun(e.target.checked)}
-                    className="accent-[#3574f0]"
+                    className="accent-[var(--accent)]"
                   />
                   <span>测试完成后自动关闭本次新拉起的服务</span>
                 </label>
               </div>
-            </div>
+            </fieldset>
 
             {/* Feature 1 + 2 + 3: Group Shared Account Vault, Custom Scenario Secret Params & Manual Auth Capture */}
             <ScenarioAuthVaultCard
@@ -1403,12 +1457,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
             {/* Optional Saved Playwright Deterministic Script Drawer */}
             {(draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec) && (
-              <div className="rounded-xl bg-[#1b1e26] border border-[#38bdf8]/25 p-4 space-y-2.5">
+              <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--accent-ring)] p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <button
                     type="button"
                     onClick={() => setShowSpecEditor((v) => !v)}
-                    className="text-xs font-semibold text-[#7dd3fc] inline-flex items-center gap-1.5 cursor-pointer"
+                    className="text-xs font-semibold text-[var(--accent-text)] inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Code2 className="w-4 h-4" />
                     <span>
@@ -1430,9 +1484,9 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                           draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec
                         )
                       }
-                      className="h-7 px-3 rounded-lg bg-[#0c4a6e] hover:bg-[#075985] border border-[#38bdf8]/40 text-[#e0f2fe] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                      className="h-7 px-3 rounded-lg bg-[var(--primary-container)] hover:bg-[var(--accent-ring)] border border-[var(--accent-ring)] text-[var(--accent-text)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
                     >
-                      <Zap className="w-3 h-3 text-[#7dd3fc]" />
+                      <Zap className="w-3 h-3 text-[var(--accent-text)]" />
                       直接跑此脚本
                     </button>
                   </div>
@@ -1443,16 +1497,16 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     value={draftPlaywrightSpec}
                     onChange={(e) => setDraftPlaywrightSpec(e.target.value)}
                     spellCheck={false}
-                    className="w-full p-3 rounded-lg bg-[#0f1116] border border-white/[0.1] focus:border-[#38bdf8] font-mono text-[11px] text-[#dbe7ff] leading-relaxed outline-none resize-y"
+                    className="w-full p-3 rounded-lg bg-[var(--log-bg)] border border-[var(--border-strong)] focus:border-[var(--accent)] font-mono text-[11px] text-[var(--text-primary)] leading-relaxed outline-none resize-y"
                   />
                 )}
               </div>
             )}
 
             {/* Launch Action Footer */}
-            <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 flex flex-wrap items-center justify-between gap-3">
-              <div className="text-[11.5px] text-[#9aa0ae]">
-                脚本与回归 · 需要重复执行时，可生成 Playwright 脚本或回放已保存的动作。
+            <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-[11.5px] text-[var(--text-secondary)]">
+                回放执行已保存的断言。修改预期后，请重新生成脚本或让 AI 直接操作浏览器。
               </div>
               <div className="flex flex-wrap items-center gap-2.5">
                 {(draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec) && (
@@ -1465,9 +1519,9 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                         draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec
                       )
                     }
-                    className="h-9 px-4 rounded-lg bg-[#0c4a6e] hover:bg-[#075985] disabled:opacity-45 border border-[#38bdf8]/45 text-[#e0f2fe] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    className="h-9 px-4 rounded-lg bg-[var(--primary-container)] hover:bg-[var(--accent-ring)] disabled:opacity-45 border border-[var(--accent-ring)] text-[var(--accent-text)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <Zap className="w-3.5 h-3.5 text-[#7dd3fc]" />
+                    <Zap className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                     Playwright 脚本回归 (0 Token)
                   </button>
                 )}
@@ -1476,9 +1530,9 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     type="button"
                     disabled={launchDisabled}
                     onClick={() => void handleLaunchRun('frozen_replay')}
-                    className="h-9 px-3.5 rounded-lg bg-[#3b2554] hover:bg-[#4c2f6d] disabled:opacity-45 border border-[#a855f7]/45 text-[#e9d5ff] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    className="h-9 px-3.5 rounded-lg bg-[var(--primary-container)] hover:bg-[var(--accent-ring)] disabled:opacity-45 border border-[var(--accent-ring)] text-[var(--accent-text)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <Zap className="w-3.5 h-3.5 text-[#d8b4fe]" />
+                    <Zap className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                     CDP 固化回放 ({activeScenario.frozenActions.length}步)
                   </button>
                 )}
@@ -1486,7 +1540,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   type="button"
                   disabled={launchDisabled}
                   onClick={() => void handleLaunchRun('playwright_ai')}
-                  className="h-9 px-4 rounded-lg bg-[#252832] hover:bg-[#303543] border border-white/10 disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-2 cursor-pointer"
+                  className="h-9 px-4 rounded-lg bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] border border-[var(--border-strong)] disabled:opacity-45 text-[var(--text-primary)] text-xs font-medium inline-flex items-center gap-2 cursor-pointer"
                 >
                   {startingRun ? (
                     <>
@@ -1510,17 +1564,17 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
           <div key={latestRun.runId} className="flex-1 overflow-y-auto p-5 space-y-4">
             {/* Verdict / Live Progress Banner */}
             {latestRun.status === 'running' ? (
-              <div className="rounded-xl bg-[#1a2438] border border-[#3574f0]/45 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="rounded-xl bg-[var(--primary-container)] border border-[var(--accent-ring)] p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1.5 min-w-0 flex-1">
-                  <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                    <Loader2 className="w-4 h-4 text-[#70b8ff] animate-spin shrink-0" />
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                    <Loader2 className="w-4 h-4 text-[var(--accent-text)] animate-spin shrink-0" />
                     <span>{latestRun.phaseLabel || '正在执行跨服务全链路测试...'}</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {latestRun.activeServices.map((ep) => (
                       <span
                         key={ep.serviceId}
-                        className="px-2 py-0.5 rounded bg-white/10 text-[11px] text-[#dbe7ff] font-mono"
+                        className="px-2 py-0.5 rounded bg-[var(--surface-3)] text-[11px] text-[var(--text-primary)] font-mono"
                       >
                         ✓ {ep.serviceName} {ep.baseUrl || ''}
                       </span>
@@ -1532,24 +1586,24 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   onClick={() =>
                     void api.cancelGroupScenarioRun(selectedGroup.id, latestRun.runId)
                   }
-                  className="h-8 px-3.5 rounded-lg bg-[#5e2a34] hover:bg-[#783440] border border-[#f75464]/40 text-[#ffd6da] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  className="h-8 px-3.5 rounded-lg bg-[var(--err-container)] hover:bg-[var(--err-text)]/20 border border-[var(--err-text)]/35 text-[var(--err-text)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Square className="w-3 h-3 fill-current" />
                   终止本次测试
                 </button>
               </div>
             ) : latestRun.status === 'passed' ? (
-              <div className="rounded-xl bg-[#162b22] border border-[#4ade80]/40 p-4 space-y-3">
+              <div className="rounded-xl bg-[var(--ok-container)] border border-[var(--ok-text)]/35 p-4 space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="space-y-1 flex-1 min-w-0">
-                    <div className="flex items-center gap-2 text-sm font-semibold text-[#86efac]">
-                      <CheckCircle2 className="w-5 h-5 text-[#4ade80] shrink-0" />
+                    <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ok-text)]">
+                      <CheckCircle2 className="w-5 h-5 text-[var(--ok-text)] shrink-0" />
                       <span>
                         全链路需求验收通过（耗时 {formatDuration(latestRun.durationMs)} · 留存{' '}
                         {latestRun.screenshots.length} 张真实界面截图）
                       </span>
                     </div>
-                    <p className="text-xs text-[#d5f5e3] leading-relaxed pl-7">
+                    <p className="text-xs text-[var(--ok-text)] leading-relaxed pl-7">
                       {latestRun.summary || `场景「${latestRun.scenarioName}」全部业务节点验证通过。`}
                     </p>
                   </div>
@@ -1560,12 +1614,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       disabled={exportingReport}
                       onClick={() => void handleExportHtmlReport(latestRun)}
                       title="导出单文件离线 HTML 验收报告（内嵌全部真实浏览器截图，可直接发送给产品/测试/客户双击打开）"
-                      className="h-8 px-3 rounded-lg bg-[#1d3557] hover:bg-[#274775] disabled:opacity-50 border border-[#60a5fa]/45 text-[#dbeafe] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      className="h-8 px-3 rounded-lg bg-[var(--primary-container)] hover:bg-[var(--accent-ring)] disabled:opacity-50 border border-[var(--accent-ring)] text-[var(--accent-text)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       {exportingReport ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       ) : (
-                        <Download className="w-3.5 h-3.5 text-[#93c5fd]" />
+                        <Download className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                       )}
                       {exportingReport ? '正在打包截图...' : '导出图文报告 (.html)'}
                     </button>
@@ -1577,9 +1631,9 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                           onClick={() =>
                             void handleSavePlaywrightSpecFromRun(latestRun.playwrightSpec)
                           }
-                          className="h-8 px-3 rounded-lg bg-[#0c4a6e] hover:bg-[#075985] border border-[#38bdf8]/45 text-[#e0f2fe] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                          className="h-8 px-3 rounded-lg bg-[var(--primary-container)] hover:bg-[var(--accent-ring)] border border-[var(--accent-ring)] text-[var(--accent-text)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                         >
-                          <BookmarkCheck className="w-3.5 h-3.5 text-[#7dd3fc]" />
+                          <BookmarkCheck className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                           {activeScenario?.playwrightSpec
                             ? '更新 Playwright 回归脚本'
                             : '固化 Playwright 脚本（0 Token 回归）'}
@@ -1591,9 +1645,9 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleFreezeRunActions()}
-                          className="h-8 px-3 rounded-lg bg-[#3b2554] hover:bg-[#4e3170] border border-[#a855f7]/45 text-[#f3e8ff] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                          className="h-8 px-3 rounded-lg bg-[var(--primary-container)] hover:bg-[var(--accent-ring)] border border-[var(--accent-ring)] text-[var(--accent-text)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                         >
-                          <BookmarkCheck className="w-3.5 h-3.5 text-[#d8b4fe]" />
+                          <BookmarkCheck className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                           {activeScenario?.frozenActions?.length
                             ? `更新固化链路 (${latestRun.recordedActions.length}步)`
                             : `固化此链路（下次一键回归）`}
@@ -1608,9 +1662,9 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                             latestRun.playwrightSpec || activeScenario?.playwrightSpec
                           )
                         }
-                        className="h-8 px-3 rounded-lg bg-[#252832] hover:bg-[#303543] border border-white/[0.1] text-[#e6e8ee] text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                        className="h-8 px-3 rounded-lg bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] border border-[var(--border-strong)] text-[var(--text-primary)] text-xs inline-flex items-center gap-1.5 cursor-pointer"
                       >
-                        <Zap className="w-3.5 h-3.5 text-[#7dd3fc]" />
+                        <Zap className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                         0-Token 回归
                       </button>
                     )}
@@ -1618,7 +1672,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       type="button"
                       disabled={launchDisabled}
                       onClick={retryLastRun}
-                      className="h-8 px-3 rounded-lg bg-[#2f8853] hover:bg-[#389d61] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      className="h-8 px-3 rounded-lg bg-[var(--accent-text)] hover:opacity-90 text-[var(--surface-2)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <Play className="w-3.5 h-3.5 fill-current" />
                       按原方式重测
@@ -1628,17 +1682,17 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               </div>
             ) : (
               /* FAILURE VERDICT & FULL ROOT-CAUSE ATTRIBUTION CARD (ARTBOARD ④) */
-              <div className="rounded-xl bg-[#2c1920] border border-[#f75464]/45 p-4 space-y-3.5">
+              <div className="rounded-xl bg-[var(--err-container)] border border-[var(--err-text)]/35 p-4 space-y-3.5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="space-y-1 flex-1 min-w-0">
-                    <div className="flex items-center gap-2 text-sm font-semibold text-[#ff9aa4]">
-                      <XCircle className="w-5 h-5 text-[#f75464] shrink-0" />
+                    <div className="flex items-center gap-2 text-sm font-semibold text-[var(--err-text)]">
+                      <XCircle className="w-5 h-5 text-[var(--err-text)] shrink-0" />
                       <span>
                         {latestRun.status === 'cancelled' ? '测试已手动终止' : '场景测试未通过'}：
                         {latestRun.failureReason || latestRun.error || '断言未满足'}
                       </span>
                     </div>
-                    <div className="text-[11px] text-[#f3b6bd] pl-7">
+                    <div className="text-[11px] text-[var(--err-text)] pl-7">
                       耗时 {formatDuration(latestRun.durationMs)} · 截图 {latestRun.screenshots.length} 张 · 网络异常 {latestRun.browserNetworkErrors.length} 条 · 服务异常 {latestRun.correlatedBackendErrors.length} 条
                     </div>
                   </div>
@@ -1649,19 +1703,19 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       disabled={exportingReport}
                       onClick={() => void handleExportHtmlReport(latestRun)}
                       title="导出单文件离线 HTML 故障验收报告（内嵌失败瞬间截图与后端异常堆栈）"
-                      className="h-8 px-3 rounded-lg bg-[#1d3557] hover:bg-[#274775] disabled:opacity-50 border border-[#60a5fa]/45 text-[#dbeafe] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      className="h-8 px-3 rounded-lg bg-[var(--primary-container)] hover:bg-[var(--accent-ring)] disabled:opacity-50 border border-[var(--accent-ring)] text-[var(--accent-text)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       {exportingReport ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       ) : (
-                        <Download className="w-3.5 h-3.5 text-[#93c5fd]" />
+                        <Download className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                       )}
                       {exportingReport ? '正在打包截图...' : '导出图文报告 (.html)'}
                     </button>
                     <button
                       type="button"
                       onClick={() => handleCopyFailureBundle(latestRun)}
-                      className="h-8 px-3 rounded-lg bg-[#d93f4c] hover:bg-[#eb4e5b] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow"
+                      className="h-8 px-3 rounded-lg bg-[var(--err-text)] hover:opacity-90 text-[var(--surface-2)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow"
                     >
                       <Copy className="w-3.5 h-3.5" />
                       复制完整故障包给 AI 修复
@@ -1670,7 +1724,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       type="button"
                       disabled={launchDisabled}
                       onClick={retryLastRun}
-                      className="h-8 px-3 rounded-lg bg-[#282c35] hover:bg-[#333846] border border-white/[0.12] text-white text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                      className="h-8 px-3 rounded-lg bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] border border-[var(--border-strong)] text-[var(--text-primary)] text-xs inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       按原方式重测
@@ -1681,19 +1735,19 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 {/* Expected vs Actual Side-by-Side */}
                 {(latestRun.expectedBehavior || latestRun.actualBehavior) && (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
-                    <div className="p-3 rounded-lg bg-[#14171f]/85 border border-[#4ade80]/25">
-                      <div className="text-[10.5px] font-semibold text-[#86efac] mb-1">
+                    <div className="p-3 rounded-lg bg-[var(--surface-1)] border border-[var(--ok-text)]/35">
+                      <div className="text-[10.5px] font-semibold text-[var(--ok-text)] mb-1">
                         预期业务表现 (Expected)
                       </div>
-                      <div className="text-xs text-[#e6e8ee] leading-relaxed">
+                      <div className="text-xs text-[var(--text-primary)] leading-relaxed">
                         {latestRun.expectedBehavior || `满足需求：${latestRun.goal}`}
                       </div>
                     </div>
-                    <div className="p-3 rounded-lg bg-[#14171f]/85 border border-[#f75464]/35">
-                      <div className="text-[10.5px] font-semibold text-[#ff9aa4] mb-1">
+                    <div className="p-3 rounded-lg bg-[var(--surface-1)] border border-[var(--err-text)]/35">
+                      <div className="text-[10.5px] font-semibold text-[var(--err-text)] mb-1">
                         实际发生现象 (Actual)
                       </div>
-                      <div className="text-xs text-[#ffd6da] leading-relaxed">
+                      <div className="text-xs text-[var(--err-text)] leading-relaxed">
                         {latestRun.actualBehavior || latestRun.failureReason}
                       </div>
                     </div>
@@ -1702,12 +1756,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
                 {/* AI Cross-End Root Cause Conclusion */}
                 {latestRun.rootCauseAnalysis && (
-                  <div className="p-3 rounded-lg bg-[#14171f]/90 border border-white/[0.1] space-y-1">
-                    <div className="text-[11px] font-semibold text-[#f0c674] flex items-center gap-1.5">
+                  <div className="p-3 rounded-lg bg-[var(--surface-1)] border border-[var(--border-strong)] space-y-1">
+                    <div className="text-[11px] font-semibold text-[var(--warn-text)] flex items-center gap-1.5">
                       <Sparkles className="w-3.5 h-3.5" />
                       <span>原因分析 · 请结合现场证据核对</span>
                     </div>
-                    <pre className="text-xs text-[#e6e8ee] whitespace-pre-wrap font-sans leading-relaxed">
+                    <pre className="text-xs text-[var(--text-primary)] whitespace-pre-wrap font-sans leading-relaxed">
                       {latestRun.rootCauseAnalysis}
                     </pre>
                   </div>
@@ -1715,15 +1769,20 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               </div>
             )}
 
+            {latestRun.status !== 'failed' && latestRun.expectedBehavior && (
+              <div className="whitespace-pre-wrap text-xs text-[var(--text-secondary)]">
+                预期结果 · {latestRun.expectedBehavior}
+              </div>
+            )}
             {showBrowserActivity && (
               <ScenarioBrowserActivity run={latestRun} onPreview={setLightboxShot} />
             )}
-            <details open={!showBrowserActivity} className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
-              <summary className="cursor-pointer text-xs text-white">
+            <details open={!showBrowserActivity} className="rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] p-4 space-y-3">
+              <summary className="cursor-pointer text-xs text-[var(--text-primary)]">
                 查看全部截图（{latestRun.screenshots.length}） · 按操作时间排列
               </summary>
               {latestRun.screenshots.length === 0 ? (
-                <div className="py-8 rounded-lg bg-[#12141a] border border-dashed border-white/[0.08] text-center text-xs text-[#7c8393]">
+                <div className="py-8 rounded-lg bg-[var(--bg-input)] border border-dashed border-[var(--border-subtle)] text-center text-xs text-[var(--text-secondary)]">
                   {latestRun.status === 'running'
                     ? '正在等待首个页面加载完成后自动截取真实界面画面...'
                     : '本次运行未生成界面截图（可能在服务启动准备阶段即已中断）'}
@@ -1734,21 +1793,21 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     <div
                       key={`${shot.url}-${idx}`}
                       onClick={() => setLightboxShot(shot)}
-                      className="group rounded-xl overflow-hidden bg-[#111319] border border-white/[0.12] hover:border-[#3574f0]/70 cursor-pointer transition-all shadow-md"
+                      className="group rounded-xl overflow-hidden bg-[var(--surface-1)] border border-[var(--border-strong)] hover:border-[var(--accent-ring)] cursor-pointer transition-all shadow-md"
                     >
                       {/* Browser Chrome Top Bar */}
-                      <div className="px-3 py-1.5 bg-[#20242e] border-b border-white/[0.08] flex items-center justify-between gap-2">
+                      <div className="px-3 py-1.5 bg-[var(--surface-3)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="w-2 h-2 rounded-full bg-[#f75464]/80" />
-                          <span className="w-2 h-2 rounded-full bg-[#f0c674]/80" />
-                          <span className="w-2 h-2 rounded-full bg-[#4ade80]/80" />
-                          <span className="ml-1.5 text-[10.5px] font-mono text-[#9aa0ae] truncate">
+                          <span className="w-2 h-2 rounded-full bg-[var(--err-text)]" />
+                          <span className="w-2 h-2 rounded-full bg-[var(--warn-text)]" />
+                          <span className="w-2 h-2 rounded-full bg-[var(--ok-text)]" />
+                          <span className="ml-1.5 text-[10.5px] font-mono text-[var(--text-secondary)] truncate">
                             {shot.pageUrl || 'about:blank'}
                           </span>
                         </div>
-                        <Maximize2 className="w-3 h-3 text-[#8d94a3] group-hover:text-white shrink-0" />
+                        <Maximize2 className="w-3 h-3 text-[var(--text-secondary)] group-hover:text-[var(--text-primary)] shrink-0" />
                       </div>
-                      <div className="aspect-[16/10] bg-[#0c0e12] overflow-hidden relative">
+                      <div className="aspect-[16/10] bg-[var(--surface-0)] overflow-hidden relative">
                         <img
                           src={shot.url}
                           alt={shot.label}
@@ -1756,11 +1815,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                           loading="lazy"
                         />
                       </div>
-                      <div className="px-3 py-2 flex items-center justify-between gap-2 bg-[#161922]">
-                        <span className="text-xs font-medium text-[#e6e8ee] truncate">
+                      <div className="px-3 py-2 flex items-center justify-between gap-2 bg-[var(--surface-1)]">
+                        <span className="text-xs font-medium text-[var(--text-primary)] truncate">
                           #{idx + 1} · {shot.label}
                         </span>
-                        <span className="text-[10.5px] font-mono text-[#7c8393] shrink-0">
+                        <span className="text-[10.5px] font-mono text-[var(--text-secondary)] shrink-0">
                           {new Date(shot.ts).toLocaleTimeString()}
                         </span>
                       </div>
@@ -1773,8 +1832,8 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             {/* Checkpoints + Correlated Multi-Service Errors Split */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Checkpoints Timeline */}
-              <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-2.5">
-                <div className="text-xs font-semibold text-white">
+              <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] p-4 space-y-2.5">
+                <div className="text-xs font-semibold text-[var(--text-primary)]">
                   业务验收节点明细 ({latestRun.checkpoints.length})
                 </div>
                 <div className="space-y-2">
@@ -1783,20 +1842,20 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       key={cp.id}
                       className={`p-3 rounded-lg border text-xs ${
                         cp.status === 'failed'
-                          ? 'bg-[#2c1920]/70 border-[#f75464]/40'
+                          ? 'bg-[var(--err-container)] border-[var(--err-text)]/35'
                           : cp.status === 'running'
-                            ? 'bg-[#1a2438]/70 border-[#3574f0]/40'
-                            : 'bg-[#12141a] border-white/[0.07]'
+                            ? 'bg-[var(--primary-container)] border-[var(--accent-ring)]'
+                            : 'bg-[var(--bg-input)] border-[var(--border-subtle)]'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <div className="font-medium text-white flex items-center gap-1.5 min-w-0">
+                        <div className="font-medium text-[var(--text-primary)] flex items-center gap-1.5 min-w-0">
                           {cp.status === 'passed' ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-[#4ade80] shrink-0" />
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ok-text)] shrink-0" />
                           ) : cp.status === 'failed' ? (
-                            <XCircle className="w-3.5 h-3.5 text-[#f75464] shrink-0" />
+                            <XCircle className="w-3.5 h-3.5 text-[var(--err-text)] shrink-0" />
                           ) : (
-                            <Loader2 className="w-3.5 h-3.5 text-[#70b8ff] animate-spin shrink-0" />
+                            <Loader2 className="w-3.5 h-3.5 text-[var(--accent-text)] animate-spin shrink-0" />
                           )}
                           <span className="truncate">
                             {i + 1}. {cp.title}
@@ -1804,25 +1863,25 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           {cp.serviceName && (
-                            <span className="px-1.5 py-[1px] rounded bg-white/[0.06] text-[10px] text-[#b4bfd6]">
+                            <span className="px-1.5 py-[1px] rounded bg-[var(--surface-3)] text-[10px] text-[var(--text-secondary)]">
                               {cp.serviceName}
                             </span>
                           )}
                           {cp.durationMs !== undefined && (
-                            <span className="text-[10.5px] font-mono text-[#7c8393]">
+                            <span className="text-[10.5px] font-mono text-[var(--text-secondary)]">
                               {formatDuration(cp.durationMs)}
                             </span>
                           )}
                         </div>
                       </div>
                       {cp.screenshotUrl && (
-                        <button type="button" className="mt-1 pl-5 text-[11px] text-[#93c5fd] cursor-pointer"
+                        <button type="button" className="mt-1 pl-5 text-[11px] text-[var(--accent-text)] cursor-pointer"
                           onClick={() => setLightboxShot(latestRun.screenshots.find(shot => shot.url === cp.screenshotUrl) ?? null)}>
                           查看此步截图
                         </button>
                       )}
                       {cp.detail && (
-                        <div className="text-[11px] text-[#9aa0ae] mt-1 pl-5 leading-relaxed">
+                        <div className="text-[11px] text-[var(--text-secondary)] mt-1 pl-5 leading-relaxed">
                           {cp.detail}
                         </div>
                       )}
@@ -1832,10 +1891,10 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               </div>
 
               {/* Correlated Backend Stacktraces & Browser Network/Console Errors */}
-              <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
-                <div className="text-xs font-semibold text-white flex items-center justify-between">
+              <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] p-4 space-y-3">
+                <div className="text-xs font-semibold text-[var(--text-primary)] flex items-center justify-between">
                   <span>跨端异常监控（网络请求 · Console · 组内后端报错堆栈）</span>
-                  <span className="text-[10.5px] font-mono text-[#8d94a3]">
+                  <span className="text-[10.5px] font-mono text-[var(--text-secondary)]">
                     后端异常 {latestRun.correlatedBackendErrors.length} · 接口异常{' '}
                     {latestRun.browserNetworkErrors.length}
                   </span>
@@ -1844,7 +1903,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 {latestRun.correlatedBackendErrors.length === 0 &&
                 latestRun.browserNetworkErrors.length === 0 &&
                 latestRun.browserConsoleErrors.length === 0 ? (
-                  <div className="p-3 rounded-lg bg-[#12141a] border border-white/[0.06] text-[11.5px] text-[#86efac]">
+                  <div className="p-3 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[11.5px] text-[var(--ok-text)]">
                     暂未采集到浏览器或服务错误。
                   </div>
                 ) : (
@@ -1852,7 +1911,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     {latestRun.browserNetworkErrors.map((ne, idx) => (
                       <div
                         key={`net-${idx}`}
-                        className="p-2 rounded bg-[#2a1a1f] border border-[#f75464]/30 font-mono text-[11px] text-[#ffb4bc] break-all"
+                        className="p-2 rounded bg-[var(--err-container)] border border-[var(--err-text)]/35 font-mono text-[11px] text-[var(--err-text)] break-all"
                       >
                         [前端网络请求] {ne}
                       </div>
@@ -1860,7 +1919,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     {latestRun.browserConsoleErrors.map((ce, idx) => (
                       <div
                         key={`con-${idx}`}
-                        className="p-2 rounded bg-[#2a2218] border border-[#f0c674]/30 font-mono text-[11px] text-[#f5d58e] break-all"
+                        className="p-2 rounded bg-[var(--warn-container)] border border-[var(--warn-text)]/35 font-mono text-[11px] text-[var(--warn-text)] break-all"
                       >
                         [浏览器 Console] {ce}
                       </div>
@@ -1868,9 +1927,9 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     {latestRun.correlatedBackendErrors.map((be, idx) => (
                       <div
                         key={`back-${idx}`}
-                        className="p-2 rounded bg-[#2a161c] border border-[#f75464]/35 font-mono text-[11px] text-[#ffd6da] break-all"
+                        className="p-2 rounded bg-[var(--err-container)] border border-[var(--err-text)]/35 font-mono text-[11px] text-[var(--err-text)] break-all"
                       >
-                        <span className="text-[#ff8b96] font-semibold">[{be.serviceName}]</span>{' '}
+                        <span className="text-[var(--err-text)] font-semibold">[{be.serviceName}]</span>{' '}
                         {be.line}
                       </div>
                     ))}
@@ -1879,14 +1938,14 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
                 {/* Live Group Log Tail while running OR Expandable Execution Trace */}
                 {latestRun.status === 'running' && liveMergedGroupLogs.length > 0 && (
-                  <div className="pt-2 border-t border-white/[0.06]">
-                    <div className="text-[10.5px] text-[#8d94a3] mb-1">
+                  <div className="pt-2 border-t border-[var(--border-subtle)]">
+                    <div className="text-[10.5px] text-[var(--text-secondary)] mb-1">
                       组内服务实时日志流（最新 {liveMergedGroupLogs.length} 行）：
                     </div>
-                    <div className="p-2.5 rounded-lg bg-[#0f1116] font-mono text-[10.5px] text-[#b4bfd6] max-h-[150px] overflow-y-auto space-y-0.5">
+                    <div className="p-2.5 rounded-lg bg-[var(--log-bg)] font-mono text-[10.5px] text-[var(--text-secondary)] max-h-[150px] overflow-y-auto space-y-0.5">
                       {liveMergedGroupLogs.map((entry) => (
                         <div key={entry.id} className="truncate">
-                          <span className="text-[#70b8ff]">
+                          <span className="text-[var(--accent-text)]">
                             [{serviceMap.get(entry.serviceId)?.name || entry.serviceId}]
                           </span>{' '}
                           {entry.plain}
@@ -1897,11 +1956,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 )}
 
                 {latestRun.playwrightSpec && (
-                  <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+                  <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
                     <button
                       type="button"
                       onClick={() => setShowSpecEditor((v) => !v)}
-                      className="text-[11px] text-[#7dd3fc] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      className="text-[11px] text-[var(--accent-text)] hover:underline inline-flex items-center gap-1 cursor-pointer"
                     >
                       <Code2 className="w-3.5 h-3.5" />
                       <span>
@@ -1913,7 +1972,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       </span>
                     </button>
                     {showSpecEditor && (
-                      <pre className="p-3 rounded-lg bg-[#0f1116] border border-[#38bdf8]/20 font-mono text-[11px] text-[#dbe7ff] whitespace-pre-wrap max-h-[260px] overflow-y-auto">
+                      <pre className="p-3 rounded-lg bg-[var(--log-bg)] border border-[var(--accent-ring)] font-mono text-[11px] text-[var(--text-primary)] whitespace-pre-wrap max-h-[260px] overflow-y-auto">
                         {latestRun.playwrightSpec}
                       </pre>
                     )}
@@ -1923,7 +1982,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowRawLog((v) => !v)}
-                  className="text-[11px] text-[#70b8ff] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  className="text-[11px] text-[var(--accent-text)] hover:underline inline-flex items-center gap-1 cursor-pointer"
                 >
                   {showRawLog ? (
                     <ChevronDown className="w-3.5 h-3.5" />
@@ -1933,7 +1992,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   <span>{showRawLog ? '收起详细自动化执行轨迹' : '展开详细自动化执行轨迹'}</span>
                 </button>
                 {showRawLog && (
-                  <pre className="p-3 rounded-lg bg-[#0f1116] border border-white/[0.07] font-mono text-[11px] text-[#c8cdd8] whitespace-pre-wrap max-h-[240px] overflow-y-auto">
+                  <pre className="p-3 rounded-lg bg-[var(--log-bg)] border border-[var(--border-subtle)] font-mono text-[11px] text-[var(--text-primary)] whitespace-pre-wrap max-h-[240px] overflow-y-auto">
                     {latestRun.log || '(暂无输出)'}
                   </pre>
                 )}
@@ -1951,26 +2010,26 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="sd-modal-sheet max-w-5xl w-full rounded-[22px] overflow-hidden bg-[#181b22] border border-white/15 flex flex-col max-h-[90vh]"
+            className="sd-modal-sheet max-w-5xl w-full rounded-[22px] overflow-hidden bg-[var(--surface-1)] border border-[var(--border-strong)] flex flex-col max-h-[90vh]"
           >
-            <div className="px-4 py-2.5 bg-[#20242e] border-b border-white/10 flex items-center justify-between gap-3">
+            <div className="px-4 py-2.5 bg-[var(--surface-3)] border-b border-[var(--border-strong)] flex items-center justify-between gap-3">
               <div className="min-w-0">
-                <div className="text-xs font-semibold text-white truncate">
+                <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
                   {lightboxShot.label}
                 </div>
-                <div className="text-[11px] font-mono text-[#9aa0ae] truncate">
+                <div className="text-[11px] font-mono text-[var(--text-secondary)] truncate">
                   {lightboxShot.pageUrl || ''}
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setLightboxShot(null)}
-                className="p-1.5 rounded-lg hover:bg-white/10 text-[#9aa0ae] hover:text-white cursor-pointer"
+                className="p-1.5 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="flex-1 overflow-auto bg-[#0b0d12] p-3 flex items-center justify-center">
+            <div className="flex-1 overflow-auto bg-[var(--surface-0)] p-3 flex items-center justify-center">
               <img
                 src={lightboxShot.url}
                 alt={lightboxShot.label}

@@ -82,26 +82,26 @@ export function ScenarioAnalysisProgress({ progress: p, onCancel }: { progress: 
   const disconnected = running && seconds(p.updated) >= 8;
   const quiet = p.lastOutput ? seconds(p.lastOutput) : 0;
   return (
-    <div className="rounded-lg border border-[#3574f0]/30 p-3 bg-[#121925] text-xs space-y-2">
-      <div className="flex flex-wrap items-center gap-2 text-[#93c5fd]">
+    <div className="rounded-lg border border-[var(--accent-ring)] p-3 bg-[var(--surface-1)] text-xs space-y-2">
+      <div className="flex flex-wrap items-center gap-2 text-[var(--accent-text)]">
         <strong>分析过程</strong>
         <span className="tabular-nums">已用 {seconds(p.started)} 秒</span>
         {p.timeoutSec && <span>· CLI 输出 {p.bytes} 字节</span>}
         {running && p.timeoutSec && <span>· CLI 超时上限 {p.timeoutSec} 秒</span>}
-        {running && <button type="button" onClick={onCancel} className="ml-auto text-[#ff9aa4] cursor-pointer">停止分析</button>}
+        {running && <button type="button" onClick={onCancel} className="ml-auto text-[var(--err-text)] cursor-pointer">停止分析</button>}
       </div>
-      <div ref={log} role="log" aria-label="分析进度" className="max-h-32 overflow-y-auto space-y-1 text-[#b4bfd6]">
+      <div ref={log} role="log" aria-label="分析进度" className="max-h-32 overflow-y-auto space-y-1 text-[var(--text-secondary)]">
         {p.messages.map(({ at, text }, index) => (
-          <div key={index} className={index === p.messages.length - 1 ? (p.status === 'failed' ? 'text-[#ff9aa4]' : 'text-white') : ''}>
-            <span className="inline-block w-12 text-[#8d94a3] tabular-nums">+{((at - p.started) / 1000).toFixed(1)}s</span>
+          <div key={index} className={index === p.messages.length - 1 ? (p.status === 'failed' ? 'text-[var(--err-text)]' : 'text-[var(--text-primary)]') : ''}>
+            <span className="inline-block w-12 text-[var(--text-secondary)] tabular-nums">+{((at - p.started) / 1000).toFixed(1)}s</span>
             {text}
           </div>
         ))}
       </div>
       {disconnected ? (
-        <p className="text-[#f0c674]">已 {seconds(p.updated)} 秒未收到后端进度，暂时无法确认进程状态。可以停止后重试。</p>
+        <p className="text-[var(--warn-text)]">已 {seconds(p.updated)} 秒未收到后端进度，暂时无法确认进程状态。可以停止后重试。</p>
       ) : running && p.lastOutput && (
-        <p className={quiet >= 20 ? 'text-[#f0c674]' : 'text-[#b4bfd6]'}>
+        <p className={quiet >= 20 ? 'text-[var(--warn-text)]' : 'text-[var(--text-secondary)]'}>
           后端仍在响应 · {p.bytes ? '距上次 CLI 输出 ' + quiet + ' 秒' : '已等待首次 CLI 输出 ' + quiet + ' 秒'}
           {quiet >= 20 && '。部分 CLI 只在结束时输出，如等待过久可停止分析并检查 CLI 配置。'}
         </p>

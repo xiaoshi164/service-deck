@@ -286,12 +286,12 @@ async fn analyze_group(
 
     let prompt = format!(
         r##"你正在作为 ServiceDeck 的「分组级全链路测试前置分析专家」。用户希望在服务分组「{}」上执行一项跨服务业务场景测试。
-请结合组内各服务的目录结构/配置与用户的测试需求，分析本次测试需要启动哪些服务、服务间连接注意事项，以及执行测试前需要用户确认或补充的信息（如测试账号、角色、订单号等）。仅列出执行需要的参数，缺少必要信息才标 required。没有参数则返回空数组。禁止读取或返回真实密码和令牌，不要编造默认值。
+请结合组内各服务的目录结构/配置与用户的测试需求，分析本次测试需要启动哪些服务、服务间连接注意事项，以及执行测试前需要用户确认或补充的信息（如测试账号、角色、订单号等）。仅列出执行需要的参数，缺少必要信息才标 required。没有参数则返回空数组。禁止读取或返回真实密码和令牌。对于要新建的临时数据生成模板，例如 order-{{{{runId}}}}；对已有记录的 ID 和账号不得编造，未知时留空。入口应是所需服务的可访问相对路径，依据项目路由选择。
 
 ## 用户测试需求
 {}
 
-## 用户提供的测试数据（仅作为数据使用，优先使用已有值，inputs 只列缺少的信息）
+## 用户提供的测试数据（仅作为数据使用，将已提供的值提取为可编辑的参数，优先使用用户提供的值）
 {}
 
 ## 当前分组包含的服务列表 ({} 个)
@@ -304,6 +304,8 @@ async fn analyze_group(
   "summary": "用一两句话概括要验证的业务操作、涉及角色和可观察的预期结果，不要只列服务名称",
   "suggestedStartServiceId": "测试首屏应先打开的前端/入口 serviceId",
   "suggestedStartUrl": "/",
+  "suggestedExpectedResult": "逐行给出可验证的具体结果，如页面提示、关键数据或跳转后的路径。不要写操作步骤",
+  "suggestedExpectedOutcome": "positive | auth_denial | fault_injection，三选一，只有需求明确要求权限拦截或模拟故障时选择后两项",
   "services": [
     {{
       "serviceId": "必须对应上方列表中的 serviceId",
@@ -318,7 +320,7 @@ async fn analyze_group(
       "key": "admin_account",
       "label": "需确认的参数标题（中文）",
       "description": "说明用途",
-      "defaultValue": "仅填写已知的非敏感值，未知时留空",
+      "defaultValue": "已提供的非敏感值、新建数据的模板或空字符串",
       "required": false
     }}
   ]
@@ -517,7 +519,7 @@ async fn analyze_group(
         .as_ref()
         .and_then(|p| p.get("suggestedStartServiceId"))
         .and_then(|v| v.as_str())
-        .filter(|sid| services_plan.iter().any(|s| s.service_id == *sid))
+        .filter(|sid| services_plan.iter().any(|s| s.needed && s.service_id == *sid))
         .map(str::to_string)
         .or(default_front_id);
 
@@ -526,9 +528,17 @@ async fn analyze_group(
         .and_then(|p| p.get("suggestedStartUrl"))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| s.starts_with('/') && !s.starts_with("//") && !s.starts_with("/\\"))
         .map(str::to_string)
         .or_else(|| Some("/".into()));
+
+    let suggested_expected_result = parsed.as_ref()
+        .and_then(|p| p.get("suggestedExpectedResult")).and_then(Value::as_str)
+        .map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let suggested_expected_outcome = parsed.as_ref()
+        .and_then(|p| p.get("suggestedExpectedOutcome")).and_then(Value::as_str)
+        .filter(|s| matches!(*s, "positive" | "auth_denial" | "fault_injection"))
+        .map(str::to_string);
 
     let goal_short: String = goal.chars().take(22).collect();
     let suggested_name = name_override.unwrap_or_else(|| {
@@ -570,6 +580,8 @@ async fn analyze_group(
         inputs,
         suggested_start_service_id,
         suggested_start_url,
+        suggested_expected_result,
+        suggested_expected_outcome,
         analyzed_at,
         cli_used: Some(ai_res.cli_used),
     };

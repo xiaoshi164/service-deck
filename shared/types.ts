@@ -352,6 +352,8 @@ export interface GroupScenarioPreflight {
   inputs: GroupScenarioInputField[];
   suggestedStartServiceId?: string;
   suggestedStartUrl?: string;
+  suggestedExpectedResult?: string;
+  suggestedExpectedOutcome?: GroupScenarioExpectedOutcome;
   analyzedAt: number;
   cliUsed?: string;
 }
@@ -377,6 +379,7 @@ export interface GroupScenario {
   name: string;
   goal: string;
   expectedOutcome?: GroupScenarioExpectedOutcome;
+  expectedResult?: string;
   presetName?: string;
   startServiceId?: string;
   startUrl?: string;

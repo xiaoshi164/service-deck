@@ -599,6 +599,10 @@ pub struct GroupScenarioPreflight {
     pub suggested_start_service_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggested_start_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_expected_result: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_expected_outcome: Option<String>,
     pub analyzed_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cli_used: Option<String>,
@@ -633,6 +637,8 @@ pub struct GroupScenario {
     pub goal: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_result: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

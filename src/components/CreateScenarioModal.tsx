@@ -38,9 +38,9 @@ interface CreateScenarioModalProps {
 }
 
 const ServiceIcon: React.FC<{ type: ServiceConfig['type'] }> = ({ type }) => {
-  if (type === 'spring') return <Coffee className="w-3.5 h-3.5 text-[#6aab73] shrink-0" />;
-  if (type === 'node') return <Hexagon className="w-3.5 h-3.5 text-[#f0c674] shrink-0" />;
-  return <Cpu className="w-3.5 h-3.5 text-[#56a8f5] shrink-0" />;
+  if (type === 'spring') return <Coffee className="w-3.5 h-3.5 text-[var(--ok-text)] shrink-0" />;
+  if (type === 'node') return <Hexagon className="w-3.5 h-3.5 text-[var(--warn-text)] shrink-0" />;
+  return <Cpu className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />;
 };
 
 export const CreateScenarioModal: React.FC<CreateScenarioModalProps> = ({
@@ -305,7 +305,7 @@ export const CreateScenarioModal: React.FC<CreateScenarioModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setMode('services')}
-                    className="sd-press sd-solid-cta px-4 h-8 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    className="sd-press px-4 h-8 rounded-full bg-[var(--accent-text)] hover:opacity-90 text-[var(--surface-2)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Server className="w-3.5 h-3.5" />
                     <span>去选择服务</span>
@@ -331,7 +331,7 @@ export const CreateScenarioModal: React.FC<CreateScenarioModalProps> = ({
                             <div className="flex items-center gap-1.5">
                               <span
                                 className="w-2.5 h-2.5 rounded-full shrink-0"
-                                style={{ backgroundColor: g.color || '#5b7cfa' }}
+                                style={{ backgroundColor: g.color || 'var(--accent)' }}
                               />
                               <span className="text-xs font-semibold truncate">{g.name}</span>
                             </div>
@@ -342,7 +342,7 @@ export const CreateScenarioModal: React.FC<CreateScenarioModalProps> = ({
                             </div>
                           </div>
                           {active && (
-                            <span className="w-5 h-5 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0">
+                            <span className="w-5 h-5 rounded-full bg-[var(--accent-text)] text-[var(--surface-2)] flex items-center justify-center shrink-0">
                               <Check className="w-3 h-3" />
                             </span>
                           )}
@@ -476,7 +476,7 @@ export const CreateScenarioModal: React.FC<CreateScenarioModalProps> = ({
                           <span
                             className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
                               checked
-                                ? 'bg-[var(--accent)] border-[var(--accent)] text-white'
+                                ? 'bg-[var(--accent-text)] border-[var(--accent-text)] text-[var(--surface-2)]'
                                 : 'border-[var(--border-strong)]'
                             }`}
                           >
@@ -551,7 +551,7 @@ export const CreateScenarioModal: React.FC<CreateScenarioModalProps> = ({
           <button
             type="submit"
             disabled={!canSubmit || submitting}
-            className="sd-press sd-solid-cta px-4 h-8 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+            className="sd-press px-4 h-8 rounded-full bg-[var(--accent-text)] hover:opacity-90 disabled:opacity-45 disabled:cursor-not-allowed text-[var(--surface-2)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
           >
             {submitting ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />

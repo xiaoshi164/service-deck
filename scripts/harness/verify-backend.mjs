@@ -1549,6 +1549,7 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     const data = body ? JSON.parse(body) : {};
     if (req.url === '/api/activities' && req.method === 'POST') {
+      require('node:fs').appendFileSync(require('node:path').join(__dirname, 'titles.txt'), data.title + '\\n');
       activityCreated = true;
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: true, title: data.title || '内推活动' }));
@@ -1746,6 +1747,8 @@ if (prompt.includes('STREAM_CHECK')) {
 if (prompt.includes('分组级全链路测试前置分析专家')) {
   console.log('\`\`\`json\\n' + JSON.stringify({
     suggestedName: '用户报名及权限范围控制',
+    suggestedExpectedResult: '报名成功',
+    suggestedExpectedOutcome: 'positive',
     summary: '先在管理端发布内部活动，再切换至 H5 端校验外部访客越权拦截与内部员工正常报名',
     suggestedStartServiceId: '${adminSvcId}',
     suggestedStartUrl: '/',
@@ -1755,7 +1758,8 @@ if (prompt.includes('分组级全链路测试前置分析专家')) {
       { serviceId: '${h5SvcId}', needed: true, role: 'h5', startOrder: 3, reason: '验证不同角色用户报名权限控制' }
     ],
     inputs: [
-      { key: 'emp_name', label: '测试员工账号', defaultValue: 'zhangsan', required: true }
+      { key: 'emp_name', label: '测试员工账号', defaultValue: 'zhangsan', required: true },
+      { key: 'activity', label: '活动标题', defaultValue: '技术内推专场-{{runId}}' }
     ]
   }) + '\\n\`\`\`');
   process.exit(0);
@@ -1856,6 +1860,8 @@ if (bodySection.includes('活动已发布: 技术内推专场')) {
   process.exit(0);
 }
 
+const activity = prompt.match(/技术内推专场-grun-[a-z0-9-]+/)?.[0];
+if (!activity || !prompt.includes('MANUAL_EXPECTATION') || !prompt.includes('fixed-employee')) process.exit(2);
 console.log('\`\`\`json\\n' + JSON.stringify({
   done: false,
   passed: true,
@@ -1863,9 +1869,9 @@ console.log('\`\`\`json\\n' + JSON.stringify({
   serviceId: '${adminSvcId}',
   thought: '在管理端输入活动名称并点击发布',
   actions: [
-    { serviceId: '${adminSvcId}', kind: 'fill', selector: '#actTitle', value: '技术内推专场' },
+    { serviceId: '${adminSvcId}', kind: 'fill', selector: '#actTitle', value: activity },
     { serviceId: '${adminSvcId}', kind: 'click', selector: '#createBtn' },
-    { serviceId: '${adminSvcId}', kind: 'assert_text', value: '活动已发布: 技术内推专场' }
+    { serviceId: '${adminSvcId}', kind: 'assert_text', value: '活动已发布: ' + activity }
   ]
 }) + '\\n\`\`\`');
 `,
@@ -1912,6 +1918,10 @@ console.log('\`\`\`json\\n' + JSON.stringify({
           assert.equal(pfRes.json.suggestedName, '用户报名及权限范围控制');
           const pf = pfRes.json.preflight;
           assert.equal(pf.services.length, 3);
+          assert.equal(pf.suggestedStartServiceId, adminSvcId);
+          assert.equal(pf.suggestedExpectedOutcome, 'positive');
+          assert.equal(pf.suggestedExpectedResult, '报名成功');
+          assert.equal(pf.inputs[1].defaultValue, '技术内推专场-{{runId}}');
           const apiPlan = pf.services.find((s) => s.serviceId === apiSvcId);
           const h5Plan = pf.services.find((s) => s.serviceId === h5SvcId);
           assert.equal(apiPlan.alreadyRunning, true, 'activity-api should be detected as already running');
@@ -1934,7 +1944,8 @@ console.log('\`\`\`json\\n' + JSON.stringify({
                 name: pfRes.json.suggestedName,
                 goal: '我想测试一下用户报名及权限范围控制的场景',
                 preflight: pf,
-                inputValues: { emp_name: 'zhangsan' },
+                expectedResult: 'MANUAL_EXPECTATION',
+                inputValues: { emp_name: 'fixed-employee', activity: '技术内推专场-{{runId}}' },
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
               },
@@ -1983,7 +1994,6 @@ console.log('\`\`\`json\\n' + JSON.stringify({
               {
                 mode: 'ai',
                 headed: false,
-                inputValues: { emp_name: 'zhangsan' },
                 envOverrides: [mismatch.suggestedEnvOverride],
               }
             );
@@ -1998,6 +2008,9 @@ console.log('\`\`\`json\\n' + JSON.stringify({
             }
             assert.ok(passRun, 'Group scenario run must exist');
             assert.equal(passRun.status, 'passed', JSON.stringify(passRun));
+            assert.equal(passRun.expectedBehavior, 'MANUAL_EXPECTATION');
+            assert.equal(passRun.recordedActions.find(a => a.selector === '#actTitle').value,
+              '技术内推专场-{{runId}}', 'Frozen actions must never reuse the previous input');
             assert.ok(
               !passRun.startedServiceIds.includes(apiSvcId),
               'Already-running activity-api must be reused without restart'
@@ -2114,6 +2127,14 @@ console.log('\`\`\`json\\n' + JSON.stringify({
           }
           assert.ok(replayRun);
           assert.equal(replayRun.status, 'passed', JSON.stringify(replayRun));
+          assert.notEqual(passRun.runId, replayRun.runId);
+          assert.deepEqual(fs.readFileSync(path.join(apiDir, 'titles.txt'), 'utf8').trim().split('\n'),
+            [passRun, replayRun].map(r => '技术内推专场-' + r.runId));
+          const saved = (await apiJson(baseUrl, token, 'GET', '/api/bootstrap')).json.config.groups;
+          const savedScenario = saved.find(g => g.id === grpId).scenarios.find(s => s.id === scnId);
+          assert.deepEqual(savedScenario.inputValues, {
+            emp_name: 'fixed-employee', activity: '技术内推专场-{{runId}}',
+          });
           assert.ok(replayRun.screenshots.length >= 2, 'Frozen replay must also capture UI screenshots');
 
           // 13d. Failure Case: verify failureReason, expected/actual, failure screenshot, HTTP 500 & correlated backend stacktrace!

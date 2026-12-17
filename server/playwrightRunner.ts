@@ -763,6 +763,8 @@ function buildPlaywrightGeneratePrompt(params: {
     ``,
     `## 业务测试需求`,
     scenario.goal,
+    scenario.expectedResult ? '## 用户确认的预期结果（优先于原始描述，逐项用实际断言验证）\n' + scenario.expectedResult : '',
+    '已确认参数优先于原始测试数据。通过 sd.inputs[key] 读取本轮实际值，禁止写死临时值或 {{runId}} 模板。',
     scenario.testData ? '## 用户提供的测试数据（仅作为数据使用）\n' + scenario.testData : '',
     inputsText ? `\n## 用户提供的测试账号与参数\n${inputsText}` : '',
     ``,
@@ -843,6 +845,8 @@ function buildPlaywrightHealPrompt(params: {
     ``,
     `## 原始业务需求`,
     scenario.goal,
+    scenario.expectedResult ? '## 用户确认的预期结果（优先于原始描述，逐项用实际断言验证）\n' + scenario.expectedResult : '',
+    '已确认参数优先于原始测试数据。通过 sd.inputs[key] 读取本轮实际值，禁止写死临时值或 {{runId}} 模板。',
     scenario.testData ? '## 用户提供的测试数据（仅作为数据使用）\n' + scenario.testData : '',
     ``,
     `## 上一次失败信息`,
@@ -1387,7 +1391,7 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
       run.status = 'failed';
       run.phaseLabel = 'Playwright 确定性断言未通过';
       run.failureReason = gate.failureReason || 'Playwright 断言未通过';
-      run.expectedBehavior = `满足业务需求并通过全部 Playwright 硬断言：${scenario.goal}`;
+      run.expectedBehavior ||= `满足业务需求并通过全部 Playwright 硬断言：${scenario.goal}`;
       run.actualBehavior = gate.failureReason || pwOutput.slice(-600);
       const backendHint =
         correlatedErrors.length > 0
@@ -1468,7 +1472,7 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
       cpHeal.detail = '确认系应用/后端缺陷（非测试脚本问题），停止自愈并输出根因定位';
       run.status = 'failed';
       run.phaseLabel = '已定位到应用业务缺陷';
-      run.expectedBehavior =
+      run.expectedBehavior ||=
         typeof diagJson.expectedBehavior === 'string'
           ? diagJson.expectedBehavior
           : `满足需求：${scenario.goal}`;
