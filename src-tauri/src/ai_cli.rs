@@ -569,6 +569,19 @@ pub async fn invoke_ai_cli(
     cancel_flag: Option<&AtomicBool>,
     pid_slot: Option<&AtomicU32>,
 ) -> InvokeAiCliResult {
+    invoke_ai_cli_monitored(ai_cfg, prompt, cwd, env, timeout_ms_override, cancel_flag, pid_slot, None).await
+}
+
+pub(crate) async fn invoke_ai_cli_monitored(
+    ai_cfg: &AiCliConfig,
+    prompt: &str,
+    cwd: &str,
+    env: Option<&HashMap<String, String>>,
+    timeout_ms_override: Option<u64>,
+    cancel_flag: Option<&AtomicBool>,
+    pid_slot: Option<&AtomicU32>,
+    bytes: Option<Arc<AtomicU64>>,
+) -> InvokeAiCliResult {
     let started_at = now_ms();
     let timeout_ms = timeout_ms_override
         .unwrap_or_else(|| ai_cfg.timeout_sec.unwrap_or(180) * 1000)
@@ -698,6 +711,7 @@ pub async fn invoke_ai_cli(
     let mut readers = Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
         let buf_ref = Arc::clone(&stdout_output);
+        let output_bytes = bytes.clone();
         readers.push(tokio::spawn(async move {
             let mut chunk = [0u8; 4096];
             let mut decoder = StreamTextDecoder::new();
@@ -705,6 +719,9 @@ pub async fn invoke_ai_cli(
                 match stdout.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if let Some(ref count) = output_bytes {
+                            count.fetch_add(n as u64, Ordering::Relaxed);
+                        }
                         let decoded = decoder.push(&chunk[..n]);
                         if !decoded.is_empty() {
                             let s = strip_ansi(&decoded)
@@ -734,6 +751,7 @@ pub async fn invoke_ai_cli(
     }
     if let Some(mut stderr) = child.stderr.take() {
         let buf_ref = Arc::clone(&stderr_output);
+        let output_bytes = bytes.clone();
         readers.push(tokio::spawn(async move {
             let mut chunk = [0u8; 4096];
             let mut decoder = StreamTextDecoder::new();
@@ -741,6 +759,9 @@ pub async fn invoke_ai_cli(
                 match stderr.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if let Some(ref count) = output_bytes {
+                            count.fetch_add(n as u64, Ordering::Relaxed);
+                        }
                         let decoded = decoder.push(&chunk[..n]);
                         if !decoded.is_empty() {
                             let s = strip_ansi(&decoded)

@@ -7,7 +7,7 @@ import type {
   ConfigLoadWarning,
   DetectedAiCli,
   EnvGroup,
-  GroupScenarioPreflight,
+  ScenarioAnalysisEvent,
   GroupScenarioRunRecord,
   LaunchOption,
   LogEntry,
@@ -400,22 +400,43 @@ export const api = {
     }),
 
   // Group AI Goal-Driven Scenarios
-  preflightGroupScenario: (
+  preflightGroupScenario: async (
     groupId: string,
-    body: {
-      name?: string;
-      goal: string;
-      presetName?: string;
-      provider?: AiCliProviderId;
-    }
-  ) =>
-    request<{
-      suggestedName: string;
-      preflight: GroupScenarioPreflight;
-    }>(`/api/groups/${encodeURIComponent(groupId)}/scenarios/preflight`, {
+    body: { name?: string; goal: string; testData?: string; presetName?: string; provider?: AiCliProviderId },
+    signal: AbortSignal,
+    onProgress: (event: ScenarioAnalysisEvent) => void
+  ) => {
+    const response = await fetch(`/api/groups/${encodeURIComponent(groupId)}/scenarios/preflight`, {
       method: 'POST',
-      body: JSON.stringify(body),
-    }),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, stream: true }),
+      signal,
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || `分析请求失败 (${response.status})`);
+    }
+    if (!response.body) throw new Error('没有收到分析进度');
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error('分析连接已断开，未收到结果');
+        const lines = (pending + value).split('\n');
+        pending = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const event: ScenarioAnalysisEvent = JSON.parse(line);
+          if (event.type === 'error') throw new Error(event.error);
+          if (event.type === 'result') return event;
+          onProgress(event);
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  },
 
   listGroupScenarioRuns: (groupId: string) =>
     request<{ runs: GroupScenarioRunRecord[] }>(

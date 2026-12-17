@@ -642,6 +642,10 @@ pub struct GroupScenario {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preflight: Option<GroupScenarioPreflight>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_service_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub input_values: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_params: Option<Vec<GroupScenarioParamItem>>,

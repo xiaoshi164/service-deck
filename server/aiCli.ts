@@ -247,6 +247,7 @@ export interface InvokeAiCliOptions {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   onChunk?: (accumulated: string) => void;
+  onBytes?: (count: number) => void;
   onPid?: (pid: number | undefined) => void;
   isCancelled?: () => boolean;
 }
@@ -384,9 +385,11 @@ export async function invokeAiCli(opts: InvokeAiCliOptions): Promise<InvokeAiCli
     };
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      opts.onBytes?.(chunk.length);
       appendStreamText('stdout', stdoutDecoder.push(chunk));
     });
     child.stderr?.on('data', (chunk: Buffer) => {
+      opts.onBytes?.(chunk.length);
       appendStreamText('stderr', stderrDecoder.push(chunk));
     });
 

@@ -1,4 +1,4 @@
-import type { AiCliProviderId, EnvGroup, ServiceGroup } from '../../shared/types.js';
+import type { AiCliProviderId, EnvGroup, ServiceGroup, ScenarioAnalysisEvent } from '../../shared/types.js';
 import { preflightGroupScenario } from '../groupScenarioRunner.js';
 import { deleteGroupAuthRole, listGroupAuthRoles } from '../playwrightAuthVault.js';
 import { HttpCommitError, type ServerRouteContext } from './context.js';
@@ -201,16 +201,34 @@ export function registerGroupRoutes(ctx: ServerRouteContext): void {
       res.status(404).json({ error: '未找到编排组' });
       return;
     }
+    const streaming = req.body?.stream === true;
+    const controller = new AbortController();
+    const send = (event: ScenarioAnalysisEvent) => {
+      if (!res.destroyed) res.write(JSON.stringify(event) + '\n');
+    };
+    if (streaming) {
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+    }
     try {
       const result = await preflightGroupScenario(pm, group, config, {
         goal: String(req.body?.goal || ''),
+        testData: typeof req.body?.testData === 'string' ? req.body.testData : undefined,
+        signal: controller.signal,
+        onProgress: streaming ? send : undefined,
         name: typeof req.body?.name === 'string' ? req.body.name : undefined,
         presetName: typeof req.body?.presetName === 'string' ? req.body.presetName : undefined,
         provider: req.body?.provider as AiCliProviderId | undefined,
       });
-      res.json(result);
+      if (streaming) send({ type: 'result', ...result });
+      else res.json(result);
     } catch (err: unknown) {
-      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      const error = err instanceof Error ? err.message : String(err);
+      if (streaming) send({ type: 'error', error });
+      else res.status(400).json({ error });
+    } finally {
+      if (streaming) res.end();
     }
   });
 

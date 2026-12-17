@@ -339,6 +339,12 @@ export interface GroupScenarioConnectivityCheck {
   applyOverride?: boolean;
 }
 
+export type ScenarioAnalysisEvent =
+  | { type: 'stage'; message: string }
+  | { type: 'activity'; bytes: number; timeoutSec: number }
+  | { type: 'error'; error: string }
+  | { type: 'result'; suggestedName: string; preflight: GroupScenarioPreflight };
+
 export interface GroupScenarioPreflight {
   summary: string;
   services: GroupScenarioServicePlan[];
@@ -375,6 +381,8 @@ export interface GroupScenario {
   startServiceId?: string;
   startUrl?: string;
   preflight?: GroupScenarioPreflight;
+  requiredServiceIds?: string[];
+  testData?: string;
   inputValues?: Record<string, string>;
   customParams?: GroupScenarioParamItem[];
   frozenActions?: GroupScenarioFrozenAction[];

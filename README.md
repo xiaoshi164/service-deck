@@ -102,6 +102,9 @@
 - Multi-tab bar with right-click context menu (Close, Keep Current, Close Left/Right, Close All, Copy Relative Path) and automatic per-service session persistence across switches and restarts.
 
 ### 5. AI + Playwright Cross-End Group Scenario Testing
+- Enter your goal and paste test data as text or JSON. Optional analysis shows service checks, CLI output volume and time since the last output. Stop it at any time. The result summarizes scope, services and missing data. Test data is saved with the scenario, so omit passwords and tokens.
+- Select services, describe the expected behavior and start a direct AI browser run. New scenarios open a visible Chrome or Edge window by default. Follow actions and screenshots, stop the run, inspect network and service errors, or retry in the same mode.
+- Use a test environment and test accounts. Actions can submit real requests. The configured AI CLI receives page content and related errors. Saved Playwright sessions apply only to script runs.
 - Group-level end-to-end verification driven by local AI CLIs (Codex / Claude Code / Gemini / OpenCode / Qoder) and built-in Playwright / CDP browser automation.
 - Supports AI preflight checks, live DOM exploration, deterministic frozen replay (zero AI calls on re-runs), Playwright Auth Vault for login sessions, correlated backend error extraction, and self-contained offline HTML test reports with embedded screenshots.
 

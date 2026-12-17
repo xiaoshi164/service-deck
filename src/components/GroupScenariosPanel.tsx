@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookmarkCheck,
-  Camera,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -52,6 +51,8 @@ import {
   CreateScenarioModal,
   type CreateScenarioSelection,
 } from './CreateScenarioModal';
+import { ScenarioAnalysisProgress, useScenarioAnalysis } from './ScenarioAnalysisProgress';
+import { ScenarioBrowserActivity } from './ScenarioBrowserActivity';
 import { ScenarioAuthVaultCard } from './ScenarioAuthVaultCard';
 
 interface GroupScenariosPanelProps {
@@ -130,10 +131,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   const [overrideToggleMap, setOverrideToggleMap] = useState<Record<string, boolean>>({});
   const [inputValues, setInputValues] = useState<Record<string, string>>({});
   const [customParams, setCustomParams] = useState<GroupScenarioParamItem[]>([]);
-  const [headed, setHeaded] = useState(false);
+  const [headed, setHeaded] = useState(true);
   const [stopAfterRun, setStopAfterRun] = useState(false);
 
-  const [analyzing, setAnalyzing] = useState(false);
+  const [testData, setTestData] = useState('');
+  const analysis = useScenarioAnalysis();
+  const analyzing = analysis.progress?.status === 'running';
   const [startingRun, setStartingRun] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exportingReport, setExportingReport] = useState(false);
@@ -174,7 +177,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   const applyNewScenarioSelection = (sel: CreateScenarioSelection) => {
     setIsCreatingNew(true);
     setSelectedScenarioId(null);
+    setHeaded(true);
+    setStopAfterRun(false);
     setDraftName(sel.name);
+    analysis.clear();
+    setTestData('');
     setDraftGoal(sel.goal);
     setDraftExpectedOutcome('');
     setDraftStartServiceId('');
@@ -200,26 +207,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     }
     const list = selectedGroup.scenarios || [];
     if (list.length === 0) {
-      setIsCreatingNew(true);
-      setSelectedScenarioId(null);
-      setDraftName('');
-      setDraftGoal('');
-      setDraftExpectedOutcome('');
-      setDraftStartServiceId('');
-      setDraftStartUrl('/');
-      setDraftPlaywrightSpec('');
-      setShowSpecEditor(false);
-      setDraftPreflight(null);
-      setSelectedServiceIds(new Set(selectedGroup.items.map((it) => it.serviceId)));
-      setOverrideToggleMap({});
-      setInputValues({});
-      setCustomParams([]);
-      setViewMode('setup');
-      return;
-    }
-    if (!isCreatingNew && (!selectedScenarioId || !list.some((s) => s.id === selectedScenarioId))) {
-      const first = list[0];
-      loadScenarioIntoDraft(first, selectedGroup.id);
+      applyNewScenarioSelection({
+        groupId: selectedGroup.id, name: '', goal: '',
+        serviceIds: selectedGroup.items.map((it) => it.serviceId),
+      });
+    } else {
+      loadScenarioIntoDraft(list[0], selectedGroup.id);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedGroup?.id]);
@@ -228,6 +221,8 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     setIsCreatingNew(false);
     setSelectedScenarioId(scn.id);
     setDraftName(scn.name);
+    analysis.clear();
+    setTestData(scn.testData || '');
     setDraftGoal(scn.goal);
     setDraftExpectedOutcome(scn.expectedOutcome || '');
     setDraftStartServiceId(scn.startServiceId || scn.preflight?.suggestedStartServiceId || '');
@@ -235,10 +230,13 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     setDraftPlaywrightSpec(scn.playwrightSpec || '');
     setShowSpecEditor(false);
     setDraftPreflight(scn.preflight || null);
-    setHeaded(Boolean(scn.headed));
+    setHeaded(scn.headed ?? true);
     setStopAfterRun(Boolean(scn.stopStartedServicesAfterRun));
 
-    if (scn.preflight?.services?.length) {
+    if (scn.requiredServiceIds) {
+      const savedIds = new Set(scn.requiredServiceIds);
+      setSelectedServiceIds(new Set(groupMemberServices.filter(s => savedIds.has(s.id)).map(s => s.id)));
+    } else if (scn.preflight?.services?.length) {
       setSelectedServiceIds(
         new Set(scn.preflight.services.filter((s) => s.needed).map((s) => s.serviceId))
       );
@@ -271,6 +269,15 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
     setViewMode(hasRunForScn ? 'report' : 'setup');
   };
 
+  const toggleService = (id: string) => {
+    setSelectedServiceIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const handleStartCreateNew = () => {
     setCreateModalOpen(true);
   };
@@ -297,6 +304,13 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
   const latestRun = runsForActiveScenario[0] || null;
   const isRunningNow = latestRun?.status === 'running';
+  const showBrowserActivity = latestRun?.mode === 'ai' || latestRun?.mode === 'frozen_replay';
+
+  const launchDisabled = startingRun || isRunningNow || saving || analyzing || !draftGoal.trim();
+  const retryLastRun = () => {
+    if (!latestRun) return;
+    void handleLaunchRun(latestRun.mode, latestRun.mode === 'playwright_replay' ? latestRun.playwrightSpec : undefined);
+  };
 
   // Automatically switch to live report view when a run starts
   useEffect(() => {
@@ -315,12 +329,13 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       onShowToast('当前分组内还没有服务，请先向分组添加服务', true);
       return;
     }
-    setAnalyzing(true);
     try {
-      const res = await api.preflightGroupScenario(selectedGroup.id, {
+      const res = await analysis.start(selectedGroup.id, {
         goal: draftGoal.trim(),
         name: draftName.trim() || undefined,
+        testData: testData.trim() || undefined,
       });
+      if (!res) return;
       if (!draftName.trim() && res.suggestedName) {
         setDraftName(res.suggestedName);
       }
@@ -346,14 +361,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
         nextInputs[f.key] = inputValues[f.key] ?? f.value ?? f.defaultValue ?? '';
       }
       setInputValues(nextInputs);
-      onShowToast('AI 分组环境与依赖前置分析完成');
+      onShowToast('检查完成，请确认测试范围、所选服务和参数');
     } catch (err: unknown) {
       onShowToast(
-        `前置分析失败: ${err instanceof Error ? err.message : String(err)}`,
+        `检查服务与参数失败: ${err instanceof Error ? err.message : String(err)}`,
         true
       );
-    } finally {
-      setAnalyzing(false);
     }
   };
 
@@ -391,7 +404,9 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       name: (draftName.trim() || goal.slice(0, 22)).trim(),
       goal,
       expectedOutcome: draftExpectedOutcome || undefined,
+      testData: testData.trim() || undefined,
       presetName: activeScenario?.presetName,
+      requiredServiceIds: Array.from(selectedServiceIds),
       startServiceId: draftStartServiceId || syncedPreflight?.suggestedStartServiceId || undefined,
       startUrl: draftStartUrl.trim() || '/',
       preflight: syncedPreflight
@@ -445,6 +460,25 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       onShowToast('当前分组内没有可运行的服务', true);
       return;
     }
+    if (selectedServiceIds.size === 0) {
+      onShowToast('请至少选择一个参与测试的服务', true);
+      return;
+    }
+    if (draftStartServiceId && !selectedServiceIds.has(draftStartServiceId)) {
+      onShowToast('请勾选入口服务，或将入口切换为自动识别', true);
+      return;
+    }
+    if (mode === 'ai' || mode === 'playwright_ai') {
+      const missing = draftPreflight?.inputs.filter(f =>
+        f.required && !inputValues[f.key]?.trim() &&
+        ![...customParams, ...(selectedGroup.scenarioParams || [])].some(p => p.key.trim() === f.key && p.value.trim())
+      );
+      if (missing?.length) {
+        onShowToast('请补充必填参数：' + missing.map(f => f.label).join('、'), true);
+        setViewMode('setup');
+        return;
+      }
+    }
     setStartingRun(true);
     try {
       const saved = await persistCurrentScenario();
@@ -454,12 +488,11 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
         .filter((c) => c.suggestedEnvOverride && overrideToggleMap[c.id] !== false)
         .map((c) => c.suggestedEnvOverride!);
 
-      const reqIds = Array.from(selectedServiceIds);
       const { run } = await api.runGroupScenario(selectedGroup.id, saved.id, {
         mode,
         headed,
         inputValues,
-        requiredServiceIds: reqIds.length > 0 ? reqIds : undefined,
+        requiredServiceIds: saved.requiredServiceIds,
         envOverrides: envOverrides.length > 0 ? envOverrides : undefined,
         stopStartedServicesAfterRun: stopAfterRun,
         playwrightSpecOverride: specOverride,
@@ -527,7 +560,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   };
 
   const handleCopyFailureBundle = (run: GroupScenarioRunRecord) => {
-    const failedCp = run.checkpoints.find((c) => c.status === 'failed');
+    const failedCp = run.checkpoints.at(-1)?.status === 'failed' ? run.checkpoints.at(-1) : undefined;
     const lines = [
       `# ServiceDeck 跨服务场景测试故障诊断包`,
       `- 所属分组：${run.groupName}`,
@@ -740,7 +773,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   <span className="truncate">{draftName.trim() || '新建需求测试场景...'}</span>
                 </div>
                 <div className="text-[11px] text-[#b4bfd6] mt-1 line-clamp-2">
-                  {draftGoal.trim() || '输入业务需求后由 AI 自动分析需要拉起哪些服务并执行全链路测试'}
+                  {draftGoal.trim() || '描述要操作的页面和预期结果，直接启动浏览器测试'}
                 </div>
               </div>
             )}
@@ -903,7 +936,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       : 'text-[#8d94a3] hover:text-white'
                   }`}
                 >
-                  需求与前置检查
+                  需求与参数
                 </button>
                 <button
                   type="button"
@@ -914,7 +947,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       : 'text-[#8d94a3] hover:text-white'
                   }`}
                 >
-                  <span>测试过程与报告</span>
+                  <span>{isRunningNow ? '正在执行' : '测试过程与报告'}</span>
                   {latestRun.screenshots.length > 0 && (
                     <span className="px-1 rounded bg-white/10 text-[10px] font-mono">
                       📸{latestRun.screenshots.length}
@@ -964,21 +997,23 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-semibold text-white flex items-center gap-2">
                   <Sparkles className="w-4 h-4 text-[#70b8ff]" />
-                  <span>描述业务测试需求（AI 自动读取组内 {groupMemberServices.length} 个服务）</span>
+                  <span>让 AI 操作浏览器 · 已选 {selectedServiceIds.size} 个服务</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {groupMemberServices.map((svc) => {
                     const rt = runtimes[svc.id];
                     const running = rt?.status === 'running';
                     return (
-                      <span
+                      <label
                         key={svc.id}
-                        className={`px-2 py-0.5 rounded-full text-[10.5px] border inline-flex items-center gap-1 ${
+                        className={`cursor-pointer px-2 py-0.5 rounded-full text-[10.5px] border inline-flex items-center gap-1 ${
                           running
                             ? 'bg-[#4ade80]/10 border-[#4ade80]/30 text-[#86efac]'
                             : 'bg-white/[0.04] border-white/[0.08] text-[#9aa0ae]'
                         }`}
                       >
+                        <input type="checkbox" checked={selectedServiceIds.has(svc.id)}
+                          onChange={() => toggleService(svc.id)} className="accent-[#3574f0]" />
                         <span
                           className={`w-1.5 h-1.5 rounded-full ${
                             running ? 'bg-[#4ade80]' : 'bg-[#666c7a]'
@@ -995,7 +1030,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                             <span className="font-mono opacity-75">:{shownPort}</span>
                           ) : null;
                         })()}
-                      </span>
+                      </label>
                     );
                   })}
                 </div>
@@ -1007,6 +1042,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     场景名称（留空可由 AI 自动提炼）
                   </label>
                   <input
+                    disabled={analyzing}
                     value={draftName}
                     onChange={(e) => setDraftName(e.target.value)}
                     placeholder="例如：用户报名及权限范围控制"
@@ -1016,7 +1052,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    disabled={saving || !draftGoal.trim()}
+                    disabled={saving || startingRun || analyzing || !draftGoal.trim()}
                     onClick={() =>
                       void persistCurrentScenario().then((s) => {
                         if (s) onShowToast('场景已保存到当前分组');
@@ -1027,31 +1063,14 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     <Save className="w-3.5 h-3.5 shrink-0" />
                     <span>保存草稿</span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={analyzing || !draftGoal.trim()}
-                    onClick={() => void handlePreflight()}
-                    title="AI 分析所需服务与前置检查"
-                    className="h-[32px] px-3.5 rounded-lg bg-gradient-to-b from-[#3c7df5] to-[#2e68d8] hover:from-[#4b89fa] hover:to-[#3574f0] disabled:opacity-45 text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer shadow-md shadow-[#3574f0]/20 whitespace-nowrap"
-                  >
-                    {analyzing ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                        <span>AI 正在分析前置条件...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                        <span>{draftPreflight ? '重新 AI 分析' : 'AI 分析所需服务与前置检查'}</span>
-                      </>
-                    )}
-                  </button>
                 </div>
               </div>
 
               <div>
                 <textarea
                   rows={4}
+                  disabled={analyzing}
+                  aria-label="测试需求"
                   value={draftGoal}
                   onChange={(e) => setDraftGoal(e.target.value)}
                   placeholder="直接用自然语言描述你想验证的跨端业务场景。例如：我想测试用户报名及权限范围控制的场景——先在管理端创建一个仅限内部员工报名的活动，再到 H5 端分别验证外部访客被拦截、内部员工报名成功，并在管理端核对报名名单。"
@@ -1076,6 +1095,58 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   </div>
                 )}
               </div>
+              <label className="block space-y-1.5 text-xs text-[#d5d8e0]">
+                <span>我的测试数据 <span className="text-[#9aa0ae]">· 会交给 AI 并随场景保存，请勿粘贴密码或令牌</span></span>
+                <textarea
+                  rows={3}
+                  aria-label="我的测试数据"
+                  disabled={analyzing}
+                  value={testData}
+                  onChange={e => setTestData(e.target.value)}
+                  placeholder="粘贴文本或 JSON，例如订单号 A1024、测试用户 test01、商品 SKU-88、购买数量 2"
+                  className="block w-full px-3 py-2 rounded-lg bg-[#12141a] border border-white/10 focus:border-[#3574f0] text-[12.5px] text-white leading-relaxed outline-none resize-y"
+                />
+              </label>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="inline-flex items-center gap-2 text-xs text-[#d5d8e0] cursor-pointer">
+                  <input type="checkbox" checked={headed} onChange={(e) => setHeaded(e.target.checked)} className="accent-[#3574f0]" />
+                  <Eye className="w-4 h-4 text-[#70b8ff]" />
+                  显示浏览器窗口
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  {!aiCliLabel && (
+                    <button type="button" onClick={onOpenAiCliSettings} className="text-xs text-[#f0c674] cursor-pointer">
+                      检查 AI CLI 配置
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={launchDisabled}
+                    onClick={() => void handlePreflight()}
+                    className="h-9 px-4 rounded-lg bg-[#285fbd] hover:bg-[#3574f0] disabled:opacity-50 text-white text-xs inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    {analyzing ? '分析中…' : draftPreflight ? '重新分析测试数据' : '分析测试内容与参数'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={launchDisabled}
+                    onClick={() => void handleLaunchRun('ai')}
+                    className="h-9 px-4 rounded-lg bg-[#267849] hover:bg-[#31925c] disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    {startingRun ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
+                    AI 直接操作浏览器
+                  </button>
+                </div>
+              </div>
+              {analysis.progress && (
+                <ScenarioAnalysisProgress progress={analysis.progress} onCancel={analysis.cancel} />
+              )}
+              <p className="text-[11.5px] leading-relaxed text-[#9aa0ae]">
+                分析会结合你提供的数据，列出要测的内容、所需服务和缺少的参数。也可以直接运行。
+                <br />
+                运行时会启动所选服务并提交真实请求。请使用测试账号，页面和错误信息会交给 AI CLI 分析。录制的登录态仅用于 Playwright。
+              </p>
             </div>
 
             {/* Preflight Results Cards (① Services, ② Connectivity, ③ Inputs) */}
@@ -1084,7 +1155,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 {/* Summary Strip */}
                 <div className="px-4 py-2.5 rounded-xl bg-[#3574f0]/12 border border-[#3574f0]/30 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="text-[#dbe7ff] leading-relaxed">
-                    <strong className="text-white font-semibold mr-1.5">AI 链路规划：</strong>
+                    <strong className="text-white font-semibold mr-1.5">本次要验证的内容</strong>
                     {draftPreflight.summary}
                   </div>
                   {draftPreflight.cliUsed && (
@@ -1097,7 +1168,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 {/* Card ①: Needed Services & Live Status */}
                 <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
                   <div className="text-xs font-semibold text-white flex items-center justify-between">
-                    <span>① 服务依赖与启动计划（自动复用已运行服务，按序拉起未启动服务）</span>
+                    <span>建议参与测试的服务</span>
                     <span className="text-[11px] font-normal text-[#8d94a3]">
                       已勾选 {selectedServiceIds.size} / {draftPreflight.services.length} 个服务
                     </span>
@@ -1121,14 +1192,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                           <input
                             type="checkbox"
                             checked={checked}
-                            onChange={() => {
-                              setSelectedServiceIds((prev) => {
-                                const next = new Set(prev);
-                                if (next.has(sp.serviceId)) next.delete(sp.serviceId);
-                                else next.add(sp.serviceId);
-                                return next;
-                              });
-                            }}
+                            onChange={() => toggleService(sp.serviceId)}
                             className="mt-0.5 accent-[#3574f0] cursor-pointer"
                           />
                           <div className="flex-1 min-w-0">
@@ -1169,7 +1233,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 {draftPreflight.connectivityChecks.length > 0 && (
                   <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-2.5">
                     <div className="text-xs font-semibold text-white">
-                      ② 服务间连接与环境配置自检
+                      端口与代理配置检查
                     </div>
                     <div className="space-y-2">
                       {draftPreflight.connectivityChecks.map((chk: GroupScenarioConnectivityCheck) => (
@@ -1224,8 +1288,15 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             {/* Execution Entry, Expected Outcome & Runtime Options Card (Always Accessible) */}
             <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
               <div className="text-xs font-semibold text-white">
-                {draftPreflight ? '③ 执行测试所需补充信息与门禁选项' : '测试入口与门禁验收选项'}
+                {draftPreflight ? '所需参数、入口与预期结果' : '测试入口与预期结果'}
               </div>
+              {draftPreflight && (
+                <p className="text-[11.5px] text-[#b4bfd6]">
+                  {draftPreflight.inputs.length
+                    ? '带 * 的参数必填。参数会随场景保存，请勿在这里输入生产密码或令牌。'
+                    : '本次检查没有列出需要补充的参数。'}
+                </p>
+              )}
               {draftPreflight && draftPreflight.inputs.length > 0 && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pb-2 border-b border-white/[0.06]">
                   {draftPreflight.inputs.map((inp) => (
@@ -1235,6 +1306,8 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                         {inp.required && <span className="text-[#ff8b96] ml-1">*</span>}
                       </label>
                       <input
+                        aria-label={inp.label}
+                        aria-required={inp.required}
                         value={inputValues[inp.key] ?? ''}
                         onChange={(e) =>
                           setInputValues((prev) => ({ ...prev, [inp.key]: e.target.value }))
@@ -1284,7 +1357,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 </div>
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-[#d5d8e0]">
-                    预期结果门禁类型
+                    预期结果
                   </label>
                   <select
                     value={draftExpectedOutcome}
@@ -1304,16 +1377,6 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               </div>
 
               <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-5 text-xs text-[#b4bfd6]">
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={headed}
-                    onChange={(e) => setHeaded(e.target.checked)}
-                    className="accent-[#3574f0]"
-                  />
-                  <Eye className="w-3.5 h-3.5 text-[#70b8ff]" />
-                  <span>弹出真实浏览器可视窗口（方便肉眼观察点击过程）</span>
-                </label>
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
@@ -1360,7 +1423,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      disabled={startingRun || isRunningNow}
+                      disabled={launchDisabled}
                       onClick={() =>
                         void handleLaunchRun(
                           'playwright_replay',
@@ -1389,15 +1452,13 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             {/* Launch Action Footer */}
             <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 flex flex-wrap items-center justify-between gap-3">
               <div className="text-[11.5px] text-[#9aa0ae]">
-                {draftPreflight
-                  ? '方案 1 确定性引擎已就绪：AI 生成真实 Playwright .spec.mjs 脚本，由硬断言（expect）+ 登录墙防假通过门禁拍板，支持自动自愈与 0-Token 回归。'
-                  : '推荐先点上方「AI 分析所需服务与前置检查」，也可以直接一键启动 Playwright 确定性测试。'}
+                脚本与回归 · 需要重复执行时，可生成 Playwright 脚本或回放已保存的动作。
               </div>
               <div className="flex flex-wrap items-center gap-2.5">
                 {(draftPlaywrightSpec.trim() || activeScenario?.playwrightSpec) && (
                   <button
                     type="button"
-                    disabled={startingRun || isRunningNow}
+                    disabled={launchDisabled}
                     onClick={() =>
                       void handleLaunchRun(
                         'playwright_replay',
@@ -1413,7 +1474,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 {activeScenario?.frozenActions && activeScenario.frozenActions.length > 0 && (
                   <button
                     type="button"
-                    disabled={startingRun || isRunningNow}
+                    disabled={launchDisabled}
                     onClick={() => void handleLaunchRun('frozen_replay')}
                     className="h-9 px-3.5 rounded-lg bg-[#3b2554] hover:bg-[#4c2f6d] disabled:opacity-45 border border-[#a855f7]/45 text-[#e9d5ff] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                   >
@@ -1423,9 +1484,9 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 )}
                 <button
                   type="button"
-                  disabled={startingRun || isRunningNow || !draftGoal.trim()}
+                  disabled={launchDisabled}
                   onClick={() => void handleLaunchRun('playwright_ai')}
-                  className="h-9 px-5 rounded-lg bg-gradient-to-b from-[#2f8853] to-[#236b40] hover:from-[#379b60] hover:to-[#2a7d4b] disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer shadow-lg shadow-[#2f8853]/25"
+                  className="h-9 px-4 rounded-lg bg-[#252832] hover:bg-[#303543] border border-white/10 disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-2 cursor-pointer"
                 >
                   {startingRun ? (
                     <>
@@ -1435,7 +1496,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   ) : (
                     <>
                       <Rocket className="w-4 h-4" />
-                      Playwright 确定性测试（AI 生成 + 自愈）
+                      生成并运行 Playwright 脚本
                     </>
                   )}
                 </button>
@@ -1446,7 +1507,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
           /* ================================================================
              VIEW 2 & 3: LIVE EXECUTION + SCREENSHOT GALLERY + PASS/FAIL REPORT
              ================================================================ */
-          <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          <div key={latestRun.runId} className="flex-1 overflow-y-auto p-5 space-y-4">
             {/* Verdict / Live Progress Banner */}
             {latestRun.status === 'running' ? (
               <div className="rounded-xl bg-[#1a2438] border border-[#3574f0]/45 p-4 flex flex-wrap items-center justify-between gap-3">
@@ -1555,11 +1616,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={() => void handleLaunchRun('playwright_ai')}
+                      disabled={launchDisabled}
+                      onClick={retryLastRun}
                       className="h-8 px-3 rounded-lg bg-[#2f8853] hover:bg-[#389d61] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <Play className="w-3.5 h-3.5 fill-current" />
-                      重新生成并测试
+                      按原方式重测
                     </button>
                   </div>
                 </div>
@@ -1577,7 +1639,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                       </span>
                     </div>
                     <div className="text-[11px] text-[#f3b6bd] pl-7">
-                      耗时 {formatDuration(latestRun.durationMs)} · 已自动定格失败瞬间界面截图与同一时刻组内后端错误日志
+                      耗时 {formatDuration(latestRun.durationMs)} · 截图 {latestRun.screenshots.length} 张 · 网络异常 {latestRun.browserNetworkErrors.length} 条 · 服务异常 {latestRun.correlatedBackendErrors.length} 条
                     </div>
                   </div>
 
@@ -1606,11 +1668,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleLaunchRun('playwright_ai')}
+                      disabled={launchDisabled}
+                      onClick={retryLastRun}
                       className="h-8 px-3 rounded-lg bg-[#282c35] hover:bg-[#333846] border border-white/[0.12] text-white text-xs inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      修复后重新测试
+                      按原方式重测
                     </button>
                   </div>
                 </div>
@@ -1642,7 +1705,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   <div className="p-3 rounded-lg bg-[#14171f]/90 border border-white/[0.1] space-y-1">
                     <div className="text-[11px] font-semibold text-[#f0c674] flex items-center gap-1.5">
                       <Sparkles className="w-3.5 h-3.5" />
-                      <span>AI 跨端联动根因定位（前端现象 + 接口报文 + 后端日志）</span>
+                      <span>原因分析 · 请结合现场证据核对</span>
                     </div>
                     <pre className="text-xs text-[#e6e8ee] whitespace-pre-wrap font-sans leading-relaxed">
                       {latestRun.rootCauseAnalysis}
@@ -1652,20 +1715,13 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
               </div>
             )}
 
-            {/* MANDATORY FRONT-AND-CENTER REAL UI SCREENSHOT GALLERY */}
-            <div className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="text-xs font-semibold text-white flex items-center gap-2">
-                  <Camera className="w-4 h-4 text-[#70b8ff]" />
-                  <span>
-                    真实浏览器界面截图留存（{latestRun.screenshots.length} 张 · 点击可放大查看原图）
-                  </span>
-                </div>
-                <span className="text-[11px] text-[#8d94a3]">
-                  每个关键业务节点与异常瞬间均自动截取真实渲染画面，杜绝白屏/错位漏检
-                </span>
-              </div>
-
+            {showBrowserActivity && (
+              <ScenarioBrowserActivity run={latestRun} onPreview={setLightboxShot} />
+            )}
+            <details open={!showBrowserActivity} className="rounded-xl bg-[#1b1e26] border border-white/[0.08] p-4 space-y-3">
+              <summary className="cursor-pointer text-xs text-white">
+                查看全部截图（{latestRun.screenshots.length}） · 按操作时间排列
+              </summary>
               {latestRun.screenshots.length === 0 ? (
                 <div className="py-8 rounded-lg bg-[#12141a] border border-dashed border-white/[0.08] text-center text-xs text-[#7c8393]">
                   {latestRun.status === 'running'
@@ -1712,7 +1768,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   ))}
                 </div>
               )}
-            </div>
+            </details>
 
             {/* Checkpoints + Correlated Multi-Service Errors Split */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1759,6 +1815,12 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                           )}
                         </div>
                       </div>
+                      {cp.screenshotUrl && (
+                        <button type="button" className="mt-1 pl-5 text-[11px] text-[#93c5fd] cursor-pointer"
+                          onClick={() => setLightboxShot(latestRun.screenshots.find(shot => shot.url === cp.screenshotUrl) ?? null)}>
+                          查看此步截图
+                        </button>
+                      )}
                       {cp.detail && (
                         <div className="text-[11px] text-[#9aa0ae] mt-1 pl-5 leading-relaxed">
                           {cp.detail}
@@ -1783,7 +1845,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 latestRun.browserNetworkErrors.length === 0 &&
                 latestRun.browserConsoleErrors.length === 0 ? (
                   <div className="p-3 rounded-lg bg-[#12141a] border border-white/[0.06] text-[11.5px] text-[#86efac]">
-                    ✓ 测试期间浏览器无 Console/HTTP 5xx 报错，组内后端服务无 ERROR 异常日志。
+                    暂未采集到浏览器或服务错误。
                   </div>
                 ) : (
                   <div className="space-y-2 max-h-[280px] overflow-y-auto">

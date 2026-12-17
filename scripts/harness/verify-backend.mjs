@@ -18,6 +18,8 @@
  */
 
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import WebSocket from 'ws';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -1733,6 +1735,14 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
 const promptFile = process.argv[2] || process.env.SERVICEDECK_PROMPT_FILE;
 const prompt = fs.readFileSync(promptFile, 'utf-8');
 
+if (prompt.includes('STREAM_CHECK')) {
+  if (!prompt.includes('SD_ORDER_382')) process.exit(2);
+  process.stderr.write('do-not-stream-raw-log');
+  setTimeout(() => console.log(JSON.stringify({
+    summary: '核对订单状态', inputs: [], services: [{ serviceId: '${adminSvcId}', needed: true }]
+  })), 2100);
+  return;
+}
 if (prompt.includes('分组级全链路测试前置分析专家')) {
   console.log('\`\`\`json\\n' + JSON.stringify({
     suggestedName: '用户报名及权限范围控制',
@@ -1748,6 +1758,29 @@ if (prompt.includes('分组级全链路测试前置分析专家')) {
       { key: 'emp_name', label: '测试员工账号', defaultValue: 'zhangsan', required: true }
     ]
   }) + '\\n\`\`\`');
+  process.exit(0);
+}
+
+// A successful DOM assertion must not hide an unexpected 500 in the same round.
+if (prompt.includes('SD_FAILURE_REVIEW')) {
+  if (!prompt.includes('HTTP 500') || !prompt.includes('SignupService.java:88')) process.exit(2);
+  console.log(JSON.stringify({ rootCauseAnalysis: '故障复核定位到 SignupService.java:88', passed: true,
+    actions: [{ kind: 'click', selector: '#signupBtn' }] }));
+  process.exit(0);
+}
+if (prompt.includes('FALSE_PASS_GOAL')) {
+  if (!prompt.includes('SD_ORDER_382')) process.exit(2);
+  console.log(JSON.stringify({
+    done: true, passed: true, checkpointTitle: '提交后检查页面',
+    serviceId: '${h5SvcId}',
+    actions: [
+      { kind: 'goto', url: '/' },
+      { kind: 'screenshot', label: '提交之前' },
+      { kind: 'fill', selector: '#roleInput', value: 'crash' },
+      { kind: 'click', selector: '#signupBtn' },
+      { kind: 'assert_text', value: 'Internal Server Error' }
+    ]
+  }));
   process.exit(0);
 }
 
@@ -1846,6 +1879,25 @@ console.log('\`\`\`json\\n' + JSON.stringify({
             timeoutSec: 60,
           });
 
+          const stream = await fetch(`${baseUrl}/api/groups/${grpId}/scenarios/preflight`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ goal: 'STREAM_CHECK', testData: 'SD_ORDER_382', stream: true }),
+          });
+          assert.match(stream.headers.get('content-type'), /application\/x-ndjson/);
+          const events = [];
+          let pending = '';
+          for await (const chunk of stream.body.pipeThrough(new TextDecoderStream())) {
+            const lines = (pending + chunk).split('\n');
+            pending = lines.pop();
+            events.push(...lines.filter(Boolean).map(line => JSON.parse(line)));
+          }
+          assert.ok(events.some(e => e.type === 'stage' && e.message.includes('h5-mobile')));
+          assert.ok(events.some(e => e.type === 'activity' && e.bytes > 0 && e.bytes < 40));
+          assert.ok(!JSON.stringify(events).includes('do-not-stream-raw-log'));
+          assert.equal(events.at(-1).type, 'result');
+          assert.equal(events.at(-1).preflight.summary, '核对订单状态');
+
           // 13a. Run AI Preflight on the Group
           const pfRes = await apiJson(
             baseUrl,
@@ -1887,6 +1939,16 @@ console.log('\`\`\`json\\n' + JSON.stringify({
                 updatedAt: Date.now(),
               },
               {
+                id: 'gscn-false-pass',
+                name: '验证误判防护',
+                goal: 'FALSE_PASS_GOAL',
+                testData: 'SD_ORDER_382',
+                expectedOutcome: 'positive',
+                preflight: pf,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+              },
+              {
                 id: failScnId,
                 name: '异常配额空指针故障归因验证',
                 goal: 'CRASH_TEST_GOAL 验证失败原因记录与后端错误堆栈关联',
@@ -1898,55 +1960,75 @@ console.log('\`\`\`json\\n' + JSON.stringify({
           });
           assert.equal(saveGrp.status, 200);
 
-          // 13b. Execute full AI cross-service scenario (reuses api, starts admin+h5 with envOverride)
-          const startRunRes = await apiJson(
-            baseUrl,
-            token,
-            'POST',
-            `/api/groups/${grpId}/scenarios/${scnId}/run`,
-            {
-              mode: 'ai',
-              headed: false,
-              inputValues: { emp_name: 'zhangsan' },
-              envOverrides: [mismatch.suggestedEnvOverride],
-            }
-          );
-          assert.equal(startRunRes.status, 200, JSON.stringify(startRunRes.json));
-          const passRunId = startRunRes.json.run.runId;
-
-          let passRun = null;
-          for (let i = 0; i < 120; i++) {
-            await new Promise((r) => setTimeout(r, 250));
-            const lr = await apiJson(baseUrl, token, 'GET', `/api/groups/${grpId}/scenarios/runs`);
-            passRun = (lr.json.runs || []).find((r) => r.runId === passRunId);
-            if (passRun && passRun.status !== 'running') break;
-          }
-          assert.ok(passRun, 'Group scenario run must exist');
-          assert.equal(passRun.status, 'passed', JSON.stringify(passRun));
-          assert.ok(
-            !passRun.startedServiceIds.includes(apiSvcId),
-            'Already-running activity-api must be reused without restart'
-          );
-          assert.ok(
-            passRun.startedServiceIds.includes(adminSvcId) &&
-              passRun.startedServiceIds.includes(h5SvcId),
-            'Stopped admin-web and h5-mobile must be auto-started'
-          );
-          assert.ok(
-            passRun.screenshots.length >= 3,
-            `Expected real UI screenshots for each checkpoint, got ${passRun.screenshots.length}`
-          );
-
-          // Verify real PNG binary artifact is served properly
-          const shotResp = await fetch(`${baseUrl}${passRun.screenshots[0].url}`, {
+          const live = new WebSocket(baseUrl.replace(/^http/, 'ws') + '/ws', {
             headers: { Authorization: `Bearer ${token}` },
+            handshakeTimeout: 5000,
           });
-          assert.equal(shotResp.status, 200);
-          const shotBuf = Buffer.from(await shotResp.arrayBuffer());
-          assert.equal(shotBuf[0], 0x89);
-          assert.equal(shotBuf[1], 0x50);
-          assert.equal(shotBuf[2], 0x4e);
-          assert.equal(shotBuf[3], 0x47);
+          const updates = [];
+          let passRun = null;
+          live.on('message', (data) => {
+            const { type, run } = JSON.parse(data.toString());
+            if (type === 'group_scenario_run' && run.scenarioId === scnId && run.status === 'running') {
+              updates.push({ phase: run.phaseLabel, count: run.recordedActions.length, shot: run.screenshots.at(-1)?.label });
+            }
+          });
+          await once(live, 'open');
+          try {
+            // 13b. Execute full AI cross-service scenario (reuses api, starts admin+h5 with envOverride)
+            const startRunRes = await apiJson(
+              baseUrl,
+              token,
+              'POST',
+              `/api/groups/${grpId}/scenarios/${scnId}/run`,
+              {
+                mode: 'ai',
+                headed: false,
+                inputValues: { emp_name: 'zhangsan' },
+                envOverrides: [mismatch.suggestedEnvOverride],
+              }
+            );
+            assert.equal(startRunRes.status, 200, JSON.stringify(startRunRes.json));
+            const passRunId = startRunRes.json.run.runId;
+
+            for (let i = 0; i < 120; i++) {
+              await new Promise((r) => setTimeout(r, 250));
+              const lr = await apiJson(baseUrl, token, 'GET', `/api/groups/${grpId}/scenarios/runs`);
+              passRun = (lr.json.runs || []).find((r) => r.runId === passRunId);
+              if (passRun && passRun.status !== 'running') break;
+            }
+            assert.ok(passRun, 'Group scenario run must exist');
+            assert.equal(passRun.status, 'passed', JSON.stringify(passRun));
+            assert.ok(
+              !passRun.startedServiceIds.includes(apiSvcId),
+              'Already-running activity-api must be reused without restart'
+            );
+            assert.ok(
+              passRun.startedServiceIds.includes(adminSvcId) &&
+                passRun.startedServiceIds.includes(h5SvcId),
+              'Stopped admin-web and h5-mobile must be auto-started'
+            );
+            assert.ok(
+              passRun.screenshots.length >= 3,
+              `Expected real UI screenshots for each checkpoint, got ${passRun.screenshots.length}`
+            );
+
+            // Verify real PNG binary artifact is served properly
+            const shotResp = await fetch(`${baseUrl}${passRun.screenshots[0].url}`, {
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            assert.equal(shotResp.status, 200);
+            const shotBuf = Buffer.from(await shotResp.arrayBuffer());
+            assert.equal(shotBuf[0], 0x89);
+            assert.equal(shotBuf[1], 0x50);
+            assert.equal(shotBuf[2], 0x4e);
+            assert.equal(shotBuf[3], 0x47);
+
+            assert.ok(updates.some(u => u.count === 1 && u.shot === '入口页面'), 'Must see entry before AI actions');
+            assert.ok(updates.some(u => u.phase?.includes('点击 #createBtn')), 'Must stream the current action');
+            assert.ok(updates.some(u => u.shot?.includes('· 点击')), 'Must stream a screenshot after clicking');
+          } finally {
+            live.close();
+          }
 
           // 13c. Freeze recordedActions and run 0-token deterministic replay (with broken AI CLI to prove 0 CLI calls)
           await apiJson(baseUrl, token, 'PUT', `/api/groups/${grpId}`, {
@@ -2041,6 +2123,23 @@ console.log('\`\`\`json\\n' + JSON.stringify({
             customArgsTemplate: `"${mockGroupCli}" "{prompt_file}"`,
             timeoutSec: 60,
           });
+
+          const falsePass = await apiJson(baseUrl, token, 'POST',
+            `/api/groups/${grpId}/scenarios/gscn-false-pass/run`, { mode: 'ai', headed: false });
+          assert.equal(falsePass.status, 200);
+          let rejected;
+          for (let i = 0; i < 120; i++) {
+            await new Promise((r) => setTimeout(r, 250));
+            const lr = await apiJson(baseUrl, token, 'GET', `/api/groups/${grpId}/scenarios/runs`);
+            rejected = lr.json.runs.find((r) => r.runId === falsePass.json.run.runId);
+            if (rejected && rejected.status !== 'running') break;
+          }
+          assert.equal(rejected?.status, 'failed');
+          assert.match(rejected.failureReason, /HTTP 500 .*signup/);
+          assert.match(rejected.rootCauseAnalysis, /故障复核定位到 SignupService/);
+          assert.equal(rejected.recordedActions.at(-1).kind, 'assert_text');
+          assert.notEqual(rejected.checkpoints.at(-1).screenshotLabel, '提交之前');
+          assert.equal(rejected.checkpoints.at(-1).screenshotUrl, rejected.screenshots.at(-1).url);
 
           const failStart = await apiJson(
             baseUrl,
