@@ -33,11 +33,14 @@
   --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
   /* Material 3 x HeroUI Fluid Surface & Motion Tokens */
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-bounce: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --ease-rail: cubic-bezier(0.22, 1.08, 0.36, 1);
+  --ease-bounce: cubic-bezier(0.34, 1.35, 0.64, 1);
   --ease-std: cubic-bezier(0.2, 0, 0, 1);
+  --ease-out-fast: cubic-bezier(0.32, 0, 0.67, 0);
   --dur-fast: 140ms;
-  --dur-med: 240ms;
-  --dur-slow: 340ms;
+  --dur-exit: 125ms;
+  --dur-med: 220ms;
+  --dur-slow: 300ms;
   --radius-sm: 10px;
   --radius-md: 14px;
   --radius-lg: 18px;
@@ -1250,11 +1253,19 @@ textarea.code-editor-textarea {
     background-color var(--dur-fast) var(--ease-std),
     color var(--dur-fast) var(--ease-std),
     border-color var(--dur-fast) var(--ease-std),
+    box-shadow var(--dur-fast) var(--ease-std),
+    filter var(--dur-fast) var(--ease-std),
     opacity var(--dur-fast) var(--ease-std);
-  will-change: transform;
 }
 .sd-press:active:not(:disabled) {
   transform: scale(0.965);
+}
+
+button:focus-visible,
+[role="tab"]:focus-visible,
+[role="switch"]:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 1px;
 }
 
 /* Tonal Card Fluid Elevation */
@@ -1262,7 +1273,8 @@ textarea.code-editor-textarea {
   transition:
     transform var(--dur-med) var(--ease-spring),
     background-color var(--dur-fast) var(--ease-std),
-    border-color var(--dur-fast) var(--ease-std);
+    border-color var(--dur-fast) var(--ease-std),
+    box-shadow var(--dur-fast) var(--ease-std);
 }
 .sd-card-fluid:hover {
   transform: translateY(-1px);
@@ -1271,25 +1283,138 @@ textarea.code-editor-textarea {
   transform: scale(0.99);
 }
 
-/* Workspace / Panel / Toast Spring Entrance */
+/* Dense List Row (Services & Groups Sidebar): Zero hover bounce, crisp active press & left pill indicator */
+.sd-list-row {
+  position: relative;
+  transition:
+    transform var(--dur-fast) var(--ease-spring),
+    background-color var(--dur-fast) var(--ease-std),
+    color var(--dur-fast) var(--ease-std),
+    border-color var(--dur-fast) var(--ease-std),
+    box-shadow var(--dur-fast) var(--ease-std);
+}
+.sd-list-row:active:not(:has(button:active, input:active)) {
+  transform: scale(0.988);
+}
+.sd-list-row::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  width: 3px;
+  height: 15px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  opacity: 0;
+  transform: translateY(-50%) scaleY(0.35);
+  transition:
+    opacity var(--dur-fast) var(--ease-std),
+    transform var(--dur-med) var(--ease-rail);
+  pointer-events: none;
+}
+.sd-list-row[data-selected="true"]::before {
+  opacity: 1;
+  transform: translateY(-50%) scaleY(1);
+}
+
+/* Zero-JS CSS Grid Collapsible Section */
+.sd-collapse-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--dur-med) var(--ease-spring),
+    opacity var(--dur-fast) var(--ease-std);
+}
+.sd-collapse-grid[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.sd-collapse-grid[data-open="false"] {
+  pointer-events: none;
+}
+.sd-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Collapsible Left Services Sidebar Dock */
+.sd-sidebar-dock {
+  transition:
+    width var(--dur-med) var(--ease-spring),
+    opacity var(--dur-fast) var(--ease-std),
+    transform var(--dur-med) var(--ease-spring);
+}
+.sd-sidebar-dock[data-resizing="true"] {
+  transition: none !important;
+}
+
+/* Workspace / Panel / Stage Spring Entrances (end at transform: none so fixed children are never trapped) */
 @keyframes sd-panel-in {
   from {
     opacity: 0;
-    transform: translateY(8px) scale(0.992);
+    transform: translateY(7px) scale(0.993);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 .sd-panel-enter {
   animation: sd-panel-in var(--dur-med) var(--ease-spring) both;
 }
 
+@keyframes sd-stage-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.sd-stage-enter {
+  animation: sd-stage-in 175ms var(--ease-spring) both;
+}
+
+@keyframes sd-substage-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.sd-substage-enter {
+  animation: sd-substage-in 145ms var(--ease-spring) both;
+}
+
+@keyframes sd-toast-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+}
+.sd-toast-exit {
+  pointer-events: none;
+  animation: sd-toast-out var(--dur-exit) var(--ease-out-fast) forwards;
+}
+
 /* Lightweight Modal Backdrop (No GPU-heavy backdrop-filter) */
 @keyframes sd-fade-in {
   from { opacity: 0; }
   to { opacity: 1; }
+}
+@keyframes sd-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
 }
 .sd-modal-backdrop {
   background-color: rgba(6, 8, 14, 0.56);
@@ -1303,11 +1428,21 @@ textarea.code-editor-textarea {
 @keyframes sd-modal-in {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.965);
+    transform: translateY(10px) scale(0.968);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
+  }
+}
+@keyframes sd-modal-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.976);
   }
 }
 .sd-modal-sheet {
@@ -1315,7 +1450,7 @@ textarea.code-editor-textarea {
   box-shadow: var(--shadow-pop);
 }
 
-/* Drawer Slide-In from Right */
+/* Drawer Slide-In / Slide-Out from Right */
 @keyframes sd-drawer-in {
   from {
     opacity: 0;
@@ -1323,7 +1458,17 @@ textarea.code-editor-textarea {
   }
   to {
     opacity: 1;
-    transform: translateX(0);
+    transform: none;
+  }
+}
+@keyframes sd-drawer-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translateX(14px);
   }
 }
 .sd-drawer-sheet {
@@ -1331,7 +1476,22 @@ textarea.code-editor-textarea {
   box-shadow: var(--shadow-pop);
 }
 
-/* Dropdown / Popover / ContextMenu Entrance */
+/* Universal Modal / Drawer Exit Wrapper */
+.sd-presence-exit,
+.sd-presence-exit * {
+  pointer-events: none !important;
+}
+.sd-presence-exit .sd-modal-backdrop {
+  animation: sd-fade-out var(--dur-exit) var(--ease-out-fast) forwards !important;
+}
+.sd-presence-exit .sd-modal-sheet {
+  animation: sd-modal-out var(--dur-exit) var(--ease-out-fast) forwards !important;
+}
+.sd-presence-exit .sd-drawer-sheet {
+  animation: sd-drawer-out var(--dur-exit) var(--ease-out-fast) forwards !important;
+}
+
+/* Dropdown / Popover / ContextMenu Entrance & Exit */
 @keyframes sd-popover-in {
   from {
     opacity: 0;
@@ -1339,12 +1499,28 @@ textarea.code-editor-textarea {
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
+  }
+}
+@keyframes sd-popover-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.978);
   }
 }
 .sd-popover-enter {
   transform-origin: top center;
   animation: sd-popover-in var(--dur-fast) var(--ease-spring) both;
+  box-shadow: var(--shadow-pop);
+}
+.sd-popover-exit {
+  transform-origin: top center;
+  pointer-events: none !important;
+  animation: sd-popover-out 115ms var(--ease-out-fast) forwards;
   box-shadow: var(--shadow-pop);
 }
 
@@ -1357,7 +1533,26 @@ textarea.code-editor-textarea {
   height: 32px;
   border-radius: var(--radius-pill);
   background: var(--primary-container);
-  transition: transform var(--dur-slow) var(--ease-spring), opacity var(--dur-fast) var(--ease-std);
+  transition:
+    transform var(--dur-slow) var(--ease-rail),
+    height var(--dur-med) var(--ease-spring),
+    opacity var(--dur-fast) var(--ease-std);
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Vertical Sliding Pill Indicator for Modal Side Navs (e.g. Settings) */
+.sd-nav-pill-indicator {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: 0;
+  border-radius: 16px;
+  background: var(--primary-container);
+  transition:
+    transform var(--dur-med) var(--ease-rail),
+    height var(--dur-med) var(--ease-spring),
+    opacity var(--dur-fast) var(--ease-std);
   pointer-events: none;
   z-index: 0;
 }
@@ -1380,7 +1575,7 @@ textarea.code-editor-textarea {
   background: var(--surface-2);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
   transition:
-    transform var(--dur-med) var(--ease-spring),
+    transform var(--dur-med) var(--ease-rail),
     width var(--dur-med) var(--ease-spring),
     opacity var(--dur-fast) var(--ease-std);
   pointer-events: none;
@@ -1445,6 +1640,15 @@ textarea.code-editor-textarea {
 }
 
 /* Hero Status Card Subtle Tonal Gradients */
+.sd-hero-running,
+.sd-hero-error,
+.sd-hero-starting,
+.sd-hero-neutral {
+  transition:
+    background-color var(--dur-med) var(--ease-std),
+    border-color var(--dur-med) var(--ease-std),
+    box-shadow var(--dur-med) var(--ease-std);
+}
 .sd-hero-running {
   background-image: linear-gradient(120deg, color-mix(in srgb, var(--ok-text) 11%, var(--surface-2)) 0%, var(--surface-2) 55%);
 }
@@ -1468,6 +1672,7 @@ textarea.code-editor-textarea {
 }
 [data-motion="reduced"] .sd-card-fluid:hover,
 [data-motion="reduced"] .sd-card-fluid:active,
+[data-motion="reduced"] .sd-list-row:active,
 [data-motion="reduced"] .sd-press:active {
   transform: none !important;
 }

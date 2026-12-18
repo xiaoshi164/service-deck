@@ -502,7 +502,10 @@ pub fn diagnose_latest_failure(
         if is_boilerplate_line(p) {
             continue;
         }
-        if entry.level == "ERROR" || entry.stream == "stderr" || generic_err_re.is_match(p) {
+        let is_unclassified_error_stderr = entry.stream == "stderr"
+            && runtime.map_or(true, |r| r.status == ServiceRuntimeStatus::Error)
+            && !matches!(entry.level.as_str(), "INFO" | "WARN" | "DEBUG");
+        if entry.level == "ERROR" || is_unclassified_error_stderr || generic_err_re.is_match(p) {
             let headline = truncate_chars(p, 130);
             let copy_text = build_copy_text(service, runtime, &headline, p, slice, i);
             return Some(ErrorDiagnosis {

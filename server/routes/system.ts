@@ -145,13 +145,13 @@ export function registerSystemRoutes(ctx: ServerRouteContext): void {
       }
     }
     const command = typeof req.body?.command === 'string' ? req.body.command.trim() : undefined;
-    const { options, springProfiles, envFiles, port } = await inspectProjectAsync(
+    const inspected = await inspectProjectAsync(
       dir,
       command,
       linux,
       true
     );
-    res.json({ options, springProfiles, envFiles, port });
+    res.json(inspected);
   });
 
   app.get('/api/window/state', (_req, res) => {

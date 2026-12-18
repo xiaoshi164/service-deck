@@ -213,6 +213,75 @@ pub struct BrowserScreenshotArtifact {
     pub page_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserNetworkAnomaly {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageHtmlDigest {
+    pub url: String,
+    pub title: String,
+    pub head_html: String,
+    pub body_html: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncompiled_template_tokens: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceRuntimeTruth {
+    pub service_id: String,
+    pub service_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_pid_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_url: Option<String>,
+    #[serde(default)]
+    pub startup_key_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossEndDiagnosisBundle {
+    pub captured_at: u64,
+    #[serde(default)]
+    pub network_anomalies: Vec<BrowserNetworkAnomaly>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_html_digest: Option<PageHtmlDigest>,
+    #[serde(default)]
+    pub service_runtime_truth: Vec<ServiceRuntimeTruth>,
+    #[serde(default)]
+    pub console_errors: Vec<String>,
+    #[serde(default)]
+    pub correlated_backend_errors: Vec<CorrelatedServiceError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deterministic_hints: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AiCliProviderId {
@@ -417,6 +486,8 @@ pub struct ServiceConfig {
     pub args: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spring_build_tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -587,6 +658,66 @@ pub struct GroupScenarioConnectivityCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct VerifiedBackendEndpoint {
+    pub service_id: String,
+    pub service_name: String,
+    pub method: String,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedFrontendApiCall {
+    pub service_id: String,
+    pub service_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub path: String,
+    pub file: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedFrontendRoute {
+    pub service_id: String,
+    pub service_name: String,
+    pub route_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_entry_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    pub file: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupScenarioSourceVerification {
+    pub status: String,
+    #[serde(default)]
+    pub matched_backend_endpoints: Vec<VerifiedBackendEndpoint>,
+    #[serde(default)]
+    pub matched_frontend_apis: Vec<VerifiedFrontendApiCall>,
+    #[serde(default)]
+    pub matched_frontend_routes: Vec<VerifiedFrontendRoute>,
+    #[serde(default)]
+    pub missing_in_frontend_endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggest_api_only_fallback: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GroupScenarioPreflight {
     pub summary: String,
     #[serde(default)]
@@ -603,6 +734,10 @@ pub struct GroupScenarioPreflight {
     pub suggested_expected_result: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggested_expected_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_run_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_verification: Option<GroupScenarioSourceVerification>,
     pub analyzed_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cli_used: Option<String>,
@@ -710,6 +845,14 @@ pub struct GroupActiveServiceEndpoint {
     pub service_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
 }
@@ -748,6 +891,8 @@ pub struct GroupScenarioRunRecord {
     pub browser_network_errors: Vec<String>,
     #[serde(default)]
     pub correlated_backend_errors: Vec<CorrelatedServiceError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis_bundle: Option<CrossEndDiagnosisBundle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playwright_spec: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -994,10 +1139,20 @@ pub struct ServiceRuntime {
     pub active_preset_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_preset_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_pid_verified: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detected_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_url: Option<String>,
     #[serde(default)]
     pub detected_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startup_key_lines: Vec<String>,
     pub error_count: u64,
     pub warn_count: u64,
     pub log_count: u64,
@@ -1027,8 +1182,13 @@ impl ServiceRuntime {
             exit_code: None,
             active_preset_id: None,
             active_preset_name: None,
+            configured_port: None,
+            actual_port: None,
+            port_pid_verified: None,
             detected_port: None,
+            entry_url: None,
             detected_urls: Vec::new(),
+            startup_key_lines: Vec::new(),
             error_count: 0,
             warn_count: 0,
             log_count: 0,
@@ -1105,6 +1265,10 @@ pub struct ResolvedEnvPreview {
     pub cwd: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spring_profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1139,6 +1303,16 @@ pub struct ScannedServiceCandidate {
     pub args: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_explicit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_conflict_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framework: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spring_build_tool: Option<String>,
     pub spring_profiles: Vec<String>,

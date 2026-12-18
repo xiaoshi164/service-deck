@@ -4,6 +4,12 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import type { LaunchOption, ScannedServiceCandidate, ServiceConfig } from '../shared/types.js';
+import {
+  analyzeFrontendProject,
+  deduplicateCandidatePorts,
+  detectNodePackageManager,
+  formatNodeScriptCommand,
+} from './frontendProjectAnalyzer.js';
 import { detectProjectRuntimeRequirement } from './runtimeManager.js';
 
 const execFileAsync = promisify(execFile);
@@ -90,10 +96,22 @@ function scanSpringResources(projectDir: string): {
   };
 }
 
+export interface InspectedProjectEnvironments {
+  springProfiles: string[];
+  envFiles: string[];
+  port?: number;
+  portExplicit?: boolean;
+  basePath?: string;
+  entryUrl?: string;
+  recommendedCommand?: string;
+  framework?: string;
+}
+
 export function inspectProjectEnvironments(
   dirStr: string,
-  command?: string
-): { springProfiles: string[]; envFiles: string[]; port?: number } {
+  command?: string,
+  linux = false
+): InspectedProjectEnvironments {
   if (!dirStr?.trim() || !fs.existsSync(dirStr)) {
     return { springProfiles: [], envFiles: [] };
   }
@@ -121,67 +139,31 @@ export function inspectProjectEnvironments(
     springProfiles = rootRes.profiles;
     if (!port) port = rootRes.port;
   }
+  let portExplicit = port !== undefined;
   let envFiles = scanEnvFiles(targetDir);
   if (envFiles.length === 0 && targetDir !== dirStr) {
     envFiles = scanEnvFiles(dirStr);
   }
-  if (!port) {
-    port = detectNodeProjectPort(targetDir, command);
-    if (!port && targetDir !== dirStr) {
-      port = detectNodeProjectPort(dirStr, command);
-    }
-  }
-  return { springProfiles, envFiles, port };
-}
 
-function detectNodeProjectPort(dir: string, command?: string): number | undefined {
-  const pkgPath = path.join(dir, 'package.json');
-  if (fs.existsSync(pkgPath)) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as {
-        scripts?: Record<string, string>;
-      };
-      const scripts = pkg.scripts || {};
-      const scriptNames = Object.keys(scripts);
-      let chosen: string | undefined;
-      if (command) {
-        const m = command.match(/(?:npm\s+run|pnpm|yarn)\s+([A-Za-z0-9:_-]+)/i);
-        if (m && scripts[m[1]]) chosen = m[1];
-      }
-      if (!chosen) {
-        const preferred = ['dev', 'start', 'serve', 'dev:server', 'dev:client', 'preview'];
-        chosen = preferred.find((s) => Boolean(scripts[s])) || scriptNames[0];
-      }
-      if (chosen && scripts[chosen]) {
-        const body = scripts[chosen];
-        const portMatch = body.match(/(?:--port|-p|PORT=)\s*(\d{2,5})/i);
-        if (portMatch) {
-          const p = Number(portMatch[1]);
-          if (p > 0 && p <= 65535) return p;
-        }
-        if (/\bvite\b/i.test(body)) return 5173;
-        if (/\bnext\b/i.test(body)) return 3000;
-      }
-    } catch {
-      // ignore invalid package.json
-    }
+  let nodeMeta = analyzeFrontendProject(targetDir, command, linux);
+  if (!nodeMeta.hasPackageJson && targetDir !== dirStr) {
+    nodeMeta = analyzeFrontendProject(dirStr, command, linux);
   }
-  // Check .env / .env.development for PORT=xxxx
-  for (const envName of ['.env.development', '.env.local', '.env']) {
-    const ep = path.join(dir, envName);
-    if (!fs.existsSync(ep)) continue;
-    try {
-      const text = fs.readFileSync(ep, 'utf-8');
-      const m = text.match(/^\s*(?:PORT|VITE_PORT)\s*=\s*(\d{2,5})\b/m);
-      if (m) {
-        const p = Number(m[1]);
-        if (p > 0 && p <= 65535) return p;
-      }
-    } catch {
-      // ignore
-    }
+  if (!port && nodeMeta.port) {
+    port = nodeMeta.port;
+    portExplicit = nodeMeta.portExplicit;
   }
-  return undefined;
+
+  return {
+    springProfiles,
+    envFiles,
+    port,
+    portExplicit,
+    basePath: nodeMeta.basePath,
+    entryUrl: nodeMeta.entryUrl,
+    recommendedCommand: nodeMeta.recommendedCommand,
+    framework: nodeMeta.hasPackageJson ? nodeMeta.framework : undefined,
+  };
 }
 
 function scanEnvFiles(dir: string): string[] {
@@ -193,12 +175,6 @@ function scanEnvFiles(dir: string): string[] {
   } catch {
     return [];
   }
-}
-
-function detectNodePackageManager(dir: string): 'pnpm' | 'yarn' | 'npm' {
-  if (fs.existsSync(path.join(dir, 'pnpm-lock.yaml'))) return 'pnpm';
-  if (fs.existsSync(path.join(dir, 'yarn.lock'))) return 'yarn';
-  return 'npm';
 }
 
 function parseMavenArtifactId(pomContent: string): string | undefined {
@@ -267,6 +243,7 @@ export function scanWorkspaceDirectory(
             cwd: dir,
             command,
             port: port || 8080,
+            portExplicit: Boolean(port),
             springBuildTool: 'maven',
             springProfiles: profiles,
             springConfigFiles: configFiles,
@@ -299,6 +276,7 @@ export function scanWorkspaceDirectory(
             cwd: dir,
             command,
             port: port || 8080,
+            portExplicit: Boolean(port),
             springBuildTool: 'gradle',
             springProfiles: profiles,
             springConfigFiles: configFiles,
@@ -316,40 +294,35 @@ export function scanWorkspaceDirectory(
     // 3. Check Node.js package.json
     if (fileNames.has('package.json')) {
       try {
-        const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf-8'));
-        const scriptsObj: Record<string, string> = pkg.scripts || {};
-        const scriptNames = Object.keys(scriptsObj);
-        const preferredOrder = ['dev', 'start', 'serve', 'dev:server', 'dev:client', 'preview'];
-        const chosenScript =
-          preferredOrder.find((s) => scriptNames.includes(s)) || scriptNames[0];
-
-        if (chosenScript) {
-          const pm = detectNodePackageManager(dir);
-          const command = pm === 'npm' ? `npm run ${chosenScript}` : `${pm} ${chosenScript}`;
-          const scriptBody = scriptsObj[chosenScript] || '';
-          const portMatch = scriptBody.match(/(?:--port|-p|PORT=)\s*(\d{2,5})/i);
-          const guessedPort = portMatch
-            ? Number(portMatch[1])
-            : scriptBody.includes('vite')
-              ? 5173
-              : scriptBody.includes('next')
-                ? 3000
-                : undefined;
-
+        const analyzed = analyzeFrontendProject(dir);
+        if (analyzed.hasPackageJson && analyzed.chosenScript && analyzed.recommendedCommand) {
+          const command = analyzed.recommendedCommand;
           const key = `${path.resolve(dir).toLowerCase()}::${command.toLowerCase()}`;
+          const fwLabel =
+            analyzed.framework !== 'node'
+              ? `${analyzed.framework} (${analyzed.packageManager})`
+              : `Node.js (${analyzed.packageManager})`;
+          const baseSuffix =
+            analyzed.basePath && analyzed.basePath !== '/'
+              ? ` · publicPath: ${analyzed.basePath}`
+              : '';
           candidates.push({
             tempId: `scan-${idx++}`,
-            name: pkg.name || path.basename(dir),
+            name: analyzed.packageName || path.basename(dir),
             type: 'node',
             cwd: dir,
             command,
-            port: guessedPort,
+            port: analyzed.port,
+            portExplicit: analyzed.portExplicit,
+            basePath: analyzed.basePath,
+            entryUrl: analyzed.entryUrl,
+            framework: analyzed.framework,
             springProfiles: [],
             springConfigFiles: [],
             envFiles,
-            scripts: scriptNames,
+            scripts: analyzed.scripts,
             requiredRuntime: detectProjectRuntimeRequirement(dir, 'node'),
-            description: `Node.js (${pm}) · scripts: ${scriptNames.slice(0, 5).join(', ')}`,
+            description: `${fwLabel}${baseSuffix} · scripts: ${analyzed.scripts.slice(0, 5).join(', ')}`,
             alreadyExists: existingKeys.has(key),
           });
         }
@@ -367,7 +340,7 @@ export function scanWorkspaceDirectory(
   };
 
   walk(normalizedRoot, 0);
-  return candidates;
+  return deduplicateCandidatePorts(candidates, existingServices);
 }
 
 export async function openNativeFolderDialog(initialPath?: string): Promise<string | null> {
@@ -816,12 +789,19 @@ export function inspectProjectLaunchOptions(dirStr: string, linux = false): Laun
   if (fs.existsSync(pkgPath)) {
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { scripts?: Record<string, string> };
+      const scripts = pkg.scripts || {};
       const pm = detectNodePackageManager(dirStr);
-      for (const [k, v] of Object.entries(pkg.scripts || {})) {
-        const script = shellArg(k);
-        const cmd = pm === 'yarn' ? `yarn ${script}` : pm === 'pnpm' ? `pnpm ${script}` : `npm run ${script}`;
+      const analyzed = analyzeFrontendProject(dirStr, undefined, linux);
+      const entries = Object.entries(scripts);
+      if (analyzed.chosenScript && Object.prototype.hasOwnProperty.call(scripts, analyzed.chosenScript)) {
+        entries.sort(([a], [b]) =>
+          a === analyzed.chosenScript ? -1 : b === analyzed.chosenScript ? 1 : 0
+        );
+      }
+      for (const [k, v] of entries) {
+        const cmd = formatNodeScriptCommand(pm, k, linux);
         pushOpt({
-          label: `script · ${k}`,
+          label: k === analyzed.chosenScript ? `script · ${k} (推荐)` : `script · ${k}`,
           command: cmd,
           category: 'script',
           description: v,
@@ -840,6 +820,11 @@ export interface ProjectInspectionResult {
   springProfiles: string[];
   envFiles: string[];
   port?: number;
+  portExplicit?: boolean;
+  basePath?: string;
+  entryUrl?: string;
+  recommendedCommand?: string;
+  framework?: string;
 }
 
 function emptyInspectionResult(): ProjectInspectionResult {
@@ -859,8 +844,8 @@ export async function inspectProjectAsync(
 ): Promise<ProjectInspectionResult> {
   const runSync = (): ProjectInspectionResult => {
     const options = includeLaunchOptions ? inspectProjectLaunchOptions(dirStr, linux) : [];
-    const { springProfiles, envFiles, port } = inspectProjectEnvironments(dirStr, command);
-    return { options, springProfiles, envFiles, port };
+    const env = inspectProjectEnvironments(dirStr, command, linux);
+    return { options, ...env };
   };
 
   if (!linux && !dirStr.startsWith('\\\\')) {
@@ -891,7 +876,7 @@ export async function inspectProjectAsync(
         const options = workerData.includeLaunchOptions
           ? mod.inspectProjectLaunchOptions(workerData.dirStr, workerData.linux)
           : [];
-        const env = mod.inspectProjectEnvironments(workerData.dirStr, workerData.command);
+        const env = mod.inspectProjectEnvironments(workerData.dirStr, workerData.command, workerData.linux);
         parentPort.postMessage({ options, ...env });
       } catch {
         parentPort.postMessage({ options: [], springProfiles: [], envFiles: [] });

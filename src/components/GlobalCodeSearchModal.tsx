@@ -28,6 +28,7 @@ import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { detectSyntaxLanguage, highlightCodeToHtml } from '../lib/syntaxHighlight';
 import { GitBlameInlineTag } from './GitBlameInline';
+import { SlidingSegmentedControl } from './FluidControls';
 import type { ActiveTarget } from './TopRunBar';
 
 export interface CodeNavigationTarget {
@@ -489,51 +490,47 @@ export const GlobalCodeSearchModal: React.FC<GlobalCodeSearchModalProps> = ({
         {/* Top Row: Mode Switcher + Scope Switcher + Close */}
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[var(--bg-sidebar)] border-b border-[var(--border-subtle)]">
           {/* Mode Tabs */}
-          <div className="flex items-center gap-1 p-0.5 rounded-xl bg-[var(--bg-deep)] border border-[var(--border-subtle)]">
-            {(
-              [
-                {
-                  id: 'text' as const,
-                  label: tr('全文搜索', 'Find in Files'),
-                  icon: <Search className="w-3.5 h-3.5" />,
-                  hint: 'Alt+1',
-                },
-                {
-                  id: 'endpoints' as const,
-                  label: tr('接口路径', 'Endpoints'),
-                  icon: <Route className="w-3.5 h-3.5" />,
-                  hint: 'Alt+2',
-                },
-                {
-                  id: 'files' as const,
-                  label: tr('文件定位', 'Go to File'),
-                  icon: <FileSearch className="w-3.5 h-3.5" />,
-                  hint: 'Alt+3',
-                },
-              ] as const
-            ).map((t) => {
-              const active = mode === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => {
-                    setMode(t.id);
-                    inputRef.current?.focus();
-                  }}
-                  title={`${t.label} (${t.hint})`}
-                  className={`px-3 h-7 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                    active
-                      ? 'bg-[var(--accent)] text-white shadow-sm'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
-                  }`}
-                >
-                  {t.icon}
-                  <span>{t.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <SlidingSegmentedControl
+            value={mode}
+            onChange={(nextMode) => {
+              setMode(nextMode);
+              inputRef.current?.focus();
+            }}
+            ariaLabel="全局搜索模式"
+            buttonClassName="px-3 h-7 text-xs"
+            options={[
+              {
+                value: 'text',
+                title: `${tr('全文搜索', 'Find in Files')} (Alt+1)`,
+                label: (
+                  <>
+                    <Search className="w-3.5 h-3.5" />
+                    <span>{tr('全文搜索', 'Find in Files')}</span>
+                  </>
+                ),
+              },
+              {
+                value: 'endpoints',
+                title: `${tr('接口路径', 'Endpoints')} (Alt+2)`,
+                label: (
+                  <>
+                    <Route className="w-3.5 h-3.5" />
+                    <span>{tr('接口路径', 'Endpoints')}</span>
+                  </>
+                ),
+              },
+              {
+                value: 'files',
+                title: `${tr('文件定位', 'Go to File')} (Alt+3)`,
+                label: (
+                  <>
+                    <FileSearch className="w-3.5 h-3.5" />
+                    <span>{tr('文件定位', 'Go to File')}</span>
+                  </>
+                ),
+              },
+            ]}
+          />
 
           {/* Scope Pills & Close */}
           <div className="flex items-center gap-2">

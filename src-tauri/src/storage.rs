@@ -528,6 +528,7 @@ setInterval(() => {
             command: "node demo-spring.cjs".into(),
             args: None,
             port: Some(18080),
+            base_path: None,
             spring_build_tool: Some("custom".into()),
             jvm_args: Some("-Xms256m -Xmx512m".into()),
             spring_config_files: vec![
@@ -607,6 +608,7 @@ setInterval(() => {
             command: "node demo-spring.cjs".into(),
             args: None,
             port: Some(18090),
+            base_path: None,
             spring_build_tool: Some("custom".into()),
             jvm_args: Some("-Xms256m -Xmx512m".into()),
             spring_config_files: vec!["application.yml".into(), "application-dev.yml".into(), "application-test.yml".into()],
@@ -665,6 +667,7 @@ setInterval(() => {
             command: "node demo-vite.cjs".into(),
             args: None,
             port: Some(15173),
+            base_path: None,
             spring_build_tool: None,
             jvm_args: None,
             spring_config_files: vec![],

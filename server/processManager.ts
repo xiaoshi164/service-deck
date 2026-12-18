@@ -19,16 +19,30 @@ import {
   getProcessMemoryMap,
   listDescendantPids,
   terminateProcessTreeVerified,
+  verifyServicePortOwnership,
+  type PortOwnershipVerification,
   type TerminateTreeResult,
 } from './portManager.js';
+import {
+  buildEntryUrl,
+  isServiceFrontendDevServer,
+  resolveEffectiveServiceBasePath,
+} from './frontendProjectAnalyzer.js';
+import {
+  DEFAULT_READY_RE,
+  detectLogLevel,
+  extractStartupEndpointInfo,
+  normalizeLoopbackEntryUrl,
+  probeFrontendDevServerHttpReady,
+} from './readinessProbe.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
 import { StreamTextDecoder } from './textDecoder.js';
 import { WslService } from './wsl.js';
 
+export { detectLogLevel, extractStartupEndpointInfo, probeFrontendDevServerHttpReady } from './readinessProbe.js';
+
 const MAX_LOG_LINES = DEFAULT_MAX_LOG_LINES;
 const ANSI_REGEX = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g;
-const DEFAULT_READY_RE =
-  /(Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|started on https?:\/\/|running (?:on|at) https?:\/\/|SERVICE_READY|Local:\s*https?:\/\/)/i;
 
 function probeTcpHost(host: string, port: number, timeoutMs = 250): Promise<boolean> {
   return new Promise((resolve) => {
@@ -57,74 +71,17 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_REGEX, '');
 }
 
-function detectLogLevel(plain: string, stream: 'stdout' | 'stderr' | 'system'): LogLevel {
-  if (stream === 'system') return 'SYSTEM';
-  if (
-    /\b(ERROR|FATAL|SEVERE|CRITICAL)\b/.test(plain) ||
-    /Exception:|Error:|Caused by:|\tat [a-zA-Z0-9_.$]+\(/.test(plain) ||
-    (stream === 'stderr' && !/\b(INFO|WARN|WARNING|DEBUG|TRACE)\b/.test(plain) && plain.trim().length > 0)
-  ) {
-    if (stream === 'stderr' && /Downloading|Downloaded|Progress|ExperimentalWarning|DeprecationWarning/i.test(plain)) {
-      return /Warning/i.test(plain) ? 'WARN' : 'INFO';
-    }
-    return 'ERROR';
-  }
-  if (/\b(WARN|WARNING)\b/.test(plain)) return 'WARN';
-  if (/\b(DEBUG|TRACE)\b/.test(plain)) return 'DEBUG';
-  if (/\bINFO\b/.test(plain)) return 'INFO';
-  return 'PLAIN';
-}
-
-function extractUrlsAndPort(plain: string): { urls: string[]; port?: number } {
-  const urls: string[] = [];
-  const urlMatches = plain.match(/https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[\w.-]+)(?::\d{2,5})[^\s"'<>)]*/gi);
-  if (urlMatches) {
-    for (const u of urlMatches) {
-      const cleaned = u.replace(/[.,;]+$/, '');
-      urls.push(cleaned);
-    }
-  }
-
-  // Keep incidental URLs visible, but do not infer a listener from a
-  // dependency, metrics endpoint or debugger address.
-  if (/(?:ECONNREFUSED|ECONNRESET|connect\s+to|upstream|proxy|_URL=|target=|\b(?:metrics|debugger|inspector)\b)/i.test(plain)) {
-    return { urls };
-  }
-  let port: number | undefined;
-  const strongPortPatterns = [
-    /Tomcat started on port\(s\):\s*(\d{2,5})/i,
-    /Netty started on port\s*(\d{2,5})/i,
-    /Undertow started on port\(s\)\s*(\d{2,5})/i,
-    /(?:listening|started|running|serving|ready)\s+(?:on|at)\s+(?:port\s*|https?:\/\/[^:\s]+:|.*:)(\d{2,5})/i,
-    /Local:\s*https?:\/\/[^:\s]+:(\d{2,5})/i,
-  ];
-  for (const re of strongPortPatterns) {
-    const m = plain.match(re);
-    if (m) {
-      const p = Number(m[1]);
-      if (p > 0 && p <= 65535) {
-        port = p;
-        break;
-      }
-    }
-  }
-  if (
-    port === undefined &&
-    urls.length > 0 &&
-    (DEFAULT_READY_RE.test(plain) || plain.trim() === urls[0])
-  ) {
-    for (const u of urls) {
-      const lm = u.match(/^https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):(\d{2,5})/i);
-      if (lm) {
-        const p = Number(lm[1]);
-        if (p > 0 && p <= 65535) {
-          port = p;
-          break;
-        }
-      }
-    }
-  }
-  return { urls, port };
+function pickShiftedPortCandidate(configuredPort: number, servicePorts: number[]): number | undefined {
+  const candidates = servicePorts.filter(
+    (p) => p !== configuredPort && p !== 9229 && p !== 9230 && p >= 1024 && p <= 65535
+  );
+  if (candidates.length === 0) return undefined;
+  const nearby = candidates
+    .filter((p) => p > configuredPort && p <= configuredPort + 50)
+    .sort((a, b) => a - b);
+  if (nearby.length > 0) return nearby[0];
+  if (candidates.length === 1) return candidates[0];
+  return undefined;
 }
 
 interface ManagedProcess {
@@ -135,7 +92,13 @@ interface ManagedProcess {
   wsl?: WslService;
   readyResolvers: Array<() => void>;
   inFlightStop?: Promise<ServiceRuntime>;
+  configuredPort?: number;
   targetPort?: number;
+  effectiveBasePath?: string;
+  isFrontendDevServer: boolean;
+  compileReadyMatched: boolean;
+  lastHttpProbeReason?: string;
+  foreignPortOwnerPids?: number[];
   explicitReadyRe: RegExp | null;
   explicitReadyPattern?: string;
   wasPortOpenBeforeSpawn: boolean;
@@ -152,6 +115,7 @@ export interface ProcessManagerOptions {
   onLogsBatch: (serviceId: string, entries: LogEntry[]) => void;
   onLogsCleared: (serviceId: string) => void;
   terminator?: (seedPids: number[]) => Promise<TerminateTreeResult>;
+  portOwnershipVerifier?: (targetPort: number, seedPids: number[]) => Promise<PortOwnershipVerification>;
 }
 
 export interface StartGroupOptions {
@@ -198,12 +162,19 @@ export class ProcessManager {
   private onLogsBatch: (serviceId: string, entries: LogEntry[]) => void;
   private onLogsCleared: (serviceId: string) => void;
   private terminator: (seedPids: number[]) => Promise<TerminateTreeResult>;
+  private portOwnershipVerifier: (
+    targetPort: number,
+    seedPids: number[]
+  ) => Promise<PortOwnershipVerification>;
 
   constructor(callbacks: ProcessManagerOptions) {
     this.onStatusChange = callbacks.onStatusChange;
     this.onLogsBatch = callbacks.onLogsBatch;
     this.onLogsCleared = callbacks.onLogsCleared;
     this.terminator = callbacks.terminator || ((pids) => terminateProcessTreeVerified(pids));
+    this.portOwnershipVerifier =
+      callbacks.portOwnershipVerifier ||
+      ((targetPort, pids) => verifyServicePortOwnership(targetPort, pids));
 
     this.statsTimer = setInterval(() => {
       void this.pollMemoryStats();
@@ -382,14 +353,84 @@ export class ProcessManager {
       }
 
       if (stream !== 'system') {
-        const { urls, port } = extractUrlsAndPort(plain);
-        const wslPort = this.processes.get(serviceId)?.wsl?.port;
-        // The resolved launch port (including preset/env overrides) is authoritative.
-        // A log URL is only a discovery hint when we have no port yet.
-        if (!wslPort && port && !rt.detectedPort) {
-          rt.detectedPort = port;
-          immediateDirty = true;
+        const ep = extractStartupEndpointInfo(plain);
+        const {
+          urls,
+          port,
+          isAuthoritativePort,
+          authoritativeUrl,
+          basePathHint,
+          isCompileReadySignal,
+          isKeyStartupLine,
+        } = ep;
+        const managed = this.processes.get(serviceId);
+        const isCurrentRun =
+          !managed || runToken === undefined || managed.runToken === runToken;
+        const wslPort = managed?.wsl?.port;
+
+        if (isKeyStartupLine && plain.trim()) {
+          if (!rt.startupKeyLines) rt.startupKeyLines = [];
+          const clippedLine = plain.trim().slice(0, 240);
+          if (!rt.startupKeyLines.includes(clippedLine) && rt.startupKeyLines.length < 12) {
+            rt.startupKeyLines.push(clippedLine);
+            immediateDirty = true;
+          }
         }
+
+        if (basePathHint && managed && isCurrentRun) {
+          if (
+            !managed.effectiveBasePath ||
+            managed.effectiveBasePath === '/' ||
+            Boolean(authoritativeUrl)
+          ) {
+            managed.effectiveBasePath = basePathHint;
+          }
+        }
+
+        // Capture first observed runtime listening port (or an authoritative Local:/Loopback: shifted port)
+        // while keeping secondary metrics/admin/dependency logs from hijacking an explicit configuredPort.
+        if (!wslPort && port && isCurrentRun) {
+          const canUpdatePort =
+            rt.configuredPort !== undefined
+              ? port === rt.configuredPort
+                ? rt.actualPort === undefined
+                : Boolean(isAuthoritativePort) &&
+                  (rt.actualPort === undefined || rt.actualPort === rt.configuredPort)
+              : rt.actualPort === undefined;
+          if (canUpdatePort) {
+            rt.actualPort = port;
+            rt.detectedPort = port;
+            immediateDirty = true;
+            if (managed && managed.targetPort !== undefined && managed.targetPort !== port) {
+              managed.targetPort = port;
+              managed.portListening = false;
+              managed.foreignPortOwnerPids = undefined;
+              this.wakeTcpProbe(managed);
+            }
+          } else if (!rt.detectedPort) {
+            rt.detectedPort = port;
+            immediateDirty = true;
+          }
+        }
+
+        // Recompute canonical entryUrl whenever port, basePathHint, or authoritativeUrl is discovered
+        const effectivePortForEntry = wslPort ?? rt.actualPort ?? rt.detectedPort;
+        if (effectivePortForEntry && (port || basePathHint || authoritativeUrl)) {
+          const basePathForEntry =
+            basePathHint ||
+            managed?.effectiveBasePath ||
+            (service ? resolveEffectiveServiceBasePath(service) : undefined);
+          const nextEntryUrl = normalizeLoopbackEntryUrl(
+            effectivePortForEntry,
+            basePathForEntry,
+            authoritativeUrl
+          );
+          if (rt.entryUrl !== nextEntryUrl) {
+            rt.entryUrl = nextEntryUrl;
+            immediateDirty = true;
+          }
+        }
+
         for (const u of urls) {
           if (!rt.detectedUrls.includes(u) && rt.detectedUrls.length < 6) {
             rt.detectedUrls.push(u);
@@ -397,36 +438,39 @@ export class ProcessManager {
           }
         }
 
-        if (rt.status === 'starting') {
-          const managed = this.processes.get(serviceId);
-          if (managed && (runToken === undefined || managed.runToken === runToken)) {
-            if (managed.explicitReadyRe) {
-              if (!managed.patternMatched && managed.explicitReadyRe.test(plain)) {
-                managed.patternMatched = true;
-                if (wslPort) {
-                  // WSL port listening is tracked in monitorWsl
-                } else if (managed.targetPort) {
-                  // Always re-verify live TCP connectivity before marking ready
-                  this.wakeTcpProbe(managed);
-                } else {
-                  this.markServiceReady(serviceId, managed, 'regex');
-                  immediateDirty = false;
-                }
-              }
-            } else if (!wslPort && managed.targetPort) {
-              if (
-                !managed.defaultReadyMatched &&
-                (DEFAULT_READY_RE.test(plain) || (port !== undefined && port === managed.targetPort))
-              ) {
-                managed.defaultReadyMatched = true;
+        if (rt.status === 'starting' && managed && isCurrentRun) {
+          if (isCompileReadySignal && !managed.compileReadyMatched) {
+            managed.compileReadyMatched = true;
+            this.wakeTcpProbe(managed);
+          }
+          if (managed.explicitReadyRe) {
+            if (!managed.patternMatched && managed.explicitReadyRe.test(plain)) {
+              managed.patternMatched = true;
+              if (wslPort) {
+                // WSL port listening is tracked in monitorWsl
+              } else if (managed.targetPort) {
+                // Always re-verify live TCP/HTTP connectivity before marking ready
                 this.wakeTcpProbe(managed);
-              }
-            } else if (!wslPort) {
-              if (DEFAULT_READY_RE.test(plain) || port !== undefined) {
-                managed.defaultReadyMatched = true;
+              } else {
                 this.markServiceReady(serviceId, managed, 'regex');
                 immediateDirty = false;
               }
+            }
+          } else if (!wslPort && managed.targetPort) {
+            if (
+              !managed.defaultReadyMatched &&
+              (DEFAULT_READY_RE.test(plain) ||
+                isCompileReadySignal ||
+                (port !== undefined && port === managed.targetPort))
+            ) {
+              managed.defaultReadyMatched = true;
+              this.wakeTcpProbe(managed);
+            }
+          } else if (!wslPort) {
+            if (DEFAULT_READY_RE.test(plain) || port !== undefined) {
+              managed.defaultReadyMatched = true;
+              this.markServiceReady(serviceId, managed, 'regex');
+              immediateDirty = false;
             }
           }
         }
@@ -533,8 +577,12 @@ export class ProcessManager {
     const explicitReadyPattern = validateReadyPattern(service.readyPattern);
     const explicitReadyRe = explicitReadyPattern ? new RegExp(explicitReadyPattern, 'i') : null;
     const targetPort = preview.port;
+    const effectiveBasePath = preview.basePath ?? resolveEffectiveServiceBasePath(service);
+    const isFrontendDevServer = !service.wslDistro && isServiceFrontendDevServer(service);
     const readyMethod: ServiceReadinessMethod = targetPort
-      ? 'tcp'
+      ? isFrontendDevServer
+        ? 'http'
+        : 'tcp'
       : explicitReadyRe
         ? 'regex'
         : 'process';
@@ -557,7 +605,12 @@ export class ProcessManager {
       exitCode: undefined,
       activePresetId: preset?.id,
       activePresetName: preset?.name,
+      configuredPort: preview.port,
+      actualPort: undefined,
+      portPidVerified: undefined,
       detectedPort: preview.port,
+      entryUrl: preview.port ? buildEntryUrl(preview.port, effectiveBasePath, '127.0.0.1') : undefined,
+      startupKeyLines: [],
       detectedUrls: [],
       errorCount: 0,
       warnCount: 0,
@@ -656,7 +709,11 @@ export class ProcessManager {
       trackedPids,
       wsl,
       readyResolvers: [],
+      configuredPort: targetPort,
       targetPort,
+      effectiveBasePath,
+      isFrontendDevServer,
+      compileReadyMatched: false,
       explicitReadyRe,
       explicitReadyPattern,
       wasPortOpenBeforeSpawn,
@@ -851,12 +908,12 @@ export class ProcessManager {
       durationMs: elapsed,
     };
     if (portForUrl) {
-      if (!rt.detectedPort) {
-        rt.detectedPort = portForUrl;
-      }
-      const url = `http://127.0.0.1:${portForUrl}`;
+      rt.actualPort = portForUrl;
+      rt.detectedPort = portForUrl;
+      const url = rt.entryUrl || buildEntryUrl(portForUrl, managed.effectiveBasePath, '127.0.0.1');
+      rt.entryUrl = url;
       if (!rt.detectedUrls.includes(url)) {
-        rt.detectedUrls.push(url);
+        rt.detectedUrls.unshift(url);
       }
     }
     this.dirtyStatusIds.delete(serviceId);
@@ -880,7 +937,7 @@ export class ProcessManager {
   private async monitorTcpReadiness(
     serviceId: string,
     managed: ManagedProcess,
-    targetPort: number
+    initialTargetPort: number
   ): Promise<void> {
     const waitSlice = (ms: number) =>
       new Promise<void>((resolve) => {
@@ -908,29 +965,145 @@ export class ProcessManager {
       return Boolean(rt && rt.status === 'starting');
     };
 
-    if (!managed.patternMatched && !managed.defaultReadyMatched) {
+    if (!managed.patternMatched && !managed.defaultReadyMatched && !managed.compileReadyMatched) {
       await waitSlice(250);
     }
 
+    let emptyOwnerGraceChecks = 0;
+    let loopCount = 0;
+
     while (stillWaiting()) {
-      const listening = await probeTcpPort(targetPort);
+      loopCount++;
+      let activePort = managed.targetPort ?? initialTargetPort;
+      let tcpOpen = await probeTcpPort(activePort);
       if (!stillWaiting()) break;
-      managed.portListening = listening;
-      if (listening) {
-        const canReady = managed.explicitReadyRe
-          ? managed.patternMatched
-          : !managed.wasPortOpenBeforeSpawn || managed.defaultReadyMatched;
-        if (canReady) {
-          const rt = this.runtimes.get(serviceId);
-          const durSec = ((Date.now() - (rt?.startedAt ?? Date.now())) / 1000).toFixed(1);
-          this.markServiceReady(
-            serviceId,
-            managed,
-            'tcp',
-            targetPort,
-            `\x1b[32m✓ TCP 端口 :${targetPort} 探活已连通，服务就绪（启动耗时 ${durSec}s）\x1b[0m`
-          );
-          break;
+
+      const seedPids = Array.from(managed.trackedPids);
+      if (managed.child.pid && !seedPids.includes(managed.child.pid)) {
+        seedPids.push(managed.child.pid);
+      }
+
+      // Check PID-level port ownership whenever activePort is open or periodically to detect silent port shifts
+      let portOwned = false;
+      let pidVerified = false;
+      if (tcpOpen || loopCount % 2 === 0) {
+        const ownership = await this.portOwnershipVerifier(activePort, seedPids);
+        if (!stillWaiting()) break;
+        for (const p of ownership.expandedPids) {
+          managed.trackedPids.add(p);
+        }
+
+        if (!ownership.available) {
+          // OS tool unavailable: fall back to pre-spawn port check
+          portOwned = tcpOpen && (!managed.wasPortOpenBeforeSpawn || managed.defaultReadyMatched);
+          managed.foreignPortOwnerPids = undefined;
+        } else if (ownership.ownedByService) {
+          portOwned = tcpOpen;
+          pidVerified = tcpOpen;
+          managed.foreignPortOwnerPids = undefined;
+        } else {
+          if (ownership.ownerPids.length > 0) {
+            // Definitively owned by another process tree! Do NOT treat as ready for this service.
+            portOwned = false;
+            managed.foreignPortOwnerPids = ownership.ownerPids;
+          } else if (tcpOpen) {
+            emptyOwnerGraceChecks++;
+            if (!managed.wasPortOpenBeforeSpawn && emptyOwnerGraceChecks >= 2) {
+              portOwned = true;
+            }
+          }
+
+          // Only adopt an unlogged PID-owned shifted port when configuredPort is occupied by a foreign process on a frontend dev server
+          if (managed.isFrontendDevServer && ownership.ownerPids.length > 0) {
+            const baseForShift = managed.configuredPort ?? activePort;
+            const shifted = pickShiftedPortCandidate(baseForShift, ownership.serviceListeningPorts);
+            if (shifted && shifted !== activePort && (await probeTcpPort(shifted))) {
+              if (!stillWaiting()) break;
+              activePort = shifted;
+              managed.targetPort = shifted;
+              managed.foreignPortOwnerPids = undefined;
+              tcpOpen = true;
+              portOwned = true;
+              pidVerified = true;
+              const rt = this.runtimes.get(serviceId);
+              if (rt) {
+                rt.actualPort = shifted;
+                rt.detectedPort = shifted;
+                rt.portPidVerified = true;
+                rt.entryUrl = buildEntryUrl(shifted, managed.effectiveBasePath, '127.0.0.1');
+                this.onStatusChange({ ...rt });
+              }
+            }
+          }
+        }
+      }
+
+      managed.portListening = tcpOpen && portOwned;
+      const rt = this.runtimes.get(serviceId);
+      if (rt && pidVerified && (rt.portPidVerified !== true || rt.actualPort !== activePort)) {
+        rt.actualPort = activePort;
+        rt.detectedPort = activePort;
+        rt.portPidVerified = true;
+        if (!rt.entryUrl) {
+          rt.entryUrl = buildEntryUrl(activePort, managed.effectiveBasePath, '127.0.0.1');
+        }
+        this.onStatusChange({ ...rt });
+      }
+
+      if (managed.portListening) {
+        if (managed.isFrontendDevServer) {
+          const logReady = managed.explicitReadyRe
+            ? managed.patternMatched
+            : managed.compileReadyMatched;
+          if (logReady) {
+            const curRt = this.runtimes.get(serviceId);
+            const probeUrl =
+              curRt?.entryUrl || buildEntryUrl(activePort, managed.effectiveBasePath, '127.0.0.1');
+            const httpRes = await probeFrontendDevServerHttpReady(probeUrl, 2500);
+            if (!stillWaiting()) break;
+            if (httpRes.ready) {
+              managed.lastHttpProbeReason = undefined;
+              if (curRt) {
+                curRt.entryUrl = probeUrl;
+                curRt.portPidVerified = pidVerified || curRt.portPidVerified;
+              }
+              const durSec = ((Date.now() - (curRt?.startedAt ?? Date.now())) / 1000).toFixed(1);
+              this.markServiceReady(
+                serviceId,
+                managed,
+                'http',
+                activePort,
+                `\x1b[32m✓ 前端入口 ${probeUrl} 编译完成且 HTTP 探活通过 (HTTP ${httpRes.status})，服务就绪（启动耗时 ${durSec}s）\x1b[0m`
+              );
+              break;
+            } else {
+              managed.lastHttpProbeReason = httpRes.reason;
+            }
+          }
+        } else {
+          const canReady = managed.explicitReadyRe
+            ? managed.patternMatched
+            : pidVerified || !managed.wasPortOpenBeforeSpawn || managed.defaultReadyMatched;
+          if (canReady) {
+            if (managed.explicitReadyRe && !(await probeTcpPort(activePort))) {
+              managed.portListening = false;
+              await waitSlice(250);
+              continue;
+            }
+            const curRt = this.runtimes.get(serviceId);
+            if (curRt) {
+              curRt.portPidVerified = pidVerified || curRt.portPidVerified;
+            }
+            const durSec = ((Date.now() - (curRt?.startedAt ?? Date.now())) / 1000).toFixed(1);
+            this.markServiceReady(
+              serviceId,
+              managed,
+              'tcp',
+              activePort,
+              `\x1b[32m✓ TCP 端口 :${activePort} 探活已连通${pidVerified ? ' (PID 已核验)' : ''}，服务就绪（启动耗时 ${durSec}s）\x1b[0m`
+            );
+            break;
+          }
         }
       }
       await waitSlice(350);
@@ -1163,10 +1336,20 @@ export class ProcessManager {
           const durationMs = Math.max(0, Date.now() - (curRt.startedAt ?? Date.now()));
           const missing: string[] = [];
           if (managed.targetPort && !managed.portListening) {
-            missing.push(`TCP 端口 :${managed.targetPort} 尚未监听`);
+            if (managed.foreignPortOwnerPids && managed.foreignPortOwnerPids.length > 0) {
+              missing.push(
+                `端口 :${managed.targetPort} 已被其它进程 (PID: ${managed.foreignPortOwnerPids.join(', ')}) 占用，当前服务尚未绑定端口`
+              );
+            } else {
+              missing.push(`TCP 端口 :${managed.targetPort} 尚未监听`);
+            }
           }
           if (managed.explicitReadyPattern && !managed.patternMatched) {
             missing.push(`就绪日志正则 /${managed.explicitReadyPattern}/ 未匹配`);
+          } else if (managed.isFrontendDevServer && !managed.compileReadyMatched) {
+            missing.push('前端编译完成日志 (Compiled successfully / App running at / ready in) 尚未出现');
+          } else if (managed.isFrontendDevServer && managed.lastHttpProbeReason) {
+            missing.push(`前端入口 HTTP 探活未通过 (${managed.lastHttpProbeReason})`);
           }
           const detail = missing.length > 0 ? missing.join('，且') : '进程未在限定时间内就绪';
           curRt.readiness = {

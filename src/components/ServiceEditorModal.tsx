@@ -43,6 +43,7 @@ import {
 } from '../lib/wsl';
 import type { AddServicePrefill } from './AddServiceQuickModal';
 import { EnvVarRow } from './EnvVarRow';
+import { SlidingSegmentedControl } from './FluidControls';
 import { WslDistroField } from './WslDistroField';
 
 type SpringBuildTool = 'maven' | 'gradle' | 'jar' | 'custom';
@@ -82,6 +83,7 @@ interface ServiceEditorModalProps {
   initialTab?: EditorSectionTab;
   installedRuntimes?: RuntimeInstall[];
   groups?: ServiceGroup[];
+  services?: ServiceConfig[];
   defaultGroupId?: string | null;
   depStatus?: ServiceDependencyStatus | null;
   isPreparing?: boolean;
@@ -109,6 +111,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   initialTab = 'launch',
   installedRuntimes = [],
   groups = [],
+  services = [],
   defaultGroupId = null,
   depStatus: externalDepStatus = null,
   isPreparing = false,
@@ -125,11 +128,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const initialCommand =
     initial?.command ||
     prefill?.command ||
-    (initialType === 'node'
-      ? 'npm run dev'
-      : initialType === 'spring'
-        ? DEFAULT_SPRING_COMMANDS.maven
-        : '');
+    (initialType === 'spring' ? DEFAULT_SPRING_COMMANDS.maven : '');
 
   const initialSpringTool: SpringBuildTool = (() => {
     if (initialCommand) {
@@ -167,6 +166,9 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const [args, setArgs] = useState(initial?.args || '');
   const [port, setPort] = useState(
     initial?.port ? String(initial.port) : prefill?.port ? String(prefill.port) : ''
+  );
+  const [basePath, setBasePath] = useState(
+    initial?.basePath || (prefill?.basePath && prefill.basePath !== '/' ? prefill.basePath : '')
   );
   const [springBuildTool, setSpringBuildTool] = useState<SpringBuildTool>(initialSpringTool);
   const [jvmArgs, setJvmArgs] = useState(initial?.jvmArgs || '');
@@ -216,6 +218,18 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   useEffect(() => {
     setLocalDepStatus(externalDepStatus);
   }, [externalDepStatus]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const topSettings = document.querySelector('[data-top-modal="settings"]');
+      if (topSettings && !topSettings.closest('.sd-presence-exit')) return;
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   useEffect(() => {
     if (!initial?.id) return;
@@ -269,6 +283,27 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
       setDetectedProfiles(res.springProfiles || []);
       const nextEnvFiles = res.envFiles || [];
       setDetectedEnvFiles(nextEnvFiles);
+
+      if (!initial) {
+        const scriptCmds = (res.options || [])
+          .filter((o) => o.category === 'script')
+          .map((o) => o.command);
+        if (
+          res.recommendedCommand &&
+          (!command.trim() ||
+            (command.trim() === 'npm run dev' &&
+              scriptCmds.length > 0 &&
+              !scriptCmds.includes('npm run dev')))
+        ) {
+          setCommand(res.recommendedCommand);
+        }
+        if (!port && res.port) {
+          setPort(String(res.port));
+        }
+        if (!basePath && res.basePath && res.basePath !== '/') {
+          setBasePath(res.basePath);
+        }
+      }
 
       if (!initial && presets.length === 0) {
         const basePort = port ? Number(port) : res.port;
@@ -356,10 +391,10 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
         }
         if (!port) setPort('8080');
       } else if (next === 'node') {
-        if (!command.trim() || KNOWN_DEFAULT_SPRING_COMMANDS.has(command.trim())) {
-          setCommand('npm run dev');
+        if (KNOWN_DEFAULT_SPRING_COMMANDS.has(command.trim())) {
+          const recScript = launchOptions.find((o) => o.category === 'script');
+          setCommand(recScript?.command || '');
         }
-        if (!port) setPort('5173');
         setAutoSetupOnMissing(true);
       } else {
         setAutoSetupOnMissing(false);
@@ -593,6 +628,9 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
         command: command.trim(),
         args: (args.trim() || null) as unknown as string | undefined,
         port: port ? Number(port) : undefined,
+        basePath: (type !== 'spring' && basePath.trim() ? basePath.trim() : null) as unknown as
+          | string
+          | undefined,
         springBuildTool: type === 'spring' ? springBuildTool : undefined,
         jvmArgs: (type === 'spring' ? jvmArgs.trim() || null : null) as unknown as
           | string
@@ -657,6 +695,24 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     { id: 'custom' as const, label: '自定义命令', icon: Cpu, color: 'text-[#56a8f5]' },
   ];
 
+  const groupPortConflict = useMemo(() => {
+    const pNum = Number(port);
+    if (!selectedGroupId || !Number.isInteger(pNum) || pNum <= 0) return null;
+    const grp = groups.find((g) => g.id === selectedGroupId);
+    if (!grp) return null;
+    const holder = grp.items
+      .map((it) => services.find((s) => s.id === it.serviceId))
+      .find((s): s is ServiceConfig => Boolean(s && s.id !== initial?.id && s.port === pNum));
+    if (!holder) return null;
+    const used = new Set<number>();
+    for (const s of services) {
+      if (s.id !== initial?.id && s.port) used.add(s.port);
+    }
+    let nextFree = pNum + 1;
+    while (used.has(nextFree) && nextFree < 65535) nextFree++;
+    return { holderName: holder.name, conflictPort: pNum, suggestedPort: nextFree };
+  }, [port, selectedGroupId, groups, services, initial?.id]);
+
   const availableEnvFiles = useMemo(() => {
     const set = new Set<string>(detectedEnvFiles);
     if (currentPreset?.envFiles) {
@@ -709,62 +765,60 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
           </button>
         </div>
 
-        {/* Clean 3-Tab Navigation Bar (Eliminates Long Vertical Scroll Wall) */}
-        <div className="shrink-0 px-4 py-2 bg-[#1c1e25] border-b border-white/[0.07] flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setSectionTab('launch')}
-            className={`px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
-              sectionTab === 'launch'
-                ? 'bg-[#3574f0]/24 text-white font-medium border border-[#3574f0]/50'
-                : 'text-[#9aa0ae] hover:text-white hover:bg-white/[0.04] border border-transparent'
-            }`}
-          >
-            <Rocket className="w-3.5 h-3.5 text-[#56a8f5]" />
-            <span>启动与运行环境</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSectionTab('env')}
-            className={`px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
-              sectionTab === 'env'
-                ? 'bg-[#3574f0]/24 text-white font-medium border border-[#3574f0]/50'
-                : 'text-[#9aa0ae] hover:text-white hover:bg-white/[0.04] border border-transparent'
-            }`}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5 text-[#38bdf8]" />
-            <span>环境预设与变量</span>
-            {presets.length > 0 && (
-              <span className="px-1.5 py-[0.5px] rounded-full bg-white/10 text-[10px] font-mono">
-                {presets.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSectionTab('deps')}
-            className={`px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
-              sectionTab === 'deps'
-                ? 'bg-[#3574f0]/24 text-white font-medium border border-[#3574f0]/50'
-                : 'text-[#9aa0ae] hover:text-white hover:bg-white/[0.04] border border-transparent'
-            }`}
-          >
-            <Package className="w-3.5 h-3.5 text-[#4ade80]" />
-            <span>依赖与环境准备</span>
-            {(isPreparing || runningSetup) ? (
-              <Loader2 className="w-3 h-3 text-[#56a8f5] animate-spin" />
-            ) : localDepStatus?.status === 'missing' ? (
-              <span className="px-1.5 py-[0.5px] rounded-full bg-[#f0c674]/20 text-[#f0c674] text-[10px]">
-                缺依赖
-              </span>
-            ) : null}
-          </button>
+        {/* Clean 3-Tab Sliding Navigation Bar */}
+        <div className="shrink-0 px-4 py-2 bg-[#1c1e25] border-b border-white/[0.07] flex items-center">
+          <SlidingSegmentedControl
+            value={sectionTab}
+            onChange={setSectionTab}
+            ariaLabel="编辑服务分区切换"
+            buttonClassName="px-3.5 py-1.5 text-xs"
+            options={[
+              {
+                value: 'launch',
+                label: (
+                  <>
+                    <Rocket className="w-3.5 h-3.5 text-[#56a8f5]" />
+                    <span>启动与运行环境</span>
+                  </>
+                ),
+              },
+              {
+                value: 'env',
+                label: (
+                  <>
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-[#38bdf8]" />
+                    <span>环境预设与变量</span>
+                    {presets.length > 0 && (
+                      <span className="px-1.5 py-[0.5px] rounded-full bg-white/10 text-[10px] font-mono">
+                        {presets.length}
+                      </span>
+                    )}
+                  </>
+                ),
+              },
+              {
+                value: 'deps',
+                label: (
+                  <>
+                    <Package className="w-3.5 h-3.5 text-[#4ade80]" />
+                    <span>依赖与环境准备</span>
+                    {isPreparing || runningSetup ? (
+                      <Loader2 className="w-3 h-3 text-[#56a8f5] animate-spin" />
+                    ) : localDepStatus?.status === 'missing' ? (
+                      <span className="px-1.5 py-[0.5px] rounded-full bg-[#f0c674]/20 text-[#f0c674] text-[10px]">
+                        缺依赖
+                      </span>
+                    ) : null}
+                  </>
+                ),
+              },
+            ]}
+          />
         </div>
 
         {/* Tab Body */}
-        <div className="p-4 space-y-3.5 overflow-y-auto flex-1 min-h-0">
+        <div className="p-4 overflow-y-auto flex-1 min-h-0">
+          <div key={sectionTab} className="sd-substage-enter space-y-3.5">
           {sectionTab === 'launch' && (
             <>
               {/* Basic Info */}
@@ -922,10 +976,37 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                       type="number"
                       value={port}
                       onChange={(e) => setPort(e.target.value)}
-                      placeholder="例如: 5173 / 8080"
+                      placeholder="自动从配置识别，如 8080 / 5173"
                       className="w-full h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
                     />
+                    {groupPortConflict && (
+                      <div className="mt-1.5 px-2 py-1 rounded-md bg-[#f0c674]/12 border border-[#f0c674]/35 text-[11px] text-[#f0c674] flex items-center justify-between gap-2">
+                        <span>
+                          端口 :{groupPortConflict.conflictPort} 与同组「{groupPortConflict.holderName}」重复
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setPort(String(groupPortConflict.suggestedPort))}
+                          className="px-1.5 py-0.5 rounded bg-[#f0c674]/20 hover:bg-[#f0c674]/30 text-white font-mono cursor-pointer shrink-0"
+                        >
+                          改用 :{groupPortConflict.suggestedPort}
+                        </button>
+                      </div>
+                    )}
                   </div>
+                  {type !== 'spring' && (
+                    <div>
+                      <label className="block text-[11px] text-[#9aa0ae] mb-1">
+                        前端路径前缀 (publicPath / base，可选)
+                      </label>
+                      <input
+                        value={basePath}
+                        onChange={(e) => setBasePath(e.target.value)}
+                        placeholder="默认 /，如 /adsm_asp/"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1618,6 +1699,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
               {error}
             </div>
           )}
+          </div>
         </div>
 
         {/* Footer */}

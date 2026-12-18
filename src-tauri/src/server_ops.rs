@@ -127,10 +127,15 @@ pub async fn inspect_launch_options_handler(Json(body): Json<Value>) -> Response
         };
         let opts = inspect_project_launch_options(&resolved_dir, linux);
         let (sp, ef, p) = inspect_project_environments(&resolved_dir, command.as_deref());
-        Ok((opts, sp, ef, p))
+        let analyzed = crate::frontend_analyzer::analyze_frontend_project(
+            std::path::Path::new(&resolved_dir),
+            command.as_deref(),
+            linux,
+        );
+        Ok((opts, sp, ef, p, analyzed))
     })
     .await;
-    let (options, spring_profiles, env_files, port) = match result {
+    let (options, spring_profiles, env_files, port, analyzed) = match result {
         Ok(Ok(inspected)) => inspected,
         Ok(Err(msg)) => return err_json(StatusCode::BAD_REQUEST, msg),
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "扫描项目目录失败"),
@@ -139,7 +144,12 @@ pub async fn inspect_launch_options_handler(Json(body): Json<Value>) -> Response
         "options": options,
         "springProfiles": spring_profiles,
         "envFiles": env_files,
-        "port": port,
+        "port": port.or(analyzed.port),
+        "recommendedCommand": analyzed.recommended_command,
+        "basePath": analyzed.base_path,
+        "entryUrl": analyzed.entry_url,
+        "framework": if analyzed.has_package_json { Some(analyzed.framework) } else { None },
+        "scripts": analyzed.scripts,
     })).into_response()
 }
 

@@ -9,6 +9,10 @@ import type {
   RuntimeInstall,
   ServiceConfig,
 } from '../shared/types.js';
+import {
+  buildEntryUrl,
+  resolveEffectiveServiceBasePath,
+} from './frontendProjectAnalyzer.js';
 import { matchBestRuntime } from './runtimeManager.js';
 import { resolveVarValue, SECRET_MASK } from './secrets.js';
 import { DATA_DIR } from './storage.js';
@@ -262,10 +266,12 @@ export function resolveServiceExecution(
     }
   }
 
-  // Effective port & Spring profile: prefer real PORT / VITE_PORT / SERVER_PORT from .env & vars for Node/Custom
+  // Effective port & Spring profile: prefer real PORT / VITE_PORT / VUE_APP_PORT / SERVER_PORT from .env & vars for Node/Custom
   const rawEnvPort =
     mergedMap.get('PORT')?.value ||
     mergedMap.get('VITE_PORT')?.value ||
+    mergedMap.get('VUE_APP_PORT')?.value ||
+    mergedMap.get('DEV_SERVER_PORT')?.value ||
     mergedMap.get('SERVER_PORT')?.value;
   const parsedEnvPort =
     rawEnvPort && /^\d{2,5}$/.test(rawEnvPort.trim())
@@ -537,11 +543,20 @@ export function resolveServiceExecution(
     setEnvCaseInsensitive(spawnEnv, 'PATH', newPath);
   }
 
+  const effectiveBasePath = service.wslDistro
+    ? service.basePath
+    : resolveEffectiveServiceBasePath(service);
+  const entryUrl = effectivePort
+    ? buildEntryUrl(effectivePort, effectiveBasePath)
+    : undefined;
+
   return {
     preview: {
       command: finalCommand,
       cwd: service.cwd,
       port: effectivePort,
+      basePath: effectiveBasePath,
+      entryUrl,
       springProfile,
       presetName: preset?.name,
       resolvedRuntimes,
@@ -635,7 +650,12 @@ export function resolveServiceEffectivePort(
     }
   }
 
-  const rawEnvPort = vals.get('PORT') || vals.get('VITE_PORT') || vals.get('SERVER_PORT');
+  const rawEnvPort =
+    vals.get('PORT') ||
+    vals.get('VITE_PORT') ||
+    vals.get('VUE_APP_PORT') ||
+    vals.get('DEV_SERVER_PORT') ||
+    vals.get('SERVER_PORT');
   const parsedEnvPort =
     rawEnvPort && /^\d{2,5}$/.test(rawEnvPort.trim())
       ? (() => {

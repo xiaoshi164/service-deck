@@ -277,7 +277,11 @@ export class ScenarioRunner {
         allRuntimes
       );
       const liveRt = this.pm.getRuntime(service.id);
-      const activePort = liveRt.detectedPort ?? preview.port ?? service.port;
+      const activePort = liveRt.actualPort ?? liveRt.detectedPort ?? preview.port ?? service.port;
+      const effectiveEntryUrl =
+        liveRt.entryUrl ||
+        preview.entryUrl ||
+        (activePort ? `http://127.0.0.1:${activePort}/` : undefined);
       const stepEnv: NodeJS.ProcessEnv = {
         ...spawnEnv,
         SERVICEDECK_SERVICE_NAME: service.name,
@@ -285,7 +289,10 @@ export class ScenarioRunner {
       };
       if (activePort) {
         stepEnv.SERVICEDECK_SERVICE_PORT = String(activePort);
-        stepEnv.SERVICEDECK_SERVICE_URL = `http://127.0.0.1:${activePort}`;
+        stepEnv.SERVICEDECK_SERVICE_URL = (effectiveEntryUrl || `http://127.0.0.1:${activePort}`).replace(/\/+$/, '');
+        if (effectiveEntryUrl) {
+          stepEnv.SERVICEDECK_SERVICE_ENTRY_URL = effectiveEntryUrl;
+        }
       }
 
       // 2. Execute enabled steps sequentially
@@ -311,7 +318,7 @@ export class ScenarioRunner {
         } else if (step.kind === 'ai_cli') {
           ok = await this.runAiCliStep(run, step, stepRes, ctrl, service.cwd, stepEnv, config);
         } else if (step.kind === 'browser') {
-          ok = await this.runBrowserStep(run, step, stepRes, ctrl, stepEnv.SERVICEDECK_SERVICE_URL);
+          ok = await this.runBrowserStep(run, step, stepRes, ctrl, effectiveEntryUrl || stepEnv.SERVICEDECK_SERVICE_URL);
         } else if (step.kind === 'log_assert') {
           ok = await this.runLogAssertStep(step, stepRes, ctrl, service.id, runStartLogId);
         } else if (step.kind === 'delay') {

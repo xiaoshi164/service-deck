@@ -15,6 +15,11 @@ import { discoverAllRuntimes } from './runtimeManager.js';
 import { killProcessTree, listListeningPorts } from './portManager.js';
 import { getAppVersion } from './updater.js';
 import { diagnoseLatestFailure, type ErrorDiagnosis } from '../shared/errorDiagnosis.js';
+import {
+  buildEntryUrl,
+  joinServiceEntryUrl,
+  resolveEffectiveServiceBasePath,
+} from './frontendProjectAnalyzer.js';
 
 interface BuiltinToolCatalogEntry {
   name: string;
@@ -180,12 +185,27 @@ export async function runLoopbackHttpProbe(opts: {
 export function resolveServiceProbeUrl(
   svc: ServiceConfig,
   rtPort: number | undefined,
-  rawPath?: string
+  rawPath?: string,
+  rtEntryUrl?: string
 ): string {
-  const pathPart = rawPath && rawPath.trim() ? (rawPath.trim().startsWith('/') ? rawPath.trim() : `/${rawPath.trim()}`) : '/';
+  const effectiveBasePath = resolveEffectiveServiceBasePath(svc);
   const port = rtPort ?? svc.port;
+  if (rtEntryUrl && rtEntryUrl.trim()) {
+    let normalizedEntry = rtEntryUrl.trim();
+    try {
+      const u = new URL(normalizedEntry);
+      if (u.hostname === '0.0.0.0' || u.hostname === '::') {
+        u.hostname = '127.0.0.1';
+        normalizedEntry = u.toString();
+      }
+    } catch {
+      // ignore invalid URL; joinServiceEntryUrl handles fallback
+    }
+    return joinServiceEntryUrl(normalizedEntry, rawPath);
+  }
   if (port) {
-    return `http://127.0.0.1:${port}${pathPart}`;
+    const baseEntry = buildEntryUrl(port, effectiveBasePath, '127.0.0.1');
+    return joinServiceEntryUrl(baseEntry, rawPath);
   }
   throw new Error(`服务「${svc.name}」未配置端口且尚未探测到监听端口，请传入显式 \`url\` 或为服务配置端口。`);
 }
@@ -317,7 +337,7 @@ function buildMcpDiagnosisBundle(
   maxBytes: number
 ) {
   const errEntries = logs
-    .filter((l) => l.level === 'ERROR' || l.stream === 'stderr')
+    .filter((l) => l.level === 'ERROR')
     .slice(-12);
   const recentErrorLogIds = errEntries.map((l) => l.id);
 
@@ -398,7 +418,11 @@ export function createMcpController(deps: {
                 rt?.activePresetName ||
                 s.presets.find((p) => p.id === s.activePresetId)?.name,
               availablePresets: s.presets.map((p) => p.name),
-              port: rt?.detectedPort ?? s.port,
+              port: rt?.actualPort ?? rt?.detectedPort ?? s.port,
+              configuredPort: rt?.configuredPort ?? s.port ?? null,
+              actualPort: rt?.actualPort ?? null,
+              basePath: s.basePath ?? null,
+              entryUrl: rt?.entryUrl ?? null,
               urls: rt?.detectedUrls ?? [],
               startupDurationMs: rt?.startupDurationMs ?? null,
               prevStartupDurationMs: rt?.prevStartupDurationMs ?? null,
@@ -447,7 +471,10 @@ export function createMcpController(deps: {
             runtime: {
               status: rt.status,
               pid: rt.wslDistro ? null : rt.pid ?? null,
-              port: rt.detectedPort ?? svc.port ?? null,
+              port: rt.actualPort ?? rt.detectedPort ?? svc.port ?? null,
+              configuredPort: rt.configuredPort ?? svc.port ?? null,
+              actualPort: rt.actualPort ?? null,
+              entryUrl: rt.entryUrl ?? null,
               lastError: rt.lastError ?? null,
               errorCount: rt.errorCount,
               warnCount: rt.warnCount,
@@ -628,7 +655,8 @@ export function createMcpController(deps: {
               waitOutcome: outcome?.waitOutcome ?? (rt?.status === 'running' ? 'ready' : 'failed'),
               timedOut,
               readiness: rt?.readiness ?? null,
-              port: rt?.detectedPort ?? svc?.port ?? null,
+              port: rt?.actualPort ?? rt?.detectedPort ?? svc?.port ?? null,
+              entryUrl: rt?.entryUrl ?? null,
               blockedReason,
             };
           });
@@ -709,7 +737,7 @@ export function createMcpController(deps: {
           includeLogExcerpt,
           maxBytes
         );
-        const port = rt.detectedPort ?? svc.port;
+        const port = rt.actualPort ?? rt.detectedPort ?? svc.port;
         const healthy = rt.status === 'running' && !rawDiag && rt.errorCount === 0;
         return JSON.stringify(
           {
@@ -718,6 +746,10 @@ export function createMcpController(deps: {
               name: svc.name,
               type: svc.type,
               port,
+              configuredPort: rt.configuredPort ?? svc.port ?? null,
+              actualPort: rt.actualPort ?? null,
+              basePath: svc.basePath ?? null,
+              entryUrl: rt.entryUrl ?? null,
               urls: rt.detectedUrls,
             },
             status: rt.status,
@@ -756,7 +788,7 @@ export function createMcpController(deps: {
         } else if (svcQuery) {
           const svc = findService(cfg.services, svcQuery);
           const rt = deps.pm.getRuntime(svc.id);
-          targetUrl = resolveServiceProbeUrl(svc, rt.detectedPort, pathArg);
+          targetUrl = resolveServiceProbeUrl(svc, rt.actualPort ?? rt.detectedPort, pathArg, rt.entryUrl);
         } else {
           throw new Error('请提供 `service` 或 `url` 参数');
         }
@@ -837,7 +869,12 @@ export function createMcpController(deps: {
 
         let httpProbe: LoopbackProbeResult | null = null;
         if (healthPath && rt.status === 'running') {
-          const probeUrl = resolveServiceProbeUrl(latestSvc, rt.detectedPort, healthPath);
+          const probeUrl = resolveServiceProbeUrl(
+            latestSvc,
+            rt.actualPort ?? rt.detectedPort,
+            healthPath,
+            rt.entryUrl
+          );
           for (let attempt = 0; attempt < 4; attempt++) {
             httpProbe = await runLoopbackHttpProbe({
               url: probeUrl,
@@ -903,7 +940,10 @@ export function createMcpController(deps: {
             status: rt.status,
             readiness: rt.readiness ?? null,
             pid: rt.wslDistro ? null : rt.pid ?? null,
-            port: rt.detectedPort ?? latestSvc.port ?? null,
+            port: rt.actualPort ?? rt.detectedPort ?? latestSvc.port ?? null,
+            configuredPort: rt.configuredPort ?? latestSvc.port ?? null,
+            actualPort: rt.actualPort ?? null,
+            entryUrl: rt.entryUrl ?? null,
             urls: rt.detectedUrls,
             startupDurationMs: rt.startupDurationMs ?? null,
             errorCount: rt.errorCount,

@@ -6,8 +6,8 @@ use crate::browser_runner::{
 };
 use crate::env_resolver::resolve_service_execution;
 use crate::models::{
-    now_ms, AiCliProviderId, BrowserAction, BrowserActionKind, BrowserScreenshotArtifact,
-    ServiceConfig, ServiceRuntimeStatus,
+    now_ms, AiCliProviderId, BrowserAction, BrowserActionKind, BrowserNetworkAnomaly,
+    BrowserScreenshotArtifact, PageHtmlDigest, ServiceConfig, ServiceRuntimeStatus,
 };
 use crate::port_manager::{hide_window, terminate_process_tree_verified};
 use crate::runtime_manager::discover_all_runtimes;
@@ -35,6 +35,10 @@ pub struct AiBrowserExploreResult {
     pub screenshots: Vec<BrowserScreenshotArtifact>,
     pub browser_console_errors: Vec<String>,
     pub browser_network_errors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_anomalies: Option<Vec<BrowserNetworkAnomaly>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_html_digest: Option<PageHtmlDigest>,
     pub rounds: usize,
     pub log: String,
     pub cli_used: String,
@@ -61,6 +65,7 @@ fn build_explore_prompt(
     console_errors: &[String],
     network_errors: &[String],
     last_error: Option<&str>,
+    diagnosis_prompt_section: Option<&str>,
 ) -> String {
     let url = snapshot.get("url").and_then(|v| v.as_str()).unwrap_or("");
     let title = snapshot.get("title").and_then(|v| v.as_str()).unwrap_or("");
@@ -171,6 +176,9 @@ fn build_explore_prompt(
     if !network_errors.is_empty() {
         let tail: Vec<String> = network_errors.iter().rev().take(5).rev().cloned().collect();
         lines.push(format!("\n- 失败网络请求:\n{}", tail.join("\n")));
+    }
+    if let Some(diag_sec) = diagnosis_prompt_section.filter(|s| !s.is_empty()) {
+        lines.push(format!("\n{}", diag_sec));
     }
 
     lines.push(String::new());
@@ -565,6 +573,8 @@ pub async fn ai_explore_service_browser(
             screenshots,
             browser_console_errors: Vec::new(),
             browser_network_errors: Vec::new(),
+            network_anomalies: None,
+            page_html_digest: None,
             rounds: 0,
             log: String::new(),
             cli_used,
@@ -595,6 +605,8 @@ pub async fn ai_explore_service_browser(
                         screenshots,
                         browser_console_errors: Vec::new(),
                         browser_network_errors: Vec::new(),
+                        network_anomalies: None,
+                        page_html_digest: None,
                         rounds: 0,
                         log: logs.join("\n"),
                         cli_used,
@@ -615,6 +627,8 @@ pub async fn ai_explore_service_browser(
                     screenshots,
                     browser_console_errors: Vec::new(),
                     browser_network_errors: Vec::new(),
+                    network_anomalies: None,
+                    page_html_digest: None,
                     rounds: 0,
                     log: logs.join("\n"),
                     cli_used,
@@ -633,13 +647,37 @@ pub async fn ai_explore_service_browser(
     let all_runtimes = discover_all_runtimes(&cfg).await;
     let resolved = resolve_service_execution(&svc, &cfg, None, None, &all_runtimes);
     let live_rt = state.pm.get_runtime(&svc.id).await;
-    let active_port = live_rt.detected_port.or(resolved.preview.port).or(svc.port);
-    let base_url = active_port.map(|p| format!("http://127.0.0.1:{}", p));
+    let active_port = live_rt
+        .actual_port
+        .or(live_rt.detected_port)
+        .or(resolved.preview.port)
+        .or(svc.port);
+    let base_url = live_rt
+        .entry_url
+        .clone()
+        .or_else(|| resolved.preview.entry_url.clone())
+        .or_else(|| {
+            active_port.map(|p| {
+                crate::frontend_analyzer::build_entry_url(
+                    p,
+                    resolved
+                        .preview
+                        .base_path
+                        .as_deref()
+                        .or(svc.base_path.as_deref()),
+                    "127.0.0.1",
+                )
+            })
+        });
     let mut cli_env = resolved.spawn_env;
     cli_env.insert("SERVICEDECK_SERVICE_NAME".into(), svc.name.clone());
     if let (Some(p), Some(ref u)) = (active_port, &base_url) {
         cli_env.insert("SERVICEDECK_SERVICE_PORT".into(), p.to_string());
-        cli_env.insert("SERVICEDECK_SERVICE_URL".into(), u.clone());
+        cli_env.insert(
+            "SERVICEDECK_SERVICE_URL".into(),
+            u.trim_end_matches('/').to_string(),
+        );
+        cli_env.insert("SERVICEDECK_SERVICE_ENTRY_URL".into(), u.clone());
     }
 
     let debug_port = match get_free_port() {
@@ -653,6 +691,8 @@ pub async fn ai_explore_service_browser(
                 screenshots,
                 browser_console_errors: Vec::new(),
                 browser_network_errors: Vec::new(),
+                network_anomalies: None,
+                page_html_digest: None,
                 rounds: 0,
                 log: logs.join("\n"),
                 cli_used,
@@ -702,6 +742,8 @@ pub async fn ai_explore_service_browser(
                 screenshots,
                 browser_console_errors: Vec::new(),
                 browser_network_errors: Vec::new(),
+                network_anomalies: None,
+                page_html_digest: None,
                 rounds: 0,
                 log: logs.join("\n"),
                 cli_used,
@@ -773,6 +815,31 @@ pub async fn ai_explore_service_browser(
                 round, max_rounds, snap_url, elem_count
             ));
 
+            let diag_sec = if elem_count == 0
+                || !cdp.network_anomalies.is_empty()
+                || !cdp.console_errors.is_empty()
+            {
+                let html_dig = cdp.capture_page_html_digest(4_000).await;
+                let cur_rt = state.pm.get_runtime(&svc.id).await;
+                let cur_logs = state.pm.get_logs(&svc.id, Some(40)).await;
+                let rt_truth = crate::cross_end_diagnosis::build_service_runtime_truth(
+                    &svc,
+                    &cur_rt,
+                    &cur_logs,
+                    Some("frontend".into()),
+                );
+                let bundle = crate::cross_end_diagnosis::build_cross_end_diagnosis_bundle(
+                    cdp.network_anomalies.clone(),
+                    html_dig,
+                    vec![rt_truth],
+                    cdp.console_errors.clone(),
+                    Vec::new(),
+                );
+                Some(crate::cross_end_diagnosis::format_cross_end_diagnosis_for_prompt(&bundle))
+            } else {
+                None
+            };
+
             let prompt = build_explore_prompt(
                 &svc,
                 &goal,
@@ -783,6 +850,7 @@ pub async fn ai_explore_service_browser(
                 &cdp.console_errors,
                 &cdp.network_errors,
                 last_action_error.as_deref(),
+                diag_sec.as_deref(),
             );
             last_action_error = None;
 
@@ -902,8 +970,16 @@ pub async fn ai_explore_service_browser(
 
     let mut console_errors = Vec::new();
     let mut network_errors = Vec::new();
+    let mut network_anomalies = Vec::new();
+    let mut page_html_digest: Option<PageHtmlDigest> = None;
     if let Some(mut cdp) = session.take() {
         cdp.drain_events(120).await;
+        if explore_outcome.is_err()
+            || !cdp.network_anomalies.is_empty()
+            || !cdp.console_errors.is_empty()
+        {
+            page_html_digest = cdp.capture_page_html_digest(4_000).await;
+        }
         if explore_outcome.is_err() {
             capture_screenshot(
                 &mut cdp,
@@ -917,6 +993,7 @@ pub async fn ai_explore_service_browser(
         }
         console_errors = std::mem::take(&mut cdp.console_errors);
         network_errors = std::mem::take(&mut cdp.network_errors);
+        network_anomalies = std::mem::take(&mut cdp.network_anomalies);
         cdp.close().await;
     }
 
@@ -925,6 +1002,11 @@ pub async fn ai_explore_service_browser(
     }
     let _ = fs::remove_dir_all(&profile_dir);
 
+    let anomalies_opt = if network_anomalies.is_empty() {
+        None
+    } else {
+        Some(network_anomalies)
+    };
     let duration_ms = now_ms().saturating_sub(started_at);
     match explore_outcome {
         Ok((passed, summary)) => Json(AiBrowserExploreResult {
@@ -935,6 +1017,8 @@ pub async fn ai_explore_service_browser(
             screenshots,
             browser_console_errors: console_errors,
             browser_network_errors: network_errors,
+            network_anomalies: anomalies_opt,
+            page_html_digest,
             rounds: rounds_executed,
             log: logs.join("\n"),
             cli_used,
@@ -952,6 +1036,8 @@ pub async fn ai_explore_service_browser(
                 screenshots,
                 browser_console_errors: console_errors,
                 browser_network_errors: network_errors,
+                network_anomalies: anomalies_opt,
+                page_html_digest,
                 rounds: rounds_executed,
                 log: logs.join("\n"),
                 cli_used,

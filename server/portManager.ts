@@ -53,51 +53,197 @@ export async function getAlivePids(pids: number[]): Promise<number[]> {
   }
 }
 
-export async function listDescendantPids(rootPids: number[]): Promise<number[]> {
+let cachedProcessTreeAt = 0;
+let cachedChildrenByParent: Map<number, number[]> | null = null;
+let inflightProcessTree: Promise<Map<number, number[]> | null> | null = null;
+
+async function getProcessTreeChildrenMap(maxAgeMs = 220): Promise<Map<number, number[]> | null> {
+  const now = Date.now();
+  if (cachedChildrenByParent && now - cachedProcessTreeAt <= maxAgeMs) {
+    return cachedChildrenByParent;
+  }
+  if (inflightProcessTree) return inflightProcessTree;
+
+  inflightProcessTree = (async () => {
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId),$($_.ParentProcessId)" }',
+        ],
+        { timeout: 8000, windowsHide: true }
+      );
+      const childrenByParent = new Map<number, number[]>();
+      for (const line of stdout.split(/\r?\n/)) {
+        const parts = line.trim().split(',');
+        if (parts.length !== 2) continue;
+        const pid = Number(parts[0]);
+        const ppid = Number(parts[1]);
+        if (!Number.isFinite(pid) || !Number.isFinite(ppid) || pid <= 0) continue;
+        const list = childrenByParent.get(ppid) || [];
+        list.push(pid);
+        childrenByParent.set(ppid, list);
+      }
+      cachedChildrenByParent = childrenByParent;
+      cachedProcessTreeAt = Date.now();
+      return childrenByParent;
+    } catch {
+      return null;
+    } finally {
+      inflightProcessTree = null;
+    }
+  })();
+
+  return inflightProcessTree;
+}
+
+export async function listDescendantPids(rootPids: number[], maxCacheAgeMs = 0): Promise<number[]> {
   const roots = Array.from(new Set(rootPids.filter((p) => Number.isFinite(p) && p > 0)));
   if (roots.length === 0) return [];
 
-  try {
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-Command',
-        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId),$($_.ParentProcessId)" }',
-      ],
-      { timeout: 8000, windowsHide: true }
-    );
+  const childrenByParent = await getProcessTreeChildrenMap(maxCacheAgeMs);
+  if (!childrenByParent) return roots;
 
-    const childrenByParent = new Map<number, number[]>();
-    for (const line of stdout.split(/\r?\n/)) {
-      const parts = line.trim().split(',');
-      if (parts.length !== 2) continue;
-      const pid = Number(parts[0]);
-      const ppid = Number(parts[1]);
-      if (!Number.isFinite(pid) || !Number.isFinite(ppid) || pid <= 0) continue;
-      const list = childrenByParent.get(ppid) || [];
-      list.push(pid);
-      childrenByParent.set(ppid, list);
+  const visited = new Set<number>();
+  const postOrder: number[] = [];
+
+  const dfs = (pid: number) => {
+    if (visited.has(pid)) return;
+    visited.add(pid);
+    const children = childrenByParent.get(pid) || [];
+    for (const child of children) {
+      dfs(child);
     }
+    postOrder.push(pid);
+  };
 
-    const visited = new Set<number>();
-    const postOrder: number[] = [];
+  for (const r of roots) dfs(r);
+  return postOrder;
+}
 
-    const dfs = (pid: number) => {
-      if (visited.has(pid)) return;
-      visited.add(pid);
-      const children = childrenByParent.get(pid) || [];
-      for (const child of children) {
-        dfs(child);
-      }
-      postOrder.push(pid);
-    };
+export interface PortOwnerSnapshot {
+  pidsByPort: Map<number, Set<number>>;
+  portsByPid: Map<number, Set<number>>;
+}
 
-    for (const r of roots) dfs(r);
-    return postOrder;
-  } catch {
-    return roots;
+let cachedNetstatAt = 0;
+let cachedNetstatSnap: PortOwnerSnapshot | null = null;
+let inflightNetstat: Promise<PortOwnerSnapshot | null> | null = null;
+
+export async function getListeningPortOwnerSnapshot(maxAgeMs = 180): Promise<PortOwnerSnapshot | null> {
+  const now = Date.now();
+  if (cachedNetstatSnap && now - cachedNetstatAt <= maxAgeMs) {
+    return cachedNetstatSnap;
   }
+  if (inflightNetstat) return inflightNetstat;
+
+  inflightNetstat = (async () => {
+    try {
+      const { stdout } = await execFileAsync('netstat', ['-ano', '-p', 'TCP'], {
+        timeout: 6000,
+        windowsHide: true,
+      });
+      const pidsByPort = new Map<number, Set<number>>();
+      const portsByPid = new Map<number, Set<number>>();
+      for (const line of stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('TCP')) continue;
+        const cols = trimmed.split(/\s+/);
+        if (cols.length < 5) continue;
+        const [, localAddr, , state, pidStr] = cols;
+        if (state !== 'LISTENING') continue;
+        const lastColon = localAddr.lastIndexOf(':');
+        if (lastColon === -1) continue;
+        const port = Number(localAddr.slice(lastColon + 1));
+        const pid = Number(pidStr);
+        if (!Number.isFinite(port) || port <= 0 || !Number.isFinite(pid) || pid <= 0) continue;
+        let pSet = pidsByPort.get(port);
+        if (!pSet) {
+          pSet = new Set<number>();
+          pidsByPort.set(port, pSet);
+        }
+        pSet.add(pid);
+        let portSet = portsByPid.get(pid);
+        if (!portSet) {
+          portSet = new Set<number>();
+          portsByPid.set(pid, portSet);
+        }
+        portSet.add(port);
+      }
+      const snap = { pidsByPort, portsByPid };
+      cachedNetstatSnap = snap;
+      cachedNetstatAt = Date.now();
+      return snap;
+    } catch {
+      return null;
+    } finally {
+      inflightNetstat = null;
+    }
+  })();
+
+  return inflightNetstat;
+}
+
+export interface PortOwnershipVerification {
+  available: boolean;
+  portListening: boolean;
+  ownedByService: boolean;
+  ownerPids: number[];
+  serviceListeningPorts: number[];
+  expandedPids: number[];
+}
+
+export async function verifyServicePortOwnership(
+  targetPort: number,
+  seedPids: Iterable<number>
+): Promise<PortOwnershipVerification> {
+  const roots = Array.from(new Set(Array.from(seedPids).filter((p) => Number.isFinite(p) && p > 0)));
+  const snap = await getListeningPortOwnerSnapshot(150);
+  if (!snap || roots.length === 0) {
+    return {
+      available: false,
+      portListening: false,
+      ownedByService: false,
+      ownerPids: [],
+      serviceListeningPorts: [],
+      expandedPids: roots,
+    };
+  }
+
+  let knownSet = new Set<number>(roots);
+  const currentOwners = Array.from(snap.pidsByPort.get(targetPort) || []);
+  let owned = currentOwners.some((pid) => knownSet.has(pid));
+
+  // Expand descendant tree if target port isn't yet matched to known tracked PIDs
+  if (!owned) {
+    const expanded = await listDescendantPids(roots, 220);
+    knownSet = new Set<number>([...roots, ...expanded]);
+    owned = currentOwners.some((pid) => knownSet.has(pid));
+  }
+
+  const servicePorts = new Set<number>();
+  for (const pid of knownSet) {
+    const pSet = snap.portsByPid.get(pid);
+    if (pSet) {
+      for (const p of pSet) {
+        // Ignore Node inspector default ports
+        if (p !== 9229 && p !== 9230) {
+          servicePorts.add(p);
+        }
+      }
+    }
+  }
+
+  return {
+    available: true,
+    portListening: currentOwners.length > 0,
+    ownedByService: owned,
+    ownerPids: currentOwners,
+    serviceListeningPorts: Array.from(servicePorts).sort((a, b) => a - b),
+    expandedPids: Array.from(knownSet),
+  };
 }
 
 export async function listListeningPorts(

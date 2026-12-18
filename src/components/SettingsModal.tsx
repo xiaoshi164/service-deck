@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
   Bot,
@@ -137,6 +137,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [registryDraft, setRegistryDraft] = useState(npmRegistry || '');
   const [savingRegistry, setSavingRegistry] = useState(false);
   const [registrySaved, setRegistrySaved] = useState(false);
+  const navRef = useRef<HTMLElement | null>(null);
+  const navBtnRefs = useRef<Partial<Record<SettingsTab, HTMLButtonElement | null>>>({});
+  const [navPill, setNavPill] = useState<{ top: number; height: number; ready: boolean }>({
+    top: 0,
+    height: 44,
+    ready: false,
+  });
+
+  const measureNavPill = useCallback(() => {
+    const activeBtn = navBtnRefs.current[activeTab];
+    if (!activeBtn) return;
+    const top = activeBtn.offsetTop;
+    const height = activeBtn.offsetHeight || 44;
+    setNavPill((prev) =>
+      prev.ready && prev.top === top && prev.height === height
+        ? prev
+        : { top, height, ready: true }
+    );
+  }, [activeTab]);
+
+  useLayoutEffect(() => {
+    measureNavPill();
+    const navEl = navRef.current;
+    if (!navEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measureNavPill());
+    ro.observe(navEl);
+    return () => ro.disconnect();
+  }, [measureNavPill]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const handleSaveNpmRegistry = async (nextVal: string) => {
     setSavingRegistry(true);
@@ -228,6 +267,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   return (
     <div
+      data-top-modal="settings"
       className="sd-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4"
       onClick={onClose}
     >
@@ -254,21 +294,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Left Nav + Right Content */}
         <div className="flex-1 flex min-h-0 overflow-hidden">
-          <nav className="w-54 shrink-0 bg-[var(--surface-1)] border-r border-[var(--border-subtle)] p-2.5 space-y-1 overflow-y-auto">
+          <nav
+            ref={navRef}
+            className="relative w-54 shrink-0 bg-[var(--surface-1)] border-r border-[var(--border-subtle)] p-2.5 space-y-1 overflow-y-auto"
+          >
+            <div
+              aria-hidden="true"
+              className="sd-nav-pill-indicator"
+              style={{
+                height: `${navPill.height}px`,
+                transform: `translateY(${navPill.top}px)`,
+                opacity: navPill.ready ? 1 : 0,
+              }}
+            />
             {navItems.map((item) => {
               const active = activeTab === item.id;
               return (
                 <button
                   key={item.id}
+                  ref={(el) => {
+                    navBtnRefs.current[item.id] = el;
+                  }}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`sd-press w-full px-3 py-2.5 rounded-2xl text-left flex items-center gap-2.5 cursor-pointer ${
+                  className={`sd-press relative z-[1] w-full px-3 py-2.5 rounded-2xl text-left flex items-center gap-2.5 cursor-pointer ${
                     active
-                      ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
-                      : 'text-[var(--text-primary)] hover:bg-[var(--surface-2)]'
+                      ? `${navPill.ready ? '' : 'bg-[var(--primary-container)] '}text-[var(--on-primary-container)] font-semibold`
+                      : 'text-[var(--text-primary)] hover:bg-[var(--surface-2)]/75'
                   }`}
                 >
-                  <div className="shrink-0">{item.icon}</div>
+                  <div className={`shrink-0 transition-transform duration-200 ${active ? 'scale-105' : ''}`}>
+                    {item.icon}
+                  </div>
                   <div className="flex-1 min-w-0">
                     <div className="text-xs font-medium truncate">{item.label}</div>
                     <div className="text-[10px] text-[var(--text-muted)] truncate">{item.desc}</div>
@@ -280,6 +337,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </nav>
 
           <div className="flex-1 min-w-0 min-h-0 overflow-hidden bg-[var(--surface-0)]">
+            <div key={activeTab} className="sd-substage-enter h-full min-h-0">
             {activeTab === 'appearance' && (
               <div className="h-full overflow-y-auto p-5 space-y-5">
                 {/* Language Switcher Card */}
@@ -883,6 +941,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClose={onClose}
               />
             )}
+            </div>
           </div>
         </div>
       </div>

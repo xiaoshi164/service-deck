@@ -296,6 +296,7 @@ mod tests {
             command: "node index.js".into(),
             args: None,
             port: None,
+            base_path: None,
             spring_build_tool: None,
             jvm_args: None,
             spring_config_files: Vec::new(),

@@ -26,6 +26,7 @@ import type {
   ServiceRuntime,
   WorkspaceSearchMode,
 } from '../../shared/types';
+import { useAnimatedPresence } from './FluidControls';
 import { useI18n } from '../lib/i18n';
 
 export type ActiveTarget =
@@ -99,8 +100,11 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
   const [targetMenuOpen, setTargetMenuOpen] = useState(false);
   const [envMenuOpen, setEnvMenuOpen] = useState(false);
   const [targetSearch, setTargetSearch] = useState('');
+  const [targetCursor, setTargetCursor] = useState(0);
   const targetRef = useRef<HTMLDivElement>(null);
   const envRef = useRef<HTMLDivElement>(null);
+  const targetPresence = useAnimatedPresence(targetMenuOpen, 115);
+  const envPresence = useAnimatedPresence(envMenuOpen, 115);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -111,8 +115,18 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
         setEnvMenuOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTargetMenuOpen(false);
+        setEnvMenuOpen(false);
+      }
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const isInteractiveElement = (el: EventTarget | null) => {
@@ -260,6 +274,18 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
     return config.services.filter((s) => s.name.toLowerCase().includes(q));
   }, [config.services, targetSearch]);
 
+  const flatTargets = useMemo<ActiveTarget[]>(
+    () => [
+      ...filteredGroups.map((g) => ({ kind: 'group' as const, id: g.id })),
+      ...filteredServices.map((s) => ({ kind: 'service' as const, id: s.id })),
+    ],
+    [filteredGroups, filteredServices]
+  );
+
+  useEffect(() => {
+    setTargetCursor(0);
+  }, [targetSearch, targetMenuOpen]);
+
   return (
     <header
       onMouseDown={(e) => {
@@ -325,18 +351,44 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
             <span className="truncate flex-1 text-left font-medium">
               {activeGroup?.name || activeService?.name || '选择启动项...'}
             </span>
-            <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+            <ChevronDown
+              className={`w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 transition-transform duration-200 ${
+                targetMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
           </button>
 
-          {targetMenuOpen && (
-            <div className="sd-popover-enter absolute left-0 top-9 w-72 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-subtle)] overflow-hidden py-2 z-50">
+          {targetPresence.mounted && (
+            <div
+              className={`${
+                targetPresence.exiting ? 'sd-popover-exit' : 'sd-popover-enter'
+              } absolute left-0 top-9 w-72 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-subtle)] overflow-hidden py-2 z-50`}
+            >
               <div className="px-2.5 pb-2 border-b border-[var(--border-subtle)]">
-                <div className="flex items-center gap-1.5 px-2.5 h-8 rounded-full bg-[var(--surface-3)]">
+                <div className="flex items-center gap-1.5 px-2.5 h-8 rounded-full bg-[var(--surface-3)] border border-transparent focus-within:border-[var(--accent)] transition-colors">
                   <Search className="w-3.5 h-3.5 text-[var(--text-muted)]" />
                   <input
                     autoFocus
                     value={targetSearch}
                     onChange={(e) => setTargetSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setTargetCursor((c) => (flatTargets.length ? (c + 1) % flatTargets.length : 0));
+                      } else if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setTargetCursor((c) =>
+                          flatTargets.length ? (c - 1 + flatTargets.length) % flatTargets.length : 0
+                        );
+                      } else if (e.key === 'Enter' && flatTargets[targetCursor]) {
+                        e.preventDefault();
+                        onSelectTarget(flatTargets[targetCursor]);
+                        setTargetMenuOpen(false);
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setTargetMenuOpen(false);
+                      }
+                    }}
                     placeholder="过滤服务或编排组..."
                     className="bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none flex-1"
                   />
@@ -348,12 +400,14 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                     <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                       服务编排组
                     </div>
-                    {filteredGroups.map((g) => {
+                    {filteredGroups.map((g, gIdx) => {
                       const sel = target?.kind === 'group' && target.id === g.id;
+                      const kbdActive = targetSearch.trim().length > 0 && targetCursor === gIdx;
                       return (
                         <button
                           key={g.id}
                           type="button"
+                          onMouseEnter={() => setTargetCursor(gIdx)}
                           onClick={() => {
                             onSelectTarget({ kind: 'group', id: g.id });
                             setTargetMenuOpen(false);
@@ -361,7 +415,9 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                           className={`sd-press w-full px-2.5 py-1.5 rounded-xl text-xs flex items-center gap-2 text-left cursor-pointer ${
                             sel
                               ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
-                              : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                              : kbdActive
+                                ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                                : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                           }`}
                         >
                           <Layers className="w-3.5 h-3.5 text-[#c77dbb] shrink-0" />
@@ -378,8 +434,10 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                     <div className="px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                       单个服务
                     </div>
-                    {filteredServices.map((s) => {
+                    {filteredServices.map((s, sIdx) => {
+                      const flatIdx = filteredGroups.length + sIdx;
                       const sel = target?.kind === 'service' && target.id === s.id;
+                      const kbdActive = targetSearch.trim().length > 0 && targetCursor === flatIdx;
                       const rt = runtimes[s.id];
                       const livePort =
                         rt?.status === 'running' || rt?.status === 'starting'
@@ -390,6 +448,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                         <button
                           key={s.id}
                           type="button"
+                          onMouseEnter={() => setTargetCursor(flatIdx)}
                           onClick={() => {
                             onSelectTarget({ kind: 'service', id: s.id });
                             setTargetMenuOpen(false);
@@ -397,7 +456,9 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                           className={`sd-press w-full px-2.5 py-1.5 rounded-xl text-xs flex items-center gap-2 text-left cursor-pointer ${
                             sel
                               ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
-                              : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                              : kbdActive
+                                ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                                : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                           }`}
                         >
                           <SmallStatusDot status={rt?.status} />
@@ -469,11 +530,19 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                     </span>
                   ) : null;
                 })()}
-              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-[var(--text-muted)] transition-transform duration-200 ${
+                  envMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
             </button>
 
-            {envMenuOpen && (
-              <div className="sd-popover-enter absolute left-0 top-9 w-64 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-subtle)] overflow-hidden py-2 px-1.5 space-y-0.5 z-50">
+            {envPresence.mounted && (
+              <div
+                className={`${
+                  envPresence.exiting ? 'sd-popover-exit' : 'sd-popover-enter'
+                } absolute left-0 top-9 w-64 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-subtle)] overflow-hidden py-2 px-1.5 space-y-0.5 z-50`}
+              >
                 <div className="px-2.5 py-1 flex items-center justify-between gap-2">
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                     {activeService ? '选择启动环境预设' : '统一覆盖编排组环境'}
@@ -713,7 +782,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                 type="button"
                 onClick={onMinimizeWindow}
                 title="最小化"
-                className="w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
+                className="sd-press w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
               >
                 <Minus className="w-3.5 h-3.5" />
               </button>
@@ -721,7 +790,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                 type="button"
                 onClick={onToggleMaximizeWindow}
                 title={isMaximized ? '向下还原' : '最大化'}
-                className="w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
+                className="sd-press w-7 h-7 rounded-full hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
               >
                 {isMaximized ? (
                   <Copy className="w-3 h-3" />
@@ -733,7 +802,7 @@ export const TopRunBar: React.FC<TopRunBarProps> = ({
                 type="button"
                 onClick={onCloseWindow}
                 title="关闭应用"
-                className="w-7 h-7 rounded-full hover:bg-[#d93f4c] text-[var(--text-secondary)] hover:text-white flex items-center justify-center cursor-pointer"
+                className="sd-press w-7 h-7 rounded-full hover:bg-[#d93f4c] text-[var(--text-secondary)] hover:text-white flex items-center justify-center cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>

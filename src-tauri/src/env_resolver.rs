@@ -365,6 +365,8 @@ pub fn resolve_service_execution(
     let env_port = real_values
         .get("PORT")
         .or_else(|| real_values.get("VITE_PORT"))
+        .or_else(|| real_values.get("VUE_APP_PORT"))
+        .or_else(|| real_values.get("DEV_SERVER_PORT"))
         .or_else(|| real_values.get("SERVER_PORT"))
         .and_then(|v| v.trim().parse::<u16>().ok())
         .filter(|p| *p > 0);
@@ -732,11 +734,18 @@ pub fn resolve_service_execution(
         set_env_ci(&mut spawn_env, "PATH", new_path);
     }
 
+    let effective_base_path = crate::frontend_analyzer::resolve_effective_service_base_path(service);
+    let entry_url = effective_port.map(|p| {
+        crate::frontend_analyzer::build_entry_url(p, effective_base_path.as_deref(), "127.0.0.1")
+    });
+
     ExecutionResolution {
         preview: ResolvedEnvPreview {
             command: final_command,
             cwd: service.cwd.clone(),
             port: effective_port,
+            base_path: effective_base_path,
+            entry_url,
             spring_profile,
             preset_name: preset.as_ref().map(|p| p.name.clone()),
             resolved_runtimes: Some(resolved_runtimes),
@@ -828,6 +837,8 @@ pub fn resolve_service_effective_port(
     let env_port = vals
         .get("PORT")
         .or_else(|| vals.get("VITE_PORT"))
+        .or_else(|| vals.get("VUE_APP_PORT"))
+        .or_else(|| vals.get("DEV_SERVER_PORT"))
         .or_else(|| vals.get("SERVER_PORT"))
         .and_then(|v| v.trim().parse::<u16>().ok())
         .filter(|p| *p > 0);

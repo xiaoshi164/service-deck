@@ -213,7 +213,10 @@ export function GroupWorkspaceView({
         </div>
       </div>
 
-      <div className="flex-1 min-h-0">
+      <div
+        key={`grp-substage-${groupTab}`}
+        className="sd-substage-enter flex-1 min-h-0 flex flex-col"
+      >
         {groupTab === 'console' ? (
           <LogConsole
             logStore={logStore}

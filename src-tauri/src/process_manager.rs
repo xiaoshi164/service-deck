@@ -1,4 +1,7 @@
 use crate::env_resolver::resolve_service_execution;
+use crate::frontend_analyzer::{
+    build_entry_url, is_service_frontend_dev_server, resolve_effective_service_base_path,
+};
 use crate::log_ring_buffer::{LogRingBuffer, DEFAULT_MAX_LOG_ENTRY_BYTES};
 use crate::models::{
     now_ms, AppConfig, LogEntry, ServiceConfig, ServiceGroup, ServiceReadinessInfo,
@@ -7,7 +10,11 @@ use crate::models::{
 };
 use crate::port_manager::{
     get_alive_pids, get_process_memory_map, hide_window, list_descendant_pids,
-    terminate_process_tree_verified, TerminateTreeResult,
+    terminate_process_tree_verified, verify_service_port_ownership, TerminateTreeResult,
+};
+use crate::readiness_probe::{
+    default_ready_re, detect_log_level, extract_startup_endpoint_info,
+    normalize_loopback_entry_url, probe_frontend_dev_server_http_ready, StartupEndpointInfo,
 };
 use crate::runtime_manager::discover_all_runtimes;
 pub use crate::process_group::{
@@ -45,15 +52,32 @@ fn ansi_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07").unwrap())
 }
 
-fn default_ready_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)Started .* in .* seconds|Tomcat started on port|ready in \d+|listening on|started on https?://|running (?:on|at) https?://|SERVICE_READY|Local:\s*https?://").unwrap()
-    })
-}
-
 pub fn strip_ansi(text: &str) -> String {
     ansi_re().replace_all(text, "").into_owned()
+}
+
+fn pick_shifted_port_candidate(configured_port: u16, service_ports: &[u16]) -> Option<u16> {
+    let candidates: Vec<u16> = service_ports
+        .iter()
+        .copied()
+        .filter(|&p| p != configured_port && p != 9229 && p != 9230 && p >= 1024)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut nearby: Vec<u16> = candidates
+        .iter()
+        .copied()
+        .filter(|&p| p > configured_port && p <= configured_port.saturating_add(50))
+        .collect();
+    nearby.sort_unstable();
+    if let Some(&first) = nearby.first() {
+        return Some(first);
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+    None
 }
 
 fn decode_line_bytes(bytes: &[u8]) -> String {
@@ -103,117 +127,6 @@ impl LogLineReader {
     }
 }
 
-fn detect_log_level(plain: &str, stream: &str) -> &'static str {
-    if stream == "system" {
-        return "SYSTEM";
-    }
-    static ERR_RE: OnceLock<Regex> = OnceLock::new();
-    static WARN_RE: OnceLock<Regex> = OnceLock::new();
-    static DEBUG_RE: OnceLock<Regex> = OnceLock::new();
-    static INFO_RE: OnceLock<Regex> = OnceLock::new();
-    static BENIGN_RE: OnceLock<Regex> = OnceLock::new();
-    static NON_ERR_LEVEL: OnceLock<Regex> = OnceLock::new();
-
-    let err_re = ERR_RE.get_or_init(|| {
-        Regex::new(r"\b(ERROR|FATAL|SEVERE|CRITICAL)\b|Exception:|Error:|Caused by:|\tat [a-zA-Z0-9_.$]+\(").unwrap()
-    });
-    let warn_re = WARN_RE.get_or_init(|| Regex::new(r"\b(WARN|WARNING)\b").unwrap());
-    let debug_re = DEBUG_RE.get_or_init(|| Regex::new(r"\b(DEBUG|TRACE)\b").unwrap());
-    let info_re = INFO_RE.get_or_init(|| Regex::new(r"\bINFO\b").unwrap());
-    let benign_re = BENIGN_RE.get_or_init(|| {
-        Regex::new(r"(?i)Downloading|Downloaded|Progress|ExperimentalWarning|DeprecationWarning").unwrap()
-    });
-    let non_err_level = NON_ERR_LEVEL.get_or_init(|| Regex::new(r"\b(INFO|WARN|WARNING|DEBUG|TRACE)\b").unwrap());
-
-    if err_re.is_match(plain)
-        || (stream == "stderr" && !non_err_level.is_match(plain) && !plain.trim().is_empty())
-    {
-        if stream == "stderr" && benign_re.is_match(plain) {
-            return if plain.to_lowercase().contains("warning") {
-                "WARN"
-            } else {
-                "INFO"
-            };
-        }
-        return "ERROR";
-    }
-    if warn_re.is_match(plain) {
-        return "WARN";
-    }
-    if debug_re.is_match(plain) {
-        return "DEBUG";
-    }
-    if info_re.is_match(plain) {
-        return "INFO";
-    }
-    "PLAIN"
-}
-
-fn extract_urls_and_port(plain: &str) -> (Vec<String>, Option<u16>) {
-    static URL_RE: OnceLock<Regex> = OnceLock::new();
-    static PORT_PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
-
-    let url_re = URL_RE.get_or_init(|| {
-        Regex::new(r#"(?i)https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[\w.-]+)(?::\d{2,5})[^\s"'<>)]*"#).unwrap()
-    });
-    let urls: Vec<String> = url_re
-        .find_iter(plain)
-        .map(|m| m.as_str().trim_end_matches(['.', ',', ';']).to_string())
-        .collect();
-
-    // Incidental URLs remain visible but are not probe targets.
-    static IGNORE_LINE_RE: OnceLock<Regex> = OnceLock::new();
-    let ignore_re = IGNORE_LINE_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:ECONNREFUSED|ECONNRESET|connect\s+to|upstream|proxy|_URL=|target=|\b(?:metrics|debugger|inspector)\b)").unwrap()
-    });
-    if ignore_re.is_match(plain) {
-        return (urls, None);
-    }
-    let port_res = PORT_PATTERNS.get_or_init(|| {
-        vec![
-            Regex::new(r"(?i)Tomcat started on port\(s\):\s*(\d{2,5})").unwrap(),
-            Regex::new(r"(?i)Netty started on port\s*(\d{2,5})").unwrap(),
-            Regex::new(r"(?i)Undertow started on port\(s\)\s*(\d{2,5})").unwrap(),
-            Regex::new(
-                r"(?i)(?:listening|started|running|serving|ready)\s+(?:on|at)\s+(?:port\s*|https?://[^:\s]+:|.*:)(\d{2,5})",
-            )
-            .unwrap(),
-            Regex::new(r"(?i)Local:\s*https?://[^:\s]+:(\d{2,5})").unwrap(),
-        ]
-    });
-    let mut port = None;
-    for re in port_res {
-        if let Some(caps) = re.captures(plain) {
-            if let Ok(p) = caps[1].parse::<u16>() {
-                if p > 0 {
-                    port = Some(p);
-                    break;
-                }
-            }
-        }
-    }
-    if port.is_none() && !urls.is_empty()
-        && (default_ready_re().is_match(plain) || plain.trim() == urls[0].as_str())
-    {
-        static LOOPBACK_PORT_RE: OnceLock<Regex> = OnceLock::new();
-        let lb_re = LOOPBACK_PORT_RE.get_or_init(|| {
-            Regex::new(r"(?i)^https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):(\d{2,5})")
-                .unwrap()
-        });
-        for u in &urls {
-            if let Some(caps) = lb_re.captures(u) {
-                if let Ok(p) = caps[1].parse::<u16>() {
-                    if p > 0 {
-                        port = Some(p);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    (urls, port)
-}
-
 struct ManagedProc {
     run_token: u64,
     tracked_pids: HashSet<u32>,
@@ -222,7 +135,13 @@ struct ManagedProc {
     ready_notify: Arc<Notify>,
     probe_wake: Arc<Notify>,
     wsl: Option<WslService>,
+    configured_port: Option<u16>,
     target_port: Option<u16>,
+    effective_base_path: Option<String>,
+    is_frontend_dev_server: bool,
+    compile_ready_matched: bool,
+    last_http_probe_reason: Option<String>,
+    foreign_port_owner_pids: Vec<u32>,
     explicit_ready_pattern: Option<String>,
     explicit_ready_re: Option<Regex>,
     was_port_open_before_spawn: bool,
@@ -493,12 +412,14 @@ impl ProcessManager {
         method: ServiceReadinessMethod,
         port_for_url: Option<u16>,
     ) -> Option<u64> {
-        let (ready_notify, probe_wake) = {
+        let (ready_notify, probe_wake, eff_base_path) = {
             let procs = self.procs.read().await;
             match procs.get(service_id) {
-                Some(p) if p.run_token == run_token && !p.stopping => {
-                    (Arc::clone(&p.ready_notify), Arc::clone(&p.probe_wake))
-                }
+                Some(p) if p.run_token == run_token && !p.stopping => (
+                    Arc::clone(&p.ready_notify),
+                    Arc::clone(&p.probe_wake),
+                    p.effective_base_path.clone(),
+                ),
                 _ => return None,
             }
         };
@@ -525,12 +446,15 @@ impl ProcessManager {
                 reason: None,
             });
             if let Some(port) = port_for_url {
-                if cur.detected_port.is_none() {
-                    cur.detected_port = Some(port);
-                }
-                let url = format!("http://127.0.0.1:{}", port);
+                cur.actual_port = Some(port);
+                cur.detected_port = Some(port);
+                let url = cur
+                    .entry_url
+                    .clone()
+                    .unwrap_or_else(|| build_entry_url(port, eff_base_path.as_deref(), "127.0.0.1"));
+                cur.entry_url = Some(url.clone());
                 if !cur.detected_urls.contains(&url) {
-                    cur.detected_urls.push(url);
+                    cur.detected_urls.insert(0, url);
                 }
             }
             self.broadcast(&WsServerMessage::Status {
@@ -568,11 +492,43 @@ impl ProcessManager {
             }
         }
 
-        let wsl_port = if stream == "system" { None } else {
-            self.procs.read().await.get(service_id).and_then(|p| p.wsl.as_ref()).and_then(|wsl| wsl.port)
-        };
         let plain = strip_ansi(&raw);
         let level = detect_log_level(&plain, stream);
+        let ep_opt: Option<StartupEndpointInfo> = if stream == "system" {
+            None
+        } else {
+            Some(extract_startup_endpoint_info(&plain))
+        };
+
+        let (wsl_port, managed_base_path) = if stream == "system" {
+            (None, None)
+        } else {
+            let mut procs = self.procs.write().await;
+            if let Some(p) = procs.get_mut(service_id) {
+                let token_ok = expected_run_token.map_or(true, |tok| p.run_token == tok);
+                if token_ok {
+                    if let Some(ref ep) = ep_opt {
+                        if let Some(ref bp_hint) = ep.base_path_hint {
+                            if p.effective_base_path.is_none()
+                                || p.effective_base_path.as_deref() == Some("/")
+                                || ep.authoritative_url.is_some()
+                            {
+                                p.effective_base_path = Some(bp_hint.clone());
+                            }
+                        }
+                    }
+                    (
+                        p.wsl.as_ref().and_then(|wsl| wsl.port),
+                        p.effective_base_path.clone(),
+                    )
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        };
+
         let entry = {
             // Publish IDs in insertion order so incremental readers cannot skip a pending entry.
             let mut logs = self.logs.write().await;
@@ -592,6 +548,7 @@ impl ProcessManager {
         let mut counter_dirty = false;
         let mut was_starting = false;
         let mut extracted_port: Option<u16> = None;
+        let mut switched_port: Option<u16> = None;
         {
             let mut rts = self.runtimes.write().await;
             if let Some(rt) = rts.get_mut(service_id) {
@@ -605,19 +562,67 @@ impl ProcessManager {
                     counter_dirty = true;
                 }
 
-                if stream != "system" {
-                    let (urls, port) = extract_urls_and_port(&plain);
-                    extracted_port = port;
-                    if let Some(p) = port.filter(|_| wsl_port.is_none()) {
-                        // Keep the resolved launch port, including preset and env overrides.
-                        if rt.detected_port.is_none() {
+                if let Some(ref ep) = ep_opt {
+                    extracted_port = ep.port;
+                    if ep.is_key_startup_line && !plain.trim().is_empty() {
+                        let clipped: String = plain.trim().chars().take(240).collect();
+                        if !rt.startup_key_lines.contains(&clipped)
+                            && rt.startup_key_lines.len() < 12
+                        {
+                            rt.startup_key_lines.push(clipped);
+                            immediate_dirty = true;
+                        }
+                    }
+
+                    if let Some(p) = ep.port.filter(|_| wsl_port.is_none()) {
+                        let can_update_port = match rt.configured_port {
+                            Some(cfg_p) => {
+                                if p == cfg_p {
+                                    rt.actual_port.is_none()
+                                } else {
+                                    ep.is_authoritative_port
+                                        && (rt.actual_port.is_none()
+                                            || rt.actual_port == Some(cfg_p))
+                                }
+                            }
+                            None => rt.actual_port.is_none(),
+                        };
+                        if can_update_port {
+                            rt.actual_port = Some(p);
+                            rt.detected_port = Some(p);
+                            switched_port = Some(p);
+                            immediate_dirty = true;
+                        } else if rt.detected_port.is_none() {
                             rt.detected_port = Some(p);
                             immediate_dirty = true;
                         }
                     }
-                    for u in urls {
-                        if !rt.detected_urls.contains(&u) && rt.detected_urls.len() < 6 {
-                            rt.detected_urls.push(u);
+
+                    let eff_port_for_entry = wsl_port.or(rt.actual_port).or(rt.detected_port);
+                    if let Some(ep_port) = eff_port_for_entry {
+                        if ep.port.is_some()
+                            || ep.base_path_hint.is_some()
+                            || ep.authoritative_url.is_some()
+                        {
+                            let bp_for_entry = ep
+                                .base_path_hint
+                                .as_deref()
+                                .or(managed_base_path.as_deref());
+                            let next_entry_url = normalize_loopback_entry_url(
+                                ep_port,
+                                bp_for_entry,
+                                ep.authoritative_url.as_deref(),
+                            );
+                            if rt.entry_url.as_deref() != Some(next_entry_url.as_str()) {
+                                rt.entry_url = Some(next_entry_url);
+                                immediate_dirty = true;
+                            }
+                        }
+                    }
+
+                    for u in &ep.urls {
+                        if !rt.detected_urls.contains(u) && rt.detected_urls.len() < 6 {
+                            rt.detected_urls.push(u.clone());
                             immediate_dirty = true;
                         }
                     }
@@ -638,55 +643,83 @@ impl ProcessManager {
             dirty.insert(service_id.to_string());
         }
 
-        if stream != "system" && was_starting {
+        if stream != "system" && (was_starting || switched_port.is_some()) {
             enum ReadyLogAction {
                 None,
                 Wake(Arc<Notify>),
                 ReadyNow(ServiceReadinessMethod, Option<u16>, u64),
             }
+            let is_compile_signal = ep_opt
+                .as_ref()
+                .map(|e| e.is_compile_ready_signal)
+                .unwrap_or(false);
             let action = {
                 let mut procs = self.procs.write().await;
                 if let Some(p) = procs.get_mut(service_id) {
                     let token_ok = expected_run_token.map_or(true, |tok| p.run_token == tok);
                     if token_ok && !p.stopping {
-                        if let Some(ref re) = p.explicit_ready_re {
-                            if !p.pattern_matched && re.is_match(&plain) {
-                                p.pattern_matched = true;
-                                if wsl_port.is_some() {
-                                    ReadyLogAction::None
-                                } else if p.target_port.is_some() {
-                                    // Always re-verify live TCP connectivity before marking ready
+                        let mut should_wake = false;
+                        if let Some(sp) = switched_port {
+                            if p.target_port.is_some() && p.target_port != Some(sp) {
+                                p.target_port = Some(sp);
+                                p.port_listening = false;
+                                p.foreign_port_owner_pids.clear();
+                                should_wake = true;
+                            }
+                        }
+                        if was_starting {
+                            if is_compile_signal && !p.compile_ready_matched {
+                                p.compile_ready_matched = true;
+                                should_wake = true;
+                            }
+                            if let Some(ref re) = p.explicit_ready_re {
+                                if !p.pattern_matched && re.is_match(&plain) {
+                                    p.pattern_matched = true;
+                                    if wsl_port.is_some() {
+                                        ReadyLogAction::None
+                                    } else if p.target_port.is_some() {
+                                        ReadyLogAction::Wake(Arc::clone(&p.probe_wake))
+                                    } else {
+                                        ReadyLogAction::ReadyNow(
+                                            ServiceReadinessMethod::Regex,
+                                            None,
+                                            p.run_token,
+                                        )
+                                    }
+                                } else if should_wake {
                                     ReadyLogAction::Wake(Arc::clone(&p.probe_wake))
                                 } else {
-                                    ReadyLogAction::ReadyNow(
-                                        ServiceReadinessMethod::Regex,
-                                        None,
-                                        p.run_token,
-                                    )
+                                    ReadyLogAction::None
                                 }
-                            } else {
-                                ReadyLogAction::None
-                            }
-                        } else if wsl_port.is_none() && p.target_port.is_some() {
-                            let tp = p.target_port.unwrap();
-                            if !p.default_ready_matched
-                                && (default_ready_re().is_match(&plain)
-                                    || extracted_port == Some(tp))
+                            } else if wsl_port.is_none() && p.target_port.is_some() {
+                                let tp = p.target_port.unwrap();
+                                if !p.default_ready_matched
+                                    && (default_ready_re().is_match(&plain)
+                                        || is_compile_signal
+                                        || extracted_port == Some(tp))
+                                {
+                                    p.default_ready_matched = true;
+                                    should_wake = true;
+                                }
+                                if should_wake {
+                                    ReadyLogAction::Wake(Arc::clone(&p.probe_wake))
+                                } else {
+                                    ReadyLogAction::None
+                                }
+                            } else if wsl_port.is_none()
+                                && (default_ready_re().is_match(&plain) || extracted_port.is_some())
                             {
                                 p.default_ready_matched = true;
-                                ReadyLogAction::Wake(Arc::clone(&p.probe_wake))
+                                ReadyLogAction::ReadyNow(
+                                    ServiceReadinessMethod::Regex,
+                                    None,
+                                    p.run_token,
+                                )
                             } else {
                                 ReadyLogAction::None
                             }
-                        } else if wsl_port.is_none()
-                            && (default_ready_re().is_match(&plain) || extracted_port.is_some())
-                        {
-                            p.default_ready_matched = true;
-                            ReadyLogAction::ReadyNow(
-                                ServiceReadinessMethod::Regex,
-                                None,
-                                p.run_token,
-                            )
+                        } else if should_wake {
+                            ReadyLogAction::Wake(Arc::clone(&p.probe_wake))
                         } else {
                             ReadyLogAction::None
                         }
@@ -808,8 +841,19 @@ impl ProcessManager {
         };
         let has_explicit_ready_re = explicit_ready_re.is_some();
         let target_port = resolved.preview.port;
+        let effective_base_path = resolved
+            .preview
+            .base_path
+            .clone()
+            .or_else(|| resolve_effective_service_base_path(&service));
+        let is_frontend_dev_server =
+            service.wsl_distro.is_none() && is_service_frontend_dev_server(&service);
         let ready_method = if target_port.is_some() {
-            ServiceReadinessMethod::Tcp
+            if is_frontend_dev_server {
+                ServiceReadinessMethod::Http
+            } else {
+                ServiceReadinessMethod::Tcp
+            }
         } else if has_explicit_ready_re {
             ServiceReadinessMethod::Regex
         } else {
@@ -835,8 +879,14 @@ impl ProcessManager {
             exit_code: None,
             active_preset_id: resolved.preset.as_ref().map(|p| p.id.clone()),
             active_preset_name: resolved.preset.as_ref().map(|p| p.name.clone()),
-            detected_port: resolved.preview.port,
+            configured_port: target_port,
+            actual_port: None,
+            port_pid_verified: None,
+            detected_port: target_port,
+            entry_url: target_port
+                .map(|p| build_entry_url(p, effective_base_path.as_deref(), "127.0.0.1")),
             detected_urls: Vec::new(),
+            startup_key_lines: Vec::new(),
             error_count: 0,
             warn_count: 0,
             log_count: existing_log_count,
@@ -1043,7 +1093,13 @@ impl ProcessManager {
                     ready_notify: Arc::clone(&ready_notify),
                     probe_wake: Arc::clone(&probe_wake),
                     wsl: wsl.clone(),
+                    configured_port: target_port,
                     target_port,
+                    effective_base_path,
+                    is_frontend_dev_server,
+                    compile_ready_matched: false,
+                    last_http_probe_reason: None,
+                    foreign_port_owner_pids: Vec::new(),
                     explicit_ready_pattern,
                     explicit_ready_re,
                     was_port_open_before_spawn,
@@ -1102,14 +1158,16 @@ impl ProcessManager {
                 pm_fb.monitor_wsl(sid_fb, run_token, notify_fb, target).await;
                 return;
             }
-            if let Some(port) = target_port {
-                // Real TCP port readiness probe: never falsely mark Running on timeout
+            if let Some(initial_port) = target_port {
                 let already_signaled = pm_fb
                     .procs
                     .read()
                     .await
                     .get(&sid_fb)
-                    .map(|p| p.run_token == run_token && (p.pattern_matched || p.default_ready_matched))
+                    .map(|p| {
+                        p.run_token == run_token
+                            && (p.pattern_matched || p.default_ready_matched || p.compile_ready_matched)
+                    })
                     .unwrap_or(false);
                 if !already_signaled {
                     tokio::select! {
@@ -1117,78 +1175,256 @@ impl ProcessManager {
                         _ = probe_wake_fb.notified() => {}
                     }
                 }
+                let mut empty_owner_grace_checks = 0u32;
+                let mut loop_count = 0u32;
                 loop {
-                    let same_and_starting = {
-                        let same_run = pm_fb
-                            .procs
-                            .read()
-                            .await
+                    loop_count = loop_count.wrapping_add(1);
+                    let proc_snap = {
+                        let procs = pm_fb.procs.read().await;
+                        procs
                             .get(&sid_fb)
-                            .map(|p| p.run_token == run_token && !p.stopping)
-                            .unwrap_or(false);
-                        if !same_run {
-                            false
-                        } else {
-                            pm_fb
-                                .runtimes
-                                .read()
-                                .await
-                                .get(&sid_fb)
-                                .map(|rt| rt.status == ServiceRuntimeStatus::Starting)
-                                .unwrap_or(false)
-                        }
+                            .filter(|p| p.run_token == run_token && !p.stopping)
+                            .map(|p| {
+                                (
+                                    p.target_port.unwrap_or(initial_port),
+                                    p.configured_port.unwrap_or(initial_port),
+                                    p.tracked_pids.iter().copied().collect::<Vec<u32>>(),
+                                    p.was_port_open_before_spawn,
+                                    p.default_ready_matched,
+                                    p.is_frontend_dev_server,
+                                    p.effective_base_path.clone(),
+                                )
+                            })
                     };
-                    if !same_and_starting {
+                    let Some((
+                        mut active_port,
+                        configured_base,
+                        seed_pids,
+                        was_open_before,
+                        default_matched,
+                        is_fe_dev,
+                        eff_bp,
+                    )) = proc_snap
+                    else {
+                        break;
+                    };
+                    let still_starting = pm_fb
+                        .runtimes
+                        .read()
+                        .await
+                        .get(&sid_fb)
+                        .map(|rt| rt.status == ServiceRuntimeStatus::Starting)
+                        .unwrap_or(false);
+                    if !still_starting {
                         break;
                     }
 
-                    let listening = probe_tcp_port(port).await;
-                    let can_ready = {
+                    let mut tcp_open = probe_tcp_port(active_port).await;
+                    let mut port_owned = false;
+                    let mut pid_verified = false;
+                    let mut adopted_shift: Option<u16> = None;
+                    let mut foreign_owners: Vec<u32> = Vec::new();
+                    let mut expanded_pids: Vec<u32> = Vec::new();
+
+                    if tcp_open || loop_count % 2 == 0 {
+                        let ownership =
+                            verify_service_port_ownership(active_port, &seed_pids).await;
+                        expanded_pids = ownership.expanded_pids;
+                        if !ownership.available {
+                            port_owned = tcp_open && (!was_open_before || default_matched);
+                        } else if ownership.owned_by_service {
+                            port_owned = tcp_open;
+                            pid_verified = tcp_open;
+                        } else {
+                            let has_foreign_owner = !ownership.owner_pids.is_empty();
+                            if has_foreign_owner {
+                                port_owned = false;
+                                foreign_owners = ownership.owner_pids;
+                            } else if tcp_open {
+                                empty_owner_grace_checks += 1;
+                                if !was_open_before && empty_owner_grace_checks >= 2 {
+                                    port_owned = true;
+                                }
+                            }
+                            if is_fe_dev && has_foreign_owner {
+                                if let Some(shifted) = pick_shifted_port_candidate(
+                                    configured_base,
+                                    &ownership.service_listening_ports,
+                                ) {
+                                    if shifted != active_port && probe_tcp_port(shifted).await {
+                                        active_port = shifted;
+                                        adopted_shift = Some(shifted);
+                                        foreign_owners.clear();
+                                        tcp_open = true;
+                                        port_owned = true;
+                                        pid_verified = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let port_listening = tcp_open && port_owned;
+                    let readiness_gate = {
                         let mut procs = pm_fb.procs.write().await;
                         if let Some(p) = procs.get_mut(&sid_fb) {
                             if p.run_token == run_token && !p.stopping {
-                                p.port_listening = listening;
-                                if listening {
-                                    if p.explicit_ready_re.is_some() {
-                                        p.pattern_matched
+                                for ep in expanded_pids {
+                                    p.tracked_pids.insert(ep);
+                                }
+                                if let Some(sh) = adopted_shift {
+                                    p.target_port = Some(sh);
+                                }
+                                p.foreign_port_owner_pids = foreign_owners;
+                                p.port_listening = port_listening;
+                                if port_listening {
+                                    if p.is_frontend_dev_server {
+                                        let log_ready = if p.explicit_ready_re.is_some() {
+                                            p.pattern_matched
+                                        } else {
+                                            p.compile_ready_matched
+                                        };
+                                        Some((true, log_ready, p.effective_base_path.clone()))
                                     } else {
-                                        !p.was_port_open_before_spawn || p.default_ready_matched
+                                        let can_tcp = if p.explicit_ready_re.is_some() {
+                                            p.pattern_matched
+                                        } else {
+                                            pid_verified
+                                                || !p.was_port_open_before_spawn
+                                                || p.default_ready_matched
+                                        };
+                                        Some((false, can_tcp, p.effective_base_path.clone()))
                                     }
                                 } else {
-                                    false
+                                    None
                                 }
                             } else {
-                                false
+                                None
                             }
                         } else {
-                            false
+                            None
                         }
                     };
-                    if can_ready {
-                        if let Some(dur_ms) = pm_fb
-                            .mark_service_ready(
-                                &sid_fb,
-                                run_token,
-                                ServiceReadinessMethod::Tcp,
-                                Some(port),
-                            )
-                            .await
-                        {
-                            pm_fb
-                                .push_log(
-                                    &sid_fb,
-                                    format!(
-                                        "\x1b[32m✓ TCP 端口 :{} 探活已连通，服务就绪（启动耗时 {:.1}s）\x1b[0m",
-                                        port,
-                                        dur_ms as f64 / 1000.0
-                                    ),
-                                    "system",
-                                    None,
-                                    Some(run_token),
-                                )
-                                .await;
+
+                    if pid_verified || adopted_shift.is_some() {
+                        let mut rts = pm_fb.runtimes.write().await;
+                        if let Some(cur) = rts.get_mut(&sid_fb) {
+                            if cur.port_pid_verified != Some(true)
+                                || cur.actual_port != Some(active_port)
+                            {
+                                cur.actual_port = Some(active_port);
+                                cur.detected_port = Some(active_port);
+                                cur.port_pid_verified = Some(true);
+                                if adopted_shift.is_some() || cur.entry_url.is_none() {
+                                    cur.entry_url = Some(build_entry_url(
+                                        active_port,
+                                        eff_bp.as_deref(),
+                                        "127.0.0.1",
+                                    ));
+                                }
+                                pm_fb.broadcast(&WsServerMessage::Status {
+                                    runtime: cur.clone(),
+                                });
+                            }
                         }
-                        break;
+                    }
+
+                    if let Some((fe_mode, gate_ok, cur_bp)) = readiness_gate {
+                        if fe_mode && gate_ok && is_fe_dev {
+                            let probe_url = {
+                                let rts = pm_fb.runtimes.read().await;
+                                rts.get(&sid_fb)
+                                    .and_then(|r| r.entry_url.clone())
+                                    .unwrap_or_else(|| {
+                                        build_entry_url(
+                                            active_port,
+                                            cur_bp.as_deref(),
+                                            "127.0.0.1",
+                                        )
+                                    })
+                            };
+                            let http_res =
+                                probe_frontend_dev_server_http_ready(&probe_url, 2500).await;
+                            if http_res.ready {
+                                {
+                                    let mut procs = pm_fb.procs.write().await;
+                                    if let Some(p) = procs.get_mut(&sid_fb) {
+                                        if p.run_token == run_token {
+                                            p.last_http_probe_reason = None;
+                                        }
+                                    }
+                                }
+                                if let Some(dur_ms) = pm_fb
+                                    .mark_service_ready(
+                                        &sid_fb,
+                                        run_token,
+                                        ServiceReadinessMethod::Http,
+                                        Some(active_port),
+                                    )
+                                    .await
+                                {
+                                    pm_fb
+                                        .push_log(
+                                            &sid_fb,
+                                            format!(
+                                                "\x1b[32m✓ 前端入口 {} 编译完成且 HTTP 探活通过 (HTTP {})，服务就绪（启动耗时 {:.1}s）\x1b[0m",
+                                                probe_url,
+                                                http_res.status.unwrap_or(200),
+                                                dur_ms as f64 / 1000.0
+                                            ),
+                                            "system",
+                                            None,
+                                            Some(run_token),
+                                        )
+                                        .await;
+                                }
+                                break;
+                            } else {
+                                let mut procs = pm_fb.procs.write().await;
+                                if let Some(p) = procs.get_mut(&sid_fb) {
+                                    if p.run_token == run_token {
+                                        p.last_http_probe_reason = http_res.reason;
+                                    }
+                                }
+                            }
+                        } else if !fe_mode && gate_ok {
+                            if has_explicit_ready_re && !probe_tcp_port(active_port).await {
+                                let mut procs = pm_fb.procs.write().await;
+                                if let Some(p) = procs.get_mut(&sid_fb) {
+                                    if p.run_token == run_token {
+                                        p.port_listening = false;
+                                    }
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                continue;
+                            }
+                            if let Some(dur_ms) = pm_fb
+                                .mark_service_ready(
+                                    &sid_fb,
+                                    run_token,
+                                    ServiceReadinessMethod::Tcp,
+                                    Some(active_port),
+                                )
+                                .await
+                            {
+                                let pid_tag = if pid_verified { " (PID 已核验)" } else { "" };
+                                pm_fb
+                                    .push_log(
+                                        &sid_fb,
+                                        format!(
+                                            "\x1b[32m✓ TCP 端口 :{}{} 探活已连通，服务就绪（启动耗时 {:.1}s）\x1b[0m",
+                                            active_port,
+                                            pid_tag,
+                                            dur_ms as f64 / 1000.0
+                                        ),
+                                        "system",
+                                        None,
+                                        Some(run_token),
+                                    )
+                                    .await;
+                            }
+                            break;
+                        }
                     }
 
                     tokio::select! {
@@ -1462,8 +1698,15 @@ impl ProcessManager {
                             reason: None,
                         });
                         if let Some(port) = wsl.port {
-                            let url = format!("http://127.0.0.1:{port}");
-                            if !rt.detected_urls.contains(&url) { rt.detected_urls.push(url); }
+                            rt.actual_port = Some(port);
+                            rt.detected_port = Some(port);
+                            let url = format!("http://127.0.0.1:{port}/");
+                            if rt.entry_url.is_none() {
+                                rt.entry_url = Some(url.clone());
+                            }
+                            if !rt.detected_urls.contains(&url) {
+                                rt.detected_urls.push(url);
+                            }
                         }
                         notify.notify_waiters();
                     }
@@ -1705,13 +1948,26 @@ impl ProcessManager {
                             p.ready_method.clone(),
                             p.target_port,
                             p.port_listening,
+                            p.foreign_port_owner_pids.clone(),
                             p.explicit_ready_pattern.clone(),
                             p.pattern_matched,
+                            p.is_frontend_dev_server,
+                            p.compile_ready_matched,
+                            p.last_http_probe_reason.clone(),
                         )
                     })
             };
-            if let Some((method, target_port, port_listening, explicit_pat, pattern_matched)) =
-                pending_state
+            if let Some((
+                method,
+                target_port,
+                port_listening,
+                foreign_pids,
+                explicit_pat,
+                pattern_matched,
+                is_fe_dev,
+                compile_ready,
+                last_http_reason,
+            )) = pending_state
             {
                 let mut rts = self.runtimes.write().await;
                 if let Some(cur) = rts.get_mut(service_id) {
@@ -1723,12 +1979,33 @@ impl ProcessManager {
                         let mut missing: Vec<String> = Vec::new();
                         if let Some(port) = target_port {
                             if !port_listening {
-                                missing.push(format!("TCP 端口 :{} 尚未监听", port));
+                                if !foreign_pids.is_empty() {
+                                    let pids_str = foreign_pids
+                                        .iter()
+                                        .map(|x| x.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    missing.push(format!(
+                                        "端口 :{} 已被其它进程 (PID: {}) 占用，当前服务尚未绑定端口",
+                                        port, pids_str
+                                    ));
+                                } else {
+                                    missing.push(format!("TCP 端口 :{} 尚未监听", port));
+                                }
                             }
                         }
                         if let Some(pat) = explicit_pat {
                             if !pattern_matched {
                                 missing.push(format!("就绪日志正则 /{}/ 未匹配", pat));
+                            }
+                        } else if is_fe_dev && !compile_ready {
+                            missing.push(
+                                "前端编译完成日志 (Compiled successfully / App running at / ready in) 尚未出现"
+                                    .to_string(),
+                            );
+                        } else if is_fe_dev {
+                            if let Some(reason) = last_http_reason {
+                                missing.push(format!("前端入口 HTTP 探活未通过 ({})", reason));
                             }
                         }
                         let detail = if missing.is_empty() {
@@ -1799,11 +2076,11 @@ mod tests {
 
     #[test]
     fn incidental_urls_are_not_listener_hints() {
-        let (urls, port) = extract_urls_and_port("Metrics listening on http://127.0.0.1:9001");
-        assert_eq!(urls.len(), 1);
-        assert_eq!(port, None);
-        assert_eq!(extract_urls_and_port("Docs: http://localhost:9002").1, None);
-        assert_eq!(extract_urls_and_port("Local: http://localhost:9003").1, Some(9003));
+        let ep1 = extract_startup_endpoint_info("Metrics listening on http://127.0.0.1:9001");
+        assert_eq!(ep1.urls.len(), 1);
+        assert_eq!(ep1.port, None);
+        assert_eq!(extract_startup_endpoint_info("Docs: http://localhost:9002").port, None);
+        assert_eq!(extract_startup_endpoint_info("Local: http://localhost:9003").port, Some(9003));
     }
 
     #[tokio::test]

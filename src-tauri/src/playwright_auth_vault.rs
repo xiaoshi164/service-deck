@@ -369,16 +369,32 @@ impl PlaywrightAuthVault {
                 &all_runtimes,
             );
             let port = after_rt
-                .detected_port
+                .actual_port
+                .or(after_rt.detected_port)
                 .or(resolved.preview.port)
                 .or(target_svc.port)
                 .ok_or_else(|| format!("服务「{}」未配置端口，请直接输入完整登录地址", target_svc.name))?;
+            let base_entry = after_rt
+                .entry_url
+                .clone()
+                .or_else(|| resolved.preview.entry_url.clone())
+                .unwrap_or_else(|| {
+                    crate::frontend_analyzer::build_entry_url(
+                        port,
+                        resolved
+                            .preview
+                            .base_path
+                            .as_deref()
+                            .or(target_svc.base_path.as_deref()),
+                        "127.0.0.1",
+                    )
+                });
             let rel = if resolved_url.is_empty() {
                 "/"
             } else {
                 resolved_url.as_str()
             };
-            resolved_url = resolve_target_url(Some(rel), Some(&format!("http://127.0.0.1:{}", port)))?;
+            resolved_url = resolve_target_url(Some(rel), Some(&base_entry))?;
         }
 
         ensure_playwright_workspace_ready(config).await?;

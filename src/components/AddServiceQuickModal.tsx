@@ -34,6 +34,9 @@ export interface AddServicePrefill {
   type: ServiceType;
   command: string;
   port?: number;
+  portExplicit?: boolean;
+  portConflictWarning?: string;
+  basePath?: string;
   springBuildTool?: 'maven' | 'gradle' | 'jar' | 'custom';
   groupId: string | null;
   wslDistro?: string;
@@ -62,12 +65,20 @@ function inferFromInspection(
   envFiles: string[],
   port?: number,
   linux = false,
+  meta?: {
+    portExplicit?: boolean;
+    basePath?: string;
+    recommendedCommand?: string;
+  },
 ): Omit<AddServicePrefill, 'groupId'> {
   const seg = cwd.split(/[\\/]/).filter(Boolean).pop() || 'my-service';
   const hasSpringOpt =
     springProfiles.length > 0 || options.some((o) => o.category !== 'script');
+  const scriptOpts = options.filter((o) => o.category === 'script');
   const hasNodeOpt =
-    (!linux && envFiles.length > 0) || options.some((o) => o.category === 'script');
+    Boolean(meta?.recommendedCommand) ||
+    (!linux && envFiles.length > 0) ||
+    scriptOpts.length > 0;
 
   if (hasSpringOpt && !hasNodeOpt) {
     const first = options.find((o) => o.category !== 'script');
@@ -77,20 +88,33 @@ function inferFromInspection(
       type: 'spring',
       command: first?.command || 'mvn spring-boot:run',
       port: port ?? 8080,
+      portExplicit: meta?.portExplicit ?? port !== undefined,
       springBuildTool: first?.buildTool || 'maven',
     };
   }
   if (hasNodeOpt) {
+    const nonBuildRe =
+      /^script\s*·\s*(?:pre|post)?(?:build|test|unit|e2e|lint|eslint|prettier|format|typecheck|tsc|clean|prepare|install)\b/i;
     const devScript =
-      options.find((o) => o.category === 'script' && /\bdev\b/i.test(o.label)) ||
-      options.find((o) => o.category === 'script' && /\bstart\b/i.test(o.label)) ||
-      options.find((o) => o.category === 'script');
+      (meta?.recommendedCommand
+        ? scriptOpts.find((o) => o.command === meta.recommendedCommand)
+        : undefined) ||
+      scriptOpts.find((o) => /^script\s*·\s*dev$/i.test(o.label)) ||
+      scriptOpts.find((o) => /^script\s*·\s*serve$/i.test(o.label)) ||
+      scriptOpts.find((o) => /^script\s*·\s*start$/i.test(o.label)) ||
+      scriptOpts.find((o) => /\b(?:dev|serve|start)\b/i.test(o.label) && !nonBuildRe.test(o.label)) ||
+      scriptOpts.find((o) => !nonBuildRe.test(o.label)) ||
+      scriptOpts[0];
     const desc = devScript?.description || '';
-    const scriptPortMatch = desc.match(/(?:--port|-p|PORT=)\s*(\d{2,5})/i);
+    const scriptPortMatch = desc.match(/(?:--port|-p)(?:\s+|=)(\d{2,5})\b|\bPORT=(\d{2,5})\b/i);
+    const matchedScriptPort = scriptPortMatch
+      ? Number(scriptPortMatch[1] || scriptPortMatch[2])
+      : undefined;
     const inferredPort =
       port ??
-      (scriptPortMatch
-        ? Number(scriptPortMatch[1])
+      matchedScriptPort ??
+      (/\b(?:vue-cli-service\s+serve|webpack-dev-server|webpack\s+serve)\b/i.test(desc)
+        ? 8080
         : /\bvite\b/i.test(desc)
           ? 5173
           : /\bnext\b/i.test(desc)
@@ -100,8 +124,10 @@ function inferFromInspection(
       cwd,
       name: seg,
       type: 'node',
-      command: devScript?.command || 'npm run dev',
+      command: meta?.recommendedCommand || devScript?.command || '',
       port: inferredPort,
+      portExplicit: meta?.portExplicit ?? Boolean(matchedScriptPort),
+      basePath: meta?.basePath,
     };
   }
   return {
@@ -147,6 +173,17 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
   const currentInspection = inspection?.key === scanKey ? inspection : undefined;
   const inspected = currentInspection?.result;
   const inspecting = canScan && !currentInspection;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   useEffect(() => {
     if (!canScan) return;
@@ -222,7 +259,7 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
     }
   };
 
-  const inferred = canScan
+  const rawInferred = canScan
     ? inferFromInspection(
         projectDir,
         inspected?.options || [],
@@ -230,13 +267,46 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
         inspected?.envFiles || [],
         inspected?.port,
         isWsl,
+        {
+          portExplicit: inspected?.portExplicit,
+          basePath: inspected?.basePath,
+          recommendedCommand: inspected?.recommendedCommand,
+        },
       )
     : null;
 
+  const selectedGroup = groups.find((g) => g.id === selectedGroupId);
+
+  const inferred = useMemo(() => {
+    if (!rawInferred || !rawInferred.port || !selectedGroup) return rawInferred;
+    const groupSvcs = selectedGroup.items
+      .map((it) => services.find((s) => s.id === it.serviceId))
+      .filter((s): s is ServiceConfig => Boolean(s));
+    const holder = groupSvcs.find((s) => s.port === rawInferred.port);
+    if (!holder) return rawInferred;
+
+    const usedPorts = new Set<number>();
+    for (const s of services) {
+      if (s.port) usedPorts.add(s.port);
+    }
+    let nextFree = rawInferred.port + 1;
+    while (usedPorts.has(nextFree) && nextFree < 65535) nextFree++;
+
+    if (!rawInferred.portExplicit) {
+      return {
+        ...rawInferred,
+        port: nextFree,
+        portConflictWarning: `同组默认端口 :${rawInferred.port} 已被「${holder.name}」使用，已自动分配 :${nextFree}`,
+      };
+    }
+    return {
+      ...rawInferred,
+      portConflictWarning: `配置端口 :${rawInferred.port} 与同组「${holder.name}」重复，建议在编辑页调整为 :${nextFree}`,
+    };
+  }, [rawInferred, selectedGroup, services]);
+
   const envCount =
     (inspected?.springProfiles.length || 0) + (inspected?.envFiles.length || 0);
-
-  const selectedGroup = groups.find((g) => g.id === selectedGroupId);
 
   const handleContinue = (e: React.FormEvent) => {
     e.preventDefault();
@@ -459,6 +529,22 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
                     {envCount} 个环境配置
                   </span>
                 )}
+                {inferred.basePath && inferred.basePath !== '/' && (
+                  <span className="px-2 py-0.5 rounded bg-[#38bdf8]/12 border border-[#38bdf8]/30 font-mono text-[#70b8ff]">
+                    前缀 {inferred.basePath}
+                  </span>
+                )}
+                {inferred.port && (
+                  <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] font-mono text-[#c8cdd8]">
+                    :{inferred.port}
+                  </span>
+                )}
+              </div>
+            )}
+            {inferred?.portConflictWarning && (
+              <div className="px-2.5 py-1.5 rounded-lg bg-[#f0c674]/12 border border-[#f0c674]/35 text-[11px] text-[#f0c674] flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>{inferred.portConflictWarning}</span>
               </div>
             )}
           </div>
@@ -488,6 +574,7 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
                       e.preventDefault();
                       void handleInlineCreateGroup();
                     } else if (e.key === 'Escape') {
+                      e.preventDefault();
                       setCreatingGroup(false);
                     }
                   }}

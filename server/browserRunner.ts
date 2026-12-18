@@ -6,9 +6,12 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import type {
   BrowserAction,
+  BrowserNetworkAnomaly,
   BrowserScreenshotArtifact,
+  PageHtmlDigest,
   ScenarioStep,
 } from '../shared/types.js';
+import { joinServiceEntryUrl } from './frontendProjectAnalyzer.js';
 import { terminateProcessTreeVerified } from './portManager.js';
 import { DATA_DIR } from './storage.js';
 
@@ -106,6 +109,11 @@ export class CdpClient {
   >();
   public consoleErrors: string[] = [];
   public networkErrors: string[] = [];
+  public networkAnomalies: BrowserNetworkAnomaly[] = [];
+  private inflightRequests = new Map<
+    string,
+    { url: string; method: string; resourceType?: string }
+  >();
 
   constructor(ws: WebSocket) {
     this.ws = ws;
@@ -176,18 +184,110 @@ export class CdpClient {
       if (entry.level === 'error' && typeof entry.text === 'string' && this.consoleErrors.length < 50) {
         this.consoleErrors.push(`browser.log: ${entry.text.slice(0, 500)}`);
       }
+    } else if (method === 'Network.requestWillBeSent') {
+      const requestId = String(params.requestId || '');
+      const req = (params.request || {}) as Record<string, unknown>;
+      const url = String(req.url || '');
+      const reqMethod = String(req.method || 'GET').toUpperCase();
+      const resourceType = typeof params.type === 'string' ? params.type.toLowerCase() : undefined;
+      if (requestId && url) {
+        if (this.inflightRequests.size > 500) {
+          const oldest = this.inflightRequests.keys().next().value;
+          if (oldest) this.inflightRequests.delete(oldest);
+        }
+        this.inflightRequests.set(requestId, { url, method: reqMethod, resourceType });
+      }
     } else if (method === 'Network.responseReceived') {
+      const requestId = String(params.requestId || '');
+      const reqMeta = requestId ? this.inflightRequests.get(requestId) : undefined;
       const resp = (params.response || {}) as Record<string, unknown>;
       const status = Number(resp.status || 0);
-      const url = String(resp.url || '');
-      if (status >= 400 && !url.endsWith('/favicon.ico') && this.networkErrors.length < 50) {
-        this.networkErrors.push(`HTTP ${status} ${url.slice(0, 300)}`);
+      const url = String(resp.url || reqMeta?.url || '');
+      const reqMethod = reqMeta?.method || 'GET';
+      const resourceType =
+        (typeof params.type === 'string' && params.type.toLowerCase()) ||
+        reqMeta?.resourceType ||
+        undefined;
+      const headers = (resp.headers || {}) as Record<string, unknown>;
+      let headerCt = '';
+      for (const [hk, hv] of Object.entries(headers)) {
+        if (hk.toLowerCase() === 'content-type' && typeof hv === 'string') {
+          headerCt = hv;
+          break;
+        }
+      }
+      const mimeType = typeof resp.mimeType === 'string' ? resp.mimeType : '';
+      const contentType = (headerCt || mimeType).trim() || undefined;
+      const lowerCt = (contentType || '').toLowerCase();
+      const isStaticCodeAsset =
+        resourceType === 'script' ||
+        resourceType === 'stylesheet' ||
+        /\.(?:m?js|css)(?:[?#]|$)/i.test(url);
+
+      if (status >= 400 && !url.endsWith('/favicon.ico')) {
+        if (this.networkErrors.length < 50) {
+          this.networkErrors.push(`HTTP ${status} ${url.slice(0, 300)}`);
+        }
+        if (this.networkAnomalies.length < 60) {
+          this.networkAnomalies.push({
+            url: url.slice(0, 400),
+            method: reqMethod,
+            status,
+            contentType,
+            resourceType,
+            reason: 'http_error',
+          });
+        }
+      } else if (
+        status >= 200 &&
+        status < 400 &&
+        isStaticCodeAsset &&
+        lowerCt.includes('text/html')
+      ) {
+        if (this.networkErrors.length < 50) {
+          this.networkErrors.push(
+            `AssetReturnedHtml: HTTP ${status} (${contentType || 'text/html'}) ${url.slice(0, 260)}`
+          );
+        }
+        if (this.networkAnomalies.length < 60) {
+          this.networkAnomalies.push({
+            url: url.slice(0, 400),
+            method: reqMethod,
+            status,
+            contentType: contentType || 'text/html',
+            resourceType,
+            reason: 'html_returned_for_asset',
+          });
+        }
       }
     } else if (method === 'Network.loadingFailed') {
+      const requestId = String(params.requestId || '');
+      const reqMeta = requestId ? this.inflightRequests.get(requestId) : undefined;
       const canceled = Boolean(params.canceled);
       const errText = String(params.errorText || 'Failed');
-      if (!canceled && !errText.includes('ERR_ABORTED') && this.networkErrors.length < 50) {
-        this.networkErrors.push(`NetworkFailed: ${errText.slice(0, 300)}`);
+      const resourceType =
+        (typeof params.type === 'string' && params.type.toLowerCase()) ||
+        reqMeta?.resourceType ||
+        undefined;
+      if (!canceled && !errText.includes('ERR_ABORTED')) {
+        const failedUrl = reqMeta?.url || '';
+        if (this.networkErrors.length < 50) {
+          this.networkErrors.push(
+            failedUrl
+              ? `NetworkFailed: ${errText} ${failedUrl.slice(0, 260)}`
+              : `NetworkFailed: ${errText.slice(0, 300)}`
+          );
+        }
+        if (this.networkAnomalies.length < 60) {
+          this.networkAnomalies.push({
+            url: (failedUrl || '(unknown)').slice(0, 400),
+            method: reqMeta?.method,
+            status: null,
+            resourceType,
+            errorText: errText.slice(0, 200),
+            reason: 'request_failed',
+          });
+        }
       }
     }
   }
@@ -225,6 +325,14 @@ export class CdpClient {
     }
     const result = (res.result || {}) as Record<string, unknown>;
     return result.value as T;
+  }
+
+  public async capturePageHtmlDigest(timeoutMs = 5_000): Promise<PageHtmlDigest | undefined> {
+    try {
+      return await this.evalValue<PageHtmlDigest>(PAGE_HTML_DIGEST_SCRIPT, timeoutMs);
+    } catch {
+      return undefined;
+    }
   }
 
   public close(): void {
@@ -326,19 +434,43 @@ export const DOM_SNAPSHOT_SCRIPT = `(() => {
   };
 })()`;
 
+export const PAGE_HTML_DIGEST_SCRIPT = `(() => {
+  const url = String(window.location?.href || '');
+  const title = String(document.title || '');
+  const headEl = document.head || document.querySelector('head');
+  const bodyEl = document.body || document.querySelector('body');
+  const headHtml = headEl ? String(headEl.outerHTML || '').slice(0, 2048) : '';
+  const bodyHtml = bodyEl ? String(bodyEl.outerHTML || '').slice(0, 2048) : '';
+  const combined = headHtml + '\\n' + bodyHtml;
+  const matches = combined.match(/(?:<%=|&lt;%=)[\\s\\S]*?(?:%>|%&gt;)|%PUBLIC_URL%/gi) || [];
+  const uncompiledTemplateTokens = Array.from(
+    new Set(matches.map((t) => t.replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').trim()))
+  ).slice(0, 10);
+  return {
+    url,
+    title,
+    headHtml,
+    bodyHtml,
+    uncompiledTemplateTokens: uncompiledTemplateTokens.length > 0 ? uncompiledTemplateTokens : undefined,
+  };
+})()`;
+
 export function resolveTargetUrl(rawUrl: string | undefined, baseUrl: string | undefined): string {
   const trimmed = (rawUrl || '').trim();
-  const base = (baseUrl || '').replace(/\/+$/, '');
+  const rawBase = (baseUrl || '').trim();
+  const baseNoSlash = rawBase.replace(/\/+$/, '');
   if (!trimmed) {
-    if (!base) throw new Error('页面地址为空且未能自动推导出 SERVICEDECK_SERVICE_URL，请填写完整 URL');
-    return `${base}/`;
+    if (!rawBase) {
+      throw new Error('页面地址为空且未能自动推导出 SERVICEDECK_SERVICE_URL，请填写完整 URL');
+    }
+    return joinServiceEntryUrl(rawBase, '/');
   }
-  const expanded = trimmed.replace(/\$\{?SERVICEDECK_SERVICE_URL\}?/g, base);
+  const expanded = trimmed.replace(/\$\{?SERVICEDECK_SERVICE_URL\}?/g, baseNoSlash);
   if (/^https?:\/\//i.test(expanded)) return expanded;
-  if (!base) {
+  if (!rawBase) {
     throw new Error(`相对路径「${trimmed}」需要服务已配置或探测到端口（SERVICEDECK_SERVICE_URL）`);
   }
-  return expanded.startsWith('/') ? `${base}${expanded}` : `${base}/${expanded}`;
+  return joinServiceEntryUrl(rawBase, expanded);
 }
 
 async function sleep(ms: number): Promise<void> {

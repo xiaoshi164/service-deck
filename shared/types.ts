@@ -108,6 +108,47 @@ export interface BrowserScreenshotArtifact {
   pageUrl?: string;
 }
 
+export interface BrowserNetworkAnomaly {
+  url: string;
+  method?: string;
+  status?: number | null;
+  contentType?: string;
+  resourceType?: string;
+  errorText?: string;
+  reason: 'http_error' | 'request_failed' | 'html_returned_for_asset';
+}
+
+export interface PageHtmlDigest {
+  url: string;
+  title: string;
+  headHtml: string;
+  bodyHtml: string;
+  uncompiledTemplateTokens?: string[];
+}
+
+export interface ServiceRuntimeTruth {
+  serviceId: string;
+  serviceName: string;
+  role?: string;
+  configuredPort?: number;
+  actualPort?: number;
+  pid?: number;
+  portPidVerified?: boolean;
+  basePath?: string;
+  entryUrl?: string;
+  startupKeyLines: string[];
+}
+
+export interface CrossEndDiagnosisBundle {
+  capturedAt: number;
+  networkAnomalies: BrowserNetworkAnomaly[];
+  pageHtmlDigest?: PageHtmlDigest;
+  serviceRuntimeTruth: ServiceRuntimeTruth[];
+  consoleErrors: string[];
+  correlatedBackendErrors: CorrelatedServiceError[];
+  deterministicHints?: string[];
+}
+
 export interface AiBrowserExploreResult {
   ok: boolean;
   passed: boolean;
@@ -116,6 +157,8 @@ export interface AiBrowserExploreResult {
   screenshots: BrowserScreenshotArtifact[];
   browserConsoleErrors: string[];
   browserNetworkErrors: string[];
+  networkAnomalies?: BrowserNetworkAnomaly[];
+  pageHtmlDigest?: PageHtmlDigest;
   rounds: number;
   log: string;
   cliUsed: string;
@@ -238,6 +281,7 @@ export interface ServiceConfig {
   command: string;
   args?: string;
   port?: number;
+  basePath?: string;
   springBuildTool?: 'maven' | 'gradle' | 'jar' | 'custom';
   jvmArgs?: string;
   springConfigFiles?: string[];
@@ -345,6 +389,46 @@ export type ScenarioAnalysisEvent =
   | { type: 'error'; error: string }
   | { type: 'result'; suggestedName: string; preflight: GroupScenarioPreflight };
 
+export interface VerifiedBackendEndpoint {
+  serviceId: string;
+  serviceName: string;
+  method: string;
+  path: string;
+  file: string;
+  line: number;
+  summary?: string;
+}
+
+export interface VerifiedFrontendApiCall {
+  serviceId: string;
+  serviceName: string;
+  method?: string;
+  path: string;
+  file: string;
+  line: number;
+}
+
+export interface VerifiedFrontendRoute {
+  serviceId: string;
+  serviceName: string;
+  routePath: string;
+  fullEntryPath?: string;
+  routerMode?: 'hash' | 'history';
+  title?: string;
+  component?: string;
+  file: string;
+}
+
+export interface GroupScenarioSourceVerification {
+  status: 'verified' | 'frontend_missing_ui' | 'unmatched';
+  matchedBackendEndpoints: VerifiedBackendEndpoint[];
+  matchedFrontendApis: VerifiedFrontendApiCall[];
+  matchedFrontendRoutes: VerifiedFrontendRoute[];
+  missingInFrontendEndpoints: string[];
+  warningMessage?: string;
+  suggestApiOnlyFallback?: boolean;
+}
+
 export interface GroupScenarioPreflight {
   summary: string;
   services: GroupScenarioServicePlan[];
@@ -354,6 +438,8 @@ export interface GroupScenarioPreflight {
   suggestedStartUrl?: string;
   suggestedExpectedResult?: string;
   suggestedExpectedOutcome?: GroupScenarioExpectedOutcome;
+  suggestedRunMode?: GroupScenarioRunMode;
+  sourceVerification?: GroupScenarioSourceVerification;
   analyzedAt: number;
   cliUsed?: string;
 }
@@ -370,7 +456,12 @@ export interface GroupScenarioFrozenAction {
   delayMs?: number;
 }
 
-export type GroupScenarioRunMode = 'playwright_ai' | 'playwright_replay' | 'ai' | 'frozen_replay';
+export type GroupScenarioRunMode =
+  | 'playwright_ai'
+  | 'playwright_replay'
+  | 'ai'
+  | 'frozen_replay'
+  | 'api_only';
 
 export type GroupScenarioExpectedOutcome = 'positive' | 'auth_denial' | 'fault_injection';
 
@@ -437,6 +528,10 @@ export interface GroupScenarioRunRecord {
     serviceId: string;
     serviceName: string;
     port?: number;
+    configuredPort?: number;
+    actualPort?: number;
+    basePath?: string;
+    entryUrl?: string;
     baseUrl?: string;
   }>;
   checkpoints: GroupScenarioCheckpoint[];
@@ -445,6 +540,7 @@ export interface GroupScenarioRunRecord {
   browserConsoleErrors: string[];
   browserNetworkErrors: string[];
   correlatedBackendErrors: CorrelatedServiceError[];
+  diagnosisBundle?: CrossEndDiagnosisBundle;
   playwrightSpec?: string;
   playwrightAssertionsCount?: number;
   playwrightHealAttempts?: number;
@@ -593,8 +689,13 @@ export interface ServiceRuntime {
   exitCode?: number | null;
   activePresetId?: string;
   activePresetName?: string;
+  configuredPort?: number;
+  actualPort?: number;
+  portPidVerified?: boolean;
   detectedPort?: number;
+  entryUrl?: string;
   detectedUrls: string[];
+  startupKeyLines?: string[];
   errorCount: number;
   warnCount: number;
   logCount: number;
@@ -645,6 +746,8 @@ export interface ResolvedEnvPreview {
   command: string;
   cwd: string;
   port?: number;
+  basePath?: string;
+  entryUrl?: string;
   springProfile?: string;
   presetName?: string;
   resolvedRuntimes?: {
@@ -675,6 +778,11 @@ export interface ScannedServiceCandidate {
   command: string;
   args?: string;
   port?: number;
+  portExplicit?: boolean;
+  portConflictWarning?: string;
+  basePath?: string;
+  entryUrl?: string;
+  framework?: string;
   springBuildTool?: 'maven' | 'gradle' | 'jar' | 'custom';
   springProfiles: string[];
   springConfigFiles: string[];

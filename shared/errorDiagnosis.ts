@@ -335,15 +335,22 @@ export function diagnoseLatestFailure(
     };
   }
 
-  // 7. Generic High-Signal ERROR / Exception / stderr Line (skipping Gradle footer noise)
+  // 7. Generic High-Signal ERROR / Exception / stderr Line (skipping Gradle footer noise & benign INFO/WARN stderr)
   for (let i = slice.length - 1; i >= 0; i--) {
     const entry = slice[i];
     if (entry.stream === 'system') continue;
     const p = entry.plain.trim();
     if (isBoilerplateLine(p)) continue;
+    const isProcessCrashed = runtime?.status === 'error';
+    const isStderrFailure =
+      isProcessCrashed &&
+      entry.stream === 'stderr' &&
+      entry.level !== 'INFO' &&
+      entry.level !== 'WARN' &&
+      entry.level !== 'DEBUG';
     if (
       entry.level === 'ERROR' ||
-      entry.stream === 'stderr' ||
+      isStderrFailure ||
       /Exception:|Error:|SyntaxError:|TypeError:|ReferenceError:/i.test(p)
     ) {
       const headline = p.length > 130 ? `${p.slice(0, 130)}…` : p;

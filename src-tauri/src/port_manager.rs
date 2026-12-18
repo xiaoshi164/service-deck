@@ -107,6 +107,127 @@ pub async fn list_descendant_pids(root_pids: &[u32]) -> Vec<u32> {
     post_order
 }
 
+pub struct PortOwnershipVerification {
+    pub available: bool,
+    pub port_listening: bool,
+    pub owned_by_service: bool,
+    pub owner_pids: Vec<u32>,
+    pub service_listening_ports: Vec<u16>,
+    pub expanded_pids: Vec<u32>,
+}
+
+pub async fn verify_service_port_ownership(
+    target_port: u16,
+    seed_pids: &[u32],
+) -> PortOwnershipVerification {
+    let roots: Vec<u32> = {
+        let mut s = HashSet::new();
+        seed_pids
+            .iter()
+            .copied()
+            .filter(|p| *p > 0 && s.insert(*p))
+            .collect()
+    };
+    if roots.is_empty() {
+        return PortOwnershipVerification {
+            available: false,
+            port_listening: false,
+            owned_by_service: false,
+            owner_pids: Vec::new(),
+            service_listening_ports: Vec::new(),
+            expanded_pids: roots,
+        };
+    }
+
+    let mut netstat_cmd = Command::new("netstat");
+    netstat_cmd.args(["-ano", "-p", "TCP"]);
+    hide_window(&mut netstat_cmd);
+    let Ok(output) = netstat_cmd.output().await else {
+        return PortOwnershipVerification {
+            available: false,
+            port_listening: false,
+            owned_by_service: false,
+            owner_pids: Vec::new(),
+            service_listening_ports: Vec::new(),
+            expanded_pids: roots,
+        };
+    };
+    if !output.status.success() {
+        return PortOwnershipVerification {
+            available: false,
+            port_listening: false,
+            owned_by_service: false,
+            owner_pids: Vec::new(),
+            service_listening_ports: Vec::new(),
+            expanded_pids: roots,
+        };
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut pids_by_port: HashMap<u16, Vec<u32>> = HashMap::new();
+    let mut ports_by_pid: HashMap<u32, HashSet<u16>> = HashMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("TCP") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 5 || cols[3] != "LISTENING" {
+            continue;
+        }
+        let Some(last_colon) = cols[1].rfind(':') else {
+            continue;
+        };
+        let Ok(port) = cols[1][last_colon + 1..].parse::<u16>() else {
+            continue;
+        };
+        let Ok(pid) = cols[4].parse::<u32>() else {
+            continue;
+        };
+        if port == 0 || pid == 0 {
+            continue;
+        }
+        let plist = pids_by_port.entry(port).or_default();
+        if !plist.contains(&pid) {
+            plist.push(pid);
+        }
+        ports_by_pid.entry(pid).or_default().insert(port);
+    }
+
+    let current_owners = pids_by_port.remove(&target_port).unwrap_or_default();
+    let mut known_set: HashSet<u32> = roots.iter().copied().collect();
+    let mut owned = current_owners.iter().any(|pid| known_set.contains(pid));
+    if !owned {
+        let expanded = list_descendant_pids(&roots).await;
+        for p in expanded {
+            known_set.insert(p);
+        }
+        owned = current_owners.iter().any(|pid| known_set.contains(pid));
+    }
+
+    let mut service_ports_set = HashSet::new();
+    for pid in &known_set {
+        if let Some(pset) = ports_by_pid.get(pid) {
+            for &p in pset {
+                if p != 9229 && p != 9230 {
+                    service_ports_set.insert(p);
+                }
+            }
+        }
+    }
+    let mut service_listening_ports: Vec<u16> = service_ports_set.into_iter().collect();
+    service_listening_ports.sort_unstable();
+
+    PortOwnershipVerification {
+        available: true,
+        port_listening: !current_owners.is_empty(),
+        owned_by_service: owned,
+        owner_pids: current_owners,
+        service_listening_ports,
+        expanded_pids: known_set.into_iter().collect(),
+    }
+}
+
 pub async fn list_listening_ports(services: &[ServiceConfig]) -> Result<Vec<PortInfo>, String> {
     list_listening_ports_inner(services, None, None, None).await
 }
@@ -185,7 +306,7 @@ async fn list_listening_ports_inner(
                         add_pid(tp, &s.id);
                     }
                 }
-                if let Some(dp) = r.detected_port {
+                if let Some(dp) = r.actual_port.or(r.detected_port) {
                     add_port(dp, &s.id);
                 } else if let Some(ep) = effective_ports
                     .and_then(|m| m.get(&s.id).copied())

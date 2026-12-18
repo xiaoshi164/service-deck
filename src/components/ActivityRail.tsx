@@ -112,8 +112,8 @@ export function ActivityRail({
             }`}
           >
             <Terminal
-              className={`w-[18px] h-[18px] transition-transform ${
-                effectiveRailTab === 'console' ? 'scale-105' : ''
+              className={`w-[18px] h-[18px] transition-transform duration-200 ${
+                effectiveRailTab === 'console' ? 'scale-105 -translate-y-[0.5px]' : 'group-hover:scale-105'
               }`}
             />
           </span>
@@ -141,8 +141,8 @@ export function ActivityRail({
             }`}
           >
             <Activity
-              className={`w-[18px] h-[18px] transition-transform ${
-                effectiveRailTab === 'health' ? 'scale-105' : ''
+              className={`w-[18px] h-[18px] transition-transform duration-200 ${
+                effectiveRailTab === 'health' ? 'scale-105 -translate-y-[0.5px]' : 'group-hover:scale-105'
               }`}
             />
           </span>
@@ -175,8 +175,8 @@ export function ActivityRail({
             }`}
           >
             <FlaskConical
-              className={`w-[18px] h-[18px] transition-transform ${
-                effectiveRailTab === 'scenarios' ? 'scale-105' : ''
+              className={`w-[18px] h-[18px] transition-transform duration-200 ${
+                effectiveRailTab === 'scenarios' ? 'scale-105 -translate-y-[0.5px]' : 'group-hover:scale-105'
               }`}
             />
           </span>
@@ -209,8 +209,8 @@ export function ActivityRail({
             }`}
           >
             <Plug
-              className={`w-[18px] h-[18px] transition-transform ${
-                effectiveRailTab === 'mcp_hub' ? 'scale-105' : ''
+              className={`w-[18px] h-[18px] transition-transform duration-200 ${
+                effectiveRailTab === 'mcp_hub' ? 'scale-105 -translate-y-[0.5px]' : 'group-hover:scale-105'
               }`}
             />
           </span>
@@ -257,7 +257,7 @@ export function ActivityRail({
           className="sd-press group relative w-full py-1 px-0.5 rounded-2xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex flex-col items-center gap-1 text-[10.5px] cursor-pointer"
         >
           <span className="w-12 h-8 rounded-full flex items-center justify-center group-hover:bg-[var(--surface-hover)]/70 transition-colors">
-            <Settings className="w-[18px] h-[18px]" />
+            <Settings className="w-[18px] h-[18px] transition-transform duration-300 group-hover:rotate-45" />
           </span>
           <span>{tr('设置', 'Settings')}</span>
           {hasSettingsNotice && (

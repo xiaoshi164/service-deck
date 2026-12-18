@@ -1306,10 +1306,12 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
             >
               {isLoadingDir ? (
                 <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin opacity-70" />
-              ) : expanded ? (
-                <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-70" />
               ) : (
-                <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-70" />
+                <ChevronRight
+                  className={`w-3.5 h-3.5 shrink-0 opacity-70 transition-transform duration-150 ${
+                    expanded ? 'rotate-90' : ''
+                  }`}
+                />
               )}
               {expanded ? (
                 <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[#e5c07b]" />
@@ -1562,10 +1564,10 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
                     }
                   }}
                   title={tab.path}
-                  className={`group flex items-center gap-1.5 px-3 h-8 text-xs border-r border-[var(--border-subtle)] cursor-pointer shrink-0 select-none transition-colors ${
+                  className={`group flex items-center gap-1.5 px-3 h-8 text-xs border-r border-[var(--border-subtle)] border-t-2 cursor-pointer shrink-0 select-none transition-colors ${
                     selected
-                      ? 'bg-[var(--bg-deep)] text-[var(--text-primary)] font-medium border-t-2 border-t-[var(--accent)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                      ? 'bg-[var(--bg-deep)] text-[var(--text-primary)] font-medium border-t-[var(--accent)]'
+                      : 'border-t-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                   }`}
                 >
                   {renderFileIcon(tab.name)}

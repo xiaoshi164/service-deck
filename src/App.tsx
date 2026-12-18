@@ -53,7 +53,11 @@ import {
   type MotionPreference,
 } from './lib/theme';
 import { ActivityRail } from './components/ActivityRail';
-import { SlidingSegmentedControl } from './components/FluidControls';
+import {
+  ModalPresence,
+  SlidingSegmentedControl,
+  useAnimatedPresence,
+} from './components/FluidControls';
 import { GroupWorkspaceView } from './components/GroupWorkspaceView';
 import { WelcomeDashboard } from './components/WelcomeDashboard';
 import { StatusBarFooter } from './components/StatusBarFooter';
@@ -156,8 +160,20 @@ export function App() {
   const [groupTab, setGroupTab] = useState<'console' | 'topology' | 'config'>('console');
   const [serviceTab, setServiceTab] = useState<'console' | 'files'>('console');
   const [selectedGroupPresetName, setSelectedGroupPresetName] = useState('');
-  const [sidebarWidth, setSidebarWidth] = useState(282);
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem('servicedeck.sidebar.width'));
+      if (Number.isFinite(saved) && saved >= 210 && saved <= 460) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 282;
+  });
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
+  const lastToastRef = useRef<{ msg: string; isError?: boolean } | null>(null);
+  if (toast) lastToastRef.current = toast;
+  const toastPresence = useAnimatedPresence(Boolean(toast), 130);
   const [detectedAiClis, setDetectedAiClis] = useState<DetectedAiCli[]>([]);
   const [configWarning, setConfigWarning] = useState<ConfigLoadWarning | null>(null);
   const [resettingConfig, setResettingConfig] = useState(false);
@@ -597,15 +613,39 @@ export function App() {
     e.preventDefault();
     const startX = e.clientX;
     const startW = sidebarWidth;
+    let latestW = startW;
+    setIsResizingSidebar(true);
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
     const onMove = (ev: MouseEvent) => {
-      setSidebarWidth(Math.min(460, Math.max(210, startW + ev.clientX - startX)));
+      latestW = Math.min(460, Math.max(210, startW + ev.clientX - startX));
+      setSidebarWidth(latestW);
     };
     const onUp = () => {
+      setIsResizingSidebar(false);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      try {
+        localStorage.setItem('servicedeck.sidebar.width', String(latestW));
+      } catch {
+        // ignore storage errors
+      }
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+  };
+
+  const resetSidebarWidth = () => {
+    setSidebarWidth(282);
+    try {
+      localStorage.setItem('servicedeck.sidebar.width', '282');
+    } catch {
+      // ignore storage errors
+    }
   };
 
   const serviceNameMap = useMemo(
@@ -829,9 +869,12 @@ export function App() {
   const activeRuntime = activeService ? runtimes[activeService.id] : undefined;
   const activeServiceRunning =
     activeRuntime?.status === 'running' || activeRuntime?.status === 'starting';
-  const activePortUrl = activeRuntime?.detectedUrls?.find(
-    url => url === `http://127.0.0.1:${activeRuntime.detectedPort}`
-  );
+  const activePortUrl =
+    activeRuntime?.entryUrl ||
+    activeRuntime?.detectedUrls?.find(
+      (url) => url.startsWith(`http://127.0.0.1:${activeRuntime.detectedPort}`) || url.startsWith(`http://localhost:${activeRuntime.detectedPort}`)
+    ) ||
+    activeRuntime?.detectedUrls?.[0];
   const activeServiceConflict = activeService ? conflictByServiceId.get(activeService.id) : undefined;
   const activeDepStatus = activeService ? depStatusByService[activeService.id] : undefined;
   const activeServiceIds = useMemo(
@@ -1053,216 +1096,238 @@ export function App() {
       )}
 
       {/* Main Split Floating Workspace with Primary Left Activity Rail */}
-      <div className="flex-1 flex min-h-0 gap-2 overflow-hidden">
-        <ActivityRail
-          effectiveRailTab={effectiveRailTab}
-          unhealthyServiceCount={unhealthyServiceCount}
-          scenarioCount={activeScenarioGroup?.scenarios?.length || 0}
-          mcpHubServerCount={mcpHubServerCount}
-          conflictCount={conflictByServiceId.size}
-          downloadingRuntimeCount={downloadingRuntimeCount}
-          hasSettingsNotice={hasSettingsNotice}
-          latestUpdateVersion={updateCheck?.hasUpdate ? updateCheck.latestVersion : undefined}
-          onSelectConsole={() => setActiveTab('console')}
-          onSelectHealth={() => setActiveTab('health')}
-          onSelectScenarios={() => {
-            if (!scenarioGroupId && activeScenarioGroup) {
-              setScenarioGroupId(activeScenarioGroup.id);
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <div className="shrink-0 mr-2 flex">
+          <ActivityRail
+            effectiveRailTab={effectiveRailTab}
+            unhealthyServiceCount={unhealthyServiceCount}
+            scenarioCount={activeScenarioGroup?.scenarios?.length || 0}
+            mcpHubServerCount={mcpHubServerCount}
+            conflictCount={conflictByServiceId.size}
+            downloadingRuntimeCount={downloadingRuntimeCount}
+            hasSettingsNotice={hasSettingsNotice}
+            latestUpdateVersion={updateCheck?.hasUpdate ? updateCheck.latestVersion : undefined}
+            onSelectConsole={() => setActiveTab('console')}
+            onSelectHealth={() => setActiveTab('health')}
+            onSelectScenarios={() => {
+              if (!scenarioGroupId && activeScenarioGroup) {
+                setScenarioGroupId(activeScenarioGroup.id);
+              }
+              setActiveTab('scenarios');
+            }}
+            onSelectMcpHub={() => setActiveTab('mcp_hub')}
+            onOpenPorts={() =>
+              setSettingsModal({
+                open: true,
+                tab: 'ports',
+                runtimeTab: 'installed',
+                runtimeKind: 'all',
+                runtimeServiceId: activeService?.id || null,
+              })
             }
-            setActiveTab('scenarios');
-          }}
-          onSelectMcpHub={() => setActiveTab('mcp_hub')}
-          onOpenPorts={() =>
-            setSettingsModal({
-              open: true,
-              tab: 'ports',
-              runtimeTab: 'installed',
-              runtimeKind: 'all',
-              runtimeServiceId: activeService?.id || null,
-            })
-          }
-          onOpenSettings={() => {
-            void loadRuntimes();
-            setSettingsModal({
-              open: true,
-              tab: updateCheck?.hasUpdate
-                ? 'update'
-                : conflictByServiceId.size > 0
-                  ? 'ports'
-                  : 'appearance',
-              runtimeTab: 'installed',
-              runtimeKind: 'all',
-              runtimeServiceId: activeService?.id || null,
-            });
-          }}
-        />
+            onOpenSettings={() => {
+              void loadRuntimes();
+              setSettingsModal({
+                open: true,
+                tab: updateCheck?.hasUpdate
+                  ? 'update'
+                  : conflictByServiceId.size > 0
+                    ? 'ports'
+                    : 'appearance',
+                runtimeTab: 'installed',
+                runtimeKind: 'all',
+                runtimeServiceId: activeService?.id || null,
+              });
+            }}
+          />
+        </div>
 
-        {showServicesSidebar && (
-          <>
-            <ServicesSidebar
-              config={config}
-              runtimes={runtimes}
-              effectivePorts={effectivePorts}
-              target={target}
-              width={sidebarWidth}
-              onSelectTarget={(t) => {
-                setTarget(t);
-                setGroupTab('console');
-              }}
-              onStartService={(id) => void handleStartService(id)}
-              onStopService={(id) => void handleStopService(id)}
-              onRestartService={(id) => void handleRestartService(id)}
-              onEditService={(svc) =>
-                setServiceModal({ open: true, editing: svc, prefill: null, defaultGroupId: null })
-              }
-              onDeleteService={handleDeleteService}
-              onCreateGroup={() => setGroupModal({ open: true, editing: null })}
-              onCreateServiceInGroup={(groupId) =>
-                setAddQuickModal({ open: true, defaultGroupId: groupId })
-              }
-              onAddServiceToGroup={(grp, serviceId) => {
-                if (grp.items.some((it) => it.serviceId === serviceId)) return;
-                const nextItems = [...grp.items, { serviceId, waitForReady: true, delayMs: 300 }];
+        <div
+          data-resizing={isResizingSidebar ? 'true' : 'false'}
+          aria-hidden={!showServicesSidebar}
+          style={{
+            width: showServicesSidebar ? `${sidebarWidth + 8}px` : '0px',
+            opacity: showServicesSidebar ? 1 : 0,
+            transform: showServicesSidebar ? 'none' : 'translateX(-8px)',
+            pointerEvents: showServicesSidebar ? undefined : 'none',
+          }}
+          className="sd-sidebar-dock shrink-0 h-full flex items-stretch overflow-hidden"
+        >
+          <ServicesSidebar
+            config={config}
+            runtimes={runtimes}
+            effectivePorts={effectivePorts}
+            target={target}
+            width={sidebarWidth}
+            onSelectTarget={(t) => {
+              setTarget(t);
+              setGroupTab('console');
+            }}
+            onStartService={(id) => void handleStartService(id)}
+            onStopService={(id) => void handleStopService(id)}
+            onRestartService={(id) => void handleRestartService(id)}
+            onEditService={(svc) =>
+              setServiceModal({ open: true, editing: svc, prefill: null, defaultGroupId: null })
+            }
+            onDeleteService={handleDeleteService}
+            onCreateGroup={() => setGroupModal({ open: true, editing: null })}
+            onCreateServiceInGroup={(groupId) =>
+              setAddQuickModal({ open: true, defaultGroupId: groupId })
+            }
+            onAddServiceToGroup={(grp, serviceId) => {
+              if (grp.items.some((it) => it.serviceId === serviceId)) return;
+              const nextItems = [...grp.items, { serviceId, waitForReady: true, delayMs: 300 }];
+              void api
+                .updateGroup(grp.id, { items: nextItems })
+                .then((updated) => {
+                  setConfig((prev) => ({
+                    ...prev,
+                    groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                  }));
+                  showToast(`已将服务加入分组「${grp.name}」`);
+                })
+                .catch((err: unknown) =>
+                  showToast(`加入分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                );
+            }}
+            onRemoveServiceFromGroup={(grp, serviceId) => {
+              const nextItems = grp.items.filter((it) => it.serviceId !== serviceId);
+              void api
+                .updateGroup(grp.id, { items: nextItems })
+                .then((updated) => {
+                  setConfig((prev) => ({
+                    ...prev,
+                    groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                  }));
+                  showToast(`已从分组「${grp.name}」移出`);
+                })
+                .catch((err: unknown) =>
+                  showToast(`移出分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                );
+            }}
+            onStartGroup={(grp) => {
+              setTarget({ kind: 'group', id: grp.id });
+              setGroupTab('console');
+              void api
+                .startGroup(grp.id, grp.defaultPresetName || undefined)
+                .catch((err: unknown) =>
+                  showToast(`启动分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                );
+            }}
+            onStopGroup={(grp) =>
+              void api
+                .stopGroup(grp.id)
+                .catch((err: unknown) =>
+                  showToast(`停止分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                )
+            }
+            onOpenGroupScenarios={(grp) => {
+              setScenarioGroupId(grp.id);
+              setActiveTab('scenarios');
+            }}
+            onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
+            onDeleteGroup={(grp) => {
+              if (window.confirm(`确定删除分组「${grp.name}」吗？（不会删除里面的服务本身）`)) {
                 void api
-                  .updateGroup(grp.id, { items: nextItems })
-                  .then((updated) => {
-                    setConfig((prev) => ({
-                      ...prev,
-                      groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
-                    }));
-                    showToast(`已将服务加入分组「${grp.name}」`);
-                  })
-                  .catch((err: unknown) =>
-                    showToast(`加入分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
-                  );
-              }}
-              onRemoveServiceFromGroup={(grp, serviceId) => {
-                const nextItems = grp.items.filter((it) => it.serviceId !== serviceId);
-                void api
-                  .updateGroup(grp.id, { items: nextItems })
-                  .then((updated) => {
-                    setConfig((prev) => ({
-                      ...prev,
-                      groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
-                    }));
-                    showToast(`已从分组「${grp.name}」移出`);
-                  })
-                  .catch((err: unknown) =>
-                    showToast(`移出分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
-                  );
-              }}
-              onStartGroup={(grp) => {
-                setTarget({ kind: 'group', id: grp.id });
-                setGroupTab('console');
-                void api
-                  .startGroup(grp.id, grp.defaultPresetName || undefined)
-                  .catch((err: unknown) =>
-                    showToast(`启动分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
-                  );
-              }}
-              onStopGroup={(grp) =>
-                void api
-                  .stopGroup(grp.id)
-                  .catch((err: unknown) =>
-                    showToast(`停止分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
-                  )
-              }
-              onOpenGroupScenarios={(grp) => {
-                setScenarioGroupId(grp.id);
-                setActiveTab('scenarios');
-              }}
-              onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
-              onDeleteGroup={(grp) => {
-                if (window.confirm(`确定删除分组「${grp.name}」吗？（不会删除里面的服务本身）`)) {
-                  void api
-                    .deleteGroup(grp.id)
-                    .then(() => {
-                      setConfig((prev) => ({
-                        ...prev,
-                        groups: prev.groups.filter((g) => g.id !== grp.id),
-                      }));
-                      if (target?.kind === 'group' && target.id === grp.id) setTarget(null);
-                    })
-                    .catch((err: unknown) =>
-                      showToast(`删除分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
-                    );
-                }
-              }}
-              onBatchAction={(action, ids) => {
-                void api
-                  .batchAction(action, ids)
+                  .deleteGroup(grp.id)
                   .then(() => {
-                    showToast(
-                      `已执行批量${action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启'} (${ids.length} 个服务)`
-                    );
+                    setConfig((prev) => ({
+                      ...prev,
+                      groups: prev.groups.filter((g) => g.id !== grp.id),
+                    }));
+                    if (target?.kind === 'group' && target.id === grp.id) setTarget(null);
                   })
                   .catch((err: unknown) =>
-                    showToast(`批量操作失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                    showToast(`删除分组失败: ${err instanceof Error ? err.message : String(err)}`, true)
                   );
-              }}
-            />
+              }
+            }}
+            onBatchAction={(action, ids) => {
+              void api
+                .batchAction(action, ids)
+                .then(() => {
+                  showToast(
+                    `已执行批量${action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启'} (${ids.length} 个服务)`
+                  );
+                })
+                .catch((err: unknown) =>
+                  showToast(`批量操作失败: ${err instanceof Error ? err.message : String(err)}`, true)
+                );
+            }}
+          />
 
-            {/* Subtle Floating Pill Drag Resizer */}
+          {/* Subtle Floating Pill Drag Resizer (8px gap slot) */}
+          <div
+            onMouseDown={startResizingSidebar}
+            onDoubleClick={resetSidebarWidth}
+            title="拖动调整侧栏宽度（双击恢复默认宽度）"
+            className="group w-2 shrink-0 cursor-col-resize flex items-center justify-center z-10"
+          >
             <div
-              onMouseDown={startResizingSidebar}
-              title="拖动调整侧栏宽度"
-              className="group w-2 -mx-1 shrink-0 cursor-col-resize flex items-center justify-center z-10"
-            >
-              <div className="w-[3px] h-10 rounded-full bg-transparent group-hover:bg-[var(--accent)]/80 transition-colors" />
-            </div>
-          </>
-        )}
+              className={`w-[3px] rounded-full transition-all duration-150 ${
+                isResizingSidebar
+                  ? 'h-14 bg-[var(--accent)]'
+                  : 'h-10 bg-transparent group-hover:bg-[var(--accent)]/80'
+              }`}
+            />
+          </div>
+        </div>
 
         {/* Right Floating Detail & Log Console Surface */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0 rounded-[20px] bg-[var(--surface-1)] shadow-[var(--shadow-card)] overflow-hidden">
           {activeTab === 'health' ? (
-            <Suspense
-              fallback={
-                <div className="flex-1 flex items-center justify-center text-xs text-[#8d94a3]">
-                  <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#56a8f5]" />
-                  正在加载服务健康度面板...
-                </div>
-              }
-            >
-              <ServiceHealthPanel
-                services={config.services}
-                runtimes={runtimes}
-                effectivePorts={effectivePorts}
-                conflictServiceIds={conflictServiceIds}
-                onJumpToService={(sid) => {
-                  setTarget({ kind: 'service', id: sid });
-                  setActiveTab('console');
-                }}
-                onShowToast={showToast}
-              />
-            </Suspense>
+            <div key="stage-health" className="sd-stage-enter flex-1 flex flex-col min-w-0 min-h-0">
+              <Suspense
+                fallback={
+                  <div className="flex-1 flex items-center justify-center text-xs text-[#8d94a3]">
+                    <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#56a8f5]" />
+                    正在加载服务健康度面板...
+                  </div>
+                }
+              >
+                <ServiceHealthPanel
+                  services={config.services}
+                  runtimes={runtimes}
+                  effectivePorts={effectivePorts}
+                  conflictServiceIds={conflictServiceIds}
+                  onJumpToService={(sid) => {
+                    setTarget({ kind: 'service', id: sid });
+                    setActiveTab('console');
+                  }}
+                  onShowToast={showToast}
+                />
+              </Suspense>
+            </div>
           ) : activeTab === 'mcp_hub' ? (
-            <Suspense
-              fallback={
-                <div className="flex-1 flex items-center justify-center text-xs text-[#8d94a3]">
-                  <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#56a8f5]" />
-                  正在加载 MCP Hub...
-                </div>
-              }
-            >
-              <McpHubPanel
-                mcpEnabled={config.mcp?.enabled !== false}
-                mcpMode={config.mcp?.mode}
-                onMcpConfigChanged={(mcp) => setConfig((prev) => ({ ...prev, mcp }))}
-                onOpenBuiltinMcpSettings={() => setSettingsModal({ open: true, tab: 'mcp' })}
-                onShowToast={showToast}
-              />
-            </Suspense>
+            <div key="stage-mcp-hub" className="sd-stage-enter flex-1 flex flex-col min-w-0 min-h-0">
+              <Suspense
+                fallback={
+                  <div className="flex-1 flex items-center justify-center text-xs text-[#8d94a3]">
+                    <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#56a8f5]" />
+                    正在加载 MCP Hub...
+                  </div>
+                }
+              >
+                <McpHubPanel
+                  mcpEnabled={config.mcp?.enabled !== false}
+                  mcpMode={config.mcp?.mode}
+                  onMcpConfigChanged={(mcp) => setConfig((prev) => ({ ...prev, mcp }))}
+                  onOpenBuiltinMcpSettings={() => setSettingsModal({ open: true, tab: 'mcp' })}
+                  onShowToast={showToast}
+                />
+              </Suspense>
+            </div>
           ) : activeTab === 'scenarios' ? (
-            <Suspense
-              fallback={
-                <div className="flex-1 flex items-center justify-center text-xs text-[#8d94a3]">
-                  <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#56a8f5]" />
-                  正在加载场景测试工作台...
-                </div>
-              }
-            >
-              <GroupScenariosPanel
+            <div key="stage-scenarios" className="sd-stage-enter flex-1 flex flex-col min-w-0 min-h-0">
+              <Suspense
+                fallback={
+                  <div className="flex-1 flex items-center justify-center text-xs text-[#8d94a3]">
+                    <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#56a8f5]" />
+                    正在加载场景测试工作台...
+                  </div>
+                }
+              >
+                <GroupScenariosPanel
               groups={config.groups}
               selectedGroup={activeScenarioGroup}
               services={config.services}
@@ -1317,11 +1382,13 @@ export function App() {
               onShowToast={showToast}
             />
             </Suspense>
+            </div>
           ) : activeService ? (
             <>
               {/* Service Hero Status Card & Sliding View Switcher */}
               <div
-                className={`shrink-0 mx-2.5 mt-2.5 px-3.5 py-2.5 rounded-[16px] border border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2.5 ${
+                key={`hero-svc-${activeService.id}`}
+                className={`sd-substage-enter shrink-0 mx-2.5 mt-2.5 px-3.5 py-2.5 rounded-[16px] border border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2.5 ${
                   activeRuntime?.status === 'running'
                     ? 'sd-hero-running'
                     : activeRuntime?.status === 'error'
@@ -1597,7 +1664,10 @@ export function App() {
               </div>
 
               {/* Body: Console OR Built-in Workspace File Editor */}
-              <div className="flex-1 min-h-0">
+              <div
+                key={`svc-body-${serviceTab}`}
+                className="sd-substage-enter flex-1 min-h-0 flex flex-col"
+              >
                 {serviceTab === 'files' ? (
                   <Suspense
                     fallback={
@@ -1663,44 +1733,51 @@ export function App() {
               </div>
             </>
           ) : activeGroup ? (
-            <GroupWorkspaceView
-              activeGroup={activeGroup}
-              services={config.services}
-              runtimes={runtimes}
-              effectivePorts={effectivePorts}
-              logStore={logStore}
-              serviceNameMap={serviceNameMap}
-              selectedGroupPresetName={selectedGroupPresetName}
-              groupTab={groupTab}
-              logFontSize={typography.logFontSize}
-              onChangeGroupTab={setGroupTab}
-              onOpenScenarios={() => {
-                setScenarioGroupId(activeGroup.id);
-                setActiveTab('scenarios');
-              }}
-              onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
-              onJumpToService={(sid) => {
-                setTarget({ kind: 'service', id: sid });
-                setActiveTab('console');
-              }}
-              onSaveGroup={async (gid, patch) => {
-                const updated = await api.updateGroup(gid, patch);
-                setConfig((prev) => ({
-                  ...prev,
-                  groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
-                }));
-                showToast('分组配置已保存');
-              }}
-              onChangeLogFontSize={(next) =>
-                setTypography((prev) => ({ ...prev, logFontSize: next }))
-              }
-              onShowToast={showToast}
-            />
+            <div
+              key={`stage-grp-${activeGroup.id}`}
+              className="sd-stage-enter flex-1 flex flex-col min-w-0 min-h-0"
+            >
+              <GroupWorkspaceView
+                activeGroup={activeGroup}
+                services={config.services}
+                runtimes={runtimes}
+                effectivePorts={effectivePorts}
+                logStore={logStore}
+                serviceNameMap={serviceNameMap}
+                selectedGroupPresetName={selectedGroupPresetName}
+                groupTab={groupTab}
+                logFontSize={typography.logFontSize}
+                onChangeGroupTab={setGroupTab}
+                onOpenScenarios={() => {
+                  setScenarioGroupId(activeGroup.id);
+                  setActiveTab('scenarios');
+                }}
+                onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
+                onJumpToService={(sid) => {
+                  setTarget({ kind: 'service', id: sid });
+                  setActiveTab('console');
+                }}
+                onSaveGroup={async (gid, patch) => {
+                  const updated = await api.updateGroup(gid, patch);
+                  setConfig((prev) => ({
+                    ...prev,
+                    groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                  }));
+                  showToast('分组配置已保存');
+                }}
+                onChangeLogFontSize={(next) =>
+                  setTypography((prev) => ({ ...prev, logFontSize: next }))
+                }
+                onShowToast={showToast}
+              />
+            </div>
           ) : (
-            <WelcomeDashboard
-              onInstallDemo={() => void handleInstallDemo()}
-              onAddService={() => setAddQuickModal({ open: true, defaultGroupId: null })}
-            />
+            <div key="stage-welcome" className="sd-stage-enter flex-1 flex flex-col min-w-0 min-h-0">
+              <WelcomeDashboard
+                onInstallDemo={() => void handleInstallDemo()}
+                onAddService={() => setAddQuickModal({ open: true, defaultGroupId: null })}
+              />
+            </div>
           )}
         </main>
       </div>
@@ -1724,84 +1801,92 @@ export function App() {
 
       <Suspense fallback={null}>
       {/* Command Palette */}
-      {paletteOpen && (
-        <CommandPalette
-          config={config}
-          runtimes={runtimes}
-          onClose={() => setPaletteOpen(false)}
-          onSelectTarget={(t) => {
-            setTarget(t);
-            setActiveTab('console');
-          }}
-          onStartService={(id) => void handleStartService(id)}
-          onStopService={(id) => void handleStopService(id)}
-          onStartGroup={(id) => {
-            const grp = config.groups.find((g) => g.id === id);
-            setTarget({ kind: 'group', id });
-            setActiveTab('console');
-            void api.startGroup(id, grp?.defaultPresetName || undefined);
-          }}
-          onEditService={(svc) =>
-            setServiceModal({ open: true, editing: svc, prefill: null, defaultGroupId: null })
-          }
-          onOpenPortManager={() => setSettingsModal({ open: true, tab: 'ports' })}
-          onOpenNewService={() => setAddQuickModal({ open: true, defaultGroupId: null })}
-          onOpenNewGroup={() => setGroupModal({ open: true, editing: null })}
-          onOpenCodeSearch={(mode) => openCodeSearch(mode)}
-        />
-      )}
+      <ModalPresence open={paletteOpen}>
+        {paletteOpen && (
+          <CommandPalette
+            config={config}
+            runtimes={runtimes}
+            onClose={() => setPaletteOpen(false)}
+            onSelectTarget={(t) => {
+              setTarget(t);
+              setActiveTab('console');
+            }}
+            onStartService={(id) => void handleStartService(id)}
+            onStopService={(id) => void handleStopService(id)}
+            onStartGroup={(id) => {
+              const grp = config.groups.find((g) => g.id === id);
+              setTarget({ kind: 'group', id });
+              setActiveTab('console');
+              void api.startGroup(id, grp?.defaultPresetName || undefined);
+            }}
+            onEditService={(svc) =>
+              setServiceModal({ open: true, editing: svc, prefill: null, defaultGroupId: null })
+            }
+            onOpenPortManager={() => setSettingsModal({ open: true, tab: 'ports' })}
+            onOpenNewService={() => setAddQuickModal({ open: true, defaultGroupId: null })}
+            onOpenNewGroup={() => setGroupModal({ open: true, editing: null })}
+            onOpenCodeSearch={(mode) => openCodeSearch(mode)}
+          />
+        )}
+      </ModalPresence>
 
       {/* Global IDEA-Style Code / Endpoint / File Search Modal */}
-      {codeSearchModal.open && (
-        <GlobalCodeSearchModal
-          config={config}
-          activeTarget={target}
-          initialMode={codeSearchModal.mode}
-          initialQuery={codeSearchModal.initialQuery}
-          fontSize={typography.logFontSize}
-          onClose={() => setCodeSearchModal((prev) => ({ ...prev, open: false }))}
-          onOpenLocation={handleOpenCodeLocation}
-          onShowToast={showToast}
-        />
-      )}
+      <ModalPresence open={codeSearchModal.open}>
+        {codeSearchModal.open && (
+          <GlobalCodeSearchModal
+            config={config}
+            activeTarget={target}
+            initialMode={codeSearchModal.mode}
+            initialQuery={codeSearchModal.initialQuery}
+            fontSize={typography.logFontSize}
+            onClose={() => setCodeSearchModal((prev) => ({ ...prev, open: false }))}
+            onOpenLocation={handleOpenCodeLocation}
+            onShowToast={showToast}
+          />
+        )}
+      </ModalPresence>
 
       {/* Modals & Drawers */}
-      {addQuickModal.open && (
-        <AddServiceQuickModal
-          groups={config.groups}
-          services={config.services}
-          defaultGroupId={addQuickModal.defaultGroupId}
-          onGroupCreated={(created) => {
-            setConfig((prev) => ({
-              ...prev,
-              groups: prev.groups.some((g) => g.id === created.id)
-                ? prev.groups
-                : [...prev.groups, created],
-            }));
-          }}
-          onEditExistingService={(svc) => {
-            setAddQuickModal({ open: false });
-            setServiceModal({ open: true, editing: svc, prefill: null, defaultGroupId: null });
-          }}
-          onClose={() => setAddQuickModal({ open: false })}
-          onProceed={(prefill) => {
-            setAddQuickModal({ open: false });
-            setServiceModal({
-              open: true,
-              editing: null,
-              prefill,
-              defaultGroupId: prefill.groupId,
-            });
-          }}
-        />
-      )}
+      <ModalPresence open={addQuickModal.open}>
+        {addQuickModal.open && (
+          <AddServiceQuickModal
+            groups={config.groups}
+            services={config.services}
+            defaultGroupId={addQuickModal.defaultGroupId}
+            onGroupCreated={(created) => {
+              setConfig((prev) => ({
+                ...prev,
+                groups: prev.groups.some((g) => g.id === created.id)
+                  ? prev.groups
+                  : [...prev.groups, created],
+              }));
+            }}
+            onEditExistingService={(svc) => {
+              setAddQuickModal({ open: false });
+              setServiceModal({ open: true, editing: svc, prefill: null, defaultGroupId: null });
+            }}
+            onClose={() => setAddQuickModal({ open: false })}
+            onProceed={(prefill) => {
+              setAddQuickModal({ open: false });
+              setServiceModal({
+                open: true,
+                editing: null,
+                prefill,
+                defaultGroupId: prefill.groupId,
+              });
+            }}
+          />
+        )}
+      </ModalPresence>
 
-      {serviceModal.open && (
-        <ServiceEditorModal
+      <ModalPresence open={serviceModal.open}>
+        {serviceModal.open && (
+          <ServiceEditorModal
           initial={serviceModal.editing}
           prefill={serviceModal.prefill}
           installedRuntimes={installedRuntimes}
           groups={config.groups}
+          services={config.services}
           defaultGroupId={serviceModal.defaultGroupId}
           depStatus={
             serviceModal.editing ? depStatusByService[serviceModal.editing.id] || null : null
@@ -1907,43 +1992,47 @@ export function App() {
             }
           }}
         />
-      )}
+        )}
+      </ModalPresence>
 
-      {groupModal.open && (
-        <GroupEditorModal
-          initial={groupModal.editing}
-          services={config.services}
-          onClose={() => setGroupModal({ open: false })}
-          onSave={async (payload, existingId) => {
-            try {
-              if (existingId) {
-                const updated = await api.updateGroup(existingId, payload);
-                setConfig((prev) => ({
-                  ...prev,
-                  groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
-                }));
-                showToast('自定义分组已更新');
-              } else {
-                const created = await api.createGroup(payload);
-                setConfig((prev) => ({
-                  ...prev,
-                  groups: prev.groups.some((g) => g.id === created.id)
-                    ? prev.groups.map((g) => (g.id === created.id ? created : g))
-                    : [...prev.groups, created],
-                }));
-                setTarget({ kind: 'group', id: created.id });
-                showToast(`已创建自定义分组：${created.name}`);
+      <ModalPresence open={groupModal.open}>
+        {groupModal.open && (
+          <GroupEditorModal
+            initial={groupModal.editing}
+            services={config.services}
+            onClose={() => setGroupModal({ open: false })}
+            onSave={async (payload, existingId) => {
+              try {
+                if (existingId) {
+                  const updated = await api.updateGroup(existingId, payload);
+                  setConfig((prev) => ({
+                    ...prev,
+                    groups: prev.groups.map((g) => (g.id === updated.id ? updated : g)),
+                  }));
+                  showToast('自定义分组已更新');
+                } else {
+                  const created = await api.createGroup(payload);
+                  setConfig((prev) => ({
+                    ...prev,
+                    groups: prev.groups.some((g) => g.id === created.id)
+                      ? prev.groups.map((g) => (g.id === created.id ? created : g))
+                      : [...prev.groups, created],
+                  }));
+                  setTarget({ kind: 'group', id: created.id });
+                  showToast(`已创建自定义分组：${created.name}`);
+                }
+              } catch (err: unknown) {
+                showToast(`保存分组失败: ${err instanceof Error ? err.message : String(err)}`, true);
+                throw err;
               }
-            } catch (err: unknown) {
-              showToast(`保存分组失败: ${err instanceof Error ? err.message : String(err)}`, true);
-              throw err;
-            }
-          }}
-        />
-      )}
+            }}
+          />
+        )}
+      </ModalPresence>
 
-      {settingsModal.open && (
-        <SettingsModal
+      <ModalPresence open={settingsModal.open}>
+        {settingsModal.open && (
+          <SettingsModal
           initialTab={settingsModal.tab}
           theme={theme}
           onChangeTheme={setTheme}
@@ -2028,19 +2117,24 @@ export function App() {
               .catch(() => {});
           }}
         />
-      )}
+        )}
+      </ModalPresence>
       </Suspense>
 
       {/* Floating Pill Toast Notification */}
-      {toast && (
-        <div
-          className={`sd-panel-enter fixed bottom-10 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full shadow-[var(--shadow-pop)] border text-xs font-medium max-w-[90vw] ${
-            toast.isError
-              ? 'border-[#f75464]/50 text-[var(--err-text)] bg-[var(--surface-2)]'
-              : 'border-[var(--accent)]/40 text-[var(--text-primary)] bg-[var(--surface-2)]'
-          }`}
-        >
-          {toast.msg}
+      {toastPresence.mounted && lastToastRef.current && (
+        <div className="fixed bottom-10 left-1/2 -translate-x-1/2 z-50 max-w-[90vw] pointer-events-none">
+          <div
+            className={`${
+              toastPresence.exiting ? 'sd-toast-exit' : 'sd-panel-enter'
+            } pointer-events-auto px-4 py-2 rounded-full shadow-[var(--shadow-pop)] border text-xs font-medium ${
+              lastToastRef.current.isError
+                ? 'border-[#f75464]/50 text-[var(--err-text)] bg-[var(--surface-2)]'
+                : 'border-[var(--accent)]/40 text-[var(--text-primary)] bg-[var(--surface-2)]'
+            }`}
+          >
+            {lastToastRef.current.msg}
+          </div>
         </div>
       )}
     </div>

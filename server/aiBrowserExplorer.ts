@@ -8,10 +8,21 @@ import type {
   AppConfig,
   BrowserAction,
   BrowserActionKind,
+  BrowserNetworkAnomaly,
   BrowserScreenshotArtifact,
+  PageHtmlDigest,
   ServiceConfig,
 } from '../shared/types.js';
 import { getEffectiveAiCliConfig, invokeAiCli } from './aiCli.js';
+import {
+  buildCrossEndDiagnosisBundle,
+  buildServiceRuntimeTruth,
+  formatCrossEndDiagnosisForPrompt,
+} from './crossEndDiagnosis.js';
+import {
+  buildEntryUrl,
+  resolveEffectiveServiceBasePath,
+} from './frontendProjectAnalyzer.js';
 import {
   CdpClient,
   DOM_FINDER_SNIPPET,
@@ -79,6 +90,7 @@ function buildExplorePrompt(params: {
   recordedActions: BrowserAction[];
   consoleErrors: string[];
   networkErrors: string[];
+  diagnosisContext?: string;
   lastError?: string;
 }): string {
   const {
@@ -90,6 +102,7 @@ function buildExplorePrompt(params: {
     recordedActions,
     consoleErrors,
     networkErrors,
+    diagnosisContext,
     lastError,
   } = params;
 
@@ -141,6 +154,7 @@ function buildExplorePrompt(params: {
     snapshot.bodyText || '(空白页)',
     consoleErrors.length > 0 ? `\n- 浏览器 Console 报错:\n${consoleErrors.slice(-5).join('\n')}` : '',
     networkErrors.length > 0 ? `\n- 失败网络请求:\n${networkErrors.slice(-5).join('\n')}` : '',
+    diagnosisContext ? `\n${diagnosisContext}` : '',
     ``,
     `## 已执行动作历史`,
     histLines.length > 0 ? histLines.join('\n') : '(尚未执行动作)',
@@ -470,12 +484,22 @@ export async function aiExploreBrowserPage(
   const allRuntimes = await discoverAllRuntimes(config);
   const { preview, spawnEnv } = resolveServiceExecution(service, config, undefined, undefined, allRuntimes);
   const liveRt = pm.getRuntime(service.id);
-  const activePort = liveRt.detectedPort ?? preview.port ?? service.port;
-  const baseUrl = activePort ? `http://127.0.0.1:${activePort}` : undefined;
+  const activePort = liveRt.actualPort ?? liveRt.detectedPort ?? preview.port ?? service.port;
+  const effectiveBasePath = preview.basePath ?? resolveEffectiveServiceBasePath(service);
+  const baseUrl =
+    liveRt.entryUrl ||
+    preview.entryUrl ||
+    (activePort ? buildEntryUrl(activePort, effectiveBasePath, '127.0.0.1') : undefined);
   const cliEnv: NodeJS.ProcessEnv = {
     ...spawnEnv,
     SERVICEDECK_SERVICE_NAME: service.name,
-    ...(baseUrl ? { SERVICEDECK_SERVICE_URL: baseUrl, SERVICEDECK_SERVICE_PORT: String(activePort) } : {}),
+    ...(baseUrl
+      ? {
+          SERVICEDECK_SERVICE_URL: baseUrl.replace(/\/+$/, ''),
+          SERVICEDECK_SERVICE_ENTRY_URL: baseUrl,
+          ...(activePort ? { SERVICEDECK_SERVICE_PORT: String(activePort) } : {}),
+        }
+      : {}),
   };
 
   const debugPort = await getFreePort();
@@ -565,6 +589,25 @@ export async function aiExploreBrowserPage(
         `[Round ${round}/${maxRounds}] 观察页面 ${snapshot.url}（可交互元素 ${snapshot.elements?.length || 0} 个）`
       );
 
+      let roundHtmlDigest: PageHtmlDigest | undefined;
+      let diagnosisContext: string | undefined;
+      if (
+        (snapshot.elements?.length || 0) === 0 ||
+        client.consoleErrors.length > 0 ||
+        client.networkAnomalies.length > 0
+      ) {
+        roundHtmlDigest = await client.capturePageHtmlDigest();
+        const curRt = pm.getRuntime(service.id);
+        const truth = buildServiceRuntimeTruth(service, curRt, pm.getLogs(service.id, 80));
+        const bundle = buildCrossEndDiagnosisBundle({
+          networkAnomalies: client.networkAnomalies,
+          pageHtmlDigest: roundHtmlDigest,
+          serviceRuntimeTruth: [truth],
+          consoleErrors: client.consoleErrors,
+        });
+        diagnosisContext = formatCrossEndDiagnosisForPrompt(bundle);
+      }
+
       const prompt = buildExplorePrompt({
         service,
         goal,
@@ -574,6 +617,7 @@ export async function aiExploreBrowserPage(
         recordedActions,
         consoleErrors: client.consoleErrors,
         networkErrors: client.networkErrors,
+        diagnosisContext,
         lastError: lastActionError,
       });
       lastActionError = undefined;
@@ -618,6 +662,7 @@ export async function aiExploreBrowserPage(
             label: 'AI 探索完成截图',
           });
         }
+        const finalDigest = !plan.passed ? await client.capturePageHtmlDigest() : undefined;
         const summary = plan.summary || plan.thought || 'AI 页面探索已完成';
         logs.push(`✓ 探索结束（passed=${plan.passed}）：${summary}`);
         return {
@@ -628,6 +673,8 @@ export async function aiExploreBrowserPage(
           screenshots,
           browserConsoleErrors: client.consoleErrors,
           browserNetworkErrors: client.networkErrors,
+          networkAnomalies: client.networkAnomalies,
+          pageHtmlDigest: finalDigest,
           rounds: roundsExecuted,
           log: logs.join('\n'),
           cliUsed,
@@ -639,6 +686,7 @@ export async function aiExploreBrowserPage(
     if (screenshots.length === 0) {
       await captureShot('达到最大轮次截图');
     }
+    const maxRoundsDigest = await client.capturePageHtmlDigest();
     return {
       ok: true,
       passed: false,
@@ -647,6 +695,8 @@ export async function aiExploreBrowserPage(
       screenshots,
       browserConsoleErrors: client.consoleErrors,
       browserNetworkErrors: client.networkErrors,
+      networkAnomalies: client.networkAnomalies,
+      pageHtmlDigest: maxRoundsDigest,
       rounds: roundsExecuted,
       log: logs.join('\n'),
       cliUsed,
@@ -655,7 +705,12 @@ export async function aiExploreBrowserPage(
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     logs.push(`✖ 探索中断: ${msg}`);
-    if (client) await captureShot('探索异常现场截图');
+    let errDigest: PageHtmlDigest | undefined;
+    const anomalies: BrowserNetworkAnomaly[] = client?.networkAnomalies || [];
+    if (client) {
+      await captureShot('探索异常现场截图');
+      errDigest = await client.capturePageHtmlDigest();
+    }
     return {
       ok: false,
       passed: false,
@@ -664,6 +719,8 @@ export async function aiExploreBrowserPage(
       screenshots,
       browserConsoleErrors: client?.consoleErrors || [],
       browserNetworkErrors: client?.networkErrors || [],
+      networkAnomalies: anomalies,
+      pageHtmlDigest: errDigest,
       rounds: roundsExecuted,
       log: logs.join('\n'),
       cliUsed,

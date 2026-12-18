@@ -447,7 +447,7 @@ export const api = {
     groupId: string,
     scenarioId: string,
     body?: {
-      mode?: 'playwright_ai' | 'playwright_replay' | 'ai' | 'frozen_replay';
+      mode?: 'playwright_ai' | 'playwright_replay' | 'ai' | 'frozen_replay' | 'api_only';
       presetName?: string;
       headed?: boolean;
       inputValues?: Record<string, string>;
@@ -534,6 +534,11 @@ export const api = {
       springProfiles: string[];
       envFiles: string[];
       port?: number;
+      portExplicit?: boolean;
+      basePath?: string;
+      entryUrl?: string;
+      recommendedCommand?: string;
+      framework?: string;
     }>('/api/system/inspect-launch-options', {
       method: 'POST',
       body: JSON.stringify({ path, command, wslDistro }),

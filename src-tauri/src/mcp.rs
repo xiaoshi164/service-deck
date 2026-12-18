@@ -90,7 +90,7 @@ fn build_mcp_diagnosis_bundle(
 ) -> (Value, Vec<u64>, Option<Vec<String>>) {
     let mut err_entries: Vec<&LogEntry> = logs
         .iter()
-        .filter(|l| l.level == "ERROR" || l.stream == "stderr")
+        .filter(|l| l.level == "ERROR")
         .rev()
         .take(12)
         .collect();
@@ -226,16 +226,34 @@ pub(crate) fn resolve_service_probe_url(
     rt: Option<&ServiceRuntime>,
     raw_path: &str,
 ) -> Result<String, String> {
-    let trimmed = raw_path.trim();
-    let path_part = if trimmed.is_empty() {
-        "/".to_string()
-    } else if trimmed.starts_with('/') {
-        trimmed.to_string()
-    } else {
-        format!("/{}", trimmed)
-    };
-    if let Some(port) = rt.and_then(|r| r.detected_port).or(svc.port) {
-        return Ok(format!("http://127.0.0.1:{}{}", port, path_part));
+    if let Some(raw_entry) = rt
+        .and_then(|r| r.entry_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut normalized = raw_entry.to_string();
+        if let Ok(mut u) = reqwest::Url::parse(&normalized) {
+            if matches!(u.host_str(), Some("0.0.0.0") | Some("::")) {
+                let _ = u.set_host(Some("127.0.0.1"));
+                normalized = u.to_string();
+            }
+        }
+        return Ok(crate::frontend_analyzer::join_service_entry_url(
+            &normalized,
+            Some(raw_path),
+        ));
+    }
+    if let Some(port) = rt
+        .and_then(|r| r.actual_port.or(r.detected_port))
+        .or(svc.port)
+    {
+        let eff_bp = crate::frontend_analyzer::resolve_effective_service_base_path(svc);
+        let base_entry =
+            crate::frontend_analyzer::build_entry_url(port, eff_bp.as_deref(), "127.0.0.1");
+        return Ok(crate::frontend_analyzer::join_service_entry_url(
+            &base_entry,
+            Some(raw_path),
+        ));
     }
     Err(format!(
         "服务「{}」未配置端口且尚未探测到监听端口，请传入显式 `url` 或为服务配置端口。",
@@ -563,7 +581,11 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                             s.active_preset_id.as_deref().and_then(|pid| s.presets.iter().find(|p| p.id == pid).map(|p| p.name.clone()))
                         }),
                         "availablePresets": s.presets.iter().map(|p| &p.name).collect::<Vec<_>>(),
-                        "port": rt.and_then(|r| r.detected_port).or(s.port),
+                        "port": rt.and_then(|r| r.actual_port.or(r.detected_port)).or(s.port),
+                        "configuredPort": rt.and_then(|r| r.configured_port).or(s.port),
+                        "actualPort": rt.and_then(|r| r.actual_port),
+                        "basePath": s.base_path,
+                        "entryUrl": rt.and_then(|r| r.entry_url.as_ref()),
                         "urls": rt.map(|r| &r.detected_urls),
                         "startupDurationMs": rt.and_then(|r| r.startup_duration_ms),
                         "prevStartupDurationMs": rt.and_then(|r| r.prev_startup_duration_ms),
@@ -631,8 +653,17 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             if args.get("detail").and_then(Value::as_str) != Some("full") {
                 return Ok(json!({
                     "service": { "id": svc.id, "name": svc.name },
-                    "runtime": { "status": rt.status, "pid": rt.pid.filter(|_| rt.wsl_distro.is_none()), "port": rt.detected_port.or(svc.port),
-                        "lastError": rt.last_error, "errorCount": rt.error_count, "warnCount": rt.warn_count }
+                    "runtime": {
+                        "status": rt.status,
+                        "pid": rt.pid.filter(|_| rt.wsl_distro.is_none()),
+                        "port": rt.actual_port.or(rt.detected_port).or(svc.port),
+                        "configuredPort": rt.configured_port.or(svc.port),
+                        "actualPort": rt.actual_port,
+                        "entryUrl": rt.entry_url,
+                        "lastError": rt.last_error,
+                        "errorCount": rt.error_count,
+                        "warnCount": rt.warn_count
+                    }
                 }).to_string());
             }
             let all_runtimes = discover_all_runtimes(&cfg).await;
@@ -960,7 +991,8 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                             "waitOutcome": wait_outcome,
                             "timedOut": timed_out,
                             "readiness": rt.and_then(|r| r.readiness.as_ref()),
-                            "port": rt.and_then(|r| r.detected_port).or_else(|| svc.and_then(|s| s.port)),
+                            "port": rt.and_then(|r| r.actual_port.or(r.detected_port)).or_else(|| svc.and_then(|s| s.port)),
+                            "entryUrl": rt.and_then(|r| r.entry_url.as_ref()),
                             "blockedReason": blocked_reason,
                         })
                     })
@@ -1054,7 +1086,7 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             let raw_diag = diagnose_latest_failure(&logs, Some(&svc), Some(&rt_owned), true);
             let (diag_out, recent_error_log_ids, recent_error_logs) =
                 build_mcp_diagnosis_bundle(&logs, raw_diag.as_ref(), include_excerpt, max_bytes);
-            let port = rt_owned.detected_port.or(svc.port);
+            let port = rt_owned.actual_port.or(rt_owned.detected_port).or(svc.port);
             let healthy = rt_owned.status == ServiceRuntimeStatus::Running
                 && raw_diag.is_none()
                 && rt_owned.error_count == 0;
@@ -1075,6 +1107,10 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                     "name": svc.name,
                     "type": svc.r#type,
                     "port": port,
+                    "configuredPort": rt_owned.configured_port.or(svc.port),
+                    "actualPort": rt_owned.actual_port,
+                    "basePath": svc.base_path,
+                    "entryUrl": rt_owned.entry_url,
                     "urls": rt_owned.detected_urls,
                 },
                 "status": rt_owned.status,
@@ -1365,7 +1401,10 @@ async fn execute_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 "status": rt_owned.status,
                 "readiness": rt_owned.readiness,
                 "pid": rt_owned.pid.filter(|_| rt_owned.wsl_distro.is_none()),
-                "port": rt_owned.detected_port.or(latest_svc.port),
+                "port": rt_owned.actual_port.or(rt_owned.detected_port).or(latest_svc.port),
+                "configuredPort": rt_owned.configured_port.or(latest_svc.port),
+                "actualPort": rt_owned.actual_port,
+                "entryUrl": rt_owned.entry_url,
                 "urls": rt_owned.detected_urls,
                 "startupDurationMs": rt_owned.startup_duration_ms,
                 "errorCount": rt_owned.error_count,

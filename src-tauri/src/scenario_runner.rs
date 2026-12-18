@@ -462,7 +462,28 @@ impl ScenarioRunner {
             &all_runtimes,
         );
         let live_rt = self.pm.get_runtime(&service.id).await;
-        let active_port = live_rt.detected_port.or(resolved.preview.port).or(service.port);
+        let active_port = live_rt
+            .actual_port
+            .or(live_rt.detected_port)
+            .or(resolved.preview.port)
+            .or(service.port);
+        let browser_entry_url = live_rt
+            .entry_url
+            .clone()
+            .or_else(|| resolved.preview.entry_url.clone())
+            .or_else(|| {
+                active_port.map(|p| {
+                    crate::frontend_analyzer::build_entry_url(
+                        p,
+                        resolved
+                            .preview
+                            .base_path
+                            .as_deref()
+                            .or(service.base_path.as_deref()),
+                        "127.0.0.1",
+                    )
+                })
+            });
         let mut step_env = resolved.spawn_env;
         step_env.insert("SERVICEDECK_SERVICE_NAME".into(), service.name.clone());
         step_env.insert(
@@ -471,10 +492,14 @@ impl ScenarioRunner {
         );
         if let Some(p) = active_port {
             step_env.insert("SERVICEDECK_SERVICE_PORT".into(), p.to_string());
-            step_env.insert(
-                "SERVICEDECK_SERVICE_URL".into(),
-                format!("http://127.0.0.1:{}", p),
-            );
+            let clean_url = browser_entry_url
+                .as_deref()
+                .map(|u| u.trim_end_matches('/').to_string())
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}", p));
+            step_env.insert("SERVICEDECK_SERVICE_URL".into(), clean_url);
+            if let Some(ref eu) = browser_entry_url {
+                step_env.insert("SERVICEDECK_SERVICE_ENTRY_URL".into(), eu.clone());
+            }
         }
 
         for idx in 0..scenario.steps.len() {
@@ -512,7 +537,9 @@ impl ScenarioRunner {
                         idx,
                         &step,
                         &ctrl,
-                        step_env.get("SERVICEDECK_SERVICE_URL").map(String::as_str),
+                        browser_entry_url
+                            .as_deref()
+                            .or_else(|| step_env.get("SERVICEDECK_SERVICE_URL").map(String::as_str)),
                     )
                     .await
                 }

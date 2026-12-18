@@ -4,9 +4,9 @@ use crate::browser_runner::{
 };
 use crate::group_scenario_runner::{ActiveGroupRunCtrl, GroupScenarioRunner};
 use crate::models::{
-    now_ms, AiCliConfig, AiCliProviderId, AppConfig, BrowserScreenshotArtifact,
-    CorrelatedServiceError, GroupScenario, GroupScenarioCheckpoint, GroupScenarioRunRecord,
-    ServiceConfig, ServiceGroup,
+    now_ms, AiCliConfig, AiCliProviderId, AppConfig, BrowserNetworkAnomaly,
+    BrowserScreenshotArtifact, CorrelatedServiceError, GroupScenario, GroupScenarioCheckpoint,
+    GroupScenarioRunRecord, PageHtmlDigest, ServiceConfig, ServiceGroup,
 };
 use crate::playwright_auth_vault::{format_prompt_input_lines, resolve_effective_scenario_inputs};
 use crate::port_manager::{hide_window, terminate_process_tree_verified};
@@ -428,6 +428,10 @@ struct PlaywrightEvidence {
     #[serde(default)]
     browser_network_errors: Vec<String>,
     #[serde(default)]
+    network_anomalies: Vec<BrowserNetworkAnomaly>,
+    #[serde(default)]
+    page_html_digest: Option<PageHtmlDigest>,
+    #[serde(default)]
     auth_state_roles: Vec<String>,
     final_page_url: Option<String>,
     #[serde(default)]
@@ -533,6 +537,7 @@ fn evaluate_playwright_hard_gates(
     report_stats: &PlaywrightReportStats,
     evidence: Option<&PlaywrightEvidence>,
     correlated_backend_errors: &[CorrelatedServiceError],
+    api_only: bool,
 ) -> Result<(), String> {
     if !spec_validation.ok {
         return Err(spec_validation
@@ -560,41 +565,44 @@ fn evaluate_playwright_hard_gates(
         );
     }
 
-    let shots = evidence.map(|e| e.screenshots.as_slice()).unwrap_or(&[]);
-    if shots.is_empty() {
-        return Err(
-            "硬门禁拦截：测试未留存任何真实浏览器截图（请使用 sd.checkpoint 或 sd.shot）".into(),
-        );
-    }
+    if !api_only {
+        let shots = evidence.map(|e| e.screenshots.as_slice()).unwrap_or(&[]);
+        if shots.is_empty() {
+            return Err(
+                "硬门禁拦截：测试未留存任何真实浏览器截图（请使用 sd.checkpoint 或 sd.shot）"
+                    .into(),
+            );
+        }
 
-    let allow_auth_gate = is_negative_auth_goal(goal, expected_outcome);
-    if !allow_auth_gate {
-        if shots.iter().all(|s| s.on_login_gate) {
-            return Err(
-                "硬门禁拦截：全部浏览器截图均停留在权限/登录页面，未成功登录或进入目标业务页面"
-                    .into(),
-            );
-        }
-        let final_on_gate = shots.last().map(|s| s.on_login_gate).unwrap_or(false)
-            || evidence.map(|e| e.final_on_login_gate).unwrap_or(false);
-        if final_on_gate {
-            return Err(
-                "硬门禁拦截：测试结束时页面仍停留在权限/登录页面（如被重定向回登录墙），未完成目标业务闭环"
-                    .into(),
-            );
-        }
-        let hashes: HashSet<&str> = shots
-            .iter()
-            .filter_map(|s| s.sha256.as_deref())
-            .filter(|h| !h.is_empty())
-            .collect();
-        if shots.len() >= 2
-            && hashes.len() == 1
-            && shots.last().map(|s| s.on_login_gate).unwrap_or(false)
-        {
-            return Err(
-                "硬门禁拦截：多张截图画面完全静止且停留在登录页，业务流程未推进".into(),
-            );
+        let allow_auth_gate = is_negative_auth_goal(goal, expected_outcome);
+        if !allow_auth_gate {
+            if shots.iter().all(|s| s.on_login_gate) {
+                return Err(
+                    "硬门禁拦截：全部浏览器截图均停留在权限/登录页面，未成功登录或进入目标业务页面"
+                        .into(),
+                );
+            }
+            let final_on_gate = shots.last().map(|s| s.on_login_gate).unwrap_or(false)
+                || evidence.map(|e| e.final_on_login_gate).unwrap_or(false);
+            if final_on_gate {
+                return Err(
+                    "硬门禁拦截：测试结束时页面仍停留在权限/登录页面（如被重定向回登录墙），未完成目标业务闭环"
+                        .into(),
+                );
+            }
+            let hashes: HashSet<&str> = shots
+                .iter()
+                .filter_map(|s| s.sha256.as_deref())
+                .filter(|h| !h.is_empty())
+                .collect();
+            if shots.len() >= 2
+                && hashes.len() == 1
+                && shots.last().map(|s| s.on_login_gate).unwrap_or(false)
+            {
+                return Err(
+                    "硬门禁拦截：多张截图画面完全静止且停留在登录页，业务流程未推进".into(),
+                );
+            }
         }
     }
 
@@ -671,140 +679,8 @@ pub(crate) fn with_fast_single_shot_ai_cfg(ai_cfg: &AiCliConfig) -> AiCliConfig 
     next
 }
 
-fn collect_frontend_ui_hints(svc: &ServiceConfig, is_primary: bool) -> String {
-    if svc.cwd.is_empty() {
-        return String::new();
-    }
-    let cwd = Path::new(&svc.cwd);
-    let html_candidates = [cwd.join("public").join("index.html"), cwd.join("index.html")];
-    let js_candidates = [
-        cwd.join("public").join("app.js"),
-        cwd.join("public").join("main.js"),
-        cwd.join("src").join("App.tsx"),
-        cwd.join("src").join("App.jsx"),
-    ];
-    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
-    static TESTID_RE: OnceLock<Regex> = OnceLock::new();
-    static QUICK_PAIR_RE: OnceLock<Regex> = OnceLock::new();
-    static FILL_RE: OnceLock<Regex> = OnceLock::new();
-    static BODY_RE: OnceLock<Regex> = OnceLock::new();
-    static SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
-    static WS_RE: OnceLock<Regex> = OnceLock::new();
-    static JS_TESTID_RE: OnceLock<Regex> = OnceLock::new();
-    static API_ROUTE_RE: OnceLock<Regex> = OnceLock::new();
-    static KEY_LINE_RE: OnceLock<Regex> = OnceLock::new();
-
-    let title_re = TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>([\s\S]*?)</title>").unwrap());
-    let testid_re =
-        TESTID_RE.get_or_init(|| Regex::new(r#"data-testid=["']([^"']+)["']"#).unwrap());
-    let quick_pair_re = QUICK_PAIR_RE.get_or_init(|| {
-        Regex::new(r#"data-quick-user=["']([^"']+)["'][^>]*data-quick-pass=["']([^"']+)["']"#)
-            .unwrap()
-    });
-    let fill_re = FILL_RE.get_or_init(|| Regex::new(r#"data-fill=["']([^"']+)["']"#).unwrap());
-    let body_re = BODY_RE.get_or_init(|| Regex::new(r"(?is)<body[^>]*>([\s\S]*?)</body>").unwrap());
-    let script_re = SCRIPT_RE.get_or_init(|| Regex::new(r"(?is)<script[\s\S]*?</script>").unwrap());
-    let ws_re = WS_RE.get_or_init(|| Regex::new(r"\s+").unwrap());
-    let js_testid_re =
-        JS_TESTID_RE.get_or_init(|| Regex::new(r#"data-testid=["'`]([^"'`]+)["'`]"#).unwrap());
-    let api_route_re = API_ROUTE_RE
-        .get_or_init(|| Regex::new(r#"['"`](/api/[a-zA-Z0-9_/${}-]+)['"`]"#).unwrap());
-    let key_line_re = KEY_LINE_RE.get_or_init(|| {
-        Regex::new(r"(?i)(data-testid|addEventListener|api\(|fetch\(|quick-user|data-fill|checkout|order|login|APPROVED|PENDING|showToast)").unwrap()
-    });
-
-    let mut parts = Vec::new();
-    let mut primary_html = String::new();
-    for f in html_candidates {
-        if let Ok(html) = fs::read_to_string(&f) {
-            if let Some(caps) = title_re.captures(&html) {
-                if let Some(m) = caps.get(1) {
-                    let t = m.as_str().trim();
-                    if !t.is_empty() {
-                        parts.push(format!("页面标题=\"{}\"", t));
-                    }
-                }
-            }
-            let tids: Vec<String> = testid_re
-                .captures_iter(&html)
-                .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
-                .take(45)
-                .collect();
-            if !tids.is_empty() {
-                parts.push(format!("静态data-testid=[{}]", tids.join(", ")));
-            }
-            let mut quicks: Vec<String> = Vec::new();
-            for c in quick_pair_re.captures_iter(&html) {
-                if let (Some(u), Some(p)) = (c.get(1), c.get(2)) {
-                    quicks.push(format!("{}/{}", u.as_str(), p.as_str()));
-                }
-            }
-            for c in fill_re.captures_iter(&html) {
-                if let Some(m) = c.get(1) {
-                    quicks.push(m.as_str().to_string());
-                }
-            }
-            if !quicks.is_empty() {
-                quicks.truncate(8);
-                parts.push(format!("内置测试账号=[{}]", quicks.join(", ")));
-            }
-            if is_primary {
-                let raw_body = body_re
-                    .captures(&html)
-                    .and_then(|c| c.get(1).map(|m| m.as_str()))
-                    .unwrap_or(&html);
-                let no_script = script_re.replace_all(raw_body, "");
-                let compact = ws_re.replace_all(&no_script, " ");
-                primary_html = compact.trim().chars().take(2600).collect();
-            }
-            break;
-        }
-    }
-
-    let mut primary_js = String::new();
-    for jf in js_candidates {
-        if let Ok(js) = fs::read_to_string(&jf) {
-            let mut seen_tid = HashSet::new();
-            let dyn_tids: Vec<String> = js_testid_re
-                .captures_iter(&js)
-                .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
-                .filter(|x| seen_tid.insert(x.clone()))
-                .take(25)
-                .collect();
-            if !dyn_tids.is_empty() {
-                parts.push(format!("动态data-testid=[{}]", dyn_tids.join(", ")));
-            }
-            let mut seen_api = HashSet::new();
-            let apis: Vec<String> = api_route_re
-                .captures_iter(&js)
-                .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
-                .filter(|x| seen_api.insert(x.clone()))
-                .take(20)
-                .collect();
-            if !apis.is_empty() {
-                parts.push(format!("前端接口=[{}]", apis.join(", ")));
-            }
-            if is_primary {
-                let lines: Vec<&str> = js
-                    .lines()
-                    .filter(|l| key_line_re.is_match(l))
-                    .map(str::trim)
-                    .take(75)
-                    .collect();
-                primary_js = lines.join("\n").chars().take(2600).collect();
-            }
-            break;
-        }
-    }
-
-    let mut out = parts.join(" | ");
-    if !primary_html.is_empty() {
-        out.push_str(&format!("\n  入口HTML结构节选: {}", primary_html));
-    }
-    if !primary_js.is_empty() {
-        out.push_str(&format!("\n  入口JS关键交互逻辑:\n{}", primary_js));
-    }
-    out
+fn collect_frontend_ui_hints(svc: &ServiceConfig, is_primary: bool, goal: &str) -> String {
+    crate::scenario_source_audit::collect_enhanced_frontend_ui_hints(svc, is_primary, goal)
 }
 
 pub(crate) async fn ensure_playwright_workspace_ready(config: &AppConfig) -> Result<PathBuf, String> {
@@ -964,7 +840,7 @@ fn prune_old_playwright_run_dirs(ws_dir: &Path, max_keep: usize) {
 
 async fn exec_playwright_spec_once(
     cli_path: &Path,
-    browser_exe: &str,
+    browser_exe: Option<&str>,
     spec_source: &str,
     attempt: usize,
     run: &GroupScenarioRunRecord,
@@ -1034,6 +910,13 @@ async fn exec_playwright_spec_once(
         .map_err(|e| format!("写入 Playwright 上下文失败: {}", e))?;
 
     let output_dir = attempt_dir.join("test-results");
+    let launch_opts = match browser_exe {
+        Some(exe) if !exe.is_empty() => format!(
+            ",\n    launchOptions: {{\n      executablePath: {},\n      args: ['--no-first-run', '--no-default-browser-check'],\n    }}",
+            serde_json::to_string(exe).unwrap()
+        ),
+        _ => String::new(),
+    };
     let pw_cfg = format!(
         r#"import {{ defineConfig }} from '@playwright/test';
 
@@ -1054,11 +937,7 @@ export default defineConfig({{
     headless: process.env.SERVICEDECK_HEADED !== '1',
     viewport: {{ width: 1280, height: 800 }},
     actionTimeout: 12000,
-    navigationTimeout: 20000,
-    launchOptions: {{
-      executablePath: {browser_exe},
-      args: ['--no-first-run', '--no-default-browser-check'],
-    }},
+    navigationTimeout: 20000{launch_opts}
   }},
 }});
 "#,
@@ -1067,7 +946,7 @@ export default defineConfig({{
         sd_reporter = serde_json::to_string(&reporter_module_path.to_string_lossy().to_string()).unwrap(),
         steps_json = serde_json::to_string(&steps_json_file.to_string_lossy().to_string()).unwrap(),
         report_json = serde_json::to_string(&report_json_file.to_string_lossy().to_string()).unwrap(),
-        browser_exe = serde_json::to_string(browser_exe).unwrap(),
+        launch_opts = launch_opts,
     );
     fs::write(&config_file, pw_cfg).map_err(|e| format!("写入 playwright.config.mjs 失败: {}", e))?;
 
@@ -1092,12 +971,14 @@ export default defineConfig({{
         .arg(format!("--config={}", config_file.to_string_lossy()))
         .env("SERVICEDECK_PW_CONTEXT_FILE", &context_file)
         .env("SERVICEDECK_HEADED", if headed { "1" } else { "0" })
-        .env("SERVICEDECK_BROWSER_EXE", browser_exe)
         .env("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")
         .env("FORCE_COLOR", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(exe) = browser_exe {
+        cmd.env("SERVICEDECK_BROWSER_EXE", exe);
+    }
     if !headed {
         hide_window(&mut cmd);
     }
@@ -1175,12 +1056,14 @@ pub(crate) async fn run_playwright_group_scenario(
     input_values: &HashMap<String, String>,
     headed: bool,
     replay_only: bool,
+    api_only: bool,
     spec_override: Option<String>,
     provider: Option<&AiCliProviderId>,
 ) -> Result<(), String> {
-    let Some(browser_exe) = find_local_browser_executable() else {
+    let browser_exe = find_local_browser_executable();
+    if !api_only && browser_exe.is_none() {
         return Err("未在本机找到 Microsoft Edge 或 Google Chrome 浏览器".into());
-    };
+    }
 
     run.phase_label = Some("正在初始化 Playwright 确定性测试引擎...".into());
     runner.emit(run).await;
@@ -1259,7 +1142,11 @@ pub(crate) async fn run_playwright_group_scenario(
         let gen_cp_id = format!("cp-pw-gen-{}", now_ms());
         run.checkpoints.push(GroupScenarioCheckpoint {
             id: gen_cp_id,
-            title: "AI 生成 Playwright 确定性测试脚本（含硬断言与登录态处理）".into(),
+            title: if api_only {
+                "AI 生成 Playwright 纯接口测试脚本（前后端分支无对应 UI 降级验证）".into()
+            } else {
+                "AI 生成 Playwright 确定性测试脚本（含硬断言与登录态处理）".into()
+            },
             service_id: None,
             service_name: None,
             status: "running".into(),
@@ -1270,7 +1157,11 @@ pub(crate) async fn run_playwright_group_scenario(
             screenshot_label: None,
             duration_ms: None,
         });
-        run.phase_label = Some("AI 正在根据前端上下文生成 Playwright 测试脚本...".into());
+        run.phase_label = Some(if api_only {
+            "AI 正在生成 Playwright 纯接口确定性测试脚本...".into()
+        } else {
+            "AI 正在根据前端上下文生成 Playwright 测试脚本...".into()
+        });
         runner.emit(run).await;
         let gen_start = now_ms();
 
@@ -1282,9 +1173,25 @@ pub(crate) async fn run_playwright_group_scenario(
                 let role = svc.map(infer_role).unwrap_or_else(|| "service".into());
                 let cwd = svc.map(|s| s.cwd.as_str()).unwrap_or("");
                 let is_primary = start_service_id.as_deref() == Some(ep.service_id.as_str());
-                let hints = svc
-                    .map(|s| collect_frontend_ui_hints(s, is_primary))
-                    .unwrap_or_default();
+                let hints = if role == "backend" {
+                    let eps = crate::scenario_source_audit::scan_backend_service_endpoints(
+                        svc.unwrap(),
+                    );
+                    if eps.is_empty() {
+                        String::new()
+                    } else {
+                        let sample = eps
+                            .iter()
+                            .take(25)
+                            .map(|e| format!("{} {}", e.method, e.path))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("后端真实接口=[{}]", sample)
+                    }
+                } else {
+                    svc.map(|s| collect_frontend_ui_hints(s, is_primary, &scenario.goal))
+                        .unwrap_or_default()
+                };
                 let hint_part = if hints.is_empty() {
                     String::new()
                 } else {
@@ -1314,10 +1221,48 @@ pub(crate) async fn run_playwright_group_scenario(
             )
         };
 
+        let helper_and_rules = if api_only {
+            r##"
+## ServiceDeck 纯接口降级测试约定 (必须使用 '../sd-helpers.mjs' 与 Playwright `{ request }` fixture)
+- `import { test, expect } from '@playwright/test';`
+- `import { createSdHelper } from '../sd-helpers.mjs';`
+- `const sd = createSdHelper();`
+- **纯接口模式**：当前前端分支尚未实现对应页面 UI，请使用 `test('...', async ({ request }) => { ... })` 直接验证后端 HTTP 接口契约，**禁止使用 `{ page }` 打开浏览器等待不存在的前端 DOM 元素**！
+- 使用 `sd.urlOf('后端服务名', '/api/...')` 构造接口 URL，使用 `await sd.checkpoint('中文接口验收节点标题', null, async () => { ... })` 包裹每个接口验证阶段。
+- 必须包含充分的 `expect(resp.status()).toBe(...)` 及响应 JSON 字段业务硬断言。
+- 仅允许导入 `@playwright/test` 与 `../sd-helpers.mjs`，测试账号凭据请从 `sd.inputs` 读取，**严格只输出一个 ```javascript 代码块**！"##
+        } else {
+            r##"
+## ServiceDeck 内置 Helper 约定 (必须使用 '../sd-helpers.mjs')
+- `import { test, expect } from '@playwright/test';`
+- `import { createSdHelper } from '../sd-helpers.mjs';`
+- `const sd = createSdHelper();`
+- `sd.inputs`：获取用户在分组账号库或场景参数中配置的测试账号/凭据（**严禁把密码/Token 明文写死在脚本里，必须读取 `sd.inputs["key"]`**）
+- `sd.attachMonitors(page)`：开启页面 Console / Network 报错监控
+- `sd.urlOf('服务名', '/路径')`：拼接任意组内服务的 URL（自动保留前端 `publicPath` 路径前缀，严禁手拼裸端口根路径）
+- `await sd.checkpoint('中文验收节点标题', page, async () => { ... })`：每个关键业务阶段包裹为一个 checkpoint，执行完会自动截取真实界面截图
+- `await sd.assertNotOnLoginGate(page)`：正向业务用例登录后断言已离开登录墙
+- `await sd.saveAuthState(context, 'buyer')`：登录成功后保存 Playwright storageState
+- `await sd.createAuthenticatedContext(browser, 'buyer')`：直接加载已录制/缓存的角色登录态创建隔离浏览器上下文
+
+## 编写强约束
+1. 必须在真实浏览器中走完完整业务链路，严禁只停留在登录页或空跑；只能使用上方 UI 线索中真实存在的路由与选择器，禁止凭空编造不存在的页面文案。
+2. 必须包含充分的 Playwright 硬断言（`await expect(...).toBeVisible()`、`toContainText(...)`、`toHaveURL(...)` 或监听关键接口 `page.waitForResponse` 断言状态码 200/201）。
+3. **禁止调用工具与读取磁盘**：上方已内联入口服务的真实 HTML 结构、前端真实路由、API 请求、`data-testid` 与核心交互逻辑。**严禁执行任何 Shell 命令、严禁读取文件、严禁自行试跑测试**，请直接一次性输出完整代码块！
+4. 至少包含 2~5 个 `await sd.checkpoint('...', page, async () => { ... })` 业务验收节点，让每个关键画面都留存高清截图。
+5. 跨服务跳转请直接 `await page.goto(sd.urlOf('目标服务名', '/'))`（Hash 路由填 `'/#/路径'`），不要点击 `target="_blank"`。
+6. **安全沙箱约束**：脚本仅允许导入 `@playwright/test` 与 `../sd-helpers.mjs`，禁止导入 `fs`/`child_process` 或读取 `process.env`（测试参数请通过 `sd.inputs` 读取）。
+7. **严格只输出一个 ```javascript 代码块**，不要包裹额外解释。"##
+        };
+
         let gen_prompt = [
-            "你是 ServiceDeck 的「Playwright 确定性 E2E 测试专家」。".to_string(),
+            if api_only {
+                "你是 ServiceDeck 的「Playwright 纯接口确定性契约测试专家」（当前前端未实现对应 UI，执行纯 API 降级验证）。".to_string()
+            } else {
+                "你是 ServiceDeck 的「Playwright 确定性 E2E 测试专家」。".to_string()
+            },
             "请根据下方业务测试需求和组内真实服务信息，编写一个**可直接运行的 Playwright ESM 测试文件 (.spec.mjs)**。".into(),
-            "**严格禁止修改任何项目代码文件，也不要用 curl 代替浏览器测试。你只需要输出一个完整的 ```javascript 代码块！**".into(),
+            "**严格禁止修改任何项目代码文件。你只需要输出一个完整的 ```javascript 代码块！**".into(),
             String::new(),
             "## 业务测试需求".into(),
             scenario.goal.clone(),
@@ -1331,27 +1276,7 @@ pub(crate) async fn run_playwright_group_scenario(
             },
             format!("\n## 组内已启动服务列表\n{}", svc_lines),
             format!("\n## 入口页面\n- 默认入口地址 (sd.startUrl): {}\n{}", resolved_start_url, role_line),
-            r##"
-## ServiceDeck 内置 Helper 约定 (必须使用 '../sd-helpers.mjs')
-- `import { test, expect } from '@playwright/test';`
-- `import { createSdHelper } from '../sd-helpers.mjs';`
-- `const sd = createSdHelper();`
-- `sd.inputs`：获取用户在分组账号库或场景参数中配置的测试账号/凭据（**严禁把密码/Token 明文写死在脚本里，必须读取 `sd.inputs["key"]`**）
-- `sd.attachMonitors(page)`：开启页面 Console / Network 报错监控
-- `sd.urlOf('服务名', '/路径')`：拼接任意组内服务的 URL
-- `await sd.checkpoint('中文验收节点标题', page, async () => { ... })`：每个关键业务阶段包裹为一个 checkpoint，执行完会自动截取真实界面截图
-- `await sd.assertNotOnLoginGate(page)`：正向业务用例登录后断言已离开登录墙
-- `await sd.saveAuthState(context, 'buyer')`：登录成功后保存 Playwright storageState
-- `await sd.createAuthenticatedContext(browser, 'buyer')`：直接加载已录制/缓存的角色登录态创建隔离浏览器上下文
-
-## 编写强约束
-1. 必须在真实浏览器中走完完整业务链路，严禁只停留在登录页或空跑。
-2. 必须包含充分的 Playwright 硬断言（`await expect(...).toBeVisible()`、`toContainText(...)`、`toHaveURL(...)` 或监听关键接口 `page.waitForResponse` 断言状态码 200/201）。
-3. **禁止调用工具与读取磁盘**：上方已内联入口服务的真实 HTML 结构、静态/动态 `data-testid`、内置测试账号与核心交互逻辑。**严禁执行任何 Shell 命令、严禁读取文件、严禁自行试跑测试**，请直接一次性输出完整代码块！
-4. 至少包含 2~5 个 `await sd.checkpoint('...', page, async () => { ... })` 业务验收节点，让每个关键画面都留存高清截图。
-5. 跨服务跳转请直接 `await page.goto(sd.urlOf('目标服务名', '/'))`，不要点击 `target="_blank"`。
-6. **安全沙箱约束**：脚本仅允许导入 `@playwright/test` 与 `../sd-helpers.mjs`，禁止导入 `fs`/`child_process` 或读取 `process.env`（测试参数请通过 `sd.inputs` 读取）。
-7. **严格只输出一个 ```javascript 代码块**，不要包裹额外解释。"##.into(),
+            helper_and_rules.into(),
         ]
         .into_iter()
         .filter(|s| !s.is_empty())
@@ -1478,7 +1403,7 @@ pub(crate) async fn run_playwright_group_scenario(
 
             let res = exec_playwright_spec_once(
                 &cli_path,
-                &browser_exe,
+                browser_exe.as_deref(),
                 &current_spec,
                 attempt,
                 run,
@@ -1575,12 +1500,18 @@ pub(crate) async fn run_playwright_group_scenario(
             &report_stats,
             evidence.as_ref(),
             &correlated_errors,
+            api_only,
         );
 
         match gate_res {
             Ok(()) => {
                 run.status = "passed".into();
-                run.phase_label = Some("Playwright 确定性验收通过".into());
+                run.diagnosis_bundle = None;
+                run.phase_label = Some(if api_only {
+                    "Playwright 纯接口验收通过".into()
+                } else {
+                    "Playwright 确定性验收通过".into()
+                });
                 let role_suffix = if run.auth_state_roles.is_empty() {
                     String::new()
                 } else {
@@ -1612,6 +1543,21 @@ pub(crate) async fn run_playwright_group_scenario(
                 logs.push(format!("✖ Attempt {} 未通过门禁：{}", attempt, gate_reason));
                 run.log = logs.join("\n");
 
+                let rt_truths = runner.collect_runtime_truths(service_map, infer_role).await;
+                let diag_bundle = crate::cross_end_diagnosis::build_cross_end_diagnosis_bundle(
+                    evidence
+                        .as_ref()
+                        .map(|e| e.network_anomalies.clone())
+                        .unwrap_or_default(),
+                    evidence.as_ref().and_then(|e| e.page_html_digest.clone()),
+                    rt_truths,
+                    run.browser_console_errors.clone(),
+                    correlated_errors.clone(),
+                );
+                let diag_prompt_section =
+                    crate::cross_end_diagnosis::format_cross_end_diagnosis_for_prompt(&diag_bundle);
+                run.diagnosis_bundle = Some(diag_bundle);
+
                 if replay_only || attempt >= max_attempts {
                     run.status = "failed".into();
                     run.phase_label = Some("Playwright 确定性断言未通过".into());
@@ -1621,19 +1567,12 @@ pub(crate) async fn run_playwright_group_scenario(
                         scenario.goal
                     ));
                     run.actual_behavior = Some(gate_reason.clone());
-                    let backend_hint = if correlated_errors.is_empty() {
-                        String::new()
-                    } else {
-                        let lines: Vec<String> = correlated_errors
-                            .iter()
-                            .rev()
-                            .take(4)
-                            .rev()
-                            .map(|e| format!("[{}] {}", e.service_name, e.line))
-                            .collect();
-                        format!("\n关联后端异常日志：\n{}", lines.join("\n"))
-                    };
-                    run.root_cause_analysis = Some(format!("{}{}", gate_reason, backend_hint));
+                    run.root_cause_analysis = Some(
+                        crate::cross_end_diagnosis::synthesize_root_cause_from_bundle(
+                            &gate_reason,
+                            run.diagnosis_bundle.as_ref(),
+                        ),
+                    );
                     run.error = Some(gate_reason);
                     let fin = now_ms();
                     run.finished_at = Some(fin);
@@ -1732,6 +1671,7 @@ pub(crate) async fn run_playwright_group_scenario(
                     if net_errs.is_empty() { String::new() } else { format!("- 浏览器失败网络请求:\n{}", net_errs) },
                     if con_errs.is_empty() { String::new() } else { format!("- 浏览器 Console 报错:\n{}", con_errs) },
                     if back_errs.is_empty() { String::new() } else { format!("- 同一时刻后端错误日志:\n{}", back_errs) },
+                    format!("\n{}", diag_prompt_section),
                     format!("\n## 当前 Playwright 脚本\n```javascript\n{}\n```", current_spec),
                     "\n严禁修改任何业务项目代码、严禁执行 Shell 命令或读取文件！直接一次性输出修复后的 ```javascript 代码块或 ```json 故障归因块。".into(),
                 ]
@@ -1783,6 +1723,12 @@ pub(crate) async fn run_playwright_group_scenario(
                     run.phase_label = Some("Playwright 测试未通过".into());
                     run.failure_reason = Some(gate_reason.clone());
                     run.actual_behavior = Some(gate_reason.clone());
+                    run.root_cause_analysis = Some(
+                        crate::cross_end_diagnosis::synthesize_root_cause_from_bundle(
+                            &gate_reason,
+                            run.diagnosis_bundle.as_ref(),
+                        ),
+                    );
                     run.error = Some(gate_reason);
                     let fin = now_ms();
                     run.finished_at = Some(fin);
@@ -1849,6 +1795,12 @@ pub(crate) async fn run_playwright_group_scenario(
                     run.phase_label = Some("Playwright 测试未通过".into());
                     run.failure_reason = Some(gate_reason.clone());
                     run.actual_behavior = Some(gate_reason.clone());
+                    run.root_cause_analysis = Some(
+                        crate::cross_end_diagnosis::synthesize_root_cause_from_bundle(
+                            &gate_reason,
+                            run.diagnosis_bundle.as_ref(),
+                        ),
+                    );
                     run.error = Some(gate_reason);
                     let fin = now_ms();
                     run.finished_at = Some(fin);

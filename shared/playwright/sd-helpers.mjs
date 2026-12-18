@@ -25,6 +25,8 @@ export function createSdHelper() {
     screenshots: [],
     browserConsoleErrors: [],
     browserNetworkErrors: [],
+    networkAnomalies: [],
+    pageHtmlDigest: null,
     apiCalls: [],
     authStateRoles: [],
     finalPageUrl: '',
@@ -56,10 +58,24 @@ export function createSdHelper() {
     if (!base) {
       throw new Error(`未找到服务地址: ${serviceNameOrId}`);
     }
-    const cleanBase = base.replace(/\/+$/, '');
     const p = String(relPath || '/').trim();
     if (/^https?:\/\//i.test(p)) return p;
-    return p.startsWith('/') ? `${cleanBase}${p}` : `${cleanBase}/${p}`;
+    try {
+      const parsedBase = new URL(base);
+      const origin = parsedBase.origin;
+      const basePrefix = (parsedBase.pathname || '/').replace(/\/+$/, '');
+      if (!p || p === '/') return `${origin}${basePrefix}/`;
+      if (p.startsWith('#') || p.startsWith('?')) return `${origin}${basePrefix}/${p}`;
+      if (p.startsWith('/#') || p.startsWith('/?')) return `${origin}${basePrefix}${p}`;
+      const rel = p.startsWith('/') ? p : `/${p}`;
+      if (basePrefix && (rel === basePrefix || rel.startsWith(`${basePrefix}/`))) {
+        return `${origin}${rel === basePrefix ? `${basePrefix}/` : rel}`;
+      }
+      return `${origin}${basePrefix}${rel}`;
+    } catch {
+      const cleanBase = base.replace(/\/+$/, '');
+      return p.startsWith('/') ? `${cleanBase}${p}` : `${cleanBase}/${p}`;
+    }
   }
 
   async function installLoopbackGuard(context) {
@@ -117,12 +133,49 @@ export function createSdHelper() {
       const status = resp.status();
       const url = resp.url();
       const method = resp.request().method();
-      if (status >= 400 && !url.endsWith('/favicon.ico') && evidence.browserNetworkErrors.length < 50) {
-        evidence.browserNetworkErrors.push(`HTTP ${status} ${method} ${url.slice(0, 300)}`);
+      const resourceType = resp.request().resourceType();
+      const headers = typeof resp.headers === 'function' ? resp.headers() : {};
+      const contentType = headers['content-type'] || headers['Content-Type'] || '';
+      const lowerCt = String(contentType).toLowerCase();
+      const isStaticAsset =
+        resourceType === 'script' ||
+        resourceType === 'stylesheet' ||
+        /\.(?:m?js|css)(?:[?#]|$)/i.test(url);
+
+      if (status >= 400 && !url.endsWith('/favicon.ico')) {
+        if (evidence.browserNetworkErrors.length < 50) {
+          evidence.browserNetworkErrors.push(`HTTP ${status} ${method} ${url.slice(0, 300)}`);
+        }
+        if (evidence.networkAnomalies.length < 60) {
+          evidence.networkAnomalies.push({
+            url: url.slice(0, 400),
+            method,
+            status,
+            contentType: contentType || undefined,
+            resourceType,
+            reason: 'http_error',
+          });
+        }
+      } else if (status >= 200 && status < 400 && isStaticAsset && lowerCt.includes('text/html')) {
+        if (evidence.browserNetworkErrors.length < 50) {
+          evidence.browserNetworkErrors.push(
+            `AssetReturnedHtml: HTTP ${status} (${contentType || 'text/html'}) ${url.slice(0, 260)}`
+          );
+        }
+        if (evidence.networkAnomalies.length < 60) {
+          evidence.networkAnomalies.push({
+            url: url.slice(0, 400),
+            method,
+            status,
+            contentType: contentType || 'text/html',
+            resourceType,
+            reason: 'html_returned_for_asset',
+          });
+        }
       }
       if (
         evidence.apiCalls.length < 100 &&
-        (url.includes('/api/') || resp.request().resourceType() === 'fetch' || resp.request().resourceType() === 'xhr')
+        (url.includes('/api/') || resourceType === 'fetch' || resourceType === 'xhr')
       ) {
         evidence.apiCalls.push({ method, status, url: url.slice(0, 300), ts: Date.now() });
       }
@@ -130,11 +183,55 @@ export function createSdHelper() {
     });
     page.on('requestfailed', (req) => {
       const errText = req.failure()?.errorText || 'Failed';
-      if (!errText.includes('ERR_ABORTED') && evidence.browserNetworkErrors.length < 50) {
-        evidence.browserNetworkErrors.push(`NetworkFailed: ${errText} ${req.url().slice(0, 240)}`);
+      if (!errText.includes('ERR_ABORTED')) {
+        const failedUrl = req.url();
+        if (evidence.browserNetworkErrors.length < 50) {
+          evidence.browserNetworkErrors.push(`NetworkFailed: ${errText} ${failedUrl.slice(0, 240)}`);
+        }
+        if (evidence.networkAnomalies.length < 60) {
+          evidence.networkAnomalies.push({
+            url: failedUrl.slice(0, 400),
+            method: req.method(),
+            status: null,
+            resourceType: req.resourceType(),
+            errorText: errText.slice(0, 200),
+            reason: 'request_failed',
+          });
+        }
         flush();
       }
     });
+  }
+
+  async function capturePageHtmlDigest(page) {
+    if (!page || page.isClosed()) return null;
+    try {
+      const digest = await page.evaluate(() => {
+        const url = String(window.location?.href || '');
+        const title = String(document.title || '');
+        const headEl = document.head || document.querySelector('head');
+        const bodyEl = document.body || document.querySelector('body');
+        const headHtml = headEl ? String(headEl.outerHTML || '').slice(0, 2048) : '';
+        const bodyHtml = bodyEl ? String(bodyEl.outerHTML || '').slice(0, 2048) : '';
+        const combined = headHtml + '\n' + bodyHtml;
+        const matches = combined.match(/(?:<%=|&lt;%=)[\s\S]*?(?:%>|%&gt;)|%PUBLIC_URL%/gi) || [];
+        const uncompiledTemplateTokens = Array.from(
+          new Set(matches.map((t) => t.replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').trim()))
+        ).slice(0, 10);
+        return {
+          url,
+          title,
+          headHtml,
+          bodyHtml,
+          ...(uncompiledTemplateTokens.length > 0 ? { uncompiledTemplateTokens } : {}),
+        };
+      });
+      evidence.pageHtmlDigest = digest;
+      flush();
+      return digest;
+    } catch {
+      return null;
+    }
   }
 
   async function inspectLoginGate(page) {
@@ -238,6 +335,7 @@ export function createSdHelper() {
         const msg = err instanceof Error ? err.message : String(err);
         record.detail = msg.slice(0, 600);
         if (page && !page.isClosed()) {
+          await capturePageHtmlDigest(page);
           try {
             const s = await shot(page, `✕ 失败现场 · ${record.title}`);
             if (s) {
@@ -320,6 +418,7 @@ export function createSdHelper() {
       const gate = await inspectLoginGate(finalPage);
       evidence.finalPageUrl = gate.url || finalPage.url() || evidence.finalPageUrl;
       evidence.finalOnLoginGate = Boolean(gate.onLoginGate);
+      await capturePageHtmlDigest(finalPage);
       const lastShot = evidence.screenshots[evidence.screenshots.length - 1];
       if (
         gate.onLoginGate &&

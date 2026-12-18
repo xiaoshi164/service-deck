@@ -151,68 +151,7 @@ pub fn inspect_project_environments(
 }
 
 fn detect_node_project_port(dir: &Path, command: Option<&str>) -> Option<u16> {
-    let pkg_path = dir.join("package.json");
-    if pkg_path.exists() {
-        if let Ok(raw) = fs::read_to_string(&pkg_path) {
-            if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(scripts) = pkg.get("scripts").and_then(|s| s.as_object()) {
-                    let mut chosen: Option<String> = None;
-                    if let Some(cmd) = command {
-                        if let Ok(re) = Regex::new(r"(?i)(?:npm\s+run|pnpm|yarn)\s+([A-Za-z0-9:_-]+)") {
-                            if let Some(caps) = re.captures(cmd) {
-                                let name = caps[1].to_string();
-                                if scripts.contains_key(&name) {
-                                    chosen = Some(name);
-                                }
-                            }
-                        }
-                    }
-                    if chosen.is_none() {
-                        let preferred = ["dev", "start", "serve", "dev:server", "dev:client", "preview"];
-                        chosen = preferred
-                            .iter()
-                            .find(|p| scripts.contains_key(**p))
-                            .map(|s| s.to_string())
-                            .or_else(|| scripts.keys().next().cloned());
-                    }
-                    if let Some(sc_name) = chosen {
-                        if let Some(body) = scripts.get(&sc_name).and_then(|v| v.as_str()) {
-                            if let Ok(re) = Regex::new(r"(?i)(?:--port|-p|PORT=)\s*(\d{2,5})") {
-                                if let Some(caps) = re.captures(body) {
-                                    if let Ok(p) = caps[1].parse::<u16>() {
-                                        if p > 0 {
-                                            return Some(p);
-                                        }
-                                    }
-                                }
-                            }
-                            if body.to_lowercase().contains("vite") {
-                                return Some(5173);
-                            }
-                            if body.to_lowercase().contains("next") {
-                                return Some(3000);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for env_name in [".env.development", ".env.local", ".env"] {
-        let ep = dir.join(env_name);
-        if let Ok(text) = fs::read_to_string(&ep) {
-            if let Ok(re) = Regex::new(r"(?m)^\s*(?:PORT|VITE_PORT)\s*=\s*(\d{2,5})\b") {
-                if let Some(caps) = re.captures(&text) {
-                    if let Ok(p) = caps[1].parse::<u16>() {
-                        if p > 0 {
-                            return Some(p);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+    crate::frontend_analyzer::analyze_frontend_project(dir, command, false).port
 }
 
 fn scan_env_files(dir: &Path) -> Vec<String> {
@@ -231,16 +170,6 @@ fn scan_env_files(dir: &Path) -> Vec<String> {
         .collect();
     files.sort();
     files
-}
-
-fn detect_node_pm(dir: &Path) -> &'static str {
-    if dir.join("pnpm-lock.yaml").exists() {
-        "pnpm"
-    } else if dir.join("yarn.lock").exists() {
-        "yarn"
-    } else {
-        "npm"
-    }
 }
 
 fn strip_parent_xml(pom: &str) -> String {
@@ -266,7 +195,10 @@ pub fn scan_workspace_directory(
     let mut counter: usize = 1;
 
     walk(root, 0, 4, &existing_keys, &mut candidates, &mut counter);
-    Ok(candidates)
+    Ok(crate::frontend_analyzer::deduplicate_candidate_ports(
+        candidates,
+        existing_services,
+    ))
 }
 
 fn walk(
@@ -342,6 +274,11 @@ fn walk(
                     command,
                     args: None,
                     port: Some(port.unwrap_or(8080)),
+                    port_explicit: Some(port.is_some()),
+                    port_conflict_warning: None,
+                    base_path: None,
+                    entry_url: None,
+                    framework: Some("spring-boot".into()),
                     spring_build_tool: Some("maven".into()),
                     spring_profiles: profiles,
                     spring_config_files: config_files,
@@ -386,6 +323,11 @@ fn walk(
                     command,
                     args: None,
                     port: Some(port.unwrap_or(8080)),
+                    port_explicit: Some(port.is_some()),
+                    port_conflict_warning: None,
+                    base_path: None,
+                    entry_url: None,
+                    framework: Some("spring-boot".into()),
                     spring_build_tool: Some("gradle".into()),
                     spring_profiles: profiles,
                     spring_config_files: config_files,
@@ -402,69 +344,60 @@ fn walk(
 
     // 3. Node.js package.json
     if files.contains("package.json") {
-        if let Ok(raw) = fs::read_to_string(dir.join("package.json")) {
-            if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(scripts_map) = pkg.get("scripts").and_then(|s| s.as_object()) {
-                    let script_names: Vec<String> = scripts_map.keys().cloned().collect();
-                    let preferred = ["dev", "start", "serve", "dev:server", "dev:client", "preview"];
-                    let chosen = preferred
-                        .iter()
-                        .find(|p| script_names.iter().any(|s| s == *p))
-                        .map(|s| s.to_string())
-                        .or_else(|| script_names.first().cloned());
-
-                    if let Some(chosen_script) = chosen {
-                        let pm = detect_node_pm(dir);
-                        let command = if pm == "npm" {
-                            format!("npm run {}", chosen_script)
-                        } else {
-                            format!("{} {}", pm, chosen_script)
-                        };
-                        let body = scripts_map
-                            .get(&chosen_script)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let port = Regex::new(r"(?i)(?:--port|-p|PORT=)\s*(\d{2,5})")
-                            .unwrap()
-                            .captures(body)
-                            .and_then(|c| c[1].parse::<u16>().ok())
-                            .or_else(|| {
-                                if body.contains("vite") {
-                                    Some(5173)
-                                } else if body.contains("next") {
-                                    Some(3000)
-                                } else {
-                                    None
-                                }
-                            });
-                        let pkg_name = pkg
-                            .get("name")
-                            .and_then(|n| n.as_str())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| base_name.clone());
-                        let key = format!("{}::{}", dir_str.to_lowercase(), command.to_lowercase());
-                        let preview_scripts: Vec<String> =
-                            script_names.iter().take(5).cloned().collect();
-                        candidates.push(ScannedServiceCandidate {
-                            temp_id: format!("scan-{}", *counter),
-                            name: pkg_name,
-                            r#type: ServiceType::Node,
-                            cwd: dir_str.clone(),
-                            command,
-                            args: None,
-                            port,
-                            spring_build_tool: None,
-                            spring_profiles: vec![],
-                            spring_config_files: vec![],
-                            env_files,
-                            scripts: Some(script_names),
-                            required_runtime: detect_project_runtime_requirement(&dir_str, Some(&ServiceType::Node)),
-                            description: format!("Node.js ({}) · scripts: {}", pm, preview_scripts.join(", ")),
-                            already_exists: Some(existing_keys.contains(&key)),
-                        });
-                        *counter += 1;
-                    }
-                }
+        let analyzed = crate::frontend_analyzer::analyze_frontend_project(dir, None, false);
+        if analyzed.has_package_json {
+            if let Some(command) = analyzed.recommended_command.clone() {
+                let pkg_name = analyzed
+                    .package_name
+                    .clone()
+                    .unwrap_or_else(|| base_name.clone());
+                let key = format!("{}::{}", dir_str.to_lowercase(), command.to_lowercase());
+                let preview_scripts: Vec<String> = analyzed.scripts.iter().take(5).cloned().collect();
+                let fw_label = match analyzed.framework {
+                    "vue-cli" => "Vue CLI",
+                    "vite" => "Vite",
+                    "webpack" => "Webpack",
+                    "next" => "Next.js",
+                    "nuxt" => "Nuxt",
+                    "cra" => "Create React App",
+                    "angular" => "Angular",
+                    "umi" => "Umi",
+                    _ => "Node.js",
+                };
+                let bp_note = match analyzed.base_path.as_deref() {
+                    Some(bp) if bp != "/" => format!(" · path: {}", bp),
+                    _ => String::new(),
+                };
+                let description = format!(
+                    "{} ({}){} · scripts: {}",
+                    fw_label,
+                    analyzed.package_manager,
+                    bp_note,
+                    preview_scripts.join(", ")
+                );
+                candidates.push(ScannedServiceCandidate {
+                    temp_id: format!("scan-{}", *counter),
+                    name: pkg_name,
+                    r#type: ServiceType::Node,
+                    cwd: dir_str.clone(),
+                    command,
+                    args: None,
+                    port: analyzed.port,
+                    port_explicit: Some(analyzed.port_explicit),
+                    port_conflict_warning: None,
+                    base_path: analyzed.base_path,
+                    entry_url: analyzed.entry_url,
+                    framework: Some(analyzed.framework.to_string()),
+                    spring_build_tool: None,
+                    spring_profiles: vec![],
+                    spring_config_files: vec![],
+                    env_files,
+                    scripts: Some(analyzed.scripts),
+                    required_runtime: detect_project_runtime_requirement(&dir_str, Some(&ServiceType::Node)),
+                    description,
+                    already_exists: Some(existing_keys.contains(&key)),
+                });
+                *counter += 1;
             }
         }
     }
@@ -842,22 +775,29 @@ pub fn inspect_project_launch_options(dir_str: &str, linux: bool) -> Vec<LaunchO
     // 3. Node.js package.json scripts
     let pkg_path = dir.join("package.json");
     if pkg_path.exists() {
+        let analyzed = crate::frontend_analyzer::analyze_frontend_project(dir, None, linux);
         if let Ok(raw) = fs::read_to_string(&pkg_path) {
             if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(scripts) = pkg.get("scripts").and_then(|s| s.as_object()) {
-                    let pm = detect_node_pm(dir);
+                    let pm = analyzed.package_manager;
+                    if let Some(ref chosen) = analyzed.chosen_script {
+                        if let Some(v) = scripts.get(chosen) {
+                            push_opt(LaunchOption {
+                                label: format!("script · {} (推荐)", chosen),
+                                command: crate::frontend_analyzer::format_node_script_command(pm, chosen, linux),
+                                category: "script".into(),
+                                build_tool: None,
+                                description: v.as_str().map(str::to_string),
+                            });
+                        }
+                    }
                     for (k, v) in scripts {
-                        let script = shell_arg(k);
-                        let cmd = if pm == "yarn" {
-                            format!("yarn {}", script)
-                        } else if pm == "pnpm" {
-                            format!("pnpm {}", script)
-                        } else {
-                            format!("npm run {}", script)
-                        };
+                        if analyzed.chosen_script.as_deref() == Some(k.as_str()) {
+                            continue;
+                        }
                         push_opt(LaunchOption {
                             label: format!("script · {}", k),
-                            command: cmd,
+                            command: crate::frontend_analyzer::format_node_script_command(pm, k, linux),
                             category: "script".into(),
                             build_tool: None,
                             description: v.as_str().map(str::to_string),

@@ -578,11 +578,39 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
   const handleCopyFailureBundle = (run: GroupScenarioRunRecord) => {
     const failedCp = run.checkpoints.at(-1)?.status === 'failed' ? run.checkpoints.at(-1) : undefined;
+    const bundle = run.diagnosisBundle;
+    const truthLines = (bundle?.serviceRuntimeTruth || []).map(
+      (st) =>
+        `- [${st.serviceName}] configuredPort=${st.configuredPort ?? '未设'}, actualPort=${st.actualPort ?? '未知'}, pidVerified=${String(st.portPidVerified ?? 'n/a')}, basePath=${st.basePath || '/'}, entryUrl=${st.entryUrl || '未知'}${
+          st.startupKeyLines.length > 0 ? ` | 启动输出: ${st.startupKeyLines.slice(-3).join(' / ')}` : ''
+        }`
+    );
+    const anomalyLines = (bundle?.networkAnomalies || []).map(
+      (a) =>
+        `- [${a.reason}] ${a.method || 'GET'} ${a.url} (status=${a.status ?? a.errorText ?? '?'}, content-type=${a.contentType || 'n/a'}, resource=${a.resourceType || '?'})`
+    );
+    const digest = bundle?.pageHtmlDigest;
+    const digestBlock = digest
+      ? [
+          `## 首屏页面 HTML 摘要 (<head> / <body> 前 2KB)`,
+          `- 当前 URL: ${digest.url || '(空)'}`,
+          `- document.title: ${digest.title || '(空)'}`,
+          digest.uncompiledTemplateTokens?.length
+            ? `- 未编译模板占位符: ${digest.uncompiledTemplateTokens.join(', ')}`
+            : '',
+          digest.headHtml ? `### <head> 摘要\n\`\`\`html\n${digest.headHtml}\n\`\`\`` : '',
+          digest.bodyHtml ? `### <body> 摘要\n\`\`\`html\n${digest.bodyHtml}\n\`\`\`` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
+
     const lines = [
       `# ServiceDeck 跨服务场景测试故障诊断包`,
       `- 所属分组：${run.groupName}`,
       `- 测试场景：${run.scenarioName}`,
       `- 业务需求：${run.goal}`,
+      `- 执行模式：${run.mode}`,
       `- 失败节点：${failedCp?.title || run.phaseLabel || '未知节点'}`,
       `- 失败原因：${run.failureReason || run.error || '未知异常'}`,
       ``,
@@ -593,9 +621,13 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
       `## AI 跨端根因分析`,
       run.rootCauseAnalysis || '无额外分析',
       ``,
-      run.browserNetworkErrors.length > 0
-        ? `## 浏览器失败接口请求\n${run.browserNetworkErrors.map((e) => `- ${e}`).join('\n')}`
-        : '',
+      truthLines.length > 0 ? `## 服务运行时真相 (PID 校验与真实入口)\n${truthLines.join('\n')}` : '',
+      anomalyLines.length > 0
+        ? `## 浏览器 Network 异常明细 (>=400 / 请求失败 / 资源返回 text/html)\n${anomalyLines.join('\n')}`
+        : run.browserNetworkErrors.length > 0
+          ? `## 浏览器失败接口请求\n${run.browserNetworkErrors.map((e) => `- ${e}`).join('\n')}`
+          : '',
+      digestBlock,
       run.browserConsoleErrors.length > 0
         ? `## 浏览器 Console 报错\n${run.browserConsoleErrors.map((e) => `- ${e}`).join('\n')}`
         : '',
@@ -1182,6 +1214,30 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                   )}
                 </div>
 
+                {/* Bi-Directional Source Audit Warning Banner */}
+                {draftPreflight.sourceVerification?.status === 'frontend_missing_ui' && (
+                  <div className="p-3.5 rounded-xl bg-[var(--warn-container)] border border-[var(--warn-text)]/35 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="space-y-1 flex-1 min-w-0">
+                      <div className="font-semibold text-[var(--warn-text)] flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        <span>前端未找到对应页面/接口调用（请确认分支或服务归属）</span>
+                      </div>
+                      <div className="text-[11.5px] text-[var(--text-primary)] leading-relaxed">
+                        {draftPreflight.sourceVerification.warningMessage}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={launchDisabled}
+                      onClick={() => void handleLaunchRun('api_only')}
+                      className="h-8 px-3.5 rounded-lg bg-[var(--surface-1)] hover:bg-[var(--surface-hover)] border border-[var(--border-strong)] text-[var(--warn-text)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                    >
+                      <Code2 className="w-3.5 h-3.5" />
+                      降级运行纯接口测试
+                    </button>
+                  </div>
+                )}
+
                 {/* Card ①: Needed Services & Live Status */}
                 <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] p-4 space-y-3">
                   <div className="text-xs font-semibold text-[var(--text-primary)] flex items-center justify-between">
@@ -1539,6 +1595,16 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                 <button
                   type="button"
                   disabled={launchDisabled}
+                  onClick={() => void handleLaunchRun('api_only')}
+                  title="不打开浏览器等待页面元素，直接针对组内后端真实 HTTP 接口执行契约测试与断言"
+                  className="h-9 px-3.5 rounded-lg bg-[var(--surface-1)] hover:bg-[var(--surface-hover)] border border-[var(--border-strong)] disabled:opacity-45 text-[var(--text-primary)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Code2 className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                  纯接口测试
+                </button>
+                <button
+                  type="button"
+                  disabled={launchDisabled}
                   onClick={() => void handleLaunchRun('playwright_ai')}
                   className="h-9 px-4 rounded-lg bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] border border-[var(--border-strong)] disabled:opacity-45 text-[var(--text-primary)] text-xs font-medium inline-flex items-center gap-2 cursor-pointer"
                 >
@@ -1766,6 +1832,40 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
                     </pre>
                   </div>
                 )}
+
+                {/* First-Hand Cross-End Evidence Digest (Network Anomalies + HTML Head + Runtime Entry Truth) */}
+                {latestRun.diagnosisBundle &&
+                  (latestRun.diagnosisBundle.networkAnomalies.length > 0 ||
+                    Boolean(latestRun.diagnosisBundle.pageHtmlDigest?.headHtml)) && (
+                    <details className="p-3 rounded-lg bg-[var(--surface-1)] border border-[var(--border-subtle)] text-xs space-y-2">
+                      <summary className="cursor-pointer font-medium text-[var(--text-primary)]">
+                        现场一手证据：Network 异常 ({latestRun.diagnosisBundle.networkAnomalies.length}) · 页面 HTML 摘要 · 服务真实入口
+                      </summary>
+                      {latestRun.diagnosisBundle.serviceRuntimeTruth.length > 0 && (
+                        <div className="text-[11px] text-[var(--text-secondary)] font-mono space-y-0.5">
+                          {latestRun.diagnosisBundle.serviceRuntimeTruth.map((st) => (
+                            <div key={st.serviceId}>
+                              [{st.serviceName}] configured=:{st.configuredPort ?? '-'} actual=:{st.actualPort ?? '-'} entry={st.entryUrl || '-'}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {latestRun.diagnosisBundle.networkAnomalies.length > 0 && (
+                        <div className="text-[11px] text-[var(--err-text)] font-mono space-y-0.5">
+                          {latestRun.diagnosisBundle.networkAnomalies.slice(0, 8).map((a, idx) => (
+                            <div key={`${a.url}-${idx}`} className="break-all">
+                              [{a.reason}] {a.status ?? a.errorText ?? ''} {a.url} ({a.contentType || 'n/a'})
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {latestRun.diagnosisBundle.pageHtmlDigest?.headHtml && (
+                        <pre className="p-2 rounded bg-[var(--log-bg)] border border-[var(--border-subtle)] text-[10.5px] font-mono text-[var(--text-secondary)] whitespace-pre-wrap break-all max-h-40 overflow-y-auto">
+                          {latestRun.diagnosisBundle.pageHtmlDigest.headHtml}
+                        </pre>
+                      )}
+                    </details>
+                  )}
               </div>
             )}
 

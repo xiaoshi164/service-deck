@@ -1503,7 +1503,28 @@ pub async fn ai_analyze_service_scenarios(
     let all_runtimes = discover_all_runtimes(&cfg).await;
     let resolved = resolve_service_execution(&svc, &cfg, None, None, &all_runtimes);
     let live_rt = state.pm.get_runtime(&svc.id).await;
-    let active_port = live_rt.detected_port.or(resolved.preview.port).or(svc.port);
+    let active_port = live_rt
+        .actual_port
+        .or(live_rt.detected_port)
+        .or(resolved.preview.port)
+        .or(svc.port);
+    let entry_url = live_rt
+        .entry_url
+        .clone()
+        .or_else(|| resolved.preview.entry_url.clone())
+        .or_else(|| {
+            active_port.map(|p| {
+                crate::frontend_analyzer::build_entry_url(
+                    p,
+                    resolved
+                        .preview
+                        .base_path
+                        .as_deref()
+                        .or(svc.base_path.as_deref()),
+                    "127.0.0.1",
+                )
+            })
+        });
     let mut env = resolved.spawn_env;
     env.insert("SERVICEDECK_SERVICE_NAME".into(), svc.name.clone());
     env.insert(
@@ -1512,10 +1533,18 @@ pub async fn ai_analyze_service_scenarios(
     );
     if let Some(p) = active_port {
         env.insert("SERVICEDECK_SERVICE_PORT".into(), p.to_string());
-        env.insert(
-            "SERVICEDECK_SERVICE_URL".into(),
-            format!("http://127.0.0.1:{}", p),
-        );
+        if let Some(ref eu) = entry_url {
+            env.insert(
+                "SERVICEDECK_SERVICE_URL".into(),
+                eu.trim_end_matches('/').to_string(),
+            );
+            env.insert("SERVICEDECK_SERVICE_ENTRY_URL".into(), eu.clone());
+        } else {
+            env.insert(
+                "SERVICEDECK_SERVICE_URL".into(),
+                format!("http://127.0.0.1:{}", p),
+            );
+        }
     }
 
     let result = invoke_ai_cli(&ai_cfg, &prompt, &svc.cwd, Some(&env), None, None, None).await;
@@ -1573,7 +1602,28 @@ pub async fn ai_generate_service_testdata(
     let all_runtimes = discover_all_runtimes(&cfg).await;
     let resolved = resolve_service_execution(&svc, &cfg, None, None, &all_runtimes);
     let live_rt = state.pm.get_runtime(&svc.id).await;
-    let active_port = live_rt.detected_port.or(resolved.preview.port).or(svc.port);
+    let active_port = live_rt
+        .actual_port
+        .or(live_rt.detected_port)
+        .or(resolved.preview.port)
+        .or(svc.port);
+    let entry_url = live_rt
+        .entry_url
+        .clone()
+        .or_else(|| resolved.preview.entry_url.clone())
+        .or_else(|| {
+            active_port.map(|p| {
+                crate::frontend_analyzer::build_entry_url(
+                    p,
+                    resolved
+                        .preview
+                        .base_path
+                        .as_deref()
+                        .or(svc.base_path.as_deref()),
+                    "127.0.0.1",
+                )
+            })
+        });
     let preset_name = resolved.preview.preset_name.clone();
     let mut env = resolved.spawn_env;
     env.insert("SERVICEDECK_SERVICE_NAME".into(), svc.name.clone());
@@ -1583,10 +1633,18 @@ pub async fn ai_generate_service_testdata(
     );
     if let Some(p) = active_port {
         env.insert("SERVICEDECK_SERVICE_PORT".into(), p.to_string());
-        env.insert(
-            "SERVICEDECK_SERVICE_URL".into(),
-            format!("http://127.0.0.1:{}", p),
-        );
+        if let Some(ref eu) = entry_url {
+            env.insert(
+                "SERVICEDECK_SERVICE_URL".into(),
+                eu.trim_end_matches('/').to_string(),
+            );
+            env.insert("SERVICEDECK_SERVICE_ENTRY_URL".into(), eu.clone());
+        } else {
+            env.insert(
+                "SERVICEDECK_SERVICE_URL".into(),
+                format!("http://127.0.0.1:{}", p),
+            );
+        }
     }
 
     let prompt = build_testdata_prompt(&svc, user_prompt, active_port, preset_name.as_deref());
@@ -1598,6 +1656,7 @@ fn build_error_diagnosis_prompt(
     service: &ServiceConfig,
     logs: &[LogEntry],
     diagnosis_text: Option<&str>,
+    runtime: Option<&crate::models::ServiceRuntime>,
 ) -> String {
     let recent_lines: String = logs
         .iter()
@@ -1624,12 +1683,35 @@ fn build_error_diagnosis_prompt(
         format!("- 启动命令: {}", service.command),
         format!(
             "- 配置端口: {}",
-            service
-                .port
+            runtime
+                .and_then(|r| r.configured_port)
+                .or(service.port)
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "未指定".into())
         ),
     ];
+    if let Some(rt) = runtime {
+        if let Some(ap) = rt.actual_port.or(rt.detected_port) {
+            let pid_tag = match rt.port_pid_verified {
+                Some(true) => " (PID 已核验)",
+                _ => "",
+            };
+            lines.push(format!("- 实际监听端口: {}{}", ap, pid_tag));
+        }
+        if let Some(ref bp) = crate::frontend_analyzer::resolve_effective_service_base_path(service)
+        {
+            lines.push(format!("- 前端路径前缀(basePath): {}", bp));
+        }
+        if let Some(ref eu) = rt.entry_url {
+            lines.push(format!("- 完整访问入口(entryUrl): {}", eu));
+        }
+        if !rt.startup_key_lines.is_empty() {
+            lines.push(format!(
+                "- 启动关键日志: {}",
+                rt.startup_key_lines.join(" | ")
+            ));
+        }
+    }
     if let Some(dt) = diagnosis_text.map(str::trim).filter(|s| !s.is_empty()) {
         lines.push(format!("\n## 结构化错误摘要\n{}", dt));
     }
@@ -1836,7 +1918,9 @@ pub async fn ai_diagnose_service(
     let ai_cfg = get_effective_ai_cli_config(&cfg, provider_override.as_ref());
 
     let logs = state.pm.get_logs(&svc.id, Some(60)).await;
-    let prompt = build_error_diagnosis_prompt(&svc, &logs, diagnosis_text.as_deref());
+    let live_rt = state.pm.get_runtime(&svc.id).await;
+    let prompt =
+        build_error_diagnosis_prompt(&svc, &logs, diagnosis_text.as_deref(), Some(&live_rt));
 
     let all_runtimes = discover_all_runtimes(&cfg).await;
     let resolved = resolve_service_execution(&svc, &cfg, None, None, &all_runtimes);

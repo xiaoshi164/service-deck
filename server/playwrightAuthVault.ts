@@ -241,11 +241,12 @@ export class PlaywrightAuthVault {
         presetName || group.defaultPresetName,
         allRuntimes
       );
-      const port = afterRt.detectedPort ?? preview.port ?? targetSvc.port;
-      if (!port) {
+      const port = afterRt.actualPort ?? afterRt.detectedPort ?? preview.port ?? targetSvc.port;
+      if (!port && !afterRt.entryUrl) {
         throw new Error(`服务「${targetSvc.name}」未配置端口，请直接输入完整登录地址`);
       }
-      resolvedUrl = resolveTargetUrl(resolvedUrl || '/', `http://127.0.0.1:${port}`);
+      const baseEntry = afterRt.entryUrl || preview.entryUrl || `http://127.0.0.1:${port}/`;
+      resolvedUrl = resolveTargetUrl(resolvedUrl || '/', baseEntry);
     }
 
     await ensurePlaywrightWorkspace(config, () => {}, () => false);

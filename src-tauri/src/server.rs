@@ -856,6 +856,21 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
         .cloned()
         .and_then(|x| serde_json::from_value(x).ok())
         .or_else(|| if wsl_distro.is_some() { None } else { detect_project_runtime_requirement(&cwd, Some(&svc_type)) });
+    let base_path = crate::frontend_analyzer::normalize_base_path(
+        v.get("basePath").and_then(|x| x.as_str()),
+    )
+    .or_else(|| {
+        if svc_type == ServiceType::Node && wsl_distro.is_none() && !cwd.is_empty() {
+            crate::frontend_analyzer::analyze_frontend_project(
+                std::path::Path::new(&cwd),
+                Some(&command),
+                false,
+            )
+            .base_path
+        } else {
+            None
+        }
+    });
 
     Ok(ServiceConfig {
         id: v
@@ -874,6 +889,7 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
         command,
         args: v.get("args").and_then(|x| x.as_str()).map(str::to_string),
         port: v.get("port").and_then(|x| x.as_u64()).map(|n| n as u16),
+        base_path,
         spring_build_tool: v
             .get("springBuildTool")
             .and_then(|x| x.as_str())
@@ -1035,6 +1051,8 @@ async fn update_service(
                 merged.cwd = crate::wsl::normalize_wsl_cwd(&merged.cwd).map_err(CommitError::BadRequest)?;
                 crate::wsl::validate_target(distro, &merged.cwd).map_err(CommitError::BadRequest)?;
             }
+            merged.base_path =
+                crate::frontend_analyzer::normalize_base_path(merged.base_path.as_deref());
             merged.ready_pattern = crate::process_manager::validate_ready_pattern(
                 merged.ready_pattern.as_deref(),
             )
@@ -1287,6 +1305,12 @@ async fn refresh_service_envs(
             svc.discovered_env_files = env_files;
             if svc.port.is_none() {
                 svc.port = detected_port;
+            }
+            if svc.base_path.is_none()
+                && svc.r#type == ServiceType::Node
+                && svc.wsl_distro.is_none()
+            {
+                svc.base_path = crate::frontend_analyzer::resolve_effective_service_base_path(svc);
             }
             let active_valid = svc
                 .active_preset_id

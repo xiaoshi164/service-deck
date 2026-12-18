@@ -1,4 +1,7 @@
-use crate::models::{now_ms, BrowserActionKind, BrowserScreenshotArtifact, ScenarioStep};
+use crate::models::{
+    now_ms, BrowserActionKind, BrowserNetworkAnomaly, BrowserScreenshotArtifact, PageHtmlDigest,
+    ScenarioStep,
+};
 use crate::port_manager::{hide_window, terminate_process_tree_verified};
 use crate::storage::data_dir;
 use axum::extract::Path as AxumPath;
@@ -8,6 +11,7 @@ use axum::Json;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -112,6 +116,27 @@ pub(crate) const DOM_SNAPSHOT_SCRIPT: &str = r#"(() => {
   };
 })()"#;
 
+pub(crate) const PAGE_HTML_DIGEST_SCRIPT: &str = r#"(() => {
+  const url = String(window.location?.href || '');
+  const title = String(document.title || '');
+  const headEl = document.head || document.querySelector('head');
+  const bodyEl = document.body || document.querySelector('body');
+  const headHtml = headEl ? String(headEl.outerHTML || '').slice(0, 2048) : '';
+  const bodyHtml = bodyEl ? String(bodyEl.outerHTML || '').slice(0, 2048) : '';
+  const combined = headHtml + '\n' + bodyHtml;
+  const matches = combined.match(/(?:<%=|&lt;%=)[\s\S]*?(?:%>|%&gt;)|%PUBLIC_URL%/gi) || [];
+  const uncompiledTemplateTokens = Array.from(
+    new Set(matches.map((t) => t.replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').trim()))
+  ).slice(0, 10);
+  return {
+    url,
+    title,
+    headHtml,
+    bodyHtml,
+    uncompiledTemplateTokens: uncompiledTemplateTokens.length > 0 ? uncompiledTemplateTokens : undefined,
+  };
+})()"#;
+
 pub fn artifacts_root_dir() -> PathBuf {
     data_dir().join("scenario-artifacts")
 }
@@ -208,33 +233,36 @@ pub(crate) fn get_free_port() -> Result<u16, String> {
 
 pub(crate) fn resolve_target_url(raw_url: Option<&str>, base_url: Option<&str>) -> Result<String, String> {
     let trimmed = raw_url.unwrap_or("").trim();
-    let base = base_url.unwrap_or("").trim().trim_end_matches('/');
+    let raw_base = base_url.unwrap_or("").trim();
+    let base_no_slash = raw_base.trim_end_matches('/');
     if trimmed.is_empty() {
-        if base.is_empty() {
+        if raw_base.is_empty() {
             return Err(
                 "页面地址为空且未能自动推导出 SERVICEDECK_SERVICE_URL，请填写完整 URL".into(),
             );
         }
-        return Ok(format!("{}/", base));
+        return Ok(crate::frontend_analyzer::join_service_entry_url(
+            raw_base,
+            Some("/"),
+        ));
     }
     let expanded = trimmed
-        .replace("${SERVICEDECK_SERVICE_URL}", base)
-        .replace("$SERVICEDECK_SERVICE_URL", base);
+        .replace("${SERVICEDECK_SERVICE_URL}", base_no_slash)
+        .replace("$SERVICEDECK_SERVICE_URL", base_no_slash);
     let lower = expanded.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return Ok(expanded);
     }
-    if base.is_empty() {
+    if raw_base.is_empty() {
         return Err(format!(
             "相对路径「{}」需要服务已配置或探测到端口（SERVICEDECK_SERVICE_URL）",
             trimmed
         ));
     }
-    if expanded.starts_with('/') {
-        Ok(format!("{}{}", base, expanded))
-    } else {
-        Ok(format!("{}/{}", base, expanded))
-    }
+    Ok(crate::frontend_analyzer::join_service_entry_url(
+        raw_base,
+        Some(&expanded),
+    ))
 }
 
 pub(crate) struct CdpSession {
@@ -242,6 +270,8 @@ pub(crate) struct CdpSession {
     next_id: u64,
     pub(crate) console_errors: Vec<String>,
     pub(crate) network_errors: Vec<String>,
+    pub(crate) network_anomalies: Vec<BrowserNetworkAnomaly>,
+    inflight_requests: HashMap<String, (String, String, Option<String>)>,
 }
 
 impl CdpSession {
@@ -258,6 +288,8 @@ impl CdpSession {
             next_id: 1,
             console_errors: Vec::new(),
             network_errors: Vec::new(),
+            network_anomalies: Vec::new(),
+            inflight_requests: HashMap::new(),
         })
     }
 
@@ -309,20 +341,139 @@ impl CdpSession {
                     }
                 }
             }
+        } else if method == "Network.requestWillBeSent" {
+            let req_id = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let url = params
+                .pointer("/request/url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let req_method = params
+                .pointer("/request/method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let res_type = params
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase());
+            if !req_id.is_empty() && !url.is_empty() {
+                if self.inflight_requests.len() > 500 {
+                    if let Some(first_key) = self.inflight_requests.keys().next().cloned() {
+                        self.inflight_requests.remove(&first_key);
+                    }
+                }
+                self.inflight_requests
+                    .insert(req_id.to_string(), (url.to_string(), req_method, res_type));
+            }
         } else if method == "Network.responseReceived" {
+            let req_id = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let req_meta = self.inflight_requests.get(req_id);
             let status = params
                 .pointer("/response/status")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+                .unwrap_or(0) as u16;
             let url = params
                 .pointer("/response/url")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| req_meta.map(|m| m.0.as_str()))
                 .unwrap_or("");
-            if status >= 400 && !url.ends_with("/favicon.ico") && self.network_errors.len() < 50 {
-                let sample: String = url.chars().take(300).collect();
-                self.network_errors.push(format!("HTTP {} {}", status, sample));
+            let req_method = req_meta
+                .map(|m| m.1.clone())
+                .unwrap_or_else(|| "GET".into());
+            let resource_type = params
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase())
+                .or_else(|| req_meta.and_then(|m| m.2.clone()));
+
+            let mut header_ct = String::new();
+            if let Some(hdrs) = params
+                .pointer("/response/headers")
+                .and_then(|v| v.as_object())
+            {
+                for (hk, hv) in hdrs {
+                    if hk.eq_ignore_ascii_case("content-type") {
+                        if let Some(s) = hv.as_str() {
+                            header_ct = s.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+            let mime_type = params
+                .pointer("/response/mimeType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let content_type_raw = if !header_ct.trim().is_empty() {
+                header_ct.trim().to_string()
+            } else {
+                mime_type.trim().to_string()
+            };
+            let lower_ct = content_type_raw.to_ascii_lowercase();
+            let content_type = if content_type_raw.is_empty() {
+                None
+            } else {
+                Some(content_type_raw)
+            };
+            let url_no_q = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+            let is_static_asset = matches!(
+                resource_type.as_deref(),
+                Some("script") | Some("stylesheet")
+            ) || url_no_q.ends_with(".js")
+                || url_no_q.ends_with(".mjs")
+                || url_no_q.ends_with(".css");
+
+            if status >= 400 && !url.ends_with("/favicon.ico") {
+                if self.network_errors.len() < 50 {
+                    let sample: String = url.chars().take(300).collect();
+                    self.network_errors.push(format!("HTTP {} {}", status, sample));
+                }
+                if self.network_anomalies.len() < 60 {
+                    self.network_anomalies.push(BrowserNetworkAnomaly {
+                        url: url.chars().take(400).collect(),
+                        method: Some(req_method),
+                        status: Some(status),
+                        content_type,
+                        resource_type,
+                        error_text: None,
+                        reason: "http_error".into(),
+                    });
+                }
+            } else if (200..400).contains(&status) && is_static_asset && lower_ct.contains("text/html")
+            {
+                let ct_str = content_type.unwrap_or_else(|| "text/html".into());
+                if self.network_errors.len() < 50 {
+                    let sample: String = url.chars().take(260).collect();
+                    self.network_errors.push(format!(
+                        "AssetReturnedHtml: HTTP {} ({}) {}",
+                        status, ct_str, sample
+                    ));
+                }
+                if self.network_anomalies.len() < 60 {
+                    self.network_anomalies.push(BrowserNetworkAnomaly {
+                        url: url.chars().take(400).collect(),
+                        method: Some(req_method),
+                        status: Some(status),
+                        content_type: Some(ct_str),
+                        resource_type,
+                        error_text: None,
+                        reason: "html_returned_for_asset".into(),
+                    });
+                }
             }
         } else if method == "Network.loadingFailed" {
+            let req_id = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let req_meta = self.inflight_requests.get(req_id);
             let canceled = params
                 .get("canceled")
                 .and_then(|v| v.as_bool())
@@ -331,10 +482,40 @@ impl CdpSession {
                 .get("errorText")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Failed");
-            if !canceled && !err_text.contains("ERR_ABORTED") && self.network_errors.len() < 50 {
-                let sample: String = err_text.chars().take(300).collect();
-                self.network_errors
-                    .push(format!("NetworkFailed: {}", sample));
+            let resource_type = params
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase())
+                .or_else(|| req_meta.and_then(|m| m.2.clone()));
+            if !canceled && !err_text.contains("ERR_ABORTED") {
+                let failed_url = req_meta.map(|m| m.0.as_str()).unwrap_or("");
+                if self.network_errors.len() < 50 {
+                    if !failed_url.is_empty() {
+                        let sample_u: String = failed_url.chars().take(260).collect();
+                        self.network_errors
+                            .push(format!("NetworkFailed: {} {}", err_text, sample_u));
+                    } else {
+                        let sample: String = err_text.chars().take(300).collect();
+                        self.network_errors
+                            .push(format!("NetworkFailed: {}", sample));
+                    }
+                }
+                if self.network_anomalies.len() < 60 {
+                    let u = if failed_url.is_empty() {
+                        "(unknown)"
+                    } else {
+                        failed_url
+                    };
+                    self.network_anomalies.push(BrowserNetworkAnomaly {
+                        url: u.chars().take(400).collect(),
+                        method: req_meta.map(|m| m.1.clone()),
+                        status: None,
+                        content_type: None,
+                        resource_type,
+                        error_text: Some(err_text.chars().take(200).collect()),
+                        reason: "request_failed".into(),
+                    });
+                }
             }
         }
     }
@@ -435,6 +616,11 @@ impl CdpSession {
             return Err(msg.to_string());
         }
         Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
+    }
+
+    pub(crate) async fn capture_page_html_digest(&mut self, timeout_ms: u64) -> Option<PageHtmlDigest> {
+        let val = self.eval_value(PAGE_HTML_DIGEST_SCRIPT, timeout_ms).await.ok()?;
+        serde_json::from_value::<PageHtmlDigest>(val).ok()
     }
 
     pub(crate) async fn close(mut self) {

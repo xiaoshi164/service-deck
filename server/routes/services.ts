@@ -6,6 +6,10 @@ import {
   startServiceSetup,
 } from '../dependencyManager.js';
 import { resolveServiceExecution } from '../envResolver.js';
+import {
+  normalizeBasePath,
+  resolveEffectiveServiceBasePath,
+} from '../frontendProjectAnalyzer.js';
 import { resolveServiceProbeUrl, runLoopbackHttpProbe } from '../mcp.js';
 import { validateReadyPattern } from '../processManager.js';
 import { detectProjectRuntimeRequirement, discoverAllRuntimes } from '../runtimeManager.js';
@@ -52,6 +56,16 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
       res.status(400).json({ error: (err as Error).message });
       return;
     }
+    const normalizedBasePath =
+      body.basePath !== undefined
+        ? normalizeBasePath(body.basePath)
+        : !body.wslDistro && (body.type || 'custom') === 'node'
+          ? resolveEffectiveServiceBasePath({
+              type: 'node',
+              cwd,
+              command: body.command.trim(),
+            })
+          : undefined;
     const svc: ServiceConfig = {
       id: body.id || `svc-${now}-${Math.random().toString(36).slice(2, 7)}`,
       name: body.name.trim(),
@@ -62,6 +76,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
       command: body.command.trim(),
       args: body.args?.trim() || undefined,
       port: body.port ? Number(body.port) : undefined,
+      basePath: normalizedBasePath,
       springBuildTool: body.springBuildTool,
       jvmArgs: body.jvmArgs?.trim() || undefined,
       springConfigFiles: body.springConfigFiles || [],
@@ -119,6 +134,16 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
           } catch {
             continue;
           }
+          const normalizedBasePath =
+            body.basePath !== undefined
+              ? normalizeBasePath(body.basePath)
+              : !body.wslDistro && (body.type || 'custom') === 'node'
+                ? resolveEffectiveServiceBasePath({
+                    type: 'node',
+                    cwd,
+                    command: body.command.trim(),
+                  })
+                : undefined;
           const svc: ServiceConfig = {
             id: `svc-${now}-${Math.random().toString(36).slice(2, 8)}`,
             name: body.name.trim(),
@@ -129,6 +154,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
             command: body.command.trim(),
             args: body.args?.trim() || undefined,
             port: body.port ? Number(body.port) : undefined,
+            basePath: normalizedBasePath,
             springBuildTool: body.springBuildTool,
             jvmArgs: body.jvmArgs?.trim() || undefined,
             springConfigFiles: body.springConfigFiles || [],
@@ -188,6 +214,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
           'args',
           'jvmArgs',
           'readyPattern',
+          'basePath',
           'category',
           'setupCommand',
           'wslDistro',
@@ -196,6 +223,9 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
           if ((next as unknown as Record<string, unknown>)[k] === null) {
             delete (next as unknown as Record<string, unknown>)[k];
           }
+        }
+        if (next.basePath !== undefined) {
+          next.basePath = normalizeBasePath(next.basePath);
         }
         if (next.wslDistro !== undefined) {
           try {
@@ -288,7 +318,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
         if (!resolved) throw new HttpCommitError(400, '无法读取 WSL 项目目录，请确认发行版和路径');
         dir = resolved;
       }
-      const { springProfiles, envFiles, port } = await inspectProjectAsync(
+      const { springProfiles, envFiles, port, basePath } = await inspectProjectAsync(
         dir,
         currentSvc.command,
         Boolean(currentSvc.wslDistro),
@@ -367,6 +397,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
           presets: nextPresets,
           activePresetId: validActive,
           port: svc.port ?? port,
+          basePath: svc.basePath ?? basePath,
           updatedAt: now,
         };
         draft.services[idx] = updated;
@@ -532,7 +563,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
     try {
       const rt = pm.getRuntime(svc.id);
       const rawPath = typeof req.body?.path === 'string' ? req.body.path : '/';
-      const url = resolveServiceProbeUrl(svc, rt.detectedPort, rawPath);
+      const url = resolveServiceProbeUrl(svc, rt.detectedPort, rawPath, rt.entryUrl);
       const probe = await runLoopbackHttpProbe({
         url,
         method: typeof req.body?.method === 'string' ? req.body.method : 'GET',

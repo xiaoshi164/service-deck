@@ -131,8 +131,28 @@ async fn analyze_group(
         let rt = state.pm.get_runtime(&svc.id).await;
         let resolved =
             resolve_service_execution(&svc, &cfg, None, preset_name.as_deref(), &all_runtimes);
-        let active_port = rt.detected_port.or(resolved.preview.port).or(svc.port);
-        let base_url = active_port.map(|p| format!("http://127.0.0.1:{}", p));
+        let active_port = rt
+            .actual_port
+            .or(rt.detected_port)
+            .or(resolved.preview.port)
+            .or(svc.port);
+        let base_url = rt
+            .entry_url
+            .clone()
+            .or_else(|| resolved.preview.entry_url.clone())
+            .or_else(|| {
+                active_port.map(|p| {
+                    crate::frontend_analyzer::build_entry_url(
+                        p,
+                        resolved
+                            .preview
+                            .base_path
+                            .as_deref()
+                            .or(svc.base_path.as_deref()),
+                        "127.0.0.1",
+                    )
+                })
+            });
         let entries = resolved
             .preview
             .env_entries
@@ -233,6 +253,24 @@ async fn analyze_group(
         }
     }
 
+    stage("正在进行前后端源码路由与接口双向核验...".into());
+    let audit_pairs: Vec<(&ServiceConfig, &str)> = resolved_list
+        .iter()
+        .map(|item| (&item.svc, item.role.as_str()))
+        .collect();
+    let source_audit =
+        crate::scenario_source_audit::verify_group_scenario_sources(&goal, &audit_pairs);
+    if let Some(ref warn_msg) = source_audit.verification.warning_message {
+        connectivity_checks.push(GroupScenarioConnectivityCheck {
+            id: "source-audit-missing-frontend-ui".into(),
+            status: "warn".into(),
+            title: "前后端源码双向校验告警：目标前端未找到对应页面或接口调用".into(),
+            detail: warn_msg.clone(),
+            suggested_env_override: None,
+            apply_override: None,
+        });
+    }
+
     let svc_desc_lines: Vec<String> = resolved_list
         .iter()
         .enumerate()
@@ -296,6 +334,7 @@ async fn analyze_group(
 
 ## 当前分组包含的服务列表 ({} 个)
 {}
+{}
 
 ## 输出要求（严格只输出一个 JSON 代码块，不要修改任何代码文件）
 ```json
@@ -330,7 +369,15 @@ async fn analyze_group(
         goal,
         if test_data.is_empty() { "未提供" } else { test_data },
         resolved_list.len(),
-        svc_desc_lines.join("\n")
+        svc_desc_lines.join("\n"),
+        if source_audit.prompt_audit_section.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n{}\n（强约束：严禁仅凭后端接口幻觉不存在的前端路由或页面文案；suggestedStartUrl 必须来自上方真实路由；若后端有接口但当前前端分支未实现对应 UI，请在 summary 中明确指出并建议确认分支或降级为纯接口测试）",
+                source_audit.prompt_audit_section
+            )
+        }
     );
 
     let ai_cfg = with_fast_single_shot_ai_cfg(&get_effective_ai_cli_config(
@@ -515,22 +562,34 @@ async fn analyze_group(
         .collect();
     let default_front_id = pick_smart_default_start_service_id(&goal, &smart_cands);
 
-    let suggested_start_service_id = parsed
-        .as_ref()
-        .and_then(|p| p.get("suggestedStartServiceId"))
-        .and_then(|v| v.as_str())
+    let suggested_start_service_id = source_audit
+        .recommended_start_service_id
+        .clone()
         .filter(|sid| services_plan.iter().any(|s| s.needed && s.service_id == *sid))
-        .map(str::to_string)
+        .or_else(|| {
+            parsed
+                .as_ref()
+                .and_then(|p| p.get("suggestedStartServiceId"))
+                .and_then(|v| v.as_str())
+                .filter(|sid| services_plan.iter().any(|s| s.needed && s.service_id == *sid))
+                .map(str::to_string)
+        })
         .or(default_front_id);
 
-    let suggested_start_url = parsed
+    let raw_ai_start_url = parsed
         .as_ref()
         .and_then(|p| p.get("suggestedStartUrl"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| s.starts_with('/') && !s.starts_with("//") && !s.starts_with("/\\"))
-        .map(str::to_string)
-        .or_else(|| Some("/".into()));
+        .and_then(|v| v.as_str());
+    let target_scan = suggested_start_service_id
+        .as_deref()
+        .and_then(|sid| source_audit.frontend_scans.get(sid));
+    let suggested_start_url = Some(
+        crate::scenario_source_audit::resolve_verified_frontend_start_url(
+            raw_ai_start_url,
+            target_scan,
+            source_audit.recommended_start_url.as_deref(),
+        ),
+    );
 
     let suggested_expected_result = parsed.as_ref()
         .and_then(|p| p.get("suggestedExpectedResult")).and_then(Value::as_str)
@@ -552,7 +611,7 @@ async fn analyze_group(
             .unwrap_or(goal_short)
     });
 
-    let summary = parsed
+    let mut summary = parsed
         .as_ref()
         .and_then(|p| p.get("summary"))
         .and_then(|v| v.as_str())
@@ -572,6 +631,16 @@ async fn analyze_group(
                 running_cnt
             )
         });
+    if let Some(ref warn_msg) = source_audit.verification.warning_message {
+        if !summary.contains("前端未找到") {
+            summary = format!("⚠ {} | {}", warn_msg, summary);
+        }
+    }
+    let suggested_run_mode = if source_audit.verification.suggest_api_only_fallback == Some(true) {
+        Some("api_only".to_string())
+    } else {
+        Some("playwright_ai".to_string())
+    };
 
     let preflight = GroupScenarioPreflight {
         summary,
@@ -582,6 +651,8 @@ async fn analyze_group(
         suggested_start_url,
         suggested_expected_result,
         suggested_expected_outcome,
+        suggested_run_mode,
+        source_verification: Some(source_audit.verification),
         analyzed_at,
         cli_used: Some(ai_res.cli_used),
     };

@@ -7,15 +7,25 @@ import type {
   AiCliConfig,
   AiCliProviderId,
   AppConfig,
+  BrowserNetworkAnomaly,
   BrowserScreenshotArtifact,
   CorrelatedServiceError,
+  CrossEndDiagnosisBundle,
   GroupScenario,
   GroupScenarioCheckpoint,
   GroupScenarioExpectedOutcome,
   GroupScenarioRunRecord,
+  PageHtmlDigest,
   ServiceConfig,
+  ServiceRuntimeTruth,
 } from '../shared/types.js';
 import { getEffectiveAiCliConfig, invokeAiCli } from './aiCli.js';
+import {
+  buildCrossEndDiagnosisBundle,
+  formatCrossEndDiagnosisForPrompt,
+  synthesizeRootCauseFromBundle,
+} from './crossEndDiagnosis.js';
+import { collectEnhancedFrontendUiHints, verifyGroupScenarioSources } from './scenarioSourceAudit.js';
 import {
   SCENARIO_ARTIFACTS_DIR,
   findLocalBrowserExecutable,
@@ -291,6 +301,8 @@ export interface PlaywrightEvidence {
   }>;
   browserConsoleErrors: string[];
   browserNetworkErrors: string[];
+  networkAnomalies?: BrowserNetworkAnomaly[];
+  pageHtmlDigest?: PageHtmlDigest | null;
   apiCalls: Array<{ method: string; status: number; url: string; ts: number }>;
   authStateRoles: string[];
   finalPageUrl?: string;
@@ -379,6 +391,7 @@ export function evaluatePlaywrightHardGates(params: {
   reportStats: PlaywrightJsonReportStats;
   evidence: PlaywrightEvidence | null;
   correlatedBackendErrors: CorrelatedServiceError[];
+  apiOnly?: boolean;
 }): { passed: boolean; failureReason?: string } {
   const {
     goal,
@@ -388,6 +401,7 @@ export function evaluatePlaywrightHardGates(params: {
     reportStats,
     evidence,
     correlatedBackendErrors,
+    apiOnly = false,
   } = params;
 
   if (!specValidation.ok) {
@@ -414,38 +428,40 @@ export function evaluatePlaywrightHardGates(params: {
     };
   }
 
-  const shots = evidence?.screenshots || [];
-  if (shots.length === 0) {
-    return {
-      passed: false,
-      failureReason: '硬门禁拦截：测试未留存任何真实浏览器截图（请使用 sd.checkpoint 或 sd.shot）',
-    };
-  }
+  if (!apiOnly) {
+    const shots = evidence?.screenshots || [];
+    if (shots.length === 0) {
+      return {
+        passed: false,
+        failureReason: '硬门禁拦截：测试未留存任何真实浏览器截图（请使用 sd.checkpoint 或 sd.shot）',
+      };
+    }
 
-  const allowAuthGate = isNegativeAuthGoal(goal, expectedOutcome);
-  if (!allowAuthGate) {
-    const allOnLoginGate = shots.every((s) => s.onLoginGate === true);
-    if (allOnLoginGate) {
-      return {
-        passed: false,
-        failureReason:
-          '硬门禁拦截：全部浏览器截图均停留在权限/登录页面，未成功登录或进入目标业务页面',
-      };
-    }
-    const lastShot = shots[shots.length - 1];
-    if (lastShot?.onLoginGate === true || evidence?.finalOnLoginGate === true) {
-      return {
-        passed: false,
-        failureReason:
-          '硬门禁拦截：测试结束时页面仍停留在权限/登录页面（如被重定向回登录墙），未完成目标业务闭环',
-      };
-    }
-    const uniqueHashes = new Set(shots.map((s) => s.sha256).filter(Boolean));
-    if (shots.length >= 2 && uniqueHashes.size === 1 && lastShot?.onLoginGate) {
-      return {
-        passed: false,
-        failureReason: '硬门禁拦截：多张截图画面完全静止且停留在登录页，业务流程未推进',
-      };
+    const allowAuthGate = isNegativeAuthGoal(goal, expectedOutcome);
+    if (!allowAuthGate) {
+      const allOnLoginGate = shots.every((s) => s.onLoginGate === true);
+      if (allOnLoginGate) {
+        return {
+          passed: false,
+          failureReason:
+            '硬门禁拦截：全部浏览器截图均停留在权限/登录页面，未成功登录或进入目标业务页面',
+        };
+      }
+      const lastShot = shots[shots.length - 1];
+      if (lastShot?.onLoginGate === true || evidence?.finalOnLoginGate === true) {
+        return {
+          passed: false,
+          failureReason:
+            '硬门禁拦截：测试结束时页面仍停留在权限/登录页面（如被重定向回登录墙），未完成目标业务闭环',
+        };
+      }
+      const uniqueHashes = new Set(shots.map((s) => s.sha256).filter(Boolean));
+      if (shots.length >= 2 && uniqueHashes.size === 1 && lastShot?.onLoginGate) {
+        return {
+          passed: false,
+          failureReason: '硬门禁拦截：多张截图画面完全静止且停留在登录页，业务流程未推进',
+        };
+      }
     }
   }
 
@@ -634,100 +650,8 @@ export function withFastSingleShotAiCfg(aiCfg: AiCliConfig): AiCliConfig {
   };
 }
 
-function collectFrontendUiHints(svc: ServiceConfig, isPrimary = false): string {
-  if (!svc.cwd || !fs.existsSync(svc.cwd)) return '';
-  const htmlCandidates = [
-    path.join(svc.cwd, 'public', 'index.html'),
-    path.join(svc.cwd, 'index.html'),
-  ];
-  const jsCandidates = [
-    path.join(svc.cwd, 'public', 'app.js'),
-    path.join(svc.cwd, 'public', 'main.js'),
-    path.join(svc.cwd, 'src', 'App.tsx'),
-    path.join(svc.cwd, 'src', 'App.jsx'),
-  ];
-  const parts: string[] = [];
-  let primaryHtmlSnippet = '';
-
-  for (const f of htmlCandidates) {
-    if (!fs.existsSync(f)) continue;
-    try {
-      const html = fs.readFileSync(f, 'utf-8');
-      const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-      const title = titleMatch ? titleMatch[1].trim() : '';
-      const testIds = [...html.matchAll(/data-testid=["']([^"']+)["']/g)]
-        .map((m) => m[1])
-        .slice(0, 45);
-      const quickAccounts: string[] = [];
-      for (const m of html.matchAll(
-        /data-quick-user=["']([^"']+)["'][^>]*data-quick-pass=["']([^"']+)["']/g
-      )) {
-        quickAccounts.push(`${m[1]}/${m[2]}`);
-      }
-      for (const m of html.matchAll(/data-fill=["']([^"']+)["']/g)) {
-        quickAccounts.push(m[1]);
-      }
-      if (title) parts.push(`页面标题="${title}"`);
-      if (testIds.length > 0) parts.push(`静态data-testid=[${testIds.join(', ')}]`);
-      if (quickAccounts.length > 0) {
-        parts.push(`内置测试账号=[${quickAccounts.slice(0, 8).join(', ')}]`);
-      }
-      if (isPrimary) {
-        const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
-        const compactBody = (bodyMatch ? bodyMatch[1] : html)
-          .replace(/<script[\s\S]*?<\/script>/gi, '')
-          .replace(/\s+/g, ' ')
-          .trim();
-        primaryHtmlSnippet = compactBody.slice(0, 2600);
-      }
-      break;
-    } catch {
-      // ignore
-    }
-  }
-
-  let primaryJsSnippet = '';
-  for (const jf of jsCandidates) {
-    if (!fs.existsSync(jf)) continue;
-    try {
-      const js = fs.readFileSync(jf, 'utf-8');
-      const dynTestIds = [...new Set([...js.matchAll(/data-testid=["'`]([^"'`]+)["'`]/g)].map((m) => m[1]))].slice(
-        0,
-        25
-      );
-      const apiRoutes = [...new Set([...js.matchAll(/['"`](\/api\/[a-zA-Z0-9_/${}-]+)['"`]/g)].map((m) => m[1]))].slice(
-        0,
-        20
-      );
-      if (dynTestIds.length > 0) parts.push(`动态data-testid=[${dynTestIds.join(', ')}]`);
-      if (apiRoutes.length > 0) parts.push(`前端接口=[${apiRoutes.join(', ')}]`);
-      if (isPrimary) {
-        const keyLines = js
-          .split(/\r?\n/)
-          .filter((line) =>
-            /(data-testid|addEventListener|api\(|fetch\(|quick-user|data-fill|checkout|order|login|APPROVED|PENDING|showToast)/i.test(
-              line
-            )
-          )
-          .map((l) => l.trim())
-          .slice(0, 75)
-          .join('\n');
-        primaryJsSnippet = keyLines.slice(0, 2600);
-      }
-      break;
-    } catch {
-      // ignore
-    }
-  }
-
-  let summary = parts.join(' | ');
-  if (primaryHtmlSnippet) {
-    summary += `\n  入口HTML结构节选: ${primaryHtmlSnippet}`;
-  }
-  if (primaryJsSnippet) {
-    summary += `\n  入口JS关键交互逻辑:\n${primaryJsSnippet}`;
-  }
-  return summary;
+function collectFrontendUiHints(svc: ServiceConfig, isPrimary = false, goal = ''): string {
+  return collectEnhancedFrontendUiHints(svc, isPrimary, goal);
 }
 
 function buildPlaywrightGeneratePrompt(params: {
@@ -743,8 +667,18 @@ function buildPlaywrightGeneratePrompt(params: {
   startUrl: string;
   resolvedInputs: ResolvedScenarioInputs;
   existingRoles: string[];
+  sourceAuditSection?: string;
+  apiOnly?: boolean;
 }): string {
-  const { scenario, activeServices, startUrl, resolvedInputs, existingRoles } = params;
+  const {
+    scenario,
+    activeServices,
+    startUrl,
+    resolvedInputs,
+    existingRoles,
+    sourceAuditSection,
+    apiOnly = false,
+  } = params;
   const svcLines = activeServices
     .map(
       (s) =>
@@ -755,6 +689,37 @@ function buildPlaywrightGeneratePrompt(params: {
     .join('\n');
 
   const inputsText = formatPromptInputLines(resolvedInputs);
+
+  if (apiOnly) {
+    return [
+      `你是 ServiceDeck 的「Playwright 纯接口契约测试专家」（当前场景已降级为纯接口测试模式 api_only，不打开浏览器页面，避免访问前端尚未实现的 UI）。`,
+      `请根据下方业务测试需求、真实后端接口信息与测试参数，使用 Playwright 内置 \`{ request }\` APIRequestContext 编写一个**可直接运行的纯接口测试文件 (.spec.mjs)**。`,
+      `**严格禁止修改任何项目代码文件。你只需要输出一个完整的 \`\`\`javascript 代码块！**`,
+      ``,
+      `## 业务测试需求`,
+      scenario.goal,
+      scenario.expectedResult ? '## 用户确认的预期结果\n' + scenario.expectedResult : '',
+      '通过 sd.inputs[key] 读取本轮实际参数值，禁止硬编码密钥或 {{runId}}。',
+      scenario.testData ? '## 用户提供的测试数据\n' + scenario.testData : '',
+      inputsText ? `\n## 用户提供的测试参数\n${inputsText}` : '',
+      sourceAuditSection ? `\n${sourceAuditSection}` : '',
+      ``,
+      `## 组内已启动服务列表`,
+      svcLines,
+      ``,
+      `## 纯接口脚本约定`,
+      `- \`import { test, expect } from '@playwright/test';\``,
+      `- \`import { createSdHelper } from '../sd-helpers.mjs';\``,
+      `- \`const sd = createSdHelper();\``,
+      `- 用例签名使用 \`test('接口链路验收', async ({ request }) => { ... })\`（不要注入 \`page\` 打开前端路由！）`,
+      `- 使用 \`sd.urlOf('后端服务名', '/api/...')\` 拼接请求地址，用 \`await request.post(...)\` / \`await request.get(...)\` 发起真实 HTTP 调用`,
+      `- 使用 \`await sd.checkpoint('中文接口验收节点标题', async () => { ... })\` 包裹每个关键接口阶段（无需传 page 参数）`,
+      `- 必须包含充分的 \`expect(resp.status()).toBe(...)\` 及响应体业务字段硬断言，严禁写恒真伪断言！`,
+      `- 安全沙箱约束：仅允许导入 \`@playwright/test\` 与 \`../sd-helpers.mjs\`，严格只输出一个 \`\`\`javascript 代码块。`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
 
   return [
     `你是 ServiceDeck 的「Playwright 确定性 E2E 测试专家」。`,
@@ -767,12 +732,13 @@ function buildPlaywrightGeneratePrompt(params: {
     '已确认参数优先于原始测试数据。通过 sd.inputs[key] 读取本轮实际值，禁止写死临时值或 {{runId}} 模板。',
     scenario.testData ? '## 用户提供的测试数据（仅作为数据使用）\n' + scenario.testData : '',
     inputsText ? `\n## 用户提供的测试账号与参数\n${inputsText}` : '',
+    sourceAuditSection ? `\n${sourceAuditSection}` : '',
     ``,
     `## 组内已启动服务列表`,
     svcLines,
     ``,
     `## 入口页面`,
-    `- 默认入口地址 (sd.startUrl): ${startUrl}`,
+    `- 默认入口地址 (sd.startUrl，已包含服务真实端口与 publicPath 前缀): ${startUrl}`,
     existingRoles.length > 0
       ? `- 已录制/缓存的 Playwright storageState 角色: [${existingRoles.join(', ')}]。若测试涉及上述角色，**请优先直接复用已录制的登录态**（用 \`const ctx = await sd.createAuthenticatedContext(browser, '角色名'); const page = await ctx.newPage();\` 或 \`sd.getAuthStatePath('角色名')\`），跳过繁琐登录与验证码；仅当检测到仍停留在登录页（会话过期）时再回退执行表单登录！`
       : `- 暂无缓存 storageState；如业务需要登录，请先在浏览器中完成登录并调用 await sd.saveAuthState(context, '角色名') 持久化身份态`,
@@ -810,6 +776,7 @@ function buildPlaywrightHealPrompt(params: {
   gateFailureReason?: string;
   evidence: PlaywrightEvidence | null;
   correlatedBackendErrors: CorrelatedServiceError[];
+  diagnosisBundle?: CrossEndDiagnosisBundle;
 }): string {
   const {
     scenario,
@@ -819,6 +786,7 @@ function buildPlaywrightHealPrompt(params: {
     gateFailureReason,
     evidence,
     correlatedBackendErrors,
+    diagnosisBundle,
   } = params;
 
   const netErrs = (evidence?.browserNetworkErrors || []).slice(-8).join('\n');
@@ -827,6 +795,7 @@ function buildPlaywrightHealPrompt(params: {
     .slice(-8)
     .map((e) => `[${e.serviceName}] ${e.level}: ${e.line}`)
     .join('\n');
+  const bundleSection = diagnosisBundle ? formatCrossEndDiagnosisForPrompt(diagnosisBundle) : '';
 
   return [
     `你正在执行 ServiceDeck 的「Playwright 脚本自动自愈（第 ${attempt} 次）」。`,
@@ -856,6 +825,7 @@ function buildPlaywrightHealPrompt(params: {
     netErrs ? `- 浏览器失败网络请求:\n${netErrs}` : '',
     conErrs ? `- 浏览器 Console 报错:\n${conErrs}` : '',
     backErrs ? `- 同一时刻后端错误日志:\n${backErrs}` : '',
+    bundleSection ? `\n${bundleSection}` : '',
     ``,
     `## 当前 Playwright 脚本`,
     '```javascript',
@@ -1007,7 +977,9 @@ export default defineConfig({
     actionTimeout: 12000,
     navigationTimeout: 20000,
     launchOptions: {
-      executablePath: ${JSON.stringify(browserExe)},
+      ...(process.env.SERVICEDECK_BROWSER_EXE
+        ? { executablePath: ${JSON.stringify(browserExe)} }
+        : {}),
       args: ['--no-first-run', '--no-default-browser-check'],
     },
   },
@@ -1100,8 +1072,10 @@ export interface RunPlaywrightGroupParams {
   inputValues: Record<string, string>;
   headed: boolean;
   replayOnly: boolean;
+  apiOnly?: boolean;
   specOverride?: string;
   provider?: AiCliProviderId;
+  getServiceRuntimeTruth?: () => ServiceRuntimeTruth[];
   appendLog: (line: string) => void;
   emit: () => void;
   collectCorrelatedErrors: () => CorrelatedServiceError[];
@@ -1122,8 +1096,10 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
     inputValues,
     headed,
     replayOnly,
+    apiOnly = false,
     specOverride,
     provider,
+    getServiceRuntimeTruth,
     appendLog,
     emit,
     collectCorrelatedErrors,
@@ -1131,8 +1107,8 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
     isCancelled,
   } = params;
 
-  const browserExe = findLocalBrowserExecutable();
-  if (!browserExe) {
+  const browserExe = findLocalBrowserExecutable() || '';
+  if (!apiOnly && !browserExe) {
     throw new Error('未在本机找到 Microsoft Edge 或 Google Chrome 浏览器');
   }
 
@@ -1205,9 +1181,17 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
         role: svc ? inferRole(svc) : 'service',
         baseUrl: ep.baseUrl,
         cwd: svc?.cwd || '',
-        uiHints: svc ? collectFrontendUiHints(svc, isPrimary) : '',
+        uiHints: svc ? collectFrontendUiHints(svc, isPrimary, scenario.goal) : '',
       };
     });
+
+    const sourceAudit = verifyGroupScenarioSources(
+      scenario.goal,
+      Array.from(serviceMap.values()).map((svc) => ({ svc, role: inferRole(svc) }))
+    );
+    if (!apiOnly && sourceAudit.verification.warningMessage) {
+      appendLog(`[SourceVerify] ⚠ ${sourceAudit.verification.warningMessage}`);
+    }
 
     const genPrompt = buildPlaywrightGeneratePrompt({
       scenario,
@@ -1215,6 +1199,8 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
       startUrl: resolvedStartUrl,
       resolvedInputs,
       existingRoles,
+      sourceAuditSection: sourceAudit.promptAuditSection,
+      apiOnly,
     });
 
     const primaryCwd =
@@ -1365,18 +1351,23 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
       reportStats,
       evidence,
       correlatedBackendErrors: correlatedErrors,
+      apiOnly,
     });
 
     if (gate.passed) {
       run.status = 'passed';
-      run.phaseLabel = 'Playwright 确定性验收通过';
+      run.phaseLabel = apiOnly ? '纯接口契约测试通过' : 'Playwright 确定性验收通过';
       const roleSuffix =
         run.authStateRoles && run.authStateRoles.length > 0
           ? `，已缓存角色登录态 [${run.authStateRoles.join(', ')}]`
           : '';
-      run.summary = `Playwright 确定性测试全部通过（执行 ${reportStats.passed} 个用例，运行期实测通过 ${reportStats.executedAssertions} 条硬断言，留存 ${run.screenshots.length} 张真实截图${roleSuffix}${
-        healAttempts > 0 ? `，自动自愈 ${healAttempts} 次` : ''
-      }）。`;
+      run.summary = apiOnly
+        ? `纯接口契约测试全部通过（执行 ${reportStats.passed} 个用例，实测通过 ${reportStats.executedAssertions} 条接口硬断言${
+            healAttempts > 0 ? `，自动自愈 ${healAttempts} 次` : ''
+          }）。`
+        : `Playwright 确定性测试全部通过（执行 ${reportStats.passed} 个用例，运行期实测通过 ${reportStats.executedAssertions} 条硬断言，留存 ${run.screenshots.length} 张真实截图${roleSuffix}${
+            healAttempts > 0 ? `，自动自愈 ${healAttempts} 次` : ''
+          }）。`;
       run.finishedAt = Date.now();
       run.durationMs = run.finishedAt - run.startedAt;
       appendLog(`✓ ${run.summary}`);
@@ -1384,23 +1375,28 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
       return;
     }
 
+    const attemptDiagnosisBundle = buildCrossEndDiagnosisBundle({
+      networkAnomalies: evidence?.networkAnomalies,
+      pageHtmlDigest: evidence?.pageHtmlDigest || undefined,
+      serviceRuntimeTruth: getServiceRuntimeTruth ? getServiceRuntimeTruth() : [],
+      consoleErrors: evidence?.browserConsoleErrors,
+      correlatedBackendErrors: correlatedErrors,
+    });
+    run.diagnosisBundle = attemptDiagnosisBundle;
+
     appendLog(`✖ Attempt ${attempt} 未通过门禁：${gate.failureReason}`);
 
     // If replayOnly or last attempt, finalize failure
     if (replayOnly || attempt >= maxAttempts) {
       run.status = 'failed';
-      run.phaseLabel = 'Playwright 确定性断言未通过';
+      run.phaseLabel = apiOnly ? '纯接口契约断言未通过' : 'Playwright 确定性断言未通过';
       run.failureReason = gate.failureReason || 'Playwright 断言未通过';
       run.expectedBehavior ||= `满足业务需求并通过全部 Playwright 硬断言：${scenario.goal}`;
       run.actualBehavior = gate.failureReason || pwOutput.slice(-600);
-      const backendHint =
-        correlatedErrors.length > 0
-          ? `\n关联后端异常日志：\n${correlatedErrors
-              .slice(-4)
-              .map((e) => `[${e.serviceName}] ${e.line}`)
-              .join('\n')}`
-          : '';
-      run.rootCauseAnalysis = `${run.failureReason}${backendHint}`;
+      run.rootCauseAnalysis = synthesizeRootCauseFromBundle(
+        run.failureReason,
+        attemptDiagnosisBundle
+      );
       run.error = run.failureReason;
       run.finishedAt = Date.now();
       run.durationMs = run.finishedAt - run.startedAt;
@@ -1429,6 +1425,7 @@ export async function runPlaywrightGroupScenario(params: RunPlaywrightGroupParam
       gateFailureReason: gate.failureReason,
       evidence,
       correlatedBackendErrors: correlatedErrors,
+      diagnosisBundle: attemptDiagnosisBundle,
     });
 
     const primaryCwd =

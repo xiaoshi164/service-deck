@@ -102,7 +102,8 @@ export function registerAiCliRoutes(ctx: ServerRouteContext): void {
       typeof req.body?.diagnosisText === 'string' ? req.body.diagnosisText : undefined;
     const aiCfg = getEffectiveAiCliConfig(config, providerOverride);
     const logs = pm.getLogs(svc.id, 60);
-    const prompt = buildServiceErrorDiagnosisPrompt(svc, logs, diagnosisText);
+    const liveRt = pm.getRuntime(svc.id);
+    const prompt = buildServiceErrorDiagnosisPrompt(svc, logs, diagnosisText, liveRt);
 
     const allRuntimes = await discoverAllRuntimes(config);
     const { spawnEnv } = resolveServiceExecution(svc, config, undefined, undefined, allRuntimes);
@@ -132,7 +133,8 @@ export function registerAiCliRoutes(ctx: ServerRouteContext): void {
     const allRuntimes = await discoverAllRuntimes(config);
     const { preview, spawnEnv } = resolveServiceExecution(svc, config, undefined, undefined, allRuntimes);
     const liveRt = pm.getRuntime(svc.id);
-    const activePort = liveRt.detectedPort ?? preview.port ?? svc.port;
+    const activePort = liveRt.actualPort ?? liveRt.detectedPort ?? preview.port ?? svc.port;
+    const entryUrl = liveRt.entryUrl || preview.entryUrl || (activePort ? `http://127.0.0.1:${activePort}/` : undefined);
     const env: NodeJS.ProcessEnv = {
       ...spawnEnv,
       SERVICEDECK_SERVICE_NAME: svc.name,
@@ -140,7 +142,8 @@ export function registerAiCliRoutes(ctx: ServerRouteContext): void {
       ...(activePort
         ? {
             SERVICEDECK_SERVICE_PORT: String(activePort),
-            SERVICEDECK_SERVICE_URL: `http://127.0.0.1:${activePort}`,
+            SERVICEDECK_SERVICE_URL: (entryUrl || `http://127.0.0.1:${activePort}`).replace(/\/+$/, ''),
+            ...(entryUrl ? { SERVICEDECK_SERVICE_ENTRY_URL: entryUrl } : {}),
           }
         : {}),
     };
@@ -191,7 +194,8 @@ export function registerAiCliRoutes(ctx: ServerRouteContext): void {
     const allRuntimes = await discoverAllRuntimes(config);
     const { preview, spawnEnv } = resolveServiceExecution(svc, config, undefined, undefined, allRuntimes);
     const liveRt = pm.getRuntime(svc.id);
-    const activePort = liveRt.detectedPort ?? preview.port ?? svc.port;
+    const activePort = liveRt.actualPort ?? liveRt.detectedPort ?? preview.port ?? svc.port;
+    const entryUrl = liveRt.entryUrl || preview.entryUrl || (activePort ? `http://127.0.0.1:${activePort}/` : undefined);
     const env: NodeJS.ProcessEnv = {
       ...spawnEnv,
       SERVICEDECK_SERVICE_NAME: svc.name,
@@ -199,12 +203,13 @@ export function registerAiCliRoutes(ctx: ServerRouteContext): void {
       ...(activePort
         ? {
             SERVICEDECK_SERVICE_PORT: String(activePort),
-            SERVICEDECK_SERVICE_URL: `http://127.0.0.1:${activePort}`,
+            SERVICEDECK_SERVICE_URL: (entryUrl || `http://127.0.0.1:${activePort}`).replace(/\/+$/, ''),
+            ...(entryUrl ? { SERVICEDECK_SERVICE_ENTRY_URL: entryUrl } : {}),
           }
         : {}),
     };
 
-    const prompt = buildTestDataGenerationPrompt(svc, userPrompt, activePort, preview.presetName);
+    const prompt = buildTestDataGenerationPrompt(svc, userPrompt, activePort, preview.presetName, entryUrl);
     const result = await invokeAiCli({
       aiCfg,
       prompt,

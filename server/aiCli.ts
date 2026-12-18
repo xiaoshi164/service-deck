@@ -15,8 +15,11 @@ import type {
   ScenarioStep,
   ScenarioStepKind,
   ServiceConfig,
+  ServiceRuntime,
   ServiceScenario,
 } from '../shared/types.js';
+import { buildServiceRuntimeTruth } from './crossEndDiagnosis.js';
+import { buildEntryUrl, resolveEffectiveServiceBasePath } from './frontendProjectAnalyzer.js';
 import { terminateProcessTreeVerified } from './portManager.js';
 import { stripAnsi } from './processManager.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
@@ -555,15 +558,21 @@ export function buildTestDataGenerationPrompt(
   service: ServiceConfig,
   userPrompt: string,
   activePort?: number,
-  presetName?: string
+  presetName?: string,
+  entryUrl?: string
 ): string {
+  const effectiveBasePath = resolveEffectiveServiceBasePath(service);
+  const resolvedEntry =
+    entryUrl || (activePort ? buildEntryUrl(activePort, effectiveBasePath, '127.0.0.1') : undefined);
   return [
     `你正在作为 ServiceDeck 的「测试数据创建助手」，在项目目录 \`${service.cwd}\` 中为项目「${service.name}」创建测试数据。`,
     ``,
     `## 当前上下文`,
     `- 项目类型: ${service.type}`,
     `- 当前环境预设: ${presetName || '默认'}`,
-    activePort ? `- 本地服务地址: http://127.0.0.1:${activePort} (环境变量 SERVICEDECK_SERVICE_URL / SERVICEDECK_SERVICE_PORT 已注入)` : '',
+    resolvedEntry
+      ? `- 本地服务地址: ${resolvedEntry} (环境变量 SERVICEDECK_SERVICE_URL / SERVICEDECK_SERVICE_PORT 已注入)`
+      : '',
     ``,
     `## 用户的造数需求`,
     userPrompt.trim(),
@@ -936,22 +945,34 @@ export async function installAiCliProvider(
 export function buildServiceErrorDiagnosisPrompt(
   service: ServiceConfig,
   logs: LogEntry[],
-  diagnosisText?: string
+  diagnosisText?: string,
+  runtime?: ServiceRuntime
 ): string {
   const recentLines = logs
     .slice(-60)
     .map((e) => `[${e.level}] ${e.plain}`)
     .join('\n');
+  const truth = runtime ? buildServiceRuntimeTruth(service, runtime, logs) : undefined;
 
   return [
     `你正在作为 ServiceDeck 的「本地服务故障诊断专家」，请分析以下本地服务启动或运行失败的根本原因，并给出可直接执行的修复方案。`,
     ``,
-    `## 服务信息`,
+    `## 服务信息与运行时真相`,
     `- 服务名称: ${service.name}`,
     `- 服务类型: ${service.type}`,
     `- 工作目录: ${service.cwd}`,
     `- 启动命令: ${service.command}`,
-    `- 配置端口: ${service.port || '未指定'}`,
+    `- 配置端口 (configuredPort): ${truth?.configuredPort ?? service.port ?? '未指定'}`,
+    truth?.actualPort !== undefined
+      ? `- 实际监听端口 (actualPort): ${truth.actualPort} (PID归属核验: ${
+          truth.portPidVerified === true ? '已通过' : truth.portPidVerified === false ? '非本服务占用' : '未核验'
+        })`
+      : '',
+    truth?.basePath && truth.basePath !== '/' ? `- 前端路径前缀 (basePath/publicPath): ${truth.basePath}` : '',
+    truth?.entryUrl ? `- 完整启动入口 (entryUrl): ${truth.entryUrl}` : '',
+    truth && truth.startupKeyLines.length > 0
+      ? `- 启动关键输出行:\n${truth.startupKeyLines.map((l) => `  ${l}`).join('\n')}`
+      : '',
     diagnosisText?.trim() ? `\n## 结构化错误摘要\n${diagnosisText.trim()}` : '',
     recentLines ? `\n## 最近控制台日志\n\`\`\`\n${recentLines.slice(-12000)}\n\`\`\`` : '',
     ``,
