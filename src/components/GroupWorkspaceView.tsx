@@ -10,7 +10,13 @@ import {
   Square,
   Terminal,
 } from 'lucide-react';
-import type { ServiceConfig, ServiceGroup, ServiceRuntime } from '../../shared/types';
+import type {
+  ServiceConfig,
+  ServiceGroup,
+  ServiceRuntime,
+  WorkspaceSearchMode,
+} from '../../shared/types';
+import type { LogSourceRef } from '../../shared/logNavigation';
 import { api } from '../lib/api';
 import type { LiveLogStore } from '../lib/liveLogs';
 import { LogConsole } from './LogConsole';
@@ -32,6 +38,8 @@ interface GroupWorkspaceViewProps {
   onOpenScenarios: () => void;
   onEditGroup: (grp: ServiceGroup) => void;
   onJumpToService: (serviceId: string) => void;
+  onOpenSourceRef?: (serviceId: string, ref: LogSourceRef) => void;
+  onSearchInCode?: (mode: WorkspaceSearchMode, query: string) => void;
   onSaveGroup: (gid: string, patch: Partial<ServiceGroup>) => Promise<void>;
   onChangeLogFontSize: (next: number) => void;
   onShowToast: (msg: string, isError?: boolean) => void;
@@ -51,6 +59,8 @@ export function GroupWorkspaceView({
   onOpenScenarios,
   onEditGroup,
   onJumpToService,
+  onOpenSourceRef,
+  onSearchInCode,
   onSaveGroup,
   onChangeLogFontSize,
   onShowToast,
@@ -230,6 +240,8 @@ export function GroupWorkspaceView({
               }
             }}
             onJumpToService={onJumpToService}
+            onOpenSourceRef={onOpenSourceRef}
+            onSearchInCode={onSearchInCode}
             exportFileName={activeGroup.name}
             fontSize={logFontSize}
             onChangeFontSize={onChangeLogFontSize}

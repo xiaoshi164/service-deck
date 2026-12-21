@@ -110,6 +110,16 @@ import {
   verifyUpdateExe,
 } from '../../dist-server/server/updater.js';
 import { LiveLogStore, mergeGroupLogTail, mergeLogEntries } from '../../dist-server/shared/logSync.js';
+import {
+  computeLaunchRunSummary,
+  deriveRelativePathFromCwd,
+  extractLogSourceRefs,
+  formatLaunchMarkerSummary,
+  isLaunchRunMarker,
+  looksLikeApiPath,
+  pickBestWorkspaceFileCandidate,
+  scoreWorkspaceFileCandidate,
+} from '../../dist-server/shared/logNavigation.js';
 import { builtinTools, createMcpController, resolveServiceProbeUrl } from '../../dist-server/server/mcp.js';
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
@@ -3523,4 +3533,142 @@ test('validateAndSanitizeToolSchema normalizes compatible schemas and isolates b
   const numPrefix = sanitizeMcpPrefix('123-portal');
   assert.ok(numPrefix.startsWith('m_'));
   assert.equal(isValidExposedMcpToolName(`${numPrefix}__ping`), true);
+});
+
+test('logNavigation: extracts Java/TS/Node/Python/Maven/Rust source refs without false positives', () => {
+  // Java business frame extracts filename, line, and package pathHint
+  const javaLine = '\tat com.acme.order.OrderController.create(OrderController.java:84)';
+  const javaRefs = extractLogSourceRefs(javaLine);
+  assert.equal(javaRefs.length, 1);
+  assert.equal(javaRefs[0].displayText, 'OrderController.java:84');
+  assert.equal(javaRefs[0].fileName, 'OrderController.java');
+  assert.equal(javaRefs[0].pathHint, 'com/acme/order/OrderController.java');
+  assert.equal(javaRefs[0].line, 84);
+
+  // JDK & Spring framework frames are skipped to avoid dead links
+  assert.equal(
+    extractLogSourceRefs('\tat org.springframework.web.servlet.DispatcherServlet.doService(DispatcherServlet.java:979)').length,
+    0
+  );
+  assert.equal(
+    extractLogSourceRefs('\tat java.base/java.lang.Thread.run(Thread.java:840)').length,
+    0
+  );
+  // Java 9+ app classloader/module prefix still extracts user business frame
+  const javaModRefs = extractLogSourceRefs('\tat app//com.acme.order.OrderController.create(OrderController.java:99)');
+  assert.equal(javaModRefs.length, 1);
+  assert.equal(javaModRefs[0].pathHint, 'com/acme/order/OrderController.java');
+  assert.equal(javaModRefs[0].line, 99);
+
+  // Windows / file:/// / WSL / relative Node+TS frames
+  const tsLine = '    at handleSubmit (D:\\VibeCoding\\web\\src\\pages\\Order.tsx:92:15)';
+  const tsRefs = extractLogSourceRefs(tsLine);
+  assert.equal(tsRefs.length, 1);
+  assert.equal(tsRefs[0].fileName, 'Order.tsx');
+  assert.equal(tsRefs[0].line, 92);
+  assert.equal(tsRefs[0].column, 15);
+
+  const wslRefs = extractLogSourceRefs('Error at /mnt/d/VibeCoding/api/src/index.ts:42:7');
+  assert.equal(wslRefs.length, 1);
+  assert.equal(wslRefs[0].fileName, 'index.ts');
+  assert.equal(wslRefs[0].line, 42);
+  assert.equal(wslRefs[0].column, 7);
+
+  // Ignores node_modules & node:internal
+  assert.equal(
+    extractLogSourceRefs('    at Module._load (node:internal/modules/cjs/loader.js:1023:12)').length,
+    0
+  );
+  assert.equal(
+    extractLogSourceRefs('    at foo (D:\\proj\\node_modules\\express\\lib\\router.js:55:10)').length,
+    0
+  );
+
+  // Python traceback, Maven bracket format, Rust compiler format
+  const pyRefs = extractLogSourceRefs('  File "/app/src/main.py", line 42, in handle');
+  assert.equal(pyRefs.length, 1);
+  assert.equal(pyRefs[0].fileName, 'main.py');
+  assert.equal(pyRefs[0].line, 42);
+
+  const mvnRefs = extractLogSourceRefs('[ERROR] /D:/proj/src/main/java/com/acme/App.java:[42,15] cannot find symbol');
+  assert.equal(mvnRefs.length, 1);
+  assert.equal(mvnRefs[0].fileName, 'App.java');
+  assert.equal(mvnRefs[0].line, 42);
+  assert.equal(mvnRefs[0].column, 15);
+
+  const rustRefs = extractLogSourceRefs(' --> src-tauri/src/mcp.rs:88:12');
+  assert.equal(rustRefs.length, 1);
+  assert.equal(rustRefs[0].fileName, 'mcp.rs');
+  assert.equal(rustRefs[0].line, 88);
+  assert.equal(rustRefs[0].column, 12);
+
+  // TypeScript (tsc) / MSBuild paren format: src/lib/logSourceResolver.ts(53,31)
+  const tscRefs = extractLogSourceRefs("src/lib/logSourceResolver.ts(53,31): error TS2339: Property 'foo' does not exist");
+  assert.equal(tscRefs.length, 1);
+  assert.equal(tscRefs[0].fileName, 'logSourceResolver.ts');
+  assert.equal(tscRefs[0].pathHint, 'src/lib/logSourceResolver.ts');
+  assert.equal(tscRefs[0].line, 53);
+  assert.equal(tscRefs[0].column, 31);
+
+  // Must not false-positive on URLs or IP:port
+  assert.equal(extractLogSourceRefs('Listening on http://127.0.0.1:8080/api/orders').length, 0);
+  assert.equal(extractLogSourceRefs('Vite ready at http://localhost:5173/src/App.tsx:10').length, 0);
+});
+
+test('logNavigation: scores workspace candidates, launch run boundaries, and API paths', () => {
+  // WSL /mnt/d path aligns with Windows D:\ cwd
+  assert.equal(
+    deriveRelativePathFromCwd('/mnt/d/VibeCoding/app/src/server.ts', 'D:\\VibeCoding\\app'),
+    'src/server.ts'
+  );
+  assert.equal(
+    deriveRelativePathFromCwd('file:///D:/VibeCoding/app/src/App.tsx', 'D:\\VibeCoding\\app'),
+    'src/App.tsx'
+  );
+
+  // Disambiguates duplicate Java filenames using package pathHint
+  const ref = extractLogSourceRefs('\tat com.acme.billing.OrderController.pay(OrderController.java:51)')[0];
+  const picked = pickBestWorkspaceFileCandidate(
+    [
+      { serviceId: 'svc-a', path: 'order/src/main/java/com/acme/order/OrderController.java' },
+      { serviceId: 'svc-a', path: 'billing/src/main/java/com/acme/billing/OrderController.java' },
+      { serviceId: 'svc-a', path: 'billing/src/test/java/com/acme/billing/OrderController.java' },
+    ],
+    ref,
+    'svc-a'
+  );
+  assert.equal(picked?.path, 'billing/src/main/java/com/acme/billing/OrderController.java');
+  assert.equal(
+    scoreWorkspaceFileCandidate('src/other/Foo.java', ref),
+    0
+  );
+
+  // Launch run boundary counting (single & per-service group mode)
+  const entries = [
+    { id: 1, serviceId: 'api', stream: 'system', plain: '▶ 启动服务 [api] · dev' },
+    { id: 2, serviceId: 'api', stream: 'stdout', plain: 'Started on 8080' },
+    { id: 3, serviceId: 'web', stream: 'system', plain: '▶ 启动服务 [web] · dev' },
+    { id: 4, serviceId: 'api', stream: 'system', plain: '▶ 启动服务 [api] · dev' },
+    { id: 5, serviceId: 'api', stream: 'stderr', plain: 'ERROR boom' },
+  ];
+  assert.equal(isLaunchRunMarker(entries[0]), true);
+  assert.equal(isLaunchRunMarker(entries[1]), false);
+  assert.equal(formatLaunchMarkerSummary('▶ 启动服务 [api] · 环境: dev · 端口: 8080'), '环境: dev · 端口: 8080');
+
+  const singleSummary = computeLaunchRunSummary(entries.filter((e) => e.serviceId === 'api'), false);
+  assert.equal(singleSummary.totalRuns, 2);
+  assert.equal(singleSummary.runNumberByEntryId.get(1), 1);
+  assert.equal(singleSummary.runNumberByEntryId.get(4), 2);
+  assert.equal(singleSummary.latestRunStartIndex, 2);
+
+  const groupSummary = computeLaunchRunSummary(entries, true);
+  assert.equal(groupSummary.totalRuns, 3);
+  assert.equal(groupSummary.runNumberByEntryId.get(1), 1);
+  assert.equal(groupSummary.runNumberByEntryId.get(3), 1);
+  assert.equal(groupSummary.runNumberByEntryId.get(4), 2);
+
+  // API path heuristic
+  assert.equal(looksLikeApiPath('/api/v1/orders'), true);
+  assert.equal(looksLikeApiPath('//comment'), false);
+  assert.equal(looksLikeApiPath('not a path'), false);
 });

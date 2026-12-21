@@ -38,6 +38,8 @@ import { api } from './lib/api';
 import { formatStartupDuration } from './lib/errorDiagnosis';
 import { useI18n } from './lib/i18n';
 import { LiveLogStore } from './lib/liveLogs';
+import { resolveLogSourceRef } from './lib/logSourceResolver';
+import type { LogSourceRef } from '../shared/logNavigation';
 import {
   applyAccentSeed,
   applyMotionPreference,
@@ -261,6 +263,30 @@ export function App() {
       nonce: Date.now() + Math.random(),
     });
   }, []);
+
+  const handleOpenLogSourceRef = useCallback(
+    (originServiceId: string, ref: LogSourceRef) => {
+      void resolveLogSourceRef(originServiceId, ref, config.services).then((resolved) => {
+        if (resolved) {
+          handleOpenCodeLocation({
+            serviceId: resolved.serviceId,
+            path: resolved.path,
+            line: resolved.line,
+            column: resolved.column,
+          });
+        } else {
+          showToast(
+            tr(
+              `未在工作区找到 ${ref.fileName}，可按 Ctrl+P 全局定位`,
+              `${ref.fileName} not found in workspace (try Ctrl+P)`
+            ),
+            true
+          );
+        }
+      });
+    },
+    [config.services, handleOpenCodeLocation, showToast, tr]
+  );
 
   // Global keyboard shortcuts: Ctrl+K (Palette), Ctrl+Shift+F (Find in Files), Ctrl+Shift+E (Endpoints), Ctrl+P (Go to File)
   useEffect(() => {
@@ -1700,6 +1726,8 @@ export function App() {
                     canSendStdin={activeServiceRunning}
                     onSendStdin={(txt) => void api.sendStdin(activeService.id, txt)}
                     onClear={() => void api.clearLogs(activeService.id)}
+                    onOpenSourceRef={handleOpenLogSourceRef}
+                    onSearchInCode={(mode, query) => openCodeSearch(mode, query)}
                     exportFileName={activeService.name}
                     fontSize={typography.logFontSize}
                     onChangeFontSize={(next) =>
@@ -1757,6 +1785,8 @@ export function App() {
                   setTarget({ kind: 'service', id: sid });
                   setActiveTab('console');
                 }}
+                onOpenSourceRef={handleOpenLogSourceRef}
+                onSearchInCode={(mode, query) => openCodeSearch(mode, query)}
                 onSaveGroup={async (gid, patch) => {
                   const updated = await api.updateGroup(gid, patch);
                   setConfig((prev) => ({

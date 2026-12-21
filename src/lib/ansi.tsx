@@ -1,4 +1,5 @@
 import React from 'react';
+import { extractLogSourceRefs, type LogSourceRef } from '../../shared/logNavigation';
 
 interface AnsiStyle {
   color?: string;
@@ -150,37 +151,18 @@ export function parseAnsi(raw: string): AnsiSegment[] {
 
 const URL_SPLIT_RE = /(https?:\/\/[^\s"'<>)\]]+)/gi;
 
-function renderTextWithUrlsAndHighlight(
+function renderHighlightOnly(
   text: string,
   highlightRe: RegExp | null,
   isActiveRow: boolean,
   keyPrefix: string
 ): React.ReactNode {
-  if (!highlightRe) {
-    // Linkify URLs only
-    const parts = text.split(URL_SPLIT_RE);
-    if (parts.length === 1) return text;
-    return parts.map((part, i) =>
-      i % 2 === 1 ? (
-        <a
-          key={`${keyPrefix}-u-${i}`}
-          href={part}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="underline decoration-[#56a8f5]/60 text-[#56a8f5] hover:text-[#82c0ff]"
-          onClick={(e) => e.stopPropagation()}
-        >
-          {part}
-        </a>
-      ) : (
-        part
-      )
-    );
-  }
-
-  // Apply search highlight
+  if (!highlightRe) return text;
   const nodes: React.ReactNode[] = [];
-  const re = new RegExp(highlightRe.source, highlightRe.flags.includes('g') ? highlightRe.flags : `${highlightRe.flags}g`);
+  const re = new RegExp(
+    highlightRe.source,
+    highlightRe.flags.includes('g') ? highlightRe.flags : `${highlightRe.flags}g`
+  );
   let last = 0;
   let m: RegExpExecArray | null;
   let idx = 0;
@@ -211,6 +193,122 @@ function renderTextWithUrlsAndHighlight(
   if (last < text.length) {
     nodes.push(text.slice(last));
   }
+  return nodes.length > 0 ? nodes : text;
+}
+
+function renderTextWithUrlsAndHighlight(
+  text: string,
+  highlightRe: RegExp | null,
+  isActiveRow: boolean,
+  keyPrefix: string
+): React.ReactNode {
+  const parts = text.split(URL_SPLIT_RE);
+  if (parts.length === 1) {
+    return renderHighlightOnly(text, highlightRe, isActiveRow, keyPrefix);
+  }
+  return parts.map((part, i) =>
+    i % 2 === 1 ? (
+      <a
+        key={`${keyPrefix}-u-${i}`}
+        href={part}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="underline decoration-[var(--accent-text)]/60 text-[var(--accent-text)] hover:brightness-110"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {renderHighlightOnly(part, highlightRe, isActiveRow, `${keyPrefix}-u-${i}`)}
+      </a>
+    ) : (
+      <React.Fragment key={`${keyPrefix}-t-${i}`}>
+        {renderHighlightOnly(part, highlightRe, isActiveRow, `${keyPrefix}-t-${i}`)}
+      </React.Fragment>
+    )
+  );
+}
+
+function renderSegmentWithSourceRefs(
+  text: string,
+  segStart: number,
+  sourceRefs: LogSourceRef[],
+  highlightRe: RegExp | null,
+  isActiveRow: boolean,
+  keyPrefix: string,
+  serviceId?: string,
+  onClickSourceRef?: (serviceId: string, ref: LogSourceRef) => void
+): React.ReactNode {
+  if (!onClickSourceRef || !serviceId || sourceRefs.length === 0) {
+    return renderTextWithUrlsAndHighlight(text, highlightRe, isActiveRow, keyPrefix);
+  }
+
+  const segEnd = segStart + text.length;
+  const overlapping = sourceRefs.filter((r) => r.start < segEnd && r.end > segStart);
+  if (overlapping.length === 0) {
+    return renderTextWithUrlsAndHighlight(text, highlightRe, isActiveRow, keyPrefix);
+  }
+
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+
+  for (let idx = 0; idx < overlapping.length; idx++) {
+    const ref = overlapping[idx];
+    const localStart = Math.max(0, ref.start - segStart);
+    const localEnd = Math.min(text.length, ref.end - segStart);
+    if (localStart > cursor) {
+      nodes.push(
+        <React.Fragment key={`${keyPrefix}-p-${idx}`}>
+          {renderTextWithUrlsAndHighlight(
+            text.slice(cursor, localStart),
+            highlightRe,
+            isActiveRow,
+            `${keyPrefix}-p-${idx}`
+          )}
+        </React.Fragment>
+      );
+    }
+    const slice = text.slice(localStart, localEnd);
+    const locLabel = ref.column
+      ? `${ref.fileName}:${ref.line}:${ref.column}`
+      : `${ref.fileName}:${ref.line}`;
+    nodes.push(
+      <span
+        key={`${keyPrefix}-src-${idx}`}
+        role="link"
+        tabIndex={0}
+        title={`点击跳转到源码 ${locLabel}`}
+        onClick={(e) => {
+          const sel = window.getSelection?.()?.toString();
+          if (sel && sel.length > 0) return;
+          e.stopPropagation();
+          onClickSourceRef(serviceId, ref);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            onClickSourceRef(serviceId, ref);
+          }
+        }}
+        className="underline decoration-dotted decoration-[var(--accent-text)]/75 hover:decoration-solid text-[var(--accent-text)] hover:brightness-115 cursor-pointer rounded-[2px] hover:bg-[var(--accent-soft)] transition-colors"
+      >
+        {renderHighlightOnly(slice, highlightRe, isActiveRow, `${keyPrefix}-src-${idx}`)}
+      </span>
+    );
+    cursor = localEnd;
+  }
+
+  if (cursor < text.length) {
+    nodes.push(
+      <React.Fragment key={`${keyPrefix}-tail`}>
+        {renderTextWithUrlsAndHighlight(
+          text.slice(cursor),
+          highlightRe,
+          isActiveRow,
+          `${keyPrefix}-tail`
+        )}
+      </React.Fragment>
+    );
+  }
+
   return nodes;
 }
 
@@ -218,12 +316,25 @@ export const AnsiLine: React.FC<{
   raw: string;
   highlightRe: RegExp | null;
   isActiveMatchRow?: boolean;
-}> = React.memo(({ raw, highlightRe, isActiveMatchRow = false }) => {
-  const segments = React.useMemo(() => parseAnsi(raw), [raw]);
+  serviceId?: string;
+  onClickSourceRef?: (serviceId: string, ref: LogSourceRef) => void;
+}> = React.memo(({ raw, highlightRe, isActiveMatchRow = false, serviceId, onClickSourceRef }) => {
+  const { segments, sourceRefs } = React.useMemo(() => {
+    const segs = parseAnsi(raw);
+    if (!onClickSourceRef || !serviceId) {
+      return { segments: segs, sourceRefs: [] as LogSourceRef[] };
+    }
+    const plain = segs.map((s) => s.text).join('');
+    return { segments: segs, sourceRefs: extractLogSourceRefs(plain) };
+  }, [raw, serviceId, Boolean(onClickSourceRef)]);
+
+  let offset = 0;
 
   return (
     <>
       {segments.map((seg, i) => {
+        const segStart = offset;
+        offset += seg.text.length;
         const s = seg.style;
         const inlineStyle: React.CSSProperties = {};
         if (s.color) inlineStyle.color = s.color;
@@ -233,11 +344,15 @@ export const AnsiLine: React.FC<{
         if (s.italic) inlineStyle.fontStyle = 'italic';
         if (s.underline) inlineStyle.textDecoration = 'underline';
 
-        const content = renderTextWithUrlsAndHighlight(
+        const content = renderSegmentWithSourceRefs(
           seg.text,
+          segStart,
+          sourceRefs,
           highlightRe,
           isActiveMatchRow,
-          String(i)
+          String(i),
+          serviceId,
+          onClickSourceRef
         );
 
         if (Object.keys(inlineStyle).length === 0) {

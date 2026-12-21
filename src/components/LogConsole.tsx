@@ -10,13 +10,16 @@ import {
   Copy,
   Crosshair,
   Download,
+  FileCode2,
   Filter,
   Hash,
+  History,
   Loader2,
   Minus,
   Network,
   Plus,
   Regex,
+  Route,
   Search,
   Send,
   Sparkles,
@@ -26,7 +29,21 @@ import {
   Check,
   Terminal,
 } from 'lucide-react';
-import type { LogEntry, LogLevel, ServiceConfig, ServiceRuntime } from '../../shared/types';
+import type {
+  LogEntry,
+  LogLevel,
+  ServiceConfig,
+  ServiceRuntime,
+  WorkspaceSearchMode,
+} from '../../shared/types';
+import {
+  computeLaunchRunSummary,
+  extractLogSourceRefs,
+  formatLaunchMarkerSummary,
+  isLaunchRunMarker,
+  looksLikeApiPath,
+  type LogSourceRef,
+} from '../../shared/logNavigation';
 import { AnsiLine } from '../lib/ansi';
 import { diagnoseLatestFailure } from '../lib/errorDiagnosis';
 import { useI18n } from '../lib/i18n';
@@ -66,6 +83,8 @@ interface LogConsoleProps {
   onSendStdin?: (text: string) => void;
   onClear?: () => void;
   onJumpToService?: (serviceId: string) => void;
+  onOpenSourceRef?: (serviceId: string, ref: LogSourceRef) => void;
+  onSearchInCode?: (mode: WorkspaceSearchMode, query: string) => void;
   exportFileName: string;
   fontSize?: number;
   onChangeFontSize?: (next: number) => void;
@@ -94,6 +113,8 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   onSendStdin,
   onClear,
   onJumpToService,
+  onOpenSourceRef,
+  onSearchInCode,
   exportFileName,
   fontSize: controlledFontSize,
   onChangeFontSize,
@@ -117,6 +138,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   const [filterOnlyMatches, setFilterOnlyMatches] = useState(false);
   const [levelFilter, setLevelFilter] = useState<'ALL' | 'ERROR' | 'WARN' | 'INFO' | 'DEBUG'>('ALL');
   const [hiddenServiceIds, setHiddenServiceIds] = useState<Set<string>>(new Set());
+  const [currentRunOnly, setCurrentRunOnly] = useState(false);
 
   const [autoScroll, setAutoScroll] = useState(true);
   const [softWrap, setSoftWrap] = useState(true);
@@ -157,14 +179,37 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     setAiDiagLoading(false);
   }, [diagnosisKey]);
   const [highlightedEntryId, setHighlightedEntryId] = useState<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
   const [pendingJumpId, setPendingJumpId] = useState<number | null>(null);
+  const [activeErrorCursor, setActiveErrorCursor] = useState<number>(-1);
   const [stdinValue, setStdinValue] = useState('');
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
     selectedText: string;
+    serviceId?: string;
+    sourceRef?: LogSourceRef;
   } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
+
+  const flashHighlightedEntry = useCallback((entryId: number) => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    setHighlightedEntryId(entryId);
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedEntryId((cur) => (cur === entryId ? null : cur));
+    }, 3600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
 
   // Scroll position and follow state
   const containerRef = useRef<HTMLDivElement>(null);
@@ -236,15 +281,31 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     };
   }, [contextMenu]);
 
-  const handleLogContextMenu = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const selectedText = window.getSelection()?.toString() || '';
-    const menuWidth = 200;
-    const menuHeight = 200;
-    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
-    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
-    setContextMenu({ x, y, selectedText });
-  }, []);
+  const handleLogContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const selectedText = window.getSelection()?.toString() || '';
+      const rowEl = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-entry-id]');
+      const entryIdAttr = rowEl?.dataset.entryId;
+      let serviceId: string | undefined;
+      let sourceRef: LogSourceRef | undefined;
+      if (entryIdAttr) {
+        const entryId = Number(entryIdAttr);
+        const hit = entries.find((it) => it.id === entryId);
+        if (hit) {
+          serviceId = hit.serviceId;
+          const refs = extractLogSourceRefs(hit.plain);
+          if (refs.length > 0) sourceRef = refs[0];
+        }
+      }
+      const menuWidth = 236;
+      const menuHeight = 290;
+      const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
+      const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
+      setContextMenu({ x, y, selectedText, serviceId, sourceRef });
+    },
+    [entries]
+  );
 
   // Ctrl+F focuses search bar
   useEffect(() => {
@@ -272,13 +333,27 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     }
   }, [searchQuery, useRegex, caseSensitive]);
 
-  // Level counts (within currently visible services)
+  // Launch run boundaries ("▶ 启动服务" system markers)
+  const launchRunSummary = useMemo(
+    () => computeLaunchRunSummary(entries, mode === 'group'),
+    [entries, mode]
+  );
+
+  // Scope entries to latest run when "Current Run Only" is enabled in single-service mode
+  const scopedEntries = useMemo(() => {
+    if (mode !== 'single' || !currentRunOnly || launchRunSummary.totalRuns <= 1) {
+      return entries;
+    }
+    return entries.slice(launchRunSummary.latestRunStartIndex);
+  }, [entries, mode, currentRunOnly, launchRunSummary]);
+
+  // Level counts (within currently visible services & run scope)
   const levelCounts = useMemo(() => {
     let error = 0;
     let warn = 0;
     let info = 0;
     let debug = 0;
-    for (const e of entries) {
+    for (const e of scopedEntries) {
       if (mode === 'group' && hiddenServiceIds.has(e.serviceId)) continue;
       if (e.level === 'ERROR') error++;
       else if (e.level === 'WARN') warn++;
@@ -286,14 +361,14 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
       else if (e.level === 'DEBUG') debug++;
     }
     return { error, warn, info, debug };
-  }, [entries, mode, hiddenServiceIds]);
+  }, [scopedEntries, mode, hiddenServiceIds]);
 
   // Filtered entries
   const filteredEntries = useMemo(() => {
     if (hiddenServiceIds.size === 0 && levelFilter === 'ALL' && !(filterOnlyMatches && searchRe)) {
-      return entries;
+      return scopedEntries;
     }
-    return entries.filter((e) => {
+    return scopedEntries.filter((e) => {
       if (mode === 'group' && hiddenServiceIds.has(e.serviceId)) return false;
       if (levelFilter !== 'ALL' && e.level !== levelFilter) return false;
       if (filterOnlyMatches && searchRe) {
@@ -302,7 +377,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
       }
       return true;
     });
-  }, [entries, mode, hiddenServiceIds, levelFilter, filterOnlyMatches, searchRe]);
+  }, [scopedEntries, mode, hiddenServiceIds, levelFilter, filterOnlyMatches, searchRe]);
 
   const rowHeight = Math.round(fontSize * 1.64);
   const getItemKey = useCallback((index: number) => filteredEntries[index].id, [filteredEntries]);
@@ -333,6 +408,8 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
   const consoleTarget = consoleId ?? diagnosisService?.id ?? exportFileName;
   useLayoutEffect(() => {
     setHiddenServiceIds((previous) => previous.size ? new Set() : previous);
+    setCurrentRunOnly(false);
+    setActiveErrorCursor(-1);
     setAutoScrollState(true);
     setContextMenu(null);
     setPendingJumpId(null);
@@ -382,6 +459,90 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
       },
     });
   }, [rowVirtualizer]);
+
+  // Compute indices of ERROR rows in filteredEntries for prev/next error jumping
+  const errorRowIndices = useMemo(() => {
+    const list: number[] = [];
+    for (let i = 0; i < filteredEntries.length; i++) {
+      if (filteredEntries[i].level === 'ERROR') {
+        list.push(i);
+      }
+    }
+    return list;
+  }, [filteredEntries]);
+
+  useEffect(() => {
+    if (errorRowIndices.length === 0) {
+      setActiveErrorCursor(-1);
+    } else if (activeErrorCursor >= errorRowIndices.length) {
+      setActiveErrorCursor(errorRowIndices.length - 1);
+    }
+  }, [errorRowIndices.length, activeErrorCursor]);
+
+  const jumpToError = useCallback(
+    (direction: 'prev' | 'next') => {
+      if (errorRowIndices.length === 0) {
+        if (levelCounts.error === 0) return;
+        // Errors exist in scopedEntries but are hidden by current level/match filter: reveal them and jump to the latest error
+        let targetEntryId: number | null = null;
+        for (let i = scopedEntries.length - 1; i >= 0; i--) {
+          const e = scopedEntries[i];
+          if (mode === 'group' && hiddenServiceIds.has(e.serviceId)) continue;
+          if (e.level === 'ERROR') {
+            targetEntryId = e.id;
+            break;
+          }
+        }
+        if (targetEntryId !== null) {
+          setLevelFilter('ALL');
+          setFilterOnlyMatches(false);
+          setAutoScrollState(false);
+          flashHighlightedEntry(targetEntryId);
+          setPendingJumpId(targetEntryId);
+        }
+        return;
+      }
+
+      const len = errorRowIndices.length;
+      const nextCursor =
+        activeErrorCursor < 0
+          ? direction === 'prev'
+            ? len - 1
+            : 0
+          : (activeErrorCursor + (direction === 'next' ? 1 : -1) + len) % len;
+      const rowIdx = errorRowIndices[nextCursor];
+      const entry = filteredEntries[rowIdx];
+      setActiveErrorCursor(nextCursor);
+      setAutoScrollState(false);
+      if (entry) flashHighlightedEntry(entry.id);
+      scrollToRow(rowIdx);
+    },
+    [
+      errorRowIndices,
+      levelCounts.error,
+      scopedEntries,
+      mode,
+      hiddenServiceIds,
+      activeErrorCursor,
+      filteredEntries,
+      flashHighlightedEntry,
+      scrollToRow,
+      setAutoScrollState,
+    ]
+  );
+
+  // F8 / Shift+F8 jumps to next / previous error row in context (skipped when a modal is open)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'F8' || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (levelCounts.error === 0) return;
+      if (document.querySelector('.sd-modal-backdrop, [role="dialog"]')) return;
+      e.preventDefault();
+      jumpToError(e.shiftKey ? 'prev' : 'next');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [levelCounts.error, jumpToError]);
 
   // Compute indices of rows matching searchRe
   const matchedRowIndices = useMemo(() => {
@@ -565,6 +726,67 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     const svcConfig = serviceNameMap.get(entry.serviceId);
     const svcColor = serviceColorMap.get(entry.serviceId) || '#56a8f5';
 
+    // Distinct restart/launch separator banner for "▶ 启动服务" system markers
+    if (isLaunchRunMarker(entry)) {
+      const runNum = launchRunSummary.runNumberByEntryId.get(entry.id) || 1;
+      const isLatestMultiRun =
+        mode === 'single' && launchRunSummary.totalRuns > 1 && runNum === launchRunSummary.totalRuns;
+      const summaryText = formatLaunchMarkerSummary(entry.plain);
+      return (
+        <div
+          key={entry.id}
+          data-index={rowIdx}
+          ref={softWrap ? rowVirtualizer.measureElement : undefined}
+          data-row-idx={rowIdx}
+          data-entry-id={entry.id}
+          style={{
+            ...fixedStyle,
+            fontSize: `${Math.max(11, fontSize - 1)}px`,
+            lineHeight: `${Math.round(fontSize * 1.64)}px`,
+          }}
+          className={`group/row box-border overflow-hidden flex items-center gap-2 px-3 font-mono-log select-text ${
+            isActiveMatch
+              ? 'bg-[#e5a00d]/[0.18] ring-1 ring-inset ring-[#e5a00d]/50'
+              : 'bg-[var(--primary-container)]/35 ring-1 ring-inset ring-[var(--accent)]/20'
+          }`}
+        >
+          <span className="h-px flex-1 min-w-[16px] bg-gradient-to-r from-transparent via-[var(--accent)]/45 to-[var(--accent)]/45" />
+          <span className="shrink-0 inline-flex items-center gap-1.5 px-2 rounded-full bg-[var(--primary-container)] text-[var(--on-primary-container)] text-[10.5px] font-semibold leading-[1.45] select-none">
+            <span>▶ {tr(`第 ${runNum} 次启动`, `Run #${runNum}`)}</span>
+            {isLatestMultiRun && (
+              <span className="px-1 rounded bg-[var(--accent)]/25 text-[9.5px]">
+                {tr('本次', 'Latest')}
+              </span>
+            )}
+          </span>
+          {mode === 'group' && (
+            <button
+              type="button"
+              onClick={() => onJumpToService?.(entry.serviceId)}
+              title={tr('点击切换到该服务的独立日志', 'Switch to this service log')}
+              style={{ color: svcColor, borderColor: `${svcColor}44`, backgroundColor: `${svcColor}15` }}
+              className="shrink-0 max-w-[140px] truncate px-1.5 rounded border text-[10.5px] leading-[1.45] hover:brightness-125 cursor-pointer select-none"
+            >
+              {svcConfig?.name || entry.serviceId}
+            </button>
+          )}
+          <span className="truncate max-w-[55%] text-[var(--text-primary)] font-medium">
+            <AnsiLine
+              raw={summaryText}
+              highlightRe={searchRe}
+              isActiveMatchRow={isActiveMatch}
+            />
+          </span>
+          {showTimestamp && (
+            <span className="shrink-0 text-[var(--text-muted)] text-[10.5px] tabular-nums select-none">
+              {formatLogTime(entry.ts)}
+            </span>
+          )}
+          <span className="h-px flex-1 min-w-[16px] bg-gradient-to-l from-transparent via-[var(--accent)]/45 to-[var(--accent)]/45" />
+        </div>
+      );
+    }
+
     const isPinnedHighlight = highlightedEntryId === entry.id;
     let rowTint = 'border-l-2 border-l-transparent hover:bg-white/[0.03]';
     if (isPinnedHighlight) {
@@ -634,7 +856,13 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
           </button>
         )}
         <span className="flex-1 min-w-0 text-[#e6e8ee]">
-          <AnsiLine raw={entry.raw} highlightRe={searchRe} isActiveMatchRow={isActiveMatch} />
+          <AnsiLine
+            raw={entry.raw}
+            highlightRe={searchRe}
+            isActiveMatchRow={isActiveMatch}
+            serviceId={entry.serviceId}
+            onClickSourceRef={onOpenSourceRef}
+          />
         </span>
         <button
           type="button"
@@ -656,15 +884,13 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     (entryId: number) => {
       if (!entryId) return;
       setAutoScrollState(false);
-      setHighlightedEntryId(entryId);
-      setTimeout(() => {
-        setHighlightedEntryId((cur) => (cur === entryId ? null : cur));
-      }, 4000);
+      flashHighlightedEntry(entryId);
 
       const targetIdx = filteredEntries.findIndex((e) => e.id === entryId);
       if (targetIdx >= 0) {
         scrollToRow(targetIdx);
       } else if (entries.some((e) => e.id === entryId)) {
+        setCurrentRunOnly(false);
         setLevelFilter('ALL');
         setSearchQuery('');
         setFilterOnlyMatches(false);
@@ -672,8 +898,21 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
         setPendingJumpId(entryId);
       }
     },
-    [entries, filteredEntries, scrollToRow, setAutoScrollState]
+    [entries, filteredEntries, flashHighlightedEntry, scrollToRow, setAutoScrollState]
   );
+
+  const diagnosisSourceRef = useMemo(() => {
+    if (!diagnosis) return null;
+    if (diagnosis.stackFrame) {
+      const refs = extractLogSourceRefs(diagnosis.stackFrame);
+      if (refs.length > 0) return refs[0];
+    }
+    if (diagnosis.detail) {
+      const refs = extractLogSourceRefs(diagnosis.detail);
+      if (refs.length > 0) return refs[0];
+    }
+    return null;
+  }, [diagnosis]);
 
   useLayoutEffect(() => {
     if (pendingJumpId === null) return;
@@ -805,7 +1044,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                     ? levelCounts.info
                     : lv === 'DEBUG'
                       ? levelCounts.debug
-                      : entries.length;
+                      : scopedEntries.length;
             return {
               value: lv,
               activeClassName:
@@ -831,6 +1070,64 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
             };
           })}
         />
+
+        {/* Prev / Next Error Quick Jumper (keeps full context without switching to ERROR-only) */}
+        {levelCounts.error > 0 && (
+          <div
+            className="flex items-center gap-0.5 pl-1 pr-1 h-7 rounded-full bg-[var(--err-container)] text-[var(--err-text)] text-[11px] font-medium"
+            title={tr('在完整上下文中上下跳转错误日志 (Shift+F8 / F8)', 'Jump to previous/next error in full context (Shift+F8 / F8)')}
+          >
+            <button
+              type="button"
+              onClick={() => jumpToError(activeErrorCursor < 0 ? 'prev' : 'next')}
+              className="sd-press px-1.5 h-5 rounded-full hover:bg-[#f75464]/15 tabular-nums select-none cursor-pointer"
+            >
+              {activeErrorCursor >= 0 && errorRowIndices.length > 0
+                ? `${tr('错误', 'Err')} ${activeErrorCursor + 1}/${errorRowIndices.length}`
+                : `${tr('跳错', 'Errors')} (${levelCounts.error})`}
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpToError('prev')}
+              title={tr('上一条错误 (Shift+F8)', 'Previous Error (Shift+F8)')}
+              className="sd-press w-5 h-5 rounded-full hover:bg-[#f75464]/20 flex items-center justify-center cursor-pointer"
+            >
+              <ChevronUp className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpToError('next')}
+              title={tr('下一条错误 (F8)', 'Next Error (F8)')}
+              className="sd-press w-5 h-5 rounded-full hover:bg-[#f75464]/20 flex items-center justify-center cursor-pointer"
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Current Run Only Toggle (visible when service has been restarted multiple times) */}
+        {mode === 'single' && launchRunSummary.totalRuns > 1 && (
+          <button
+            type="button"
+            onClick={() => setCurrentRunOnly((v) => !v)}
+            aria-pressed={currentRunOnly}
+            title={tr(
+              `缓冲区包含 ${launchRunSummary.totalRuns} 次启动日志，点击仅查看最新一次启动`,
+              `Buffer contains ${launchRunSummary.totalRuns} launches; click to show only the latest run`
+            )}
+            className={`sd-press px-2.5 h-7 rounded-full text-[11px] cursor-pointer flex items-center gap-1 ${
+              currentRunOnly
+                ? 'bg-[var(--primary-container)] text-[var(--on-primary-container)] font-semibold'
+                : 'bg-[var(--surface-2)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <History className="w-3.5 h-3.5" />
+            <span>{tr('本次启动', 'Latest Run')}</span>
+            <span className="text-[10px] opacity-75 tabular-nums">
+              #{launchRunSummary.totalRuns}
+            </span>
+          </button>
+        )}
 
         <div className="flex-1" />
 
@@ -995,9 +1292,23 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                   </div>
                 )}
                 {diagnosis.stackFrame && (
-                  <div className="text-[11px] font-mono text-[var(--text-secondary)] truncate">
-                    {diagnosis.stackFrame}
-                  </div>
+                  diagnosisSourceRef && onOpenSourceRef && diagnosisService ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenSourceRef(diagnosisService.id, diagnosisSourceRef)}
+                      title={tr(
+                        `点击跳转到源码 ${diagnosisSourceRef.fileName}:${diagnosisSourceRef.line}`,
+                        `Jump to source ${diagnosisSourceRef.fileName}:${diagnosisSourceRef.line}`
+                      )}
+                      className="text-left text-[11px] font-mono text-[var(--accent-text)] underline decoration-dotted hover:decoration-solid truncate max-w-full cursor-pointer block"
+                    >
+                      {diagnosis.stackFrame}
+                    </button>
+                  ) : (
+                    <div className="text-[11px] font-mono text-[var(--text-secondary)] truncate">
+                      {diagnosis.stackFrame}
+                    </div>
+                  )
                 )}
                 {diagnosis.suggestion && (
                   <div className="text-[11px] text-[var(--warn-text)]">{diagnosis.suggestion}</div>
@@ -1014,6 +1325,20 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 >
                   <Network className="w-3 h-3" />
                   释放 :{diagnosis.conflictPort} 端口
+                </button>
+              )}
+              {diagnosisSourceRef && onOpenSourceRef && diagnosisService && (
+                <button
+                  type="button"
+                  onClick={() => onOpenSourceRef(diagnosisService.id, diagnosisSourceRef)}
+                  title={tr(
+                    `在内置编辑器中打开 ${diagnosisSourceRef.fileName}:${diagnosisSourceRef.line}`,
+                    `Open ${diagnosisSourceRef.fileName}:${diagnosisSourceRef.line} in editor`
+                  )}
+                  className="sd-press px-2.5 h-7 rounded-full bg-[var(--primary-container)] hover:brightness-110 text-[var(--on-primary-container)] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                >
+                  <FileCode2 className="w-3 h-3" />
+                  {tr('跳转报错源码', 'Open Source')}
                 </button>
               )}
               {diagnosis.entryId > 0 && (
@@ -1168,6 +1493,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    setCurrentRunOnly(false);
                     setLevelFilter('ALL');
                     setSearchQuery('');
                     setFilterOnlyMatches(false);
@@ -1235,6 +1561,58 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
               >
                 <Copy className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
                 <span>{tr('复制选中文本', 'Copy Selection')}</span>
+              </button>
+            )}
+            {contextMenu.selectedText.trim().length > 0 &&
+              !contextMenu.selectedText.includes('\n') &&
+              contextMenu.selectedText.trim().length <= 140 &&
+              onSearchInCode && (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onSearchInCode('text', contextMenu.selectedText.trim());
+                      setContextMenu(null);
+                    }}
+                    className="sd-press w-full px-3 py-1.5 rounded-xl flex items-center gap-2 text-left hover:bg-[var(--surface-hover)] cursor-pointer"
+                  >
+                    <Search className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                    <span>{tr('在代码中搜索选中文本', 'Search Selection in Code')}</span>
+                  </button>
+                  {looksLikeApiPath(contextMenu.selectedText) && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onSearchInCode('endpoints', contextMenu.selectedText.trim());
+                        setContextMenu(null);
+                      }}
+                      className="sd-press w-full px-3 py-1.5 rounded-xl flex items-center gap-2 text-left hover:bg-[var(--surface-hover)] cursor-pointer"
+                    >
+                      <Route className="w-3.5 h-3.5 text-[var(--ok-text)] shrink-0" />
+                      <span>{tr('搜索该接口路径', 'Search Endpoint Path')}</span>
+                    </button>
+                  )}
+                </>
+              )}
+            {contextMenu.sourceRef && contextMenu.serviceId && onOpenSourceRef && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onOpenSourceRef(contextMenu.serviceId!, contextMenu.sourceRef!);
+                  setContextMenu(null);
+                }}
+                className="sd-press w-full px-3 py-1.5 rounded-xl flex items-center gap-2 text-left hover:bg-[var(--surface-hover)] cursor-pointer"
+              >
+                <FileCode2 className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                <span className="truncate">
+                  {tr(
+                    `跳转到源码 (${contextMenu.sourceRef.fileName}:${contextMenu.sourceRef.line})`,
+                    `Open Source (${contextMenu.sourceRef.fileName}:${contextMenu.sourceRef.line})`
+                  )}
+                </span>
               </button>
             )}
             <button
