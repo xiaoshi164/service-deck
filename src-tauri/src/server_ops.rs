@@ -266,7 +266,7 @@ pub async fn install_uniapp_kernel(
         .unwrap_or("3")
         .to_string();
     let cfg = state.config.read().await.clone();
-    let runtimes = discover_all_runtimes(&cfg, false).await;
+    let runtimes = discover_all_runtimes(&cfg).await;
     match tokio::task::spawn_blocking(move || {
         crate::uniapp::start_uniapp_kernel_install(cfg, vue_ver, runtimes)
     })
