@@ -31,6 +31,7 @@ mod server;
 mod server_groups;
 mod server_ops;
 pub mod storage;
+mod uniapp;
 mod updater;
 mod workspace_files;
 mod workspace_search;

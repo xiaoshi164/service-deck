@@ -9,6 +9,92 @@ pub enum ServiceType {
     Custom,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniAppToolsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wechat_devtools_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hbuilderx_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniAppServiceConfig {
+    pub project_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vue_version: Option<String>,
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+    #[serde(default, rename = "autoOpenWeChatDevTools", skip_serializing_if = "Option::is_none")]
+    pub auto_open_we_chat_dev_tools: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniAppKernelInfo {
+    pub id: String,
+    pub vue_version: String,
+    pub label: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub kernel_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub description: String,
+    pub recommended_node_major: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeChatDevToolsStatus {
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniAppKernelInstallState {
+    pub vue_version: String,
+    pub status: String,
+    pub message: String,
+    pub log: String,
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniAppToolsStatus {
+    pub wechat_devtools: WeChatDevToolsStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hbuilderx_dir: Option<String>,
+    pub kernels: Vec<UniAppKernelInfo>,
+    pub kernels_root_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_install: Option<UniAppKernelInstallState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenWeChatDevToolsResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<String>,
+    pub project_dir: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 impl Default for ServiceType {
     fn default() -> Self {
         Self::Custom
@@ -520,6 +606,8 @@ pub struct ServiceConfig {
     pub setup_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_setup_on_missing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uniapp: Option<UniAppServiceConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scenarios: Vec<ServiceScenario>,
     #[serde(default)]
@@ -1043,6 +1131,8 @@ pub struct AppConfig {
     pub ai_cli: Option<AiCliConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub npm_registry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uniapp: Option<UniAppToolsConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1313,6 +1403,8 @@ pub struct ScannedServiceCandidate {
     pub entry_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framework: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uniapp: Option<UniAppServiceConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spring_build_tool: Option<String>,
     pub spring_profiles: Vec<String>,

@@ -1361,7 +1361,7 @@ button:focus-visible,
   }
 }
 .sd-panel-enter {
-  animation: sd-panel-in var(--dur-med) var(--ease-spring) both;
+  animation: sd-panel-in var(--dur-med) var(--ease-spring) backwards;
 }
 
 @keyframes sd-stage-in {
@@ -1375,7 +1375,7 @@ button:focus-visible,
   }
 }
 .sd-stage-enter {
-  animation: sd-stage-in 175ms var(--ease-spring) both;
+  animation: sd-stage-in 175ms var(--ease-spring) backwards;
 }
 
 @keyframes sd-substage-in {
@@ -1389,7 +1389,7 @@ button:focus-visible,
   }
 }
 .sd-substage-enter {
-  animation: sd-substage-in 145ms var(--ease-spring) both;
+  animation: sd-substage-in 145ms var(--ease-spring) backwards;
 }
 
 @keyframes sd-toast-out {
@@ -1446,7 +1446,7 @@ button:focus-visible,
   }
 }
 .sd-modal-sheet {
-  animation: sd-modal-in var(--dur-med) var(--ease-spring) both;
+  animation: sd-modal-in var(--dur-med) var(--ease-spring) backwards;
   box-shadow: var(--shadow-pop);
 }
 
@@ -1472,7 +1472,7 @@ button:focus-visible,
   }
 }
 .sd-drawer-sheet {
-  animation: sd-drawer-in var(--dur-med) var(--ease-spring) both;
+  animation: sd-drawer-in var(--dur-med) var(--ease-spring) backwards;
   box-shadow: var(--shadow-pop);
 }
 

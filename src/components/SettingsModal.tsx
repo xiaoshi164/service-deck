@@ -11,6 +11,7 @@ import {
   Plug,
   RotateCcw,
   Settings,
+  Smartphone,
   Sparkles,
   Type,
   X,
@@ -25,6 +26,7 @@ import type {
   RuntimeKind,
   ServiceConfig,
   ServiceRuntime,
+  UniAppToolsStatus,
   UpdateCheckResult,
   UpdateDownloadTask,
 } from '../../shared/types';
@@ -45,9 +47,10 @@ import { RuntimeManagerModal } from './RuntimeManagerModal';
 import { PortManagerDrawer } from './PortManagerDrawer';
 import { McpModal } from './McpModal';
 import { AiCliSettingsPanel } from './AiCliSettingsPanel';
+import { UniAppToolsSection } from './UniAppToolsSection';
 import { UpdateModal } from './UpdateModal';
 
-export type SettingsTab = 'appearance' | 'runtimes' | 'ports' | 'mcp' | 'ai_cli' | 'update';
+export type SettingsTab = 'appearance' | 'runtimes' | 'uniapp' | 'ports' | 'mcp' | 'ai_cli' | 'update';
 
 interface SettingsModalProps {
   initialTab?: SettingsTab;
@@ -85,6 +88,8 @@ interface SettingsModalProps {
   // npm Registry
   npmRegistry?: string;
   onNpmRegistryChanged?: (registry?: string) => void;
+  // uni-app
+  onUniAppStatusChanged?: (status: UniAppToolsStatus) => void;
   // Update
   currentVersion: string;
   updateCheck: UpdateCheckResult | null;
@@ -125,6 +130,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onAiCliConfigChanged,
   npmRegistry,
   onNpmRegistryChanged,
+  onUniAppStatusChanged,
   currentVersion,
   updateCheck,
   updateTask,
@@ -217,6 +223,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         downloadingCount > 0 ? (
           <span className="w-2 h-2 rounded-full bg-[#38bdf8] animate-pulse-dot" />
         ) : null,
+    },
+    {
+      id: 'uniapp',
+      label: tr('uni-app / 小程序', 'uni-app / MiniProgram'),
+      desc: tr('独立编译内核 / 微信开发者工具', 'Standalone kernels & WeChat DevTools'),
+      icon: <Smartphone className="w-4 h-4 text-[#4ade80]" />,
     },
     {
       id: 'ports',
@@ -900,6 +912,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </div>
               </div>
+            )}
+
+            {activeTab === 'uniapp' && (
+              <UniAppToolsSection onStatusChanged={onUniAppStatusChanged} />
             )}
 
             {activeTab === 'ports' && (

@@ -33,9 +33,10 @@ use crate::server_groups::{
 };
 use crate::server_ops::{
     add_runtime_dir, apply_update, check_update, delete_runtime, download_runtime,
-    download_update, get_update_status, get_window_state, inspect_launch_options_handler,
-    kill_port, list_ports, list_runtimes, open_update_folder, pick_folder, rescan_runtimes,
-    reveal_secret, scan_directory, set_storage_dir, window_close, window_minimize,
+    download_update, get_uniapp_status, get_update_status, get_window_state,
+    inspect_launch_options_handler, install_uniapp_kernel, kill_port, list_ports, list_runtimes,
+    open_service_wechat_devtools, open_update_folder, pick_folder, rescan_runtimes, reveal_secret,
+    scan_directory, set_storage_dir, update_uniapp_config, window_close, window_minimize,
     window_start_dragging, window_toggle_maximize,
 };
 use crate::updater::current_version;
@@ -497,6 +498,13 @@ pub async fn start_axum_server(state: Arc<AppState>, preferred_port: u16) -> Res
             "/api/services/{id}/refresh-envs",
             post(refresh_service_envs),
         )
+        .route(
+            "/api/services/{id}/open-wechat-devtools",
+            post(open_service_wechat_devtools),
+        )
+        .route("/api/uniapp/status", get(get_uniapp_status))
+        .route("/api/uniapp/config", put(update_uniapp_config))
+        .route("/api/uniapp/kernels/install", post(install_uniapp_kernel))
         .route("/api/services/{id}/start", post(start_service))
         .route("/api/services/{id}/deps", get(get_service_deps))
         .route("/api/services/{id}/setup", post(run_service_setup))
@@ -945,6 +953,10 @@ fn build_service_from_value(v: Value, now: u64) -> Result<ServiceConfig, String>
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         auto_setup_on_missing: v.get("autoSetupOnMissing").and_then(|x| x.as_bool()),
+        uniapp: v
+            .get("uniapp")
+            .cloned()
+            .and_then(|x| serde_json::from_value(x).ok()),
         scenarios: v
             .get("scenarios")
             .cloned()

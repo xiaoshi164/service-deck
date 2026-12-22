@@ -64,11 +64,18 @@ export const GitBlameInlineTag: React.FC<GitBlameInlineTagProps> = ({
     const anchor = anchorRef.current;
     if (!popoverPos || !card || !anchor) return;
     const rect = anchor.getBoundingClientRect();
+    const cardW = card.offsetWidth || 340;
+    const clampedLeft = Math.max(12, Math.min(rect.left, window.innerWidth - cardW - 12));
     const below = window.innerHeight - rect.bottom - 18;
     const above = rect.top - 18;
     const preferBelow = card.offsetHeight <= below || below >= above;
-    card.style.maxHeight = Math.max(0, preferBelow ? below : above) + 'px';
-    card.style.top = (preferBelow ? rect.bottom + 6 : rect.top - card.offsetHeight - 6) + 'px';
+    const maxH = Math.max(80, preferBelow ? below : above);
+    card.style.maxHeight = `${maxH}px`;
+    const effectiveH = Math.min(card.offsetHeight, maxH);
+    const rawTop = preferBelow ? rect.bottom + 6 : rect.top - effectiveH - 6;
+    const clampedTop = Math.max(12, Math.min(rawTop, window.innerHeight - effectiveH - 12));
+    card.style.left = `${Math.round(clampedLeft)}px`;
+    card.style.top = `${Math.round(clampedTop)}px`;
   }, [popoverPos]);
 
   useEffect(() => {

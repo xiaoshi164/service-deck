@@ -3,7 +3,12 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
-import type { LaunchOption, ScannedServiceCandidate, ServiceConfig } from '../shared/types.js';
+import type {
+  LaunchOption,
+  ScannedServiceCandidate,
+  ServiceConfig,
+  UniAppServiceConfig,
+} from '../shared/types.js';
 import {
   analyzeFrontendProject,
   deduplicateCandidatePorts,
@@ -11,6 +16,11 @@ import {
   formatNodeScriptCommand,
 } from './frontendProjectAnalyzer.js';
 import { detectProjectRuntimeRequirement } from './runtimeManager.js';
+import {
+  UNIAPP_CMD_PREFIX,
+  UNIAPP_MP_READY_PATTERN,
+  detectUniAppProject,
+} from './uniapp.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -105,6 +115,8 @@ export interface InspectedProjectEnvironments {
   entryUrl?: string;
   recommendedCommand?: string;
   framework?: string;
+  uniapp?: UniAppServiceConfig;
+  readyPattern?: string;
 }
 
 export function inspectProjectEnvironments(
@@ -154,6 +166,36 @@ export function inspectProjectEnvironments(
     portExplicit = nodeMeta.portExplicit;
   }
 
+  const uniappDetected = !linux ? detectUniAppProject(targetDir) || detectUniAppProject(dirStr) : null;
+  let uniapp: UniAppServiceConfig | undefined;
+  let readyPattern: string | undefined;
+  let recommendedCommand = nodeMeta.recommendedCommand;
+  let framework: string | undefined = nodeMeta.hasPackageJson ? nodeMeta.framework : undefined;
+
+  if (uniappDetected) {
+    framework = uniappDetected.frameworkLabel;
+    uniapp = {
+      projectKind: uniappDetected.projectKind,
+      vueVersion: uniappDetected.vueVersion,
+      platform: uniappDetected.recommendedPlatform,
+      outputDir: uniappDetected.outputDir,
+      autoOpenWeChatDevTools: uniappDetected.recommendedPlatform === 'mp-weixin',
+    };
+    if (uniappDetected.projectKind === 'hbuilderx') {
+      const vueFlag = uniappDetected.vueVersion === '2' ? ' vue2' : '';
+      recommendedCommand = `${UNIAPP_CMD_PREFIX} mp-weixin${vueFlag}`;
+      port = undefined;
+      portExplicit = false;
+      readyPattern = UNIAPP_MP_READY_PATTERN;
+    } else if (uniappDetected.projectKind === 'cli' && uniappDetected.hasMpWeixinScript) {
+      const pm = detectNodePackageManager(dirStr);
+      recommendedCommand = formatNodeScriptCommand(pm, 'dev:mp-weixin', linux);
+      port = undefined;
+      portExplicit = false;
+      readyPattern = UNIAPP_MP_READY_PATTERN;
+    }
+  }
+
   return {
     springProfiles,
     envFiles,
@@ -161,8 +203,10 @@ export function inspectProjectEnvironments(
     portExplicit,
     basePath: nodeMeta.basePath,
     entryUrl: nodeMeta.entryUrl,
-    recommendedCommand: nodeMeta.recommendedCommand,
-    framework: nodeMeta.hasPackageJson ? nodeMeta.framework : undefined,
+    recommendedCommand,
+    framework,
+    uniapp,
+    readyPattern,
   };
 }
 
@@ -329,6 +373,34 @@ export function scanWorkspaceDirectory(
       } catch {
         // ignore invalid package.json
       }
+    }
+
+    // 3.5 HBuilderX uni-app project (manifest.json + pages.json without CLI package scripts)
+    const uniappDetected = detectUniAppProject(dir);
+    if (uniappDetected?.projectKind === 'hbuilderx') {
+      const vueFlag = uniappDetected.vueVersion === '2' ? ' vue2' : '';
+      const command = `${UNIAPP_CMD_PREFIX} mp-weixin${vueFlag}`;
+      const key = `${path.resolve(dir).toLowerCase()}::${command.toLowerCase()}`;
+      candidates.push({
+        tempId: `scan-${idx++}`,
+        name: uniappDetected.appName || path.basename(dir),
+        type: 'node',
+        cwd: dir,
+        command,
+        framework: uniappDetected.frameworkLabel,
+        uniapp: {
+          projectKind: 'hbuilderx',
+          vueVersion: uniappDetected.vueVersion,
+          platform: 'mp-weixin',
+          outputDir: uniappDetected.outputDir,
+          autoOpenWeChatDevTools: true,
+        },
+        springProfiles: [],
+        springConfigFiles: [],
+        envFiles,
+        description: `${uniappDetected.frameworkLabel} · 微信小程序实时编译（独立内核，免装 HBuilderX）`,
+        alreadyExists: existingKeys.has(key),
+      });
     }
 
     // Recurse into subdirectories
@@ -812,6 +884,27 @@ export function inspectProjectLaunchOptions(dirStr: string, linux = false): Laun
     }
   }
 
+  // 3.5. HBuilderX / uni-app launch options
+  if (!linux) {
+    const uniappDetected = detectUniAppProject(dirStr);
+    if (uniappDetected?.projectKind === 'hbuilderx') {
+      const vLabel = uniappDetected.vueVersion === '2' ? 'Vue 2' : 'Vue 3';
+      const vueFlag = uniappDetected.vueVersion === '2' ? ' vue2' : '';
+      pushOpt({
+        label: `uni-app (${vLabel}) · 微信小程序 (推荐)`,
+        command: `${UNIAPP_CMD_PREFIX} mp-weixin${vueFlag}`,
+        category: 'script',
+        description: `使用独立内核编译到 ${uniappDetected.outputDir} 并自动拉起微信开发者工具（免装 HBuilderX）`,
+      });
+      pushOpt({
+        label: `uni-app (${vLabel}) · H5 浏览器`,
+        command: `${UNIAPP_CMD_PREFIX} h5${vueFlag}`,
+        category: 'script',
+        description: '使用独立内核启动 H5 开发预览服务器（免装 HBuilderX）',
+      });
+    }
+  }
+
   return options;
 }
 
@@ -825,6 +918,8 @@ export interface ProjectInspectionResult {
   entryUrl?: string;
   recommendedCommand?: string;
   framework?: string;
+  uniapp?: UniAppServiceConfig;
+  readyPattern?: string;
 }
 
 function emptyInspectionResult(): ProjectInspectionResult {

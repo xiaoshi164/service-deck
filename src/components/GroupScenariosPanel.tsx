@@ -12,7 +12,6 @@ import {
   FlaskConical,
   FolderPlus,
   Layers,
-  List,
   Loader2,
   Maximize2,
   PanelLeftClose,
@@ -147,7 +146,25 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
   const pendingCreateInitRef = useRef<CreateScenarioSelection | null>(null);
   const panelRootRef = useRef<HTMLDivElement | null>(null);
   const [panelWidth, setPanelWidth] = useState<number>(1000);
-  const [scenarioListOverride, setScenarioListOverride] = useState<boolean | null>(null);
+  const [scenarioListOverride, setScenarioListOverride] = useState<boolean | null>(() => {
+    try {
+      const saved = window.localStorage.getItem('servicedeck.scenarios.listCollapsed');
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  });
+
+  const setScenarioListCollapsedState = (collapsed: boolean) => {
+    setScenarioListOverride(collapsed);
+    try {
+      window.localStorage.setItem('servicedeck.scenarios.listCollapsed', collapsed ? 'true' : 'false');
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   useEffect(() => {
     const el = panelRootRef.current;
@@ -747,24 +764,28 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
   return (
     <div ref={panelRootRef} className="flex-1 flex min-h-0 overflow-hidden bg-[var(--surface-0)]">
-      {/* Left Scenario List Sub-Sidebar (Collapsible on Tight Viewports) */}
-      {!scenarioListCollapsed && (
+      {/* Left Scenario List Sub-Sidebar (Smooth Dock Collapse/Expand) */}
+      <div
+        aria-hidden={scenarioListCollapsed}
+        style={{
+          width: scenarioListCollapsed ? '0px' : '238px',
+          opacity: scenarioListCollapsed ? 0 : 1,
+          transform: scenarioListCollapsed ? 'translateX(-8px)' : 'none',
+          pointerEvents: scenarioListCollapsed ? 'none' : undefined,
+        }}
+        className="sd-sidebar-dock shrink-0 min-h-0 overflow-hidden flex"
+      >
         <div className="w-[238px] shrink-0 bg-[var(--surface-1)] border-r border-[var(--border-subtle)] flex flex-col min-h-0">
           <div className="p-3 border-b border-[var(--border-subtle)] space-y-2.5">
-            {/* Group Selector + Collapse Scenario List */}
+            {/* Group Selector */}
             <div>
               <div className="flex items-center justify-between gap-1 mb-1">
                 <span className="text-[10.5px] uppercase tracking-wider text-[var(--text-secondary)] font-semibold">
                   当前测试服务分组
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setScenarioListOverride(true)}
-                  title="收起场景列表，为编辑区腾出更多空间"
-                  className="p-1 rounded hover:bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  <PanelLeftClose className="w-3.5 h-3.5" />
-                </button>
+                <span className="text-[10.5px] text-[var(--text-muted)] font-mono tabular-nums">
+                  {scenarios.length} 场景
+                </span>
               </div>
               <div className="relative">
                 <select
@@ -895,7 +916,7 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
             })}
           </div>
         </div>
-      )}
+      </div>
 
       {/* Right Main Area */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
@@ -925,12 +946,22 @@ export const GroupScenariosPanel: React.FC<GroupScenariosPanelProps> = ({
 
             <button
               type="button"
-              onClick={() => setScenarioListOverride(!scenarioListCollapsed)}
-              title={scenarioListCollapsed ? '展开场景列表面板' : '收起场景列表面板'}
-              className="h-[30px] px-2.5 rounded-lg bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-[12px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+              onClick={() => setScenarioListCollapsedState(!scenarioListCollapsed)}
+              title={scenarioListCollapsed ? '展开左侧场景列表' : '收起左侧场景列表'}
+              aria-expanded={!scenarioListCollapsed}
+              className="sd-press h-[30px] px-2.5 rounded-lg bg-[var(--surface-3)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-[12px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
             >
-              <List className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-              <span>{scenarioListCollapsed ? `场景列表 (${scenarios.length})` : '收起列表'}</span>
+              {scenarioListCollapsed ? (
+                <>
+                  <PanelLeftOpen className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                  <span>场景列表 ({scenarios.length})</span>
+                </>
+              ) : (
+                <>
+                  <PanelLeftClose className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                  <span>收起列表</span>
+                </>
+              )}
             </button>
 
             {scenarioListCollapsed ? (

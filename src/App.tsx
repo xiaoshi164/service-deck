@@ -10,6 +10,7 @@ import {
   Hexagon,
   Loader2,
   Search,
+  Smartphone,
   Terminal,
   Zap,
 } from 'lucide-react';
@@ -29,6 +30,7 @@ import type {
   ServiceDependencyStatus,
   ServiceGroup,
   ServiceRuntime,
+  UniAppToolsStatus,
   UpdateCheckResult,
   UpdateDownloadTask,
   WorkspaceSearchMode,
@@ -177,6 +179,8 @@ export function App() {
   if (toast) lastToastRef.current = toast;
   const toastPresence = useAnimatedPresence(Boolean(toast), 130);
   const [detectedAiClis, setDetectedAiClis] = useState<DetectedAiCli[]>([]);
+  const [uniAppStatus, setUniAppStatus] = useState<UniAppToolsStatus | null>(null);
+  const [openingWeChat, setOpeningWeChat] = useState(false);
   const [configWarning, setConfigWarning] = useState<ConfigLoadWarning | null>(null);
   const [resettingConfig, setResettingConfig] = useState(false);
   const [theme, setTheme] = useState<AppTheme>(() => getSavedTheme());
@@ -320,6 +324,7 @@ export function App() {
       setConfig(data.config);
       setRuntimes(data.runtimes);
       setConfigWarning(data.configWarning ?? null);
+      void api.getUniAppStatus().then(setUniAppStatus).catch(() => {});
       setTarget((prev) => {
         if (prev) return prev;
         if (data.config.groups.length > 0) return { kind: 'group', id: data.config.groups[0].id };
@@ -1603,6 +1608,72 @@ export function App() {
                       </div>
                     ))}
 
+                  {/* uni-app Missing Kernel Quick-Fix & WeChat DevTools Launch Pill */}
+                  {activeService.uniapp && (
+                    <>
+                      {activeService.uniapp.projectKind === 'hbuilderx' &&
+                        uniAppStatus &&
+                        (() => {
+                          const targetVer = activeService.uniapp!.vueVersion || '3';
+                          const kernel = uniAppStatus.kernels.find(
+                            (k) => k.vueVersion === targetVer
+                          );
+                          if (kernel?.installed) return null;
+                          return (
+                            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--warn-container)] text-[var(--warn-text)] text-[11px]">
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              <span>缺少 uni-app Vue {targetVer} 内核</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSettingsModal({
+                                    open: true,
+                                    tab: 'uniapp',
+                                  })
+                                }
+                                className="sd-press sd-solid-cta ml-0.5 px-2 py-[1px] rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white inline-flex items-center gap-0.5 cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" />
+                                一键下载内核
+                              </button>
+                            </div>
+                          );
+                        })()}
+                      {activeService.uniapp.platform === 'mp-weixin' && (
+                        <button
+                          type="button"
+                          disabled={openingWeChat}
+                          onClick={async () => {
+                            setOpeningWeChat(true);
+                            try {
+                              const res = await api.openWeChatDevTools(activeService.id);
+                              showToast(res.message);
+                            } catch (err: unknown) {
+                              showToast(
+                                err instanceof Error ? err.message : String(err),
+                                true
+                              );
+                            } finally {
+                              setOpeningWeChat(false);
+                            }
+                          }}
+                          title={tr(
+                            '使用微信开发者工具打开当前小程序构建目录',
+                            'Open compiled mini-program output in WeChat DevTools'
+                          )}
+                          className="sd-press px-2.5 py-0.5 rounded-full bg-[var(--ok-container)] hover:brightness-110 disabled:opacity-50 text-[var(--ok-text)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          {openingWeChat ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Smartphone className="w-3 h-3" />
+                          )}
+                          <span>{tr('微信开发者工具', 'WeChat DevTools')}</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+
                   {/* Port Conflict Inline Alert */}
                   {activeServiceConflict && (
                     <button
@@ -2134,6 +2205,7 @@ export function App() {
           onNpmRegistryChanged={(npmRegistry) =>
             setConfig((prev) => ({ ...prev, npmRegistry }))
           }
+          onUniAppStatusChanged={setUniAppStatus}
           currentVersion={appVersion}
           updateCheck={updateCheck}
           updateTask={updateTask}

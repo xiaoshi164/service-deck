@@ -132,25 +132,170 @@ pub async fn inspect_launch_options_handler(Json(body): Json<Value>) -> Response
             command.as_deref(),
             linux,
         );
-        Ok((opts, sp, ef, p, analyzed))
+        let uniapp_detected = if linux {
+            None
+        } else {
+            crate::uniapp::detect_uniapp_project(std::path::Path::new(&resolved_dir))
+        };
+        Ok((opts, sp, ef, p, analyzed, uniapp_detected))
     })
     .await;
-    let (options, spring_profiles, env_files, port, analyzed) = match result {
+    let (options, spring_profiles, env_files, port, analyzed, uniapp_detected) = match result {
         Ok(Ok(inspected)) => inspected,
         Ok(Err(msg)) => return err_json(StatusCode::BAD_REQUEST, msg),
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "扫描项目目录失败"),
     };
+    let mut final_port = port.or(analyzed.port);
+    let mut final_recommended = analyzed.recommended_command;
+    let mut final_framework = if analyzed.has_package_json {
+        Some(analyzed.framework.to_string())
+    } else {
+        None
+    };
+    let mut final_ready_pattern: Option<String> = None;
+    let mut final_uniapp: Option<crate::models::UniAppServiceConfig> = None;
+    if let Some(u) = uniapp_detected {
+        final_framework = Some(u.framework_label.clone());
+        let is_mp = u.recommended_platform == "mp-weixin";
+        final_uniapp = Some(crate::models::UniAppServiceConfig {
+            project_kind: u.project_kind.clone(),
+            vue_version: u.vue_version.clone(),
+            platform: u.recommended_platform.clone(),
+            output_dir: Some(u.output_dir.clone()),
+            auto_open_we_chat_dev_tools: Some(is_mp),
+        });
+        if u.project_kind == "hbuilderx" {
+            let vue_flag = if u.vue_version.as_deref() == Some("2") {
+                " vue2"
+            } else {
+                ""
+            };
+            final_recommended = Some(format!(
+                "{} mp-weixin{}",
+                crate::uniapp::UNIAPP_CMD_PREFIX,
+                vue_flag
+            ));
+            final_port = None;
+            final_ready_pattern = Some(crate::uniapp::UNIAPP_MP_READY_PATTERN.to_string());
+        } else if u.project_kind == "cli" && u.has_mp_weixin_script {
+            final_recommended = Some(crate::frontend_analyzer::format_node_script_command(
+                analyzed.package_manager,
+                "dev:mp-weixin",
+                linux,
+            ));
+            final_port = None;
+            final_ready_pattern = Some(crate::uniapp::UNIAPP_MP_READY_PATTERN.to_string());
+        }
+    }
     Json(json!({
         "options": options,
         "springProfiles": spring_profiles,
         "envFiles": env_files,
-        "port": port.or(analyzed.port),
-        "recommendedCommand": analyzed.recommended_command,
+        "port": final_port,
+        "recommendedCommand": final_recommended,
         "basePath": analyzed.base_path,
         "entryUrl": analyzed.entry_url,
-        "framework": if analyzed.has_package_json { Some(analyzed.framework) } else { None },
+        "framework": final_framework,
+        "uniapp": final_uniapp,
+        "readyPattern": final_ready_pattern,
         "scripts": analyzed.scripts,
     })).into_response()
+}
+
+pub async fn get_uniapp_status(State(state): State<Arc<AppState>>) -> Response {
+    let cfg = state.config.read().await.clone();
+    match tokio::task::spawn_blocking(move || crate::uniapp::get_uniapp_tools_status(&cfg)).await {
+        Ok(status) => Json(status).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "获取 uni-app 状态失败"),
+    }
+}
+
+pub async fn update_uniapp_config(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let has_wx = body.get("wechatDevtoolsPath").is_some();
+    let wx_val = body
+        .get("wechatDevtoolsPath")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let has_hx = body.get("hbuilderxPath").is_some();
+    let hx_val = body
+        .get("hbuilderxPath")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    match state
+        .commit_config(|cfg| {
+            let mut u = cfg.uniapp.clone().unwrap_or_default();
+            if has_wx {
+                u.wechat_devtools_path = wx_val.clone();
+            }
+            if has_hx {
+                u.hbuilderx_path = hx_val.clone();
+            }
+            cfg.uniapp = Some(u);
+            Ok(())
+        })
+        .await
+    {
+        Ok((cfg, _)) => match tokio::task::spawn_blocking(move || {
+            crate::uniapp::get_uniapp_tools_status(&cfg)
+        })
+        .await
+        {
+            Ok(status) => Json(status).into_response(),
+            Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "读取 uni-app 状态失败"),
+        },
+        Err(e) => e.into_response(),
+    }
+}
+
+pub async fn install_uniapp_kernel(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let vue_ver = body
+        .get("vueVersion")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("3")
+        .to_string();
+    let cfg = state.config.read().await.clone();
+    let runtimes = discover_all_runtimes(&cfg, false).await;
+    match tokio::task::spawn_blocking(move || {
+        crate::uniapp::start_uniapp_kernel_install(cfg, vue_ver, runtimes)
+    })
+    .await
+    {
+        Ok(Ok(task)) => Json(json!({ "ok": true, "task": task })).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "启动内核安装失败"),
+    }
+}
+
+pub async fn open_service_wechat_devtools(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let cfg = state.config.read().await.clone();
+    let Some(svc) = cfg.services.iter().find(|s| s.id == id).cloned() else {
+        return err_json(StatusCode::NOT_FOUND, "未找到服务");
+    };
+    let out_dir = crate::uniapp::resolve_uniapp_output_dir(&svc);
+    match tokio::task::spawn_blocking(move || {
+        crate::uniapp::open_in_wechat_devtools(&out_dir, &cfg)
+    })
+    .await
+    {
+        Ok(res) if res.ok => Json(res).into_response(),
+        Ok(res) => (StatusCode::BAD_REQUEST, Json(res)).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "拉起微信开发者工具失败"),
+    }
 }
 
 pub async fn get_window_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {

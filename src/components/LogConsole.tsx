@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertTriangle,
@@ -251,6 +252,15 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
     });
     return map;
   }, [activeServiceIds]);
+
+  useLayoutEffect(() => {
+    const el = contextMenuRef.current;
+    if (!contextMenu || !el) return;
+    const w = el.offsetWidth || 236;
+    const h = el.offsetHeight || 260;
+    el.style.left = `${Math.max(8, Math.min(contextMenu.x, window.innerWidth - w - 8))}px`;
+    el.style.top = `${Math.max(8, Math.min(contextMenu.y, window.innerHeight - h - 8))}px`;
+  }, [contextMenu]);
 
   // Dismiss log viewport context menu on outside click, Escape, scroll, or window blur/resize
   useEffect(() => {
@@ -1540,15 +1550,16 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
           </button>
         )}
 
-        {/* Log Viewport Right-Click Context Menu */}
-        {contextMenu && (
-          <div
-            ref={contextMenuRef}
-            role="menu"
-            style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
-            onContextMenu={(e) => e.preventDefault()}
-            className="sd-popover-enter fixed z-50 min-w-[188px] p-1.5 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] select-none"
-          >
+        {/* Log Viewport Right-Click Context Menu (portaled to body for exact viewport alignment) */}
+        {contextMenu &&
+          createPortal(
+            <div
+              ref={contextMenuRef}
+              role="menu"
+              style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+              onContextMenu={(e) => e.preventDefault()}
+              className="sd-popover-enter fixed z-[9999] min-w-[188px] p-1.5 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] select-none"
+            >
             {contextMenu.selectedText.length > 0 && (
               <button
                 type="button"
@@ -1673,8 +1684,9 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 </button>
               </>
             )}
-          </div>
-        )}
+            </div>,
+            document.body
+          )}
       </div>
 
       {/* Optional Interactive Stdin Pill Input Bar */}

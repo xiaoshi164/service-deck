@@ -17,6 +17,7 @@ import {
   scanWorkspaceDirectory,
 } from '../scanner.js';
 import { ensureDemoServicesInstalled } from '../storage.js';
+import { getUniAppToolsStatus, startUniAppKernelInstall } from '../uniapp.js';
 import { getAppVersion } from '../updater.js';
 import { listWslDistros, resolveExistingWslDir, wslProjectPath } from '../wsl.js';
 import { HttpCommitError, type ServerRouteContext } from './context.js';
@@ -396,6 +397,53 @@ export function registerSystemRoutes(ctx: ServerRouteContext): void {
     try {
       await killProcessTree(pid);
       res.json({ ok: true });
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // --- uni-app Standalone Compiler Kernel & WeChat DevTools ---
+  app.get('/api/uniapp/status', async (_req, res) => {
+    try {
+      const status = await getUniAppToolsStatus(getConfig());
+      res.json(status);
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.put('/api/uniapp/config', async (req, res) => {
+    const wechatDevtoolsPath =
+      typeof req.body?.wechatDevtoolsPath === 'string'
+        ? req.body.wechatDevtoolsPath.trim() || undefined
+        : undefined;
+    const hbuilderxPath =
+      typeof req.body?.hbuilderxPath === 'string'
+        ? req.body.hbuilderxPath.trim() || undefined
+        : undefined;
+    try {
+      await commitConfig((draft) => {
+        draft.uniapp = {
+          ...(draft.uniapp || {}),
+          ...('wechatDevtoolsPath' in (req.body || {}) ? { wechatDevtoolsPath } : {}),
+          ...('hbuilderxPath' in (req.body || {}) ? { hbuilderxPath } : {}),
+        };
+      });
+      const status = await getUniAppToolsStatus(getConfig());
+      res.json(status);
+    } catch (err) {
+      sendCommitError(res, err);
+    }
+  });
+
+  app.post('/api/uniapp/kernels/install', async (req, res) => {
+    const rawVer = String(req.body?.vueVersion || '3').trim();
+    const vueVersion = rawVer === '2' ? '2' : '3';
+    try {
+      const config = getConfig();
+      const allRuntimes = await discoverAllRuntimes(config, false);
+      const task = startUniAppKernelInstall(config, vueVersion, allRuntimes);
+      res.json({ ok: true, task });
     } catch (err: unknown) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }

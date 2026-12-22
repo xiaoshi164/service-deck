@@ -21,6 +21,7 @@ import type {
   McpHubConfig,
   McpOnlineSearchItem,
   McpUpstreamServerStatus,
+  OpenWeChatDevToolsResult,
   PlaywrightAuthRoleInfo,
   PortInfo,
   ResolvedEnvPreview,
@@ -38,6 +39,10 @@ import type {
   ServiceHttpProbeResult,
   ServiceRuntime,
   ServiceScenario,
+  UniAppKernelInstallState,
+  UniAppServiceConfig,
+  UniAppToolsStatus,
+  UniAppVueVersion,
   UpdateCheckResult,
   UpdateDownloadTask,
   WorkspaceFileContentResponse,
@@ -539,10 +544,36 @@ export const api = {
       entryUrl?: string;
       recommendedCommand?: string;
       framework?: string;
+      uniapp?: UniAppServiceConfig;
+      readyPattern?: string;
     }>('/api/system/inspect-launch-options', {
       method: 'POST',
       body: JSON.stringify({ path, command, wslDistro }),
     }),
+
+  // uni-app & WeChat DevTools
+  getUniAppStatus: () => request<UniAppToolsStatus>('/api/uniapp/status'),
+
+  updateUniAppConfig: (patch: {
+    wechatDevtoolsPath?: string | null;
+    hbuilderxPath?: string | null;
+  }) =>
+    request<UniAppToolsStatus>('/api/uniapp/config', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  installUniAppKernel: (vueVersion: UniAppVueVersion) =>
+    request<{ ok: boolean; task: UniAppKernelInstallState }>('/api/uniapp/kernels/install', {
+      method: 'POST',
+      body: JSON.stringify({ vueVersion }),
+    }),
+
+  openWeChatDevTools: (serviceId: string) =>
+    request<OpenWeChatDevToolsResult>(
+      `/api/services/${encodeURIComponent(serviceId)}/open-wechat-devtools`,
+      { method: 'POST' }
+    ),
 
   // Desktop frameless window controls
   getWindowState: () =>

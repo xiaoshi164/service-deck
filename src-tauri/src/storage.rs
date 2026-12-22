@@ -106,6 +106,7 @@ pub fn create_empty_config() -> AppConfig {
         mcp_hub: None,
         ai_cli: None,
         npm_registry: None,
+        uniapp: None,
     }
 }
 
@@ -591,6 +592,7 @@ setInterval(() => {
             gradle_runtime_id: None,
             setup_command: None,
             auto_setup_on_missing: None,
+            uniapp: None,
             scenarios: Vec::new(),
             created_at: now,
             updated_at: now,
@@ -650,6 +652,7 @@ setInterval(() => {
             gradle_runtime_id: None,
             setup_command: None,
             auto_setup_on_missing: None,
+            uniapp: None,
             scenarios: Vec::new(),
             created_at: now,
             updated_at: now,
@@ -725,6 +728,7 @@ setInterval(() => {
             gradle_runtime_id: None,
             setup_command: None,
             auto_setup_on_missing: None,
+            uniapp: None,
             scenarios: Vec::new(),
             created_at: now,
             updated_at: now,

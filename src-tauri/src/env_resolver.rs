@@ -503,12 +503,26 @@ pub fn resolve_service_execution(
         }
     }
 
-    if service.wsl_distro.is_none() && (service.r#type == ServiceType::Node || service.node_runtime_id.is_some()) {
+    let uniapp_cmd = if service.wsl_distro.is_none() {
+        crate::uniapp::parse_uniapp_managed_command(&service.command, service.uniapp.as_ref())
+    } else {
+        None
+    };
+    if service.wsl_distro.is_none()
+        && (service.r#type == ServiceType::Node
+            || service.node_runtime_id.is_some()
+            || uniapp_cmd.is_some())
+    {
         let req_major = service
             .required_runtime
             .as_ref()
             .filter(|r| r.kind == RuntimeKind::Node)
-            .and_then(|r| r.major);
+            .and_then(|r| r.major)
+            .or_else(|| {
+                uniapp_cmd
+                    .as_ref()
+                    .map(|(_, v)| if v == "2" { 18 } else { 20 })
+            });
         if let Some(node_rt) = match_best_runtime(
             all_runtimes,
             RuntimeKind::Node,
@@ -533,6 +547,18 @@ pub fn resolve_service_execution(
         .unwrap_or(false);
 
     let mut base_command = service.command.trim().to_string();
+    if service.wsl_distro.is_none() {
+        if let Some((uni_cmd, env_overrides)) =
+            crate::uniapp::build_uniapp_managed_invocation(service, config, effective_port)
+        {
+            base_command = uni_cmd;
+            for (k, v) in env_overrides {
+                if !merged.contains_key(&k) {
+                    insert_plain!(&k, v, "uni-app 编译内核".into());
+                }
+            }
+        }
+    }
     if explicit_maven {
         if let Some(ref mvn_rt) = resolved_runtimes.maven {
             base_command = replace_leading_wrapper(

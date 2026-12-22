@@ -17,6 +17,7 @@ import type {
   ServiceConfig,
   ServiceGroup,
   ServiceType,
+  UniAppServiceConfig,
 } from '../../shared/types';
 import { api } from '../lib/api';
 import {
@@ -38,6 +39,8 @@ export interface AddServicePrefill {
   portConflictWarning?: string;
   basePath?: string;
   springBuildTool?: 'maven' | 'gradle' | 'jar' | 'custom';
+  readyPattern?: string;
+  uniapp?: UniAppServiceConfig;
   groupId: string | null;
   wslDistro?: string;
 }
@@ -69,9 +72,27 @@ function inferFromInspection(
     portExplicit?: boolean;
     basePath?: string;
     recommendedCommand?: string;
+    uniapp?: UniAppServiceConfig;
+    readyPattern?: string;
   },
 ): Omit<AddServicePrefill, 'groupId'> {
   const seg = cwd.split(/[\\/]/).filter(Boolean).pop() || 'my-service';
+  if (meta?.uniapp && !linux) {
+    return {
+      cwd,
+      name: seg,
+      type: 'node',
+      command:
+        meta.recommendedCommand ||
+        (meta.uniapp.projectKind === 'hbuilderx'
+          ? `servicedeck-uniapp ${meta.uniapp.platform}${meta.uniapp.vueVersion === '2' ? ' vue2' : ''}`
+          : options[0]?.command || ''),
+      port: meta.uniapp.platform === 'mp-weixin' ? undefined : port,
+      portExplicit: meta.uniapp.platform === 'mp-weixin' ? false : meta.portExplicit,
+      readyPattern: meta.readyPattern,
+      uniapp: meta.uniapp,
+    };
+  }
   const hasSpringOpt =
     springProfiles.length > 0 || options.some((o) => o.category !== 'script');
   const scriptOpts = options.filter((o) => o.category === 'script');
@@ -271,6 +292,8 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
           portExplicit: inspected?.portExplicit,
           basePath: inspected?.basePath,
           recommendedCommand: inspected?.recommendedCommand,
+          uniapp: inspected?.uniapp,
+          readyPattern: inspected?.readyPattern,
         },
       )
     : null;

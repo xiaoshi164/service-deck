@@ -1111,6 +1111,76 @@ impl ProcessManager {
             );
         }
 
+        // Auto-open WeChat DevTools once initial uni-app mp-weixin compilation becomes ready
+        if wsl.is_none()
+            && service
+                .uniapp
+                .as_ref()
+                .is_some_and(|u| u.auto_open_we_chat_dev_tools == Some(true) && u.platform == "mp-weixin")
+        {
+            let pm_wx = Arc::clone(self);
+            let sid_wx = service.id.clone();
+            let ready_wx = Arc::clone(&ready_notify);
+            let out_dir = crate::uniapp::resolve_uniapp_output_dir(&service);
+            let cfg_wx = config.clone();
+            tokio::spawn(async move {
+                ready_wx.notified().await;
+                let still_running = {
+                    let procs = pm_wx.procs.read().await;
+                    let ok_proc = procs
+                        .get(&sid_wx)
+                        .is_some_and(|p| p.run_token == run_token && !p.stopping);
+                    drop(procs);
+                    if !ok_proc {
+                        false
+                    } else {
+                        let rts = pm_wx.runtimes.read().await;
+                        rts.get(&sid_wx)
+                            .is_some_and(|r| r.status == ServiceRuntimeStatus::Running)
+                    }
+                };
+                if !still_running {
+                    return;
+                }
+                let app_json = out_dir.join("app.json");
+                for _ in 0..12 {
+                    if app_json.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                let out_clone = out_dir.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::uniapp::open_in_wechat_devtools(&out_clone, &cfg_wx)
+                })
+                .await;
+                if let Ok(r) = res {
+                    if r.ok {
+                        pm_wx
+                            .push_log(
+                                &sid_wx,
+                                format!("\x1b[32m✔ {}\x1b[0m", r.message),
+                                "system",
+                                None,
+                                Some(run_token),
+                            )
+                            .await;
+                    } else {
+                        let msg = r.error.unwrap_or(r.message);
+                        pm_wx
+                            .push_log(
+                                &sid_wx,
+                                format!("\x1b[33m⚠ 自动拉起微信开发者工具失败: {}\x1b[0m", msg),
+                                "system",
+                                None,
+                                Some(run_token),
+                            )
+                            .await;
+                    }
+                }
+            });
+        }
+
         // Snapshot descendant PIDs shortly after launch
         if let Some(root_pid) = pid {
             let pm_desc = Arc::clone(self);

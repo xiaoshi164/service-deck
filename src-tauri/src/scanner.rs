@@ -279,6 +279,7 @@ fn walk(
                     base_path: None,
                     entry_url: None,
                     framework: Some("spring-boot".into()),
+                    uniapp: None,
                     spring_build_tool: Some("maven".into()),
                     spring_profiles: profiles,
                     spring_config_files: config_files,
@@ -328,6 +329,7 @@ fn walk(
                     base_path: None,
                     entry_url: None,
                     framework: Some("spring-boot".into()),
+                    uniapp: None,
                     spring_build_tool: Some("gradle".into()),
                     spring_profiles: profiles,
                     spring_config_files: config_files,
@@ -388,10 +390,11 @@ fn walk(
                     base_path: analyzed.base_path,
                     entry_url: analyzed.entry_url,
                     framework: Some(analyzed.framework.to_string()),
+                    uniapp: None,
                     spring_build_tool: None,
                     spring_profiles: vec![],
                     spring_config_files: vec![],
-                    env_files,
+                    env_files: env_files.clone(),
                     scripts: Some(analyzed.scripts),
                     required_runtime: detect_project_runtime_requirement(&dir_str, Some(&ServiceType::Node)),
                     description,
@@ -399,6 +402,52 @@ fn walk(
                 });
                 *counter += 1;
             }
+        }
+    }
+
+    // 3.5. HBuilderX uni-app project
+    if let Some(detected) = crate::uniapp::detect_uniapp_project(dir) {
+        if detected.project_kind == "hbuilderx" {
+            let vue_flag = if detected.vue_version.as_deref() == Some("2") {
+                " vue2"
+            } else {
+                ""
+            };
+            let command = format!("{} mp-weixin{}", crate::uniapp::UNIAPP_CMD_PREFIX, vue_flag);
+            let key = format!("{}::{}", dir_str.to_lowercase(), command.to_lowercase());
+            candidates.push(ScannedServiceCandidate {
+                temp_id: format!("scan-{}", *counter),
+                name: detected.app_name.unwrap_or_else(|| base_name.clone()),
+                r#type: ServiceType::Node,
+                cwd: dir_str.clone(),
+                command,
+                args: None,
+                port: None,
+                port_explicit: Some(false),
+                port_conflict_warning: None,
+                base_path: None,
+                entry_url: None,
+                framework: Some(detected.framework_label.clone()),
+                uniapp: Some(crate::models::UniAppServiceConfig {
+                    project_kind: "hbuilderx".into(),
+                    vue_version: detected.vue_version,
+                    platform: "mp-weixin".into(),
+                    output_dir: Some(detected.output_dir),
+                    auto_open_we_chat_dev_tools: Some(true),
+                }),
+                spring_build_tool: None,
+                spring_profiles: vec![],
+                spring_config_files: vec![],
+                env_files,
+                scripts: None,
+                required_runtime: detect_project_runtime_requirement(&dir_str, Some(&ServiceType::Node)),
+                description: format!(
+                    "{} · 微信小程序实时编译（独立内核，免装 HBuilderX）",
+                    detected.framework_label
+                ),
+                already_exists: Some(existing_keys.contains(&key)),
+            });
+            *counter += 1;
         }
     }
 
@@ -804,6 +853,34 @@ pub fn inspect_project_launch_options(dir_str: &str, linux: bool) -> Vec<LaunchO
                         });
                     }
                 }
+            }
+        }
+    }
+
+    // 3.5. HBuilderX / uni-app launch options
+    if !linux {
+        if let Some(detected) = crate::uniapp::detect_uniapp_project(dir) {
+            if detected.project_kind == "hbuilderx" {
+                let is_v2 = detected.vue_version.as_deref() == Some("2");
+                let v_label = if is_v2 { "Vue 2" } else { "Vue 3" };
+                let vue_flag = if is_v2 { " vue2" } else { "" };
+                push_opt(LaunchOption {
+                    label: format!("uni-app ({}) · 微信小程序 (推荐)", v_label),
+                    command: format!("{} mp-weixin{}", crate::uniapp::UNIAPP_CMD_PREFIX, vue_flag),
+                    category: "script".into(),
+                    build_tool: None,
+                    description: Some(format!(
+                        "使用独立内核编译到 {} 并自动拉起微信开发者工具（免装 HBuilderX）",
+                        detected.output_dir
+                    )),
+                });
+                push_opt(LaunchOption {
+                    label: format!("uni-app ({}) · H5 浏览器", v_label),
+                    command: format!("{} h5{}", crate::uniapp::UNIAPP_CMD_PREFIX, vue_flag),
+                    category: "script".into(),
+                    build_tool: None,
+                    description: Some("使用独立内核启动 H5 开发预览服务器（免装 HBuilderX）".into()),
+                });
             }
         }
     }

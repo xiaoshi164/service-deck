@@ -15,6 +15,7 @@ import { validateReadyPattern } from '../processManager.js';
 import { detectProjectRuntimeRequirement, discoverAllRuntimes } from '../runtimeManager.js';
 import { suggestScenarioCommands } from '../scenarioRunner.js';
 import { inspectProjectAsync } from '../scanner.js';
+import { openInWeChatDevTools, resolveUniAppOutputDir } from '../uniapp.js';
 import {
   WorkspaceFileError,
   buildWorkspaceFileTree,
@@ -97,6 +98,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
       gradleRuntimeId: body.gradleRuntimeId,
       setupCommand: body.setupCommand?.trim() || undefined,
       autoSetupOnMissing: body.autoSetupOnMissing === true ? true : undefined,
+      uniapp: body.uniapp,
       scenarios: body.scenarios || [],
       createdAt: now,
       updatedAt: now,
@@ -175,6 +177,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
             gradleRuntimeId: body.gradleRuntimeId,
             setupCommand: body.setupCommand?.trim() || undefined,
             autoSetupOnMissing: body.autoSetupOnMissing === true ? true : undefined,
+            uniapp: body.uniapp,
             scenarios: body.scenarios || [],
             createdAt: now,
             updatedAt: now,
@@ -218,6 +221,7 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
           'category',
           'setupCommand',
           'wslDistro',
+          'uniapp',
         ];
         for (const k of nullableKeys) {
           if ((next as unknown as Record<string, unknown>)[k] === null) {
@@ -270,6 +274,23 @@ export function registerServiceRoutes(ctx: ServerRouteContext): void {
     } catch (err) {
       sendCommitError(res, err);
     }
+  });
+
+  // --- Open in WeChat DevTools (uni-app / Mini Program) ---
+  app.post('/api/services/:id/open-wechat-devtools', async (req, res) => {
+    const config = getConfig();
+    const svc = config.services.find((s) => s.id === req.params.id);
+    if (!svc) {
+      res.status(404).json({ error: '未找到服务' });
+      return;
+    }
+    const outputDir = resolveUniAppOutputDir(svc);
+    const result = await openInWeChatDevTools(outputDir, config);
+    if (!result.ok) {
+      res.status(400).json({ ...result, error: result.error || result.message });
+      return;
+    }
+    res.json(result);
   });
 
   // --- Env Preview & Detection ---

@@ -313,6 +313,7 @@ mod tests {
             gradle_runtime_id: None,
             setup_command: None,
             auto_setup_on_missing: None,
+            uniapp: None,
             scenarios: Vec::new(),
             created_at: 1,
             updated_at: 1,

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   ArrowLeftToLine,
@@ -825,12 +826,24 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
   const handleTabContextMenu = (e: React.MouseEvent, relPath: string) => {
     e.preventDefault();
     e.stopPropagation();
-    const menuWidth = 200;
-    const menuHeight = 240;
+    const menuWidth = 210;
+    const menuHeight = 250;
     const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
     const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
     setTabMenu({ x, y, path: relPath });
   };
+
+  // Clamp portaled tab context menu cleanly using its real rendered dimensions
+  useLayoutEffect(() => {
+    const el = tabMenuRef.current;
+    if (!tabMenu || !el) return;
+    const w = el.offsetWidth || 210;
+    const h = el.offsetHeight || 250;
+    const clampedX = Math.max(8, Math.min(tabMenu.x, window.innerWidth - w - 8));
+    const clampedY = Math.max(8, Math.min(tabMenu.y, window.innerHeight - h - 8));
+    el.style.left = `${clampedX}px`;
+    el.style.top = `${clampedY}px`;
+  }, [tabMenu]);
 
   // Global Ctrl+S and Ctrl+F when editor is active
   useEffect(() => {
@@ -1999,107 +2012,111 @@ export const ServiceFilesPanel: React.FC<ServiceFilesPanelProps> = ({
         )}
       </div>
 
-      {/* Open File Tab Right-Click Context Menu */}
-      {tabMenu && (() => {
-        const idx = tabs.findIndex((t) => t.path === tabMenu.path);
-        const hasLeft = idx > 0;
-        const hasRight = idx !== -1 && idx < tabs.length - 1;
-        const hasOthers = tabs.length > 1;
-        return (
-          <div
-            ref={tabMenuRef}
-            role="menu"
-            style={{ left: `${tabMenu.x}px`, top: `${tabMenu.y}px` }}
-            onContextMenu={(e) => e.preventDefault()}
-            className="fixed z-50 min-w-[192px] py-1 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-strong)] shadow-xl shadow-black/40 text-xs text-[var(--text-primary)] select-none"
-          >
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                const target = tabMenu.path;
-                setTabMenu(null);
-                closeTab(target);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
-            >
-              <X className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
-              <span>{tr('关闭当前', 'Close')}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={!hasOthers}
-              onClick={() => {
-                const target = tabMenu.path;
-                setTabMenu(null);
-                closeTabsBulk('others', target);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
-            >
-              <Check className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
-              <span>{tr('保留当前（关闭其他）', 'Keep Current (Close Others)')}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={!hasLeft}
-              onClick={() => {
-                const target = tabMenu.path;
-                setTabMenu(null);
-                closeTabsBulk('left', target);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
-            >
-              <ArrowLeftToLine className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
-              <span>{tr('关闭左边', 'Close to the Left')}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={!hasRight}
-              onClick={() => {
-                const target = tabMenu.path;
-                setTabMenu(null);
-                closeTabsBulk('right', target);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
-            >
-              <ArrowRightToLine className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
-              <span>{tr('关闭右边', 'Close to the Right')}</span>
-            </button>
-            <div className="my-1 border-t border-[var(--border-subtle)]" />
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                const target = tabMenu.path;
-                setTabMenu(null);
-                closeTabsBulk('all', target);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-[#f75464] hover:bg-[#f75464]/15 cursor-pointer transition-colors"
-            >
-              <XCircle className="w-3.5 h-3.5 shrink-0" />
-              <span>{tr('全部关闭', 'Close All')}</span>
-            </button>
-            <div className="my-1 border-t border-[var(--border-subtle)]" />
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                const target = tabMenu.path;
-                setTabMenu(null);
-                void navigator.clipboard.writeText(target);
-                onShowToast?.(tr(`已复制路径: ${target}`, `Copied path: ${target}`));
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
-            >
-              <Copy className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
-              <span>{tr('复制相对路径', 'Copy Relative Path')}</span>
-            </button>
-          </div>
-        );
-      })()}
+      {/* Open File Tab Right-Click Context Menu (portaled to body so viewport coordinates are always exact) */}
+      {tabMenu &&
+        createPortal(
+          (() => {
+            const idx = tabs.findIndex((t) => t.path === tabMenu.path);
+            const hasLeft = idx > 0;
+            const hasRight = idx !== -1 && idx < tabs.length - 1;
+            const hasOthers = tabs.length > 1;
+            return (
+              <div
+                ref={tabMenuRef}
+                role="menu"
+                style={{ left: `${tabMenu.x}px`, top: `${tabMenu.y}px` }}
+                onContextMenu={(e) => e.preventDefault()}
+                className="sd-popover-enter fixed z-[9999] min-w-[196px] py-1 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-strong)] shadow-xl shadow-black/40 text-xs text-[var(--text-primary)] select-none"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const target = tabMenu.path;
+                    setTabMenu(null);
+                    closeTab(target);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                >
+                  <X className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+                  <span>{tr('关闭当前', 'Close')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!hasOthers}
+                  onClick={() => {
+                    const target = tabMenu.path;
+                    setTabMenu(null);
+                    closeTabsBulk('others', target);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                >
+                  <Check className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+                  <span>{tr('保留当前（关闭其他）', 'Keep Current (Close Others)')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!hasLeft}
+                  onClick={() => {
+                    const target = tabMenu.path;
+                    setTabMenu(null);
+                    closeTabsBulk('left', target);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                >
+                  <ArrowLeftToLine className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+                  <span>{tr('关闭左边', 'Close to the Left')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!hasRight}
+                  onClick={() => {
+                    const target = tabMenu.path;
+                    setTabMenu(null);
+                    closeTabsBulk('right', target);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                >
+                  <ArrowRightToLine className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+                  <span>{tr('关闭右边', 'Close to the Right')}</span>
+                </button>
+                <div className="my-1 border-t border-[var(--border-subtle)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const target = tabMenu.path;
+                    setTabMenu(null);
+                    closeTabsBulk('all', target);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-[#f75464] hover:bg-[#f75464]/15 cursor-pointer transition-colors"
+                >
+                  <XCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{tr('全部关闭', 'Close All')}</span>
+                </button>
+                <div className="my-1 border-t border-[var(--border-subtle)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const target = tabMenu.path;
+                    setTabMenu(null);
+                    void navigator.clipboard.writeText(target);
+                    onShowToast?.(tr(`已复制路径: ${target}`, `Copied path: ${target}`));
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                >
+                  <Copy className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+                  <span>{tr('复制相对路径', 'Copy Relative Path')}</span>
+                </button>
+              </div>
+            );
+          })(),
+          document.body
+        )}
     </div>
   );
 };

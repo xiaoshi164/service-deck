@@ -1,6 +1,67 @@
 export type ServiceType = 'spring' | 'node' | 'custom';
 export type RuntimeKind = 'java' | 'node' | 'maven' | 'gradle';
 
+export type UniAppVueVersion = '2' | '3';
+export type UniAppPlatform = 'mp-weixin' | 'h5';
+export type UniAppProjectKind = 'hbuilderx' | 'cli' | 'native-mp';
+
+export interface UniAppToolsConfig {
+  wechatDevtoolsPath?: string;
+  hbuilderxPath?: string;
+}
+
+export interface UniAppServiceConfig {
+  projectKind: UniAppProjectKind;
+  vueVersion?: UniAppVueVersion;
+  platform: UniAppPlatform;
+  outputDir?: string;
+  autoOpenWeChatDevTools?: boolean;
+}
+
+export interface UniAppKernelInfo {
+  id: 'vue3' | 'vue2';
+  vueVersion: UniAppVueVersion;
+  label: string;
+  installed: boolean;
+  source?: 'managed' | 'hbuilderx';
+  kernelDir: string;
+  version?: string;
+  description: string;
+  recommendedNodeMajor: number;
+}
+
+export interface WeChatDevToolsStatus {
+  installed: boolean;
+  cliPath?: string;
+  installDir?: string;
+  source?: 'configured' | 'detected';
+}
+
+export interface UniAppKernelInstallState {
+  vueVersion: UniAppVueVersion;
+  status: 'installing' | 'completed' | 'error';
+  message: string;
+  log: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export interface UniAppToolsStatus {
+  wechatDevtools: WeChatDevToolsStatus;
+  hbuilderxDir?: string;
+  kernels: UniAppKernelInfo[];
+  kernelsRootDir: string;
+  activeInstall?: UniAppKernelInstallState | null;
+}
+
+export interface OpenWeChatDevToolsResult {
+  ok: boolean;
+  cliPath?: string;
+  projectDir: string;
+  message: string;
+  error?: string;
+}
+
 export interface RuntimeInstall {
   id: string;
   kind: RuntimeKind;
@@ -298,6 +359,7 @@ export interface ServiceConfig {
   gradleRuntimeId?: string;
   setupCommand?: string;
   autoSetupOnMissing?: boolean;
+  uniapp?: UniAppServiceConfig;
   scenarios?: ServiceScenario[];
   createdAt: number;
   updatedAt: number;
@@ -635,6 +697,7 @@ export interface AppConfig {
   mcpHub?: McpHubConfig;
   aiCli?: AiCliConfig;
   npmRegistry?: string;
+  uniapp?: UniAppToolsConfig;
 }
 
 export type DependencyHealth = 'ok' | 'missing' | 'outdated' | 'unknown';
@@ -783,6 +846,7 @@ export interface ScannedServiceCandidate {
   basePath?: string;
   entryUrl?: string;
   framework?: string;
+  uniapp?: UniAppServiceConfig;
   springBuildTool?: 'maven' | 'gradle' | 'jar' | 'custom';
   springProfiles: string[];
   springConfigFiles: string[];

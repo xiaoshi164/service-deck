@@ -120,6 +120,14 @@ import {
   pickBestWorkspaceFileCandidate,
   scoreWorkspaceFileCandidate,
 } from '../../dist-server/shared/logNavigation.js';
+import {
+  buildUniAppManagedInvocation,
+  detectUniAppProject,
+  formatWeChatDevToolsError,
+  parseUniAppManagedCommand,
+  resolveUniAppOutputDir,
+  stripJsonComments,
+} from '../../dist-server/server/uniapp.js';
 import { builtinTools, createMcpController, resolveServiceProbeUrl } from '../../dist-server/server/mcp.js';
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
@@ -3671,4 +3679,102 @@ test('logNavigation: scores workspace candidates, launch run boundaries, and API
   assert.equal(looksLikeApiPath('/api/v1/orders'), true);
   assert.equal(looksLikeApiPath('//comment'), false);
   assert.equal(looksLikeApiPath('not a path'), false);
+});
+
+test('uniapp: detects HBuilderX Vue 2/3, CLI, and native mini-program projects and builds managed runner command', async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'servicedeck-uniapp-'));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5 }));
+
+  // 1. JSONC comment stripping preserves URLs inside strings and removes trailing commas
+  const jsonc = `{
+    // line comment
+    "name": "my-hx-app",
+    /* block comment */
+    "url": "https://example.com/api",
+    "vueVersion": "3",
+  }`;
+  const parsed = JSON.parse(stripJsonComments(jsonc));
+  assert.equal(parsed.name, 'my-hx-app');
+  assert.equal(parsed.url, 'https://example.com/api');
+  assert.equal(parsed.vueVersion, '3');
+
+  // 2. HBuilderX Vue 3 project
+  const hxV3Dir = path.join(tmpRoot, 'hx-v3');
+  fs.mkdirSync(hxV3Dir, { recursive: true });
+  fs.writeFileSync(path.join(hxV3Dir, 'manifest.json'), jsonc);
+  fs.writeFileSync(path.join(hxV3Dir, 'pages.json'), '{"pages":[]}');
+
+  const dV3 = detectUniAppProject(hxV3Dir);
+  assert.equal(dV3?.projectKind, 'hbuilderx');
+  assert.equal(dV3?.vueVersion, '3');
+  assert.equal(dV3?.outputDir, 'unpackage/dist/dev/mp-weixin');
+
+  const inspected = await inspectProjectAsync(hxV3Dir, undefined, false, true);
+  assert.equal(inspected.uniapp?.projectKind, 'hbuilderx');
+  assert.equal(inspected.uniapp?.vueVersion, '3');
+  assert.equal(inspected.uniapp?.autoOpenWeChatDevTools, true);
+  assert.equal(inspected.recommendedCommand, 'servicedeck-uniapp mp-weixin');
+  assert.equal(inspected.port, undefined);
+  assert.ok(inspected.readyPattern && inspected.readyPattern.includes('Build complete'));
+  assert.ok(inspected.options.some((o) => o.command === 'servicedeck-uniapp mp-weixin'));
+  assert.ok(inspected.options.some((o) => o.command === 'servicedeck-uniapp h5'));
+
+  // 3. HBuilderX Vue 2 project (no vueVersion defaults to 2)
+  const hxV2Dir = path.join(tmpRoot, 'hx-v2');
+  fs.mkdirSync(hxV2Dir, { recursive: true });
+  fs.writeFileSync(path.join(hxV2Dir, 'manifest.json'), '{"name":"legacy-app"}');
+  fs.writeFileSync(path.join(hxV2Dir, 'pages.json'), '{"pages":[]}');
+  const dV2 = detectUniAppProject(hxV2Dir);
+  assert.equal(dV2?.projectKind, 'hbuilderx');
+  assert.equal(dV2?.vueVersion, '2');
+
+  // 4. Native WeChat Mini Program
+  const mpDir = path.join(tmpRoot, 'native-mp');
+  fs.mkdirSync(mpDir, { recursive: true });
+  fs.writeFileSync(path.join(mpDir, 'project.config.json'), '{"projectname":"wx-shop"}');
+  fs.writeFileSync(path.join(mpDir, 'app.json'), '{"pages":["pages/index/index"]}');
+  const dMp = detectUniAppProject(mpDir);
+  assert.equal(dMp?.projectKind, 'native-mp');
+  assert.equal(dMp?.outputDir, '.');
+
+  // 5. Managed command parsing, output resolution, and invocation building
+  const parsedCmd = parseUniAppManagedCommand('servicedeck-uniapp mp-weixin vue2');
+  assert.deepEqual(parsedCmd, { platform: 'mp-weixin', vueVersion: '2' });
+
+  const cfg = createEmptyConfig();
+  cfg.runtimeStorageDir = path.join(tmpRoot, 'runtimes');
+  const svc = {
+    id: 'svc-hx',
+    name: 'my-hx-app',
+    type: 'node',
+    cwd: hxV3Dir,
+    command: 'servicedeck-uniapp mp-weixin',
+    envGroupIds: [],
+    vars: [],
+    presets: [],
+    uniapp: {
+      projectKind: 'hbuilderx',
+      vueVersion: '3',
+      platform: 'mp-weixin',
+      outputDir: 'unpackage/dist/dev/mp-weixin',
+      autoOpenWeChatDevTools: true,
+    },
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  assert.equal(
+    resolveUniAppOutputDir(svc),
+    path.resolve(hxV3Dir, 'unpackage', 'dist', 'dev', 'mp-weixin')
+  );
+  const inv = buildUniAppManagedInvocation(svc, cfg);
+  assert.ok(inv);
+  assert.ok(inv.command.includes('servicedeck-uni-runner.cjs'));
+  assert.ok(inv.command.includes('--vue 3'));
+  assert.ok(inv.command.includes('--platform mp-weixin'));
+  assert.equal(inv.envOverrides.UNI_INPUT_DIR, hxV3Dir);
+  assert.equal(inv.envOverrides.UNI_PLATFORM, 'mp-weixin');
+
+  // 6. WeChat DevTools error translation
+  assert.ok(formatWeChatDevToolsError('IDE service port disabled').includes('服务端口'));
+  assert.ok(formatWeChatDevToolsError('app.json not found').includes('app.json'));
 });

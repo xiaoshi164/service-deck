@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import net from 'node:net';
 import type {
@@ -37,6 +38,7 @@ import {
 } from './readinessProbe.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
 import { StreamTextDecoder } from './textDecoder.js';
+import { openInWeChatDevTools, resolveUniAppOutputDir } from './uniapp.js';
 import { WslService } from './wsl.js';
 
 export { detectLogLevel, extractStartupEndpointInfo, probeFrontendDevServerHttpReady } from './readinessProbe.js';
@@ -106,6 +108,7 @@ interface ManagedProcess {
   portListening: boolean;
   defaultReadyMatched: boolean;
   readyMethod: ServiceReadinessMethod;
+  onReadyHook?: () => void;
   probeWake?: () => void;
   probeWakePending?: boolean;
 }
@@ -721,6 +724,41 @@ export class ProcessManager {
       portListening: false,
       defaultReadyMatched: false,
       readyMethod,
+      onReadyHook:
+        !wsl &&
+        service.uniapp?.autoOpenWeChatDevTools &&
+        service.uniapp?.platform === 'mp-weixin'
+          ? () => {
+              const outDir = resolveUniAppOutputDir(service);
+              void (async () => {
+                // Wait briefly for app.json to finish flushing on disk
+                const appJson = path.join(outDir, 'app.json');
+                for (let i = 0; i < 12; i++) {
+                  if (fs.existsSync(appJson)) break;
+                  await delay(250);
+                }
+                const res = await openInWeChatDevTools(outDir, config);
+                if (this.processes.get(service.id)?.runToken !== runToken) return;
+                if (res.ok) {
+                  this.pushLog(
+                    service.id,
+                    `\x1b[32m✔ ${res.message}\x1b[0m`,
+                    'system',
+                    undefined,
+                    runToken
+                  );
+                } else {
+                  this.pushLog(
+                    service.id,
+                    `\x1b[33m⚠ 自动拉起微信开发者工具失败: ${res.error || res.message}\x1b[0m`,
+                    'system',
+                    undefined,
+                    runToken
+                  );
+                }
+              })();
+            }
+          : undefined,
     };
     this.processes.set(service.id, managed);
 
@@ -922,6 +960,11 @@ export class ProcessManager {
     this.wakeTcpProbe(managed);
     if (logMsg) {
       this.pushLog(serviceId, logMsg, 'system', undefined, managed.runToken);
+    }
+    if (managed.onReadyHook) {
+      const hook = managed.onReadyHook;
+      managed.onReadyHook = undefined;
+      hook();
     }
     return true;
   }
