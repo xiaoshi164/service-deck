@@ -47,7 +47,7 @@ import {
 } from '../lib/wsl';
 import type { AddServicePrefill } from './AddServiceQuickModal';
 import { EnvVarRow } from './EnvVarRow';
-import { SlidingSegmentedControl } from './FluidControls';
+import { SlidingSegmentedControl, ThemedSelect } from './FluidControls';
 import { WslDistroField } from './WslDistroField';
 
 type SpringBuildTool = 'maven' | 'gradle' | 'jar' | 'custom';
@@ -311,6 +311,12 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
         }
         if (!basePath && res.basePath && res.basePath !== '/') {
           setBasePath(res.basePath);
+        }
+        if (!readyPattern && res.readyPattern) {
+          setReadyPattern(res.readyPattern);
+        }
+        if (!uniappCfg && res.uniapp && !scanUseWsl) {
+          setUniappCfg(res.uniapp);
         }
       }
 
@@ -868,27 +874,30 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 
                   <div>
                     <label className="block text-[11px] text-[#9aa0ae] mb-1">所属分组</label>
-                    <select
+                    <ThemedSelect
                       value={selectedGroupId}
-                      onChange={(e) => setSelectedGroupId(e.target.value)}
-                      className="w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
-                    >
-                      <option value="">暂不分组（根目录）</option>
-                      {groups.map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.name} ({g.items.length} 个服务)
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setSelectedGroupId}
+                      options={[
+                        { value: '', label: '暂不分组（根目录）' },
+                        ...groups.map((g) => ({
+                          value: g.id,
+                          label: `${g.name} (${g.items.length} 个服务)`,
+                        })),
+                      ]}
+                    />
                   </div>
 
                   <div>
                     <label htmlFor="service-execution-target" className="block text-[11px] text-[#9aa0ae] mb-1">执行环境</label>
-                    <select
+                    <ThemedSelect
                       id="service-execution-target"
                       value={effectiveUseWsl ? 'wsl' : 'windows'}
-                      onChange={(e) => {
-                        const nextWsl = e.target.value === 'wsl';
+                      options={[
+                        { value: 'windows', label: 'Windows' },
+                        { value: 'wsl', label: 'WSL' },
+                      ]}
+                      onChange={(nextVal) => {
+                        const nextWsl = nextVal === 'wsl';
                         setUseWsl(nextWsl);
                         if (nextWsl) {
                           const mapped = windowsPathToWslPath(cwd);
@@ -900,11 +909,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                         }
                         setSectionTab('launch');
                       }}
-                      className="w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
-                    >
-                      <option value="windows">Windows</option>
-                      <option value="wsl">WSL</option>
-                    </select>
+                    />
                   </div>
 
                   {effectiveUseWsl && (
@@ -1051,18 +1056,16 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                       <label className="block text-[11px] text-[#9aa0ae] mb-1">
                         构建 / 运行方式
                       </label>
-                      <select
+                      <ThemedSelect
                         value={springBuildTool}
-                        onChange={(e) =>
-                          handleSpringToolChange(e.target.value as SpringBuildTool)
-                        }
-                        className="w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
-                      >
-                        <option value="maven">Maven (spring-boot:run)</option>
-                        <option value="gradle">Gradle (bootRun)</option>
-                        <option value="jar">可执行 JAR (java -jar)</option>
-                        <option value="custom">自定义命令</option>
-                      </select>
+                        onChange={(v) => handleSpringToolChange(v as SpringBuildTool)}
+                        options={[
+                          { value: 'maven', label: 'Maven (spring-boot:run)' },
+                          { value: 'gradle', label: 'Gradle (bootRun)' },
+                          { value: 'jar', label: '可执行 JAR (java -jar)' },
+                          { value: 'custom', label: '自定义命令' },
+                        ]}
+                      />
                     </div>
                     <div>
                       <label className="block text-[11px] text-[#9aa0ae] mb-1">
@@ -1155,20 +1158,20 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
               </div>
 
               {/* Runtime Version Binding */}
-              {!useWsl && <div className="p-3.5 rounded-xl bg-[#21242c] border border-white/[0.08] space-y-2.5">
+              {!useWsl && <div className="p-3.5 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
-                    <HardDrive className="w-3.5 h-3.5 text-[#4ade80]" />
-                    <span className="text-xs font-semibold text-white">运行环境版本绑定</span>
+                    <HardDrive className="w-3.5 h-3.5 text-[var(--ok-text)]" />
+                    <span className="text-xs font-semibold text-[var(--text-primary)]">运行环境版本绑定</span>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       disabled={pickingRuntimeDir}
                       onClick={() => void handlePickRuntimeDirInsideModal()}
-                      className="px-2 h-6 rounded-md bg-[#14161c] hover:bg-[#2c303b] disabled:opacity-50 border border-white/[0.09] text-[10.5px] text-[#c8cdd8] hover:text-white flex items-center gap-1 cursor-pointer"
+                      className="sd-press px-2 h-6 rounded-md bg-[var(--surface-1)] hover:bg-[var(--surface-hover)] disabled:opacity-50 border border-[var(--border-subtle)] text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-1 cursor-pointer"
                     >
-                      <FolderOpen className="w-3 h-3 text-[#f0c674]" />
+                      <FolderOpen className="w-3 h-3 text-[var(--warn-text)]" />
                       {pickingRuntimeDir ? '识别中...' : '指定本地目录'}
                     </button>
                     {onOpenRuntimeManager && (
@@ -1177,7 +1180,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                         onClick={() =>
                           onOpenRuntimeManager('installed', type === 'node' ? 'node' : 'java')
                         }
-                        className="px-2 h-6 rounded-md bg-[#14161c] hover:bg-[#2c303b] border border-white/[0.09] text-[10.5px] text-[#70b8ff] hover:text-white flex items-center gap-1 cursor-pointer"
+                        className="sd-press px-2 h-6 rounded-md bg-[var(--surface-1)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[10.5px] text-[var(--accent-text)] hover:text-[var(--text-primary)] flex items-center gap-1 cursor-pointer"
                       >
                         <Download className="w-3 h-3" />
                         下载 / 管理运行时
@@ -1189,266 +1192,278 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   {(type === 'spring' || type === 'custom') && (
                     <div>
-                      <label className="block text-[11px] text-[#9aa0ae] mb-1">
+                      <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
                         Java / JDK 版本
                       </label>
-                      <select
+                      <ThemedSelect
                         value={javaRuntimeId}
-                        onChange={(e) => setJavaRuntimeId(e.target.value)}
-                        className="w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
-                      >
-                        <option value="auto">自动匹配项目需求</option>
-                        <option value="system">使用系统默认 PATH</option>
-                        {javaRuntimes.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            {r.name} · {r.homeDir}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={setJavaRuntimeId}
+                        options={[
+                          { value: 'auto', label: '自动匹配项目需求' },
+                          { value: 'system', label: '使用系统默认 PATH' },
+                          ...javaRuntimes.map((r) => ({
+                            value: r.id,
+                            label: r.name,
+                            description: r.homeDir,
+                          })),
+                        ]}
+                      />
                     </div>
                   )}
 
                   {showMavenSelector && (
                     <div>
-                      <label className="block text-[11px] text-[#9aa0ae] mb-1">Maven 版本</label>
-                      <select
+                      <label className="block text-[11px] text-[var(--text-secondary)] mb-1">Maven 版本</label>
+                      <ThemedSelect
                         value={mavenRuntimeId}
-                        onChange={(e) => setMavenRuntimeId(e.target.value)}
-                        className="w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
-                      >
-                        <option value="auto">
-                          {usesMvnw ? '自动匹配（沿用 mvnw）' : '自动匹配'}
-                        </option>
-                        <option value="system">使用系统默认 PATH</option>
-                        {mavenRuntimes.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            {r.name} · {r.homeDir}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={setMavenRuntimeId}
+                        options={[
+                          {
+                            value: 'auto',
+                            label: usesMvnw ? '自动匹配（沿用 mvnw）' : '自动匹配',
+                          },
+                          { value: 'system', label: '使用系统默认 PATH' },
+                          ...mavenRuntimes.map((r) => ({
+                            value: r.id,
+                            label: r.name,
+                            description: r.homeDir,
+                          })),
+                        ]}
+                      />
                     </div>
                   )}
 
                   {showGradleSelector && (
                     <div>
-                      <label className="block text-[11px] text-[#9aa0ae] mb-1">Gradle 版本</label>
-                      <select
+                      <label className="block text-[11px] text-[var(--text-secondary)] mb-1">Gradle 版本</label>
+                      <ThemedSelect
                         value={gradleRuntimeId}
-                        onChange={(e) => setGradleRuntimeId(e.target.value)}
-                        className="w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
-                      >
-                        <option value="auto">
-                          {usesGradlew ? '自动匹配（沿用 gradlew）' : '自动匹配'}
-                        </option>
-                        <option value="system">使用系统默认 PATH</option>
-                        {gradleRuntimes.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            {r.name} · {r.homeDir}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={setGradleRuntimeId}
+                        options={[
+                          {
+                            value: 'auto',
+                            label: usesGradlew ? '自动匹配（沿用 gradlew）' : '自动匹配',
+                          },
+                          { value: 'system', label: '使用系统默认 PATH' },
+                          ...gradleRuntimes.map((r) => ({
+                            value: r.id,
+                            label: r.name,
+                            description: r.homeDir,
+                          })),
+                        ]}
+                      />
                     </div>
                   )}
 
                   {(type === 'node' || type === 'custom') && (
                     <div>
-                      <label className="block text-[11px] text-[#9aa0ae] mb-1">Node.js 版本</label>
-                      <select
+                      <label className="block text-[11px] text-[var(--text-secondary)] mb-1">Node.js 版本</label>
+                      <ThemedSelect
                         value={nodeRuntimeId}
-                        onChange={(e) => setNodeRuntimeId(e.target.value)}
-                        className="w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none"
-                      >
-                        <option value="auto">自动匹配项目需求</option>
-                        <option value="system">使用系统默认 PATH</option>
-                        {nodeRuntimes.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            {r.name} · {r.homeDir}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={setNodeRuntimeId}
+                        options={[
+                          { value: 'auto', label: '自动匹配项目需求' },
+                          { value: 'system', label: '使用系统默认 PATH' },
+                          ...nodeRuntimes.map((r) => ({
+                            value: r.id,
+                            label: r.name,
+                            description: r.homeDir,
+                          })),
+                        ]}
+                      />
                     </div>
                   )}
 
                   <div>
-                    <label className="block text-[11px] text-[#9aa0ae] mb-1">
+                    <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
                       就绪日志正则（编排组顺序启动用）
                     </label>
                     <input
                       value={readyPattern}
                       onChange={(e) => setReadyPattern(e.target.value)}
                       placeholder="如 Started .*Application 或 ready in"
-                      className="w-full h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs font-mono text-white outline-none"
+                      className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--accent)] text-xs font-mono text-[var(--text-primary)] outline-none"
                     />
                   </div>
+                </div>
 
-                  {/* uni-app / WeChat Mini Program Integration Card */}
-                  {!effectiveUseWsl && type !== 'spring' && (
-                    <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <div className="text-[11.5px] font-medium text-[#e6e8ee]">
-                            uni-app / 微信小程序编译与微信开发者工具联动
+                {/* uni-app / WeChat Mini Program Integration Card (full width) */}
+                {!effectiveUseWsl && type !== 'spring' && (
+                  <div className="pt-2.5 border-t border-[var(--border-subtle)] space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[11.5px] font-medium text-[var(--text-primary)]">
+                          uni-app / 微信小程序编译与微信开发者工具联动
+                        </div>
+                        <div className="text-[10.5px] text-[var(--text-muted)]">
+                          支持 HBuilderX 工程免装 HBuilderX 独立编译，就绪后自动拉起微信开发者工具
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (uniappCfg) {
+                            setUniappCfg(undefined);
+                          } else {
+                            setUniappCfg({
+                              projectKind: 'hbuilderx',
+                              vueVersion: '3',
+                              platform: 'mp-weixin',
+                              outputDir: 'unpackage/dist/dev/mp-weixin',
+                              autoOpenWeChatDevTools: true,
+                            });
+                            if (!command.trim()) {
+                              setCommand('servicedeck-uniapp mp-weixin');
+                            }
+                            if (!readyPattern.trim()) {
+                              setReadyPattern(
+                                'Build complete|Watching for|Compiled successfully|built in \\d|ready in \\d+|编译成功|编译完成|开始监听|微信开发者工具'
+                              );
+                            }
+                            setPort('');
+                          }
+                        }}
+                        className={`sd-press px-2.5 h-6 rounded-full text-[11px] font-medium cursor-pointer shrink-0 border ${
+                          uniappCfg
+                            ? 'bg-[var(--ok-container)] text-[var(--ok-text)] border-[var(--ok-text)]/35'
+                            : 'bg-[var(--surface-1)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {uniappCfg ? '已启用' : '启用联动'}
+                      </button>
+                    </div>
+
+                    {uniappCfg && (
+                      <div className="p-3 rounded-xl bg-[var(--surface-1)] border border-[var(--border-subtle)] space-y-2.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                          <div>
+                            <label className="block text-[10.5px] text-[var(--text-secondary)] mb-1">工程类型</label>
+                            <ThemedSelect
+                              size="sm"
+                              value={uniappCfg.projectKind}
+                              options={[
+                                { value: 'hbuilderx', label: 'HBuilderX (独立内核)' },
+                                { value: 'cli', label: 'uni-app CLI' },
+                                { value: 'native-mp', label: '原生微信小程序' },
+                              ]}
+                              onChange={(val) => {
+                                const kind = val as UniAppProjectKind;
+                                const nextOut =
+                                  kind === 'cli'
+                                    ? `dist/dev/${uniappCfg.platform}`
+                                    : kind === 'native-mp'
+                                      ? '.'
+                                      : `unpackage/dist/dev/${uniappCfg.platform}`;
+                                setUniappCfg({ ...uniappCfg, projectKind: kind, outputDir: nextOut });
+                                if (kind === 'hbuilderx') {
+                                  setCommand(
+                                    `servicedeck-uniapp ${uniappCfg.platform}${uniappCfg.vueVersion === '2' ? ' vue2' : ''}`
+                                  );
+                                } else if (kind === 'native-mp') {
+                                  setCommand('servicedeck-uniapp native-mp');
+                                  setPort('');
+                                }
+                              }}
+                            />
                           </div>
-                          <div className="text-[10.5px] text-[#8d94a3]">
-                            支持 HBuilderX 工程免装 HBuilderX 独立编译，就绪后自动拉起微信开发者工具
+                          <div>
+                            <label className="block text-[10.5px] text-[var(--text-secondary)] mb-1">Vue 版本</label>
+                            <ThemedSelect
+                              size="sm"
+                              value={uniappCfg.vueVersion || '3'}
+                              disabled={uniappCfg.projectKind === 'native-mp'}
+                              options={[
+                                { value: '3', label: 'Vue 3 (Vite)' },
+                                { value: '2', label: 'Vue 2 (Webpack)' },
+                              ]}
+                              onChange={(val) => {
+                                const v = val as UniAppVueVersion;
+                                setUniappCfg({ ...uniappCfg, vueVersion: v });
+                                if (
+                                  uniappCfg.projectKind === 'hbuilderx' &&
+                                  command.trim().toLowerCase().startsWith('servicedeck-uniapp')
+                                ) {
+                                  setCommand(
+                                    `servicedeck-uniapp ${uniappCfg.platform}${v === '2' ? ' vue2' : ''}`
+                                  );
+                                }
+                              }}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10.5px] text-[var(--text-secondary)] mb-1">目标平台</label>
+                            <ThemedSelect
+                              size="sm"
+                              value={uniappCfg.platform}
+                              options={[
+                                { value: 'mp-weixin', label: '微信小程序' },
+                                { value: 'h5', label: 'H5 浏览器' },
+                              ]}
+                              onChange={(val) => {
+                                const plat = val as UniAppPlatform;
+                                const nextOut =
+                                  uniappCfg.projectKind === 'cli'
+                                    ? `dist/dev/${plat}`
+                                    : uniappCfg.projectKind === 'native-mp'
+                                      ? '.'
+                                      : `unpackage/dist/dev/${plat}`;
+                                setUniappCfg({
+                                  ...uniappCfg,
+                                  platform: plat,
+                                  outputDir: nextOut,
+                                  autoOpenWeChatDevTools: plat === 'mp-weixin',
+                                });
+                                if (plat === 'mp-weixin') {
+                                  setPort('');
+                                }
+                                if (
+                                  uniappCfg.projectKind === 'hbuilderx' &&
+                                  command.trim().toLowerCase().startsWith('servicedeck-uniapp')
+                                ) {
+                                  setCommand(
+                                    `servicedeck-uniapp ${plat}${uniappCfg.vueVersion === '2' ? ' vue2' : ''}`
+                                  );
+                                }
+                              }}
+                            />
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (uniappCfg) {
-                              setUniappCfg(undefined);
-                            } else {
-                              setUniappCfg({
-                                projectKind: 'hbuilderx',
-                                vueVersion: '3',
-                                platform: 'mp-weixin',
-                                outputDir: 'unpackage/dist/dev/mp-weixin',
-                                autoOpenWeChatDevTools: true,
-                              });
-                              if (!command.trim()) {
-                                setCommand('servicedeck-uniapp mp-weixin');
-                              }
-                              if (!readyPattern.trim()) {
-                                setReadyPattern(
-                                  'Build complete|Watching for changes|DONE\\s+Build complete|编译成功|ready in \\d+'
-                                );
-                              }
-                            }
-                          }}
-                          className={`px-2.5 h-6 rounded-full text-[11px] font-medium cursor-pointer shrink-0 ${
-                            uniappCfg
-                              ? 'bg-[#4ade80]/20 text-[#4ade80] border border-[#4ade80]/40'
-                              : 'bg-[#141518] text-[#9aa0ae] border border-white/[0.1] hover:text-white'
-                          }`}
-                        >
-                          {uniappCfg ? '已启用' : '启用联动'}
-                        </button>
-                      </div>
 
-                      {uniappCfg && (
-                        <div className="p-2.5 rounded-xl bg-[#181a20] border border-white/[0.08] space-y-2">
-                          <div className="grid grid-cols-3 gap-2">
-                            <div>
-                              <label className="block text-[10.5px] text-[#8d94a3] mb-1">工程类型</label>
-                              <select
-                                value={uniappCfg.projectKind}
-                                onChange={(e) => {
-                                  const kind = e.target.value as UniAppProjectKind;
-                                  const nextOut =
-                                    kind === 'cli'
-                                      ? `dist/dev/${uniappCfg.platform}`
-                                      : kind === 'native-mp'
-                                        ? '.'
-                                        : `unpackage/dist/dev/${uniappCfg.platform}`;
-                                  setUniappCfg({ ...uniappCfg, projectKind: kind, outputDir: nextOut });
-                                  if (kind === 'hbuilderx') {
-                                    setCommand(
-                                      `servicedeck-uniapp ${uniappCfg.platform}${uniappCfg.vueVersion === '2' ? ' vue2' : ''}`
-                                    );
-                                  }
-                                }}
-                                className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-[11px] text-white outline-none"
-                              >
-                                <option value="hbuilderx">HBuilderX (独立内核)</option>
-                                <option value="cli">uni-app CLI</option>
-                                <option value="native-mp">原生微信小程序</option>
-                              </select>
-                            </div>
-                            <div>
-                              <label className="block text-[10.5px] text-[#8d94a3] mb-1">Vue 版本</label>
-                              <select
-                                value={uniappCfg.vueVersion || '3'}
-                                disabled={uniappCfg.projectKind === 'native-mp'}
-                                onChange={(e) => {
-                                  const v = e.target.value as UniAppVueVersion;
-                                  setUniappCfg({ ...uniappCfg, vueVersion: v });
-                                  if (
-                                    uniappCfg.projectKind === 'hbuilderx' &&
-                                    command.trim().toLowerCase().startsWith('servicedeck-uniapp')
-                                  ) {
-                                    setCommand(
-                                      `servicedeck-uniapp ${uniappCfg.platform}${v === '2' ? ' vue2' : ''}`
-                                    );
-                                  }
-                                }}
-                                className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-[11px] text-white outline-none disabled:opacity-40"
-                              >
-                                <option value="3">Vue 3 (Vite)</option>
-                                <option value="2">Vue 2 (Webpack)</option>
-                              </select>
-                            </div>
-                            <div>
-                              <label className="block text-[10.5px] text-[#8d94a3] mb-1">目标平台</label>
-                              <select
-                                value={uniappCfg.platform}
-                                onChange={(e) => {
-                                  const plat = e.target.value as UniAppPlatform;
-                                  const nextOut =
-                                    uniappCfg.projectKind === 'cli'
-                                      ? `dist/dev/${plat}`
-                                      : uniappCfg.projectKind === 'native-mp'
-                                        ? '.'
-                                        : `unpackage/dist/dev/${plat}`;
+                        <div className="flex flex-wrap items-center gap-3">
+                          <div className="flex-1 min-w-[200px]">
+                            <label className="block text-[10.5px] text-[var(--text-secondary)] mb-1">
+                              小程序产物目录（相对项目路径）
+                            </label>
+                            <input
+                              value={uniappCfg.outputDir || ''}
+                              onChange={(e) =>
+                                setUniappCfg({ ...uniappCfg, outputDir: e.target.value })
+                              }
+                              placeholder="unpackage/dist/dev/mp-weixin"
+                              className="w-full h-7 px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--accent)] text-[11px] font-mono text-[var(--text-primary)] outline-none"
+                            />
+                          </div>
+                          {uniappCfg.platform === 'mp-weixin' && (
+                            <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] pt-4 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={uniappCfg.autoOpenWeChatDevTools !== false}
+                                onChange={(e) =>
                                   setUniappCfg({
                                     ...uniappCfg,
-                                    platform: plat,
-                                    outputDir: nextOut,
-                                    autoOpenWeChatDevTools: plat === 'mp-weixin',
-                                  });
-                                  if (
-                                    uniappCfg.projectKind === 'hbuilderx' &&
-                                    command.trim().toLowerCase().startsWith('servicedeck-uniapp')
-                                  ) {
-                                    setCommand(
-                                      `servicedeck-uniapp ${plat}${uniappCfg.vueVersion === '2' ? ' vue2' : ''}`
-                                    );
-                                  }
-                                }}
-                                className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-[11px] text-white outline-none"
-                              >
-                                <option value="mp-weixin">微信小程序</option>
-                                <option value="h5">H5 浏览器</option>
-                              </select>
-                            </div>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2">
-                            <div className="flex-1 min-w-[200px]">
-                              <label className="block text-[10.5px] text-[#8d94a3] mb-1">
-                                小程序产物目录（相对项目路径）
-                              </label>
-                              <input
-                                value={uniappCfg.outputDir || ''}
-                                onChange={(e) =>
-                                  setUniappCfg({ ...uniappCfg, outputDir: e.target.value })
+                                    autoOpenWeChatDevTools: e.target.checked,
+                                  })
                                 }
-                                placeholder="unpackage/dist/dev/mp-weixin"
-                                className="w-full h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-[11px] font-mono text-white outline-none"
+                                className="rounded accent-[var(--accent)]"
                               />
-                            </div>
-                            {uniappCfg.platform === 'mp-weixin' && (
-                              <label className="inline-flex items-center gap-1.5 text-[11px] text-[#c8cdd8] pt-4 cursor-pointer select-none">
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(uniappCfg.autoOpenWeChatDevTools)}
-                                  onChange={(e) =>
-                                    setUniappCfg({
-                                      ...uniappCfg,
-                                      autoOpenWeChatDevTools: e.target.checked,
-                                    })
-                                  }
-                                  className="rounded border-white/20"
-                                />
-                                <span>编译就绪后自动拉起微信开发者工具</span>
-                              </label>
-                            )}
-                          </div>
+                              <span>编译就绪后自动拉起微信开发者工具</span>
+                            </label>
+                          )}
                         </div>
-                      )}
-                    </div>
-                  )}
-                </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>}
             </>
           )}

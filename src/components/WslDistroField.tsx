@@ -1,4 +1,5 @@
 import { useId } from 'react';
+import { ThemedSelect } from './FluidControls';
 
 interface WslDistroFieldProps {
   value: string;
@@ -8,19 +9,28 @@ interface WslDistroFieldProps {
 }
 
 const controlClass =
-  'mt-1 w-full h-8 px-2.5 rounded-lg bg-[#141518] border border-white/[0.09] focus:border-[#3574f0] text-xs text-white outline-none';
+  'mt-1 w-full h-8 px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--accent)] text-xs text-[var(--text-primary)] outline-none';
 
 export function WslDistroField({ value, distros, unavailable, onChange }: WslDistroFieldProps) {
   const id = useId();
+  const options = [
+    { value: '', label: '选择发行版' },
+    ...(value && !distros.includes(value) ? [{ value, label: value }] : []),
+    ...distros.map((name) => ({ value: name, label: name })),
+  ];
   return (
-    <div className="text-[11px] text-[#9aa0ae]">
+    <div className="text-[11px] text-[var(--text-secondary)]">
       <label htmlFor={id}>WSL 发行版</label>
       {distros.length > 0 ? (
-        <select id={id} className={controlClass} value={value} onChange={(e) => onChange(e.target.value)}>
-          <option value="">选择发行版</option>
-          {value && !distros.includes(value) && <option value={value}>{value}</option>}
-          {distros.map((name) => <option key={name} value={name}>{name}</option>)}
-        </select>
+        <div className="mt-1">
+          <ThemedSelect
+            id={id}
+            value={value}
+            options={options}
+            onChange={onChange}
+            placeholder="选择发行版"
+          />
+        </div>
       ) : (
         <input
           id={id}

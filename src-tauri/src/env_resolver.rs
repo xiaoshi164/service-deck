@@ -521,7 +521,7 @@ pub fn resolve_service_execution(
             .or_else(|| {
                 uniapp_cmd
                     .as_ref()
-                    .map(|(_, v)| if v == "2" { 18 } else { 20 })
+                    .map(|(_, v, _)| if v == "2" { 18 } else { 20 })
             });
         if let Some(node_rt) = match_best_runtime(
             all_runtimes,

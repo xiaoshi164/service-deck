@@ -10,6 +10,7 @@ import {
   Loader2,
   Pencil,
   Plus,
+  Smartphone,
   X,
 } from 'lucide-react';
 import type {
@@ -27,6 +28,7 @@ import {
   windowsPathToWslPath,
   wslPathToWindowsPath,
 } from '../lib/wsl';
+import { ThemedSelect } from './FluidControls';
 import { WslDistroField } from './WslDistroField';
 
 export interface AddServicePrefill {
@@ -86,7 +88,9 @@ function inferFromInspection(
         meta.recommendedCommand ||
         (meta.uniapp.projectKind === 'hbuilderx'
           ? `servicedeck-uniapp ${meta.uniapp.platform}${meta.uniapp.vueVersion === '2' ? ' vue2' : ''}`
-          : options[0]?.command || ''),
+          : meta.uniapp.projectKind === 'native-mp'
+            ? 'servicedeck-uniapp native-mp'
+            : options[0]?.command || ''),
       port: meta.uniapp.platform === 'mp-weixin' ? undefined : port,
       portExplicit: meta.uniapp.platform === 'mp-weixin' ? false : meta.portExplicit,
       readyPattern: meta.readyPattern,
@@ -388,26 +392,28 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
             <div className="grid grid-cols-2 gap-2">
               <div className="text-[11px] text-[#9aa0ae]">
                 <label htmlFor="quick-execution-target">执行环境</label>
-                <select
-                  id="quick-execution-target"
-                  value={isWsl ? 'wsl' : 'windows'}
-                  onChange={(e) => {
-                    const nextWsl = e.target.value === 'wsl';
-                    setUseWsl(nextWsl);
-                    if (nextWsl) {
-                      const mapped = windowsPathToWslPath(cwd);
-                      if (mapped) setCwd(mapped);
-                    } else {
-                      const mappedWin = wslPathToWindowsPath(projectDir);
-                      setCwd(mappedWin ?? (pastedWsl || cwd.trim().startsWith('/') ? '' : cwd));
-                    }
-                    setError('');
-                  }}
-                  className="mt-1 w-full h-8 px-2 rounded-lg bg-[#141518] border border-white/[0.09] text-xs text-white"
-                >
-                  <option value="windows">Windows</option>
-                  <option value="wsl">WSL</option>
-                </select>
+                <div className="mt-1">
+                  <ThemedSelect
+                    id="quick-execution-target"
+                    value={isWsl ? 'wsl' : 'windows'}
+                    options={[
+                      { value: 'windows', label: 'Windows' },
+                      { value: 'wsl', label: 'WSL' },
+                    ]}
+                    onChange={(nextVal) => {
+                      const nextWsl = nextVal === 'wsl';
+                      setUseWsl(nextWsl);
+                      if (nextWsl) {
+                        const mapped = windowsPathToWslPath(cwd);
+                        if (mapped) setCwd(mapped);
+                      } else {
+                        const mappedWin = wslPathToWindowsPath(projectDir);
+                        setCwd(mappedWin ?? (pastedWsl || cwd.trim().startsWith('/') ? '' : cwd));
+                      }
+                      setError('');
+                    }}
+                  />
+                </div>
               </div>
               {isWsl && (
                 <WslDistroField
@@ -525,7 +531,16 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
             {inferred && (
               <div className="px-2.5 py-2 rounded-lg bg-[#14161c] border border-white/[0.06] flex flex-wrap items-center gap-1.5 text-[11px]">
                 <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] inline-flex items-center gap-1 text-[#e6e8ee]">
-                  {inferred.type === 'spring' ? (
+                  {inferred.uniapp ? (
+                    <>
+                      <Smartphone className="w-3 h-3 text-[var(--ok-text)]" />
+                      {inferred.uniapp.projectKind === 'hbuilderx'
+                        ? `uni-app (HBuilderX · Vue ${inferred.uniapp.vueVersion || '3'})`
+                        : inferred.uniapp.projectKind === 'native-mp'
+                          ? '原生微信小程序'
+                          : `uni-app CLI (Vue ${inferred.uniapp.vueVersion || '3'})`}
+                    </>
+                  ) : inferred.type === 'spring' ? (
                     <>
                       <Coffee className="w-3 h-3 text-[#6aab73]" />
                       Java / Spring Boot
@@ -542,6 +557,11 @@ export const AddServiceQuickModal: React.FC<AddServiceQuickModalProps> = ({
                     </>
                   )}
                 </span>
+                {inferred.uniapp && (
+                  <span className="px-2 py-0.5 rounded bg-[var(--ok-container)] border border-[var(--ok-text)]/30 text-[var(--ok-text)]">
+                    {inferred.uniapp.platform === 'mp-weixin' ? '微信小程序' : 'H5'}
+                  </span>
+                )}
                 {inspected && inspected.options.length > 0 && (
                   <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] font-mono text-[#c8cdd8]">
                     {inspected.options.length} 种启动方式

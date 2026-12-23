@@ -400,9 +400,14 @@ body,
   font-size: 1rem;
 }
 
+select {
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+}
+
 select option,
 select optgroup {
-  background-color: var(--bg-panel);
+  background-color: var(--surface-2);
   color: var(--text-primary);
 }
 
@@ -533,6 +538,7 @@ select optgroup {
 
 [data-theme] .bg-\[\#181a1f\],
 [data-theme] .bg-\[\#181a1f\]\/70,
+[data-theme] .bg-\[\#181a20\],
 [data-theme] .bg-\[\#181b22\],
 [data-theme] .bg-\[\#191b20\],
 [data-theme] .bg-\[\#1a1c22\],

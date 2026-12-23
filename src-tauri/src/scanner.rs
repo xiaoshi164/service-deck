@@ -881,6 +881,14 @@ pub fn inspect_project_launch_options(dir_str: &str, linux: bool) -> Vec<LaunchO
                     build_tool: None,
                     description: Some("使用独立内核启动 H5 开发预览服务器（免装 HBuilderX）".into()),
                 });
+            } else if detected.project_kind == "native-mp" {
+                push_opt(LaunchOption {
+                    label: "原生微信小程序 · 启动并打开微信开发者工具 (推荐)".into(),
+                    command: format!("{} native-mp", crate::uniapp::UNIAPP_CMD_PREFIX),
+                    category: "script".into(),
+                    build_tool: None,
+                    description: Some("直接托管并在启动就绪后自动拉起微信开发者工具打开当前项目目录".into()),
+                });
             }
         }
     }

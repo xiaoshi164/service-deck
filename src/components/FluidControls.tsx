@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Check, ChevronDown } from 'lucide-react';
 
 function isReducedMotionActive(): boolean {
   if (typeof document === 'undefined') return false;
@@ -248,5 +250,273 @@ export const M3Switch: React.FC<M3SwitchProps> = ({
       }}
       className={`sd-m3-switch ${checked ? 'on' : ''} ${className}`}
     />
+  );
+};
+
+export interface ThemedSelectOption {
+  value: string;
+  label: string;
+  description?: string;
+  disabled?: boolean;
+}
+
+interface ThemedSelectProps {
+  id?: string;
+  value: string;
+  options: ThemedSelectOption[];
+  onChange: (value: string) => void;
+  disabled?: boolean;
+  placeholder?: string;
+  size?: 'sm' | 'md';
+  className?: string;
+  ariaLabel?: string;
+}
+
+/**
+ * Theme-native portaled select dropdown that adapts seamlessly to all 6 ServiceDeck
+ * themes (dark & light), avoids OS-native popup color mismatches in WebView2, and
+ * auto-flips upward / clamps within the viewport.
+ */
+export const ThemedSelect: React.FC<ThemedSelectProps> = ({
+  id,
+  value,
+  options,
+  onChange,
+  disabled = false,
+  placeholder = '请选择',
+  size = 'md',
+  className = '',
+  ariaLabel,
+}) => {
+  const [open, setOpen] = useState(false);
+  const [highlightIdx, setHighlightIdx] = useState(-1);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const presence = useAnimatedPresence(open, 115);
+
+  const selectedOption = options.find((opt) => opt.value === value);
+  const displayLabel = selectedOption?.label ?? (value || placeholder);
+
+  const positionMenu = useCallback(() => {
+    const trigger = triggerRef.current;
+    const menu = menuRef.current;
+    if (!trigger || !menu) return;
+
+    const rect = trigger.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 8;
+    const gap = 4;
+
+    const minW = Math.max(rect.width, 132);
+    const maxW = Math.min(440, vw - margin * 2);
+    menu.style.minWidth = `${Math.min(minW, maxW)}px`;
+    menu.style.maxWidth = `${maxW}px`;
+
+    const menuW = Math.min(menu.offsetWidth || minW, maxW);
+    const menuH = Math.min(menu.offsetHeight || 220, 260);
+    const spaceBelow = vh - rect.bottom - margin - gap;
+    const spaceAbove = rect.top - margin - gap;
+    const openUp = spaceBelow < menuH && spaceAbove > spaceBelow;
+
+    const left = Math.max(margin, Math.min(rect.left, vw - menuW - margin));
+    const top = openUp
+      ? Math.max(margin, rect.top - gap - menuH)
+      : Math.min(rect.bottom + gap, vh - menuH - margin);
+
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    menu.style.transformOrigin = openUp ? 'bottom center' : 'top center';
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!presence.mounted) return;
+    positionMenu();
+  }, [presence.mounted, open, options.length, positionMenu]);
+
+  useEffect(() => {
+    if (!open) return;
+    const idx = options.findIndex((o) => o.value === value && !o.disabled);
+    setHighlightIdx(idx >= 0 ? idx : options.findIndex((o) => !o.disabled));
+  }, [open, options, value]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (triggerRef.current?.contains(target) || menuRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setOpen(false);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const enabledIndices = options
+          .map((o, i) => (o.disabled ? -1 : i))
+          .filter((i) => i >= 0);
+        if (enabledIndices.length === 0) return;
+        const pos = enabledIndices.indexOf(highlightIdx);
+        const nextPos =
+          e.key === 'ArrowDown'
+            ? pos < 0
+              ? 0
+              : (pos + 1) % enabledIndices.length
+            : pos < 0
+              ? enabledIndices.length - 1
+              : (pos - 1 + enabledIndices.length) % enabledIndices.length;
+        setHighlightIdx(enabledIndices[nextPos]);
+        return;
+      }
+      if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault();
+        const enabledIndices = options
+          .map((o, i) => (o.disabled ? -1 : i))
+          .filter((i) => i >= 0);
+        if (enabledIndices.length === 0) return;
+        setHighlightIdx(
+          e.key === 'Home' ? enabledIndices[0] : enabledIndices[enabledIndices.length - 1]
+        );
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        if (highlightIdx >= 0 && options[highlightIdx] && !options[highlightIdx].disabled) {
+          e.preventDefault();
+          onChange(options[highlightIdx].value);
+          setOpen(false);
+          triggerRef.current?.focus();
+        }
+      }
+    };
+
+    const onScrollOrResize = (e: Event) => {
+      if (e.target instanceof Node && menuRef.current?.contains(e.target)) {
+        return;
+      }
+      positionMenu();
+    };
+
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+    };
+  }, [open, options, highlightIdx, onChange, positionMenu]);
+
+  const sizeCls =
+    size === 'sm' ? 'h-7 px-2 text-[11px] gap-1.5' : 'h-8 px-2.5 text-xs gap-2';
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        id={id}
+        type="button"
+        role="combobox"
+        aria-expanded={open}
+        aria-haspopup="listbox"
+        aria-label={ariaLabel}
+        disabled={disabled}
+        title={selectedOption?.description ? `${displayLabel} · ${selectedOption.description}` : displayLabel}
+        onClick={() => {
+          if (!disabled) setOpen((v) => !v);
+        }}
+        onKeyDown={(e) => {
+          if (disabled) return;
+          if (!open && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
+        className={`w-full rounded-lg bg-[var(--bg-input)] border transition-colors flex items-center justify-between text-left outline-none cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${sizeCls} ${
+          open
+            ? 'border-[var(--accent)] ring-1 ring-[var(--accent-ring)] text-[var(--text-primary)]'
+            : 'border-[var(--border-subtle)] hover:border-[var(--border-strong)] focus:border-[var(--accent)] text-[var(--text-primary)]'
+        } ${className}`}
+      >
+        <span className={`truncate ${selectedOption ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'}`}>
+          {displayLabel}
+        </span>
+        <ChevronDown
+          className={`w-3.5 h-3.5 shrink-0 text-[var(--text-muted)] transition-transform duration-150 ${
+            open ? 'rotate-180 text-[var(--accent-text)]' : ''
+          }`}
+        />
+      </button>
+
+      {presence.mounted &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="listbox"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            className={`${
+              presence.exiting ? 'sd-popover-exit' : 'sd-popover-enter'
+            } fixed z-[9999] max-h-[260px] overflow-y-auto p-1 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] text-[var(--text-primary)] select-none`}
+          >
+            {options.map((opt, idx) => {
+              const selected = opt.value === value;
+              const highlighted = idx === highlightIdx;
+              return (
+                <button
+                  key={`${opt.value}-${idx}`}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  disabled={opt.disabled}
+                  onMouseEnter={() => setHighlightIdx(idx)}
+                  onClick={() => {
+                    if (opt.disabled) return;
+                    onChange(opt.value);
+                    setOpen(false);
+                    triggerRef.current?.focus();
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                    size === 'sm' ? 'text-[11px]' : 'text-xs'
+                  } ${
+                    selected
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                      : highlighted
+                        ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                        : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate">{opt.label}</div>
+                    {opt.description && (
+                      <div className="text-[10px] font-mono text-[var(--text-muted)] truncate mt-0.5">
+                        {opt.description}
+                      </div>
+                    )}
+                  </div>
+                  {selected && (
+                    <Check className="w-3.5 h-3.5 shrink-0 text-[var(--accent-text)]" />
+                  )}
+                </button>
+              );
+            })}
+          </div>,
+          document.body
+        )}
+    </>
   );
 };

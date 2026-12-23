@@ -22,6 +22,7 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { ThemedSelect } from './FluidControls';
 
 interface RuntimeManagerModalProps {
   installed: RuntimeInstall[];
@@ -533,16 +534,19 @@ export const RuntimeManagerModal: React.FC<RuntimeManagerModalProps> = ({
                   </span>
                 </div>
                 <div className="flex gap-1.5">
-                  <select
-                    value={customKind}
-                    onChange={(e) => setCustomKind(e.target.value as RuntimeKind)}
-                    className="h-7 px-2 rounded-lg bg-[#141518] border border-white/[0.1] text-xs text-[#e6e8ee] outline-none cursor-pointer"
-                  >
-                    <option value="java">JDK</option>
-                    <option value="node">Node.js</option>
-                    <option value="maven">Maven</option>
-                    <option value="gradle">Gradle</option>
-                  </select>
+                  <div className="w-[104px] shrink-0">
+                    <ThemedSelect
+                      size="sm"
+                      value={customKind}
+                      onChange={(v) => setCustomKind(v as RuntimeKind)}
+                      options={[
+                        { value: 'java', label: 'JDK' },
+                        { value: 'node', label: 'Node.js' },
+                        { value: 'maven', label: 'Maven' },
+                        { value: 'gradle', label: 'Gradle' },
+                      ]}
+                    />
+                  </div>
                   <input
                     value={customVerQuery}
                     onChange={(e) => setCustomVerQuery(e.target.value)}

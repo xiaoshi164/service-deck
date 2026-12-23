@@ -189,7 +189,16 @@ export function inspectProjectEnvironments(
       readyPattern = UNIAPP_MP_READY_PATTERN;
     } else if (uniappDetected.projectKind === 'cli' && uniappDetected.hasMpWeixinScript) {
       const pm = detectNodePackageManager(dirStr);
-      recommendedCommand = formatNodeScriptCommand(pm, 'dev:mp-weixin', linux);
+      recommendedCommand = formatNodeScriptCommand(
+        pm,
+        uniappDetected.mpWeixinScriptName || 'dev:mp-weixin',
+        linux
+      );
+      port = undefined;
+      portExplicit = false;
+      readyPattern = UNIAPP_MP_READY_PATTERN;
+    } else if (uniappDetected.projectKind === 'native-mp') {
+      recommendedCommand = `${UNIAPP_CMD_PREFIX} native-mp`;
       port = undefined;
       portExplicit = false;
       readyPattern = UNIAPP_MP_READY_PATTERN;
@@ -901,6 +910,13 @@ export function inspectProjectLaunchOptions(dirStr: string, linux = false): Laun
         command: `${UNIAPP_CMD_PREFIX} h5${vueFlag}`,
         category: 'script',
         description: '使用独立内核启动 H5 开发预览服务器（免装 HBuilderX）',
+      });
+    } else if (uniappDetected?.projectKind === 'native-mp') {
+      pushOpt({
+        label: '原生微信小程序 · 启动并打开微信开发者工具 (推荐)',
+        command: `${UNIAPP_CMD_PREFIX} native-mp`,
+        category: 'script',
+        description: '直接托管并在启动就绪后自动拉起微信开发者工具打开当前项目目录',
       });
     }
   }

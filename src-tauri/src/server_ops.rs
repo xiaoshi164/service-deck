@@ -178,11 +178,19 @@ pub async fn inspect_launch_options_handler(Json(body): Json<Value>) -> Response
             final_port = None;
             final_ready_pattern = Some(crate::uniapp::UNIAPP_MP_READY_PATTERN.to_string());
         } else if u.project_kind == "cli" && u.has_mp_weixin_script {
+            let script_name = u
+                .mp_weixin_script_name
+                .as_deref()
+                .unwrap_or("dev:mp-weixin");
             final_recommended = Some(crate::frontend_analyzer::format_node_script_command(
                 analyzed.package_manager,
-                "dev:mp-weixin",
+                script_name,
                 linux,
             ));
+            final_port = None;
+            final_ready_pattern = Some(crate::uniapp::UNIAPP_MP_READY_PATTERN.to_string());
+        } else if u.project_kind == "native-mp" {
+            final_recommended = Some(format!("{} native-mp", crate::uniapp::UNIAPP_CMD_PREFIX));
             final_port = None;
             final_ready_pattern = Some(crate::uniapp::UNIAPP_MP_READY_PATTERN.to_string());
         }

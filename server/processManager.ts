@@ -38,7 +38,11 @@ import {
 } from './readinessProbe.js';
 import { discoverAllRuntimes } from './runtimeManager.js';
 import { StreamTextDecoder } from './textDecoder.js';
-import { openInWeChatDevTools, resolveUniAppOutputDir } from './uniapp.js';
+import {
+  UNIAPP_MP_READY_PATTERN,
+  openInWeChatDevTools,
+  resolveUniAppOutputDir,
+} from './uniapp.js';
 import { WslService } from './wsl.js';
 
 export { detectLogLevel, extractStartupEndpointInfo, probeFrontendDevServerHttpReady } from './readinessProbe.js';
@@ -577,11 +581,18 @@ export class ProcessManager {
       allRuntimes
     );
 
-    const explicitReadyPattern = validateReadyPattern(service.readyPattern);
+    const isMpWeixin = !service.wslDistro && service.uniapp?.platform === 'mp-weixin';
+    const rawExplicitReadyPattern = validateReadyPattern(service.readyPattern);
+    const explicitReadyPattern = isMpWeixin
+      ? rawExplicitReadyPattern
+        ? `(?:${rawExplicitReadyPattern})|(?:${UNIAPP_MP_READY_PATTERN})`
+        : UNIAPP_MP_READY_PATTERN
+      : rawExplicitReadyPattern;
     const explicitReadyRe = explicitReadyPattern ? new RegExp(explicitReadyPattern, 'i') : null;
-    const targetPort = preview.port;
+    const targetPort = isMpWeixin ? undefined : preview.port;
     const effectiveBasePath = preview.basePath ?? resolveEffectiveServiceBasePath(service);
-    const isFrontendDevServer = !service.wslDistro && isServiceFrontendDevServer(service);
+    const isFrontendDevServer =
+      !service.wslDistro && !isMpWeixin && isServiceFrontendDevServer(service);
     const readyMethod: ServiceReadinessMethod = targetPort
       ? isFrontendDevServer
         ? 'http'
@@ -589,6 +600,16 @@ export class ProcessManager {
       : explicitReadyRe
         ? 'regex'
         : 'process';
+    const mpOutputDir = isMpWeixin ? resolveUniAppOutputDir(service) : undefined;
+    const preSpawnAppJsonMtimeMs = (() => {
+      if (!mpOutputDir) return null;
+      try {
+        const st = fs.statSync(path.join(mpOutputDir, 'app.json'));
+        return st.mtimeMs;
+      } catch {
+        return null;
+      }
+    })();
     const prevRt = this.runtimes.get(service.id);
     const prevStartupDurationMs = prevRt?.startupDurationMs ?? prevRt?.prevStartupDurationMs;
 
@@ -725,12 +746,17 @@ export class ProcessManager {
       defaultReadyMatched: false,
       readyMethod,
       onReadyHook:
-        !wsl &&
-        service.uniapp?.autoOpenWeChatDevTools &&
-        service.uniapp?.platform === 'mp-weixin'
+        isMpWeixin && service.uniapp?.autoOpenWeChatDevTools !== false
           ? () => {
-              const outDir = resolveUniAppOutputDir(service);
+              const outDir = mpOutputDir || resolveUniAppOutputDir(service);
               void (async () => {
+                this.pushLog(
+                  service.id,
+                  `\x1b[36m▶ 编译已就绪，正在自动拉起微信开发者工具...\x1b[0m`,
+                  'system',
+                  undefined,
+                  runToken
+                );
                 // Wait briefly for app.json to finish flushing on disk
                 const appJson = path.join(outDir, 'app.json');
                 for (let i = 0; i < 12; i++) {
@@ -780,6 +806,34 @@ export class ProcessManager {
       void this.monitorWsl(service.id, managed, wsl);
     } else if (targetPort) {
       void this.monitorTcpReadiness(service.id, managed, targetPort);
+    } else if (isMpWeixin && mpOutputDir) {
+      // Fallback disk watcher for mini-program builds in case a custom compiler doesn't emit standard ready logs
+      void (async () => {
+        const appJsonPath = path.join(mpOutputDir, 'app.json');
+        while (this.processes.get(service.id) === managed && !managed.inFlightStop) {
+          const currentRt = this.runtimes.get(service.id);
+          if (!currentRt || currentRt.status !== 'starting') break;
+          try {
+            const st = fs.statSync(appJsonPath);
+            if (preSpawnAppJsonMtimeMs === null || st.mtimeMs > preSpawnAppJsonMtimeMs + 50) {
+              await delay(500);
+              if (this.processes.get(service.id) === managed && !managed.inFlightStop) {
+                this.markServiceReady(
+                  service.id,
+                  managed,
+                  'regex',
+                  undefined,
+                  `\x1b[32m✓ 检测到小程序产物 (${appJsonPath}) 已更新，编译就绪\x1b[0m`
+                );
+              }
+              break;
+            }
+          } catch {
+            // app.json not written yet
+          }
+          await delay(500);
+        }
+      })();
     } else if (!explicitReadyRe) {
       // Process-alive fallback ONLY when neither port nor readyPattern is configured
       readyFallbackTimer = setTimeout(() => {

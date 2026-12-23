@@ -121,6 +121,7 @@ import {
   scoreWorkspaceFileCandidate,
 } from '../../dist-server/shared/logNavigation.js';
 import {
+  UNIAPP_MP_READY_PATTERN,
   buildUniAppManagedInvocation,
   detectUniAppProject,
   formatWeChatDevToolsError,
@@ -3736,13 +3737,70 @@ test('uniapp: detects HBuilderX Vue 2/3, CLI, and native mini-program projects a
   const dMp = detectUniAppProject(mpDir);
   assert.equal(dMp?.projectKind, 'native-mp');
   assert.equal(dMp?.outputDir, '.');
+  const inspectedMp = await inspectProjectAsync(mpDir, undefined, false, true);
+  assert.equal(inspectedMp.recommendedCommand, 'servicedeck-uniapp native-mp');
+  assert.equal(inspectedMp.uniapp?.autoOpenWeChatDevTools, true);
+
+  // 4b. CLI uni-app project with non-default mp-weixin script name
+  const cliDir = path.join(tmpRoot, 'cli-uni');
+  fs.mkdirSync(cliDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(cliDir, 'package.json'),
+    JSON.stringify({
+      name: 'cli-shop',
+      dependencies: { '@dcloudio/uni-app': '^3.0.0' },
+      devDependencies: { '@dcloudio/vite-plugin-uni': '^3.0.0' },
+      scripts: { 'serve:mp-weixin': 'uni -p mp-weixin' },
+    })
+  );
+  const dCli = detectUniAppProject(cliDir);
+  assert.equal(dCli?.projectKind, 'cli');
+  assert.equal(dCli?.recommendedPlatform, 'mp-weixin');
+  assert.equal(dCli?.mpWeixinScriptName, 'serve:mp-weixin');
+
+  // 4c. Expanded readyPattern matches Vite 5, Webpack, and HBuilderX Chinese/English outputs
+  const mpReadyRe = new RegExp(UNIAPP_MP_READY_PATTERN, 'i');
+  for (const line of [
+    'DONE  Build complete. Watching for files...',
+    '✓ built in 2.35s',
+    'DONE  Compiled successfully in 3210ms',
+    'Watching for file changes...',
+    '项目编译完成',
+    '运行方式：打开 微信开发者工具, 导入目录',
+  ]) {
+    assert.ok(mpReadyRe.test(line), `UNIAPP_MP_READY_PATTERN must match: ${line}`);
+  }
 
   // 5. Managed command parsing, output resolution, and invocation building
   const parsedCmd = parseUniAppManagedCommand('servicedeck-uniapp mp-weixin vue2');
   assert.deepEqual(parsedCmd, { platform: 'mp-weixin', vueVersion: '2' });
+  const parsedNativeCmd = parseUniAppManagedCommand('servicedeck-uniapp native-mp');
+  assert.deepEqual(parsedNativeCmd, { platform: 'mp-weixin', vueVersion: '3', nativeMp: true });
 
   const cfg = createEmptyConfig();
   cfg.runtimeStorageDir = path.join(tmpRoot, 'runtimes');
+  const nativeInv = buildUniAppManagedInvocation(
+    {
+      id: 'svc-mp',
+      name: 'wx-shop',
+      type: 'node',
+      cwd: mpDir,
+      command: 'servicedeck-uniapp native-mp',
+      envGroupIds: [],
+      vars: [],
+      presets: [],
+      uniapp: {
+        projectKind: 'native-mp',
+        platform: 'mp-weixin',
+        outputDir: '.',
+        autoOpenWeChatDevTools: true,
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    cfg
+  );
+  assert.ok(nativeInv && nativeInv.command.includes('--native-mp 1'));
   const svc = {
     id: 'svc-hx',
     name: 'my-hx-app',

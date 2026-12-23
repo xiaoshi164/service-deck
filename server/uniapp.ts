@@ -18,7 +18,7 @@ import { DEFAULT_RUNTIME_STORAGE_DIR, matchBestRuntime } from './runtimeManager.
 import { DATA_DIR } from './storage.js';
 
 export const UNIAPP_MP_READY_PATTERN =
-  'Build complete|Watching for changes|DONE\\s+Build complete|编译成功|ready in \\d+';
+  'Build complete|Watching for|Compiled successfully|built in \\d|ready in \\d+|编译成功|编译完成|开始监听|微信开发者工具';
 
 export const UNIAPP_CMD_PREFIX = 'servicedeck-uniapp';
 
@@ -30,6 +30,7 @@ export interface DetectedUniAppProject {
   recommendedPlatform: UniAppPlatform;
   outputDir: string;
   hasMpWeixinScript?: boolean;
+  mpWeixinScriptName?: string;
   hasH5Script?: boolean;
 }
 
@@ -52,6 +53,7 @@ function parseArgs(argv) {
 }
 
 const args = parseArgs(process.argv.slice(2));
+const nativeMp = args['native-mp'] === '1';
 const vueVersion = args.vue === '2' ? '2' : '3';
 const platform = args.platform === 'h5' ? 'h5' : 'mp-weixin';
 const cliContext = args['cli-context'] || '';
@@ -59,6 +61,19 @@ const inputDir = args.input || process.cwd();
 const outputDir = args.output || path.join(inputDir, 'unpackage', 'dist', 'dev', platform);
 const port = args.port || '';
 const hxRoot = args['hx-root'] || '';
+
+if (nativeMp) {
+  console.log('[ServiceDeck] 原生微信小程序项目目录: ' + inputDir);
+  console.log('[ServiceDeck] 编译成功 (原生微信小程序已就绪，准备自动拉起微信开发者工具)');
+  const keep = setInterval(() => {}, 30000);
+  const stop = () => {
+    clearInterval(keep);
+    process.exit(0);
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  return;
+}
 
 if (!cliContext || !fs.existsSync(cliContext)) {
   console.error('[ServiceDeck] 未找到 uni-app (Vue ' + vueVersion + ') 编译内核目录。');
@@ -304,7 +319,18 @@ export function detectUniAppProject(dirStr: string): DetectedUniAppProject | nul
   const hasViteUni = '@dcloudio/vite-plugin-uni' in deps;
   const hasVueCliUni = '@dcloudio/vue-cli-plugin-uni' in deps;
   const hasUniAppDep = '@dcloudio/uni-app' in deps;
-  const hasMpWeixinScript = typeof scripts['dev:mp-weixin'] === 'string';
+  const scriptEntries = Object.entries(scripts).filter(
+    (e): e is [string, string] => typeof e[1] === 'string'
+  );
+  const mpWeixinScriptEntry =
+    scriptEntries.find(([k]) => k === 'dev:mp-weixin') ||
+    scriptEntries.find(([k]) => /^(?:dev|serve|start)[:_-]mp[-_]?weixin$/i.test(k)) ||
+    scriptEntries.find(
+      ([k, v]) =>
+        !/^(?:build|preview|lint|test)/i.test(k) &&
+        (/\bmp-weixin\b/i.test(k) || /\bmp-weixin\b/i.test(v))
+    );
+  const hasMpWeixinScript = Boolean(mpWeixinScriptEntry);
   const hasH5Script = typeof scripts['dev:h5'] === 'string';
 
   // 1. CLI uni-app project (has compiler deps or dev:mp-weixin script in package.json)
@@ -318,6 +344,7 @@ export function detectUniAppProject(dirStr: string): DetectedUniAppProject | nul
       recommendedPlatform: hasMpWeixinScript ? 'mp-weixin' : 'h5',
       outputDir: 'dist/dev/mp-weixin',
       hasMpWeixinScript,
+      mpWeixinScriptName: mpWeixinScriptEntry?.[0],
       hasH5Script,
     };
   }
@@ -679,10 +706,13 @@ export function resolveUniAppOutputDir(service: Pick<ServiceConfig, 'cwd' | 'uni
 export function parseUniAppManagedCommand(
   command: string,
   uniapp?: UniAppServiceConfig
-): { platform: UniAppPlatform; vueVersion: UniAppVueVersion } | null {
+): { platform: UniAppPlatform; vueVersion: UniAppVueVersion; nativeMp?: boolean } | null {
   const trimmed = command.trim();
   if (!trimmed.toLowerCase().startsWith(UNIAPP_CMD_PREFIX)) return null;
   const rest = trimmed.slice(UNIAPP_CMD_PREFIX.length).trim().toLowerCase();
+  if (rest.includes('native-mp') || uniapp?.projectKind === 'native-mp') {
+    return { platform: 'mp-weixin', vueVersion: '3', nativeMp: true };
+  }
   const platform: UniAppPlatform =
     rest.includes('h5') || uniapp?.platform === 'h5' ? 'h5' : 'mp-weixin';
   const vueVersion: UniAppVueVersion =
@@ -702,15 +732,27 @@ export function buildUniAppManagedInvocation(
   if (!parsed) return null;
 
   const runnerPath = ensureUniAppRunnerScript();
-  const kernel = resolveUniAppKernel(config, parsed.vueVersion);
   const outputDir = resolveUniAppOutputDir({
     cwd: service.cwd,
     uniapp: service.uniapp || {
-      projectKind: 'hbuilderx',
+      projectKind: parsed.nativeMp ? 'native-mp' : 'hbuilderx',
       vueVersion: parsed.vueVersion,
       platform: parsed.platform,
     },
   });
+
+  if (parsed.nativeMp) {
+    return {
+      command: `node "${runnerPath}" --native-mp 1 --input "${service.cwd}" --output "${outputDir}"`,
+      envOverrides: {
+        UNI_INPUT_DIR: service.cwd,
+        UNI_OUTPUT_DIR: outputDir,
+        UNI_PLATFORM: 'mp-weixin',
+      },
+    };
+  }
+
+  const kernel = resolveUniAppKernel(config, parsed.vueVersion);
 
   const parts = [
     `node "${runnerPath}"`,

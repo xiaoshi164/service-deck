@@ -31,7 +31,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
 
 async fn probe_tcp_port(port: u16) -> bool {
     let timeout = std::time::Duration::from_millis(250);
@@ -134,6 +134,7 @@ struct ManagedProc {
     stdin_tx: mpsc::UnboundedSender<String>,
     ready_notify: Arc<Notify>,
     probe_wake: Arc<Notify>,
+    wechat_ready_tx: Option<oneshot::Sender<()>>,
     wsl: Option<WslService>,
     configured_port: Option<u16>,
     target_port: Option<u16>,
@@ -412,13 +413,14 @@ impl ProcessManager {
         method: ServiceReadinessMethod,
         port_for_url: Option<u16>,
     ) -> Option<u64> {
-        let (ready_notify, probe_wake, eff_base_path) = {
-            let procs = self.procs.read().await;
-            match procs.get(service_id) {
+        let (ready_notify, probe_wake, eff_base_path, wechat_ready_tx) = {
+            let mut procs = self.procs.write().await;
+            match procs.get_mut(service_id) {
                 Some(p) if p.run_token == run_token && !p.stopping => (
                     Arc::clone(&p.ready_notify),
                     Arc::clone(&p.probe_wake),
                     p.effective_base_path.clone(),
+                    p.wechat_ready_tx.take(),
                 ),
                 _ => return None,
             }
@@ -468,6 +470,9 @@ impl ProcessManager {
         }
         ready_notify.notify_waiters();
         probe_wake.notify_waiters();
+        if let Some(tx) = wechat_ready_tx {
+            let _ = tx.send(());
+        }
         Some(dur_ms)
     }
 
@@ -832,6 +837,23 @@ impl ProcessManager {
         };
 
         let explicit_ready_pattern = validate_ready_pattern(service.ready_pattern.as_deref())?;
+        let is_mp_weixin = service.wsl_distro.is_none()
+            && service
+                .uniapp
+                .as_ref()
+                .is_some_and(|u| u.platform == "mp-weixin");
+        let explicit_ready_pattern = if is_mp_weixin {
+            match explicit_ready_pattern {
+                Some(pat) => Some(format!(
+                    "(?:{})|(?:{})",
+                    pat,
+                    crate::uniapp::UNIAPP_MP_READY_PATTERN
+                )),
+                None => Some(crate::uniapp::UNIAPP_MP_READY_PATTERN.to_string()),
+            }
+        } else {
+            explicit_ready_pattern
+        };
         let explicit_ready_re = match explicit_ready_pattern.as_deref() {
             Some(pat) => Some(
                 Regex::new(&format!("(?i){}", pat))
@@ -840,14 +862,27 @@ impl ProcessManager {
             None => None,
         };
         let has_explicit_ready_re = explicit_ready_re.is_some();
-        let target_port = resolved.preview.port;
+        let target_port = if is_mp_weixin {
+            None
+        } else {
+            resolved.preview.port
+        };
         let effective_base_path = resolved
             .preview
             .base_path
             .clone()
             .or_else(|| resolve_effective_service_base_path(&service));
         let is_frontend_dev_server =
-            service.wsl_distro.is_none() && is_service_frontend_dev_server(&service);
+            service.wsl_distro.is_none() && !is_mp_weixin && is_service_frontend_dev_server(&service);
+        let mp_output_dir = if is_mp_weixin {
+            Some(crate::uniapp::resolve_uniapp_output_dir(&service))
+        } else {
+            None
+        };
+        let pre_spawn_app_json_mtime = mp_output_dir
+            .as_ref()
+            .and_then(|d| std::fs::metadata(d.join("app.json")).ok())
+            .and_then(|m| m.modified().ok());
         let ready_method = if target_port.is_some() {
             if is_frontend_dev_server {
                 ServiceReadinessMethod::Http
@@ -1081,6 +1116,18 @@ impl ProcessManager {
             }
         }
 
+        let should_auto_open_wechat = is_mp_weixin
+            && service
+                .uniapp
+                .as_ref()
+                .is_some_and(|u| u.auto_open_we_chat_dev_tools != Some(false));
+        let (wechat_ready_tx, wechat_ready_rx) = if should_auto_open_wechat {
+            let (tx, rx) = oneshot::channel::<()>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
         {
             let mut procs = self.procs.write().await;
             procs.insert(
@@ -1092,6 +1139,7 @@ impl ProcessManager {
                     stdin_tx,
                     ready_notify: Arc::clone(&ready_notify),
                     probe_wake: Arc::clone(&probe_wake),
+                    wechat_ready_tx,
                     wsl: wsl.clone(),
                     configured_port: target_port,
                     target_port,
@@ -1111,20 +1159,18 @@ impl ProcessManager {
             );
         }
 
-        // Auto-open WeChat DevTools once initial uni-app mp-weixin compilation becomes ready
-        if wsl.is_none()
-            && service
-                .uniapp
-                .as_ref()
-                .is_some_and(|u| u.auto_open_we_chat_dev_tools == Some(true) && u.platform == "mp-weixin")
-        {
+        // Auto-open WeChat DevTools once initial uni-app mp-weixin compilation becomes ready (race-free oneshot)
+        if let Some(rx_wx) = wechat_ready_rx {
             let pm_wx = Arc::clone(self);
             let sid_wx = service.id.clone();
-            let ready_wx = Arc::clone(&ready_notify);
-            let out_dir = crate::uniapp::resolve_uniapp_output_dir(&service);
+            let out_dir = mp_output_dir
+                .clone()
+                .unwrap_or_else(|| crate::uniapp::resolve_uniapp_output_dir(&service));
             let cfg_wx = config.clone();
             tokio::spawn(async move {
-                ready_wx.notified().await;
+                if rx_wx.await.is_err() {
+                    return;
+                }
                 let still_running = {
                     let procs = pm_wx.procs.read().await;
                     let ok_proc = procs
@@ -1142,6 +1188,15 @@ impl ProcessManager {
                 if !still_running {
                     return;
                 }
+                pm_wx
+                    .push_log(
+                        &sid_wx,
+                        "\x1b[36m▶ 编译已就绪，正在自动拉起微信开发者工具...\x1b[0m".into(),
+                        "system",
+                        None,
+                        Some(run_token),
+                    )
+                    .await;
                 let app_json = out_dir.join("app.json");
                 for _ in 0..12 {
                     if app_json.exists() {
@@ -1501,6 +1556,66 @@ impl ProcessManager {
                         _ = tokio::time::sleep(std::time::Duration::from_millis(350)) => {}
                         _ = probe_wake_fb.notified() => {}
                     }
+                }
+            } else if let Some(ref mp_dir) = mp_output_dir {
+                // Fallback disk watcher for mini-program builds in case a custom compiler emits non-standard logs
+                let app_json = mp_dir.join("app.json");
+                loop {
+                    let keep_watching = {
+                        let procs = pm_fb.procs.read().await;
+                        let ok_p = procs
+                            .get(&sid_fb)
+                            .is_some_and(|p| p.run_token == run_token && !p.stopping);
+                        drop(procs);
+                        if !ok_p {
+                            false
+                        } else {
+                            pm_fb
+                                .runtimes
+                                .read()
+                                .await
+                                .get(&sid_fb)
+                                .is_some_and(|r| r.status == ServiceRuntimeStatus::Starting)
+                        }
+                    };
+                    if !keep_watching {
+                        break;
+                    }
+                    if let Ok(meta) = std::fs::metadata(&app_json) {
+                        let updated = match (pre_spawn_app_json_mtime, meta.modified().ok()) {
+                            (None, _) => true,
+                            (Some(prev), Some(curr)) => curr > prev,
+                            _ => false,
+                        };
+                        if updated {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            if pm_fb
+                                .mark_service_ready(
+                                    &sid_fb,
+                                    run_token,
+                                    ServiceReadinessMethod::Regex,
+                                    None,
+                                )
+                                .await
+                                .is_some()
+                            {
+                                pm_fb
+                                    .push_log(
+                                        &sid_fb,
+                                        format!(
+                                            "\x1b[32m✓ 检测到小程序产物 ({}) 已更新，编译就绪\x1b[0m",
+                                            app_json.to_string_lossy()
+                                        ),
+                                        "system",
+                                        None,
+                                        Some(run_token),
+                                    )
+                                    .await;
+                            }
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             } else if !has_explicit_ready_re {
                 // Process-alive fallback ONLY when neither port nor readyPattern is configured
