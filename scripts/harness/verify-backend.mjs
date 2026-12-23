@@ -2995,7 +2995,7 @@ process.on('SIGTERM', () => { clearInterval(keep); process.exit(0); });
           readyPattern: 'SEQ_A_READY',
           vars: [
             { key: 'PORT', value: String(seqPortA), enabled: true },
-            { key: 'DELAY_MS', value: '2700', enabled: true },
+            { key: 'DELAY_MS', value: '4700', enabled: true },
             { key: 'READY_TOKEN', value: 'SEQ_A_READY', enabled: true },
           ],
         });
@@ -3008,7 +3008,7 @@ process.on('SIGTERM', () => { clearInterval(keep); process.exit(0); });
           readyPattern: 'SEQ_B_READY',
           vars: [
             { key: 'PORT', value: String(seqPortB), enabled: true },
-            { key: 'DELAY_MS', value: '1400', enabled: true },
+            { key: 'DELAY_MS', value: '1800', enabled: true },
             { key: 'READY_TOKEN', value: 'SEQ_B_READY', enabled: true },
           ],
         });
@@ -3051,12 +3051,13 @@ process.on('SIGTERM', () => { clearInterval(keep); process.exit(0); });
             'Rejected blank/invalid targetServiceId must never launch any service in the group'
           );
 
-          // Sequential group start with 2000ms per-member budget:
-          // seqA needs 2700ms (times out at 2000ms), seqB needs 1400ms (finishes around 3400ms after seqA is already running)
+          // Sequential group start with 4000ms per-member budget:
+          // seqA needs 4700ms (+ spawn overhead -> times out at 4000ms and recovers around ~5400ms),
+          // seqB needs 1800ms (+ spawn overhead -> finishes around ~6500ms well within its 4000ms budget, after seqA is already running)
           const seqStart = await mcpTool(baseUrl, token, 'start_group', {
             group: seqGrpId,
             waitForReady: true,
-            waitTimeoutMs: 2000,
+            waitTimeoutMs: 4000,
           });
           assert.equal(seqStart.isError, false, seqStart.text);
           assert.equal(
